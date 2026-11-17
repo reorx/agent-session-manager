@@ -47,27 +47,27 @@ asm cache -d 30      # a longer range, to see whether this week is unusual
 ```
 
 ```
-last 7 days (default) · 412 sessions · 18233 main-thread calls
-input 1420518337 tokens: cache read 97.9% · cache write 2.1% (1h 93.4%) · uncached 0.0%
-rebuilds 96 · 9804120 tokens written · $61.92
+last 7 days (default) · 412 sessions · 18,233 main-thread calls
+input 1,420,518,337 tokens: cache read 97.9% · cache write 2.1% (1h 93.4%) · uncached 0.0%
+rebuilds 96 · 9,804,120 tokens written · $61.92
   compaction  33 · $16.40
-  idle  58 · $41.80 · median gap 102.5m
+  idle  58 · $41.80 · median gap 1h 42m
   model_switch  2 · $1.62
   request_settings  1 · $0.80
   system_or_tools  2 · $1.30
 top sessions by rebuild-cost:
-3c7e91a2-58d4-4b6f-a0e3-9f12c4d6b875  2026-11-14T17:09:55+08:00  fieldcam · hit 95.1% · rebuilds 7 · $5.34  录制任务停止排查
-77f49eea-861d-40f4-88f8-ea14aeb8a4fb  2026-11-14T23:42:10+08:00  homehub · hit 96.8% · rebuilds 4 · $4.35  你是 hh-p2-relay，负责 P2 的设备配对和把中继服务交给 launchd 运行。…
+3c7e91a2-58d4-4b6f-a0e3-9f12c4d6b875  2026-11-14 17:09  fieldcam · hit 95.1% · rebuilds 7 · $5.34  录制任务停止排查
+77f49eea-861d-40f4-88f8-ea14aeb8a4fb  2026-11-14 23:42  homehub · hit 96.8% · rebuilds 4 · $4.35  你是 hh-p2-relay，负责 P2 的设备配对和把中继服务交给 launchd 运行。…
 …
 showing 10 of 412 sessions, use -n for more
 ```
 
 - Line 1: the range, the sessions with any call in it, the main-thread calls.
-- Line 2: the input split. Token counts and times are printed in full (`1420518337` is 1.42
-  billion; times are RFC 3339 with the local offset).
+- Line 2: the input split. Integer counts have comma separators (`1,420,518,337` is 1.42
+  billion); text times are local `YYYY-MM-DD HH:MM`. JSON keeps numeric counts and RFC 3339 times.
 - Line 3 and the indented lines: rebuilds, tokens they wrote, their cost, then one line per
   cause that occurred (alphabetical), with its count and cost; `idle` adds the median gap
-  between the two requests in minutes.
+  between the two requests in hours/minutes or minutes/seconds.
 - Then the sessions with the most rebuild cost: ID, last update, project, the session's hit
   rate, rebuilds and rebuild cost within the range, title. Unknown values print `—`, the cost
   of a model without a price `unpriced`.
@@ -110,28 +110,29 @@ asm cache 3c7e91a2 --calls    # adds every main-thread call
 ```
 
 ```
-all time · 1 sessions · 412 main-thread calls
-3c7e91a2-58d4-4b6f-a0e3-9f12c4d6b875  2026-11-14T17:09:55+08:00  fieldcam  录制任务停止排查
-started 2026-11-13T07:40:12+08:00 · updated 2026-11-14T17:09:55+08:00
-input 52310877 tokens: cache read 95.1% · cache write 4.9% (1h 100.0%) · uncached 0.0%
-rebuilds 7 · 667500 tokens written · $5.34
+all time · 1 session · 412 main-thread calls
+3c7e91a2-58d4-4b6f-a0e3-9f12c4d6b875  2026-11-14 17:09  fieldcam  录制任务停止排查
+started 2026-11-13 07:40 · updated 2026-11-14 17:09
+input 52,310,877 tokens: cache read 95.1% · cache write 4.9% (1h 100.0%) · uncached 0.0%
+rebuilds 7 · 667,500 tokens written · $5.34
   compaction  2 · $0.64
-  idle  3 · $2.59 · median gap 181.4m
+  idle  3 · $2.59 · median gap 3h 1m
   model_switch  1 · $1.12
   system_or_tools  1 · $0.99
-turn 9 · 2026-11-13T09:41:37+08:00 · model_switch from claude-sonnet-5-5 · dropped 136402 · written 140000 · $1.12
-turn 11 · 2026-11-13T12:03:18+08:00 · idle · gap 7212334ms / TTL 3600000ms · dropped 118220 · written 120000 · $0.96
-turn — · 2026-11-13T13:05:31+08:00 · compaction · dropped 182330 · written 41250 · $0.33
-turn 12 · 2026-11-13T16:48:09+08:00 · idle · gap 10883021ms / TTL 3600000ms · dropped 96870 · written 98750 · $0.79
-turn 14 · 2026-11-13T19:20:44+08:00 · system_or_tools · dropped 121644 · written 123750 · $0.99
-turn — · 2026-11-14T01:12:06+08:00 · compaction · dropped 175912 · written 38750 · $0.31
-turn 20 · 2026-11-14T13:41:27+08:00 · idle · gap 41255390ms / TTL 3600000ms · dropped 102317 · written 105000 · $0.84
+turn 9 · 2026-11-13 09:41 · model_switch from claude-sonnet-5-5 · reply gap 10m 25s · dropped 136,402 · written 140,000 · $1.12
+turn 11 · 2026-11-13 12:03 · idle · gap 2h 0m / TTL 1h 0m · dropped 118,220 · written 120,000 · $0.96
+turn — · 2026-11-13 13:05 · compaction · reply gap — · dropped 182,330 · written 41,250 · $0.33
+turn 12 · 2026-11-13 16:48 · idle · gap 3h 1m / TTL 1h 0m · dropped 96,870 · written 98,750 · $0.79
+turn 14 · 2026-11-13 19:20 · system_or_tools · reply gap 8m 0s · dropped 121,644 · written 123,750 · $0.99
+turn — · 2026-11-14 01:12 · compaction · reply gap — · dropped 175,912 · written 38,750 · $0.31
+turn 20 · 2026-11-14 13:41 · idle · gap 11h 27m / TTL 1h 0m · dropped 102,317 · written 105,000 · $0.84
 ```
 
-- One line per rebuild, in transcript order: turn, time, cause, `dropped`, `written`, cost.
-  `idle` gives the gap and the lifetime in milliseconds (÷ 60,000 for minutes: 7212334ms is
-  2h 0m, 3600000ms is 1 h); `model_switch` names the model before; `effort a → b`;
-  `fast_mode on=true|false`.
+- One line per rebuild, in transcript order: turn, local time, cause, interval, `dropped`,
+  `written`, cost. `idle` gives its detector gap and lifetime as `gap 2h 0m / TTL 1h 0m`;
+  other causes add `reply gap`, measured between this response and the ancestor it continues.
+  Missing reply times give `reply gap —`. `model_switch` names the earlier model;
+  `effort a → b`; `fast_mode on=true|false`. Durations show the largest two units, truncated.
 - `turn —`: the call opened no numbered turn of its own, either before the first prompt or in an
   exchange Claude Code continued without a prompt (after an automatic compact, a finished
   background task). Most compaction rebuilds are like this. Find it by time: it belongs after
@@ -139,14 +140,13 @@ turn 20 · 2026-11-14T13:41:27+08:00 · idle · gap 41255390ms / TTL 3600000ms �
 - The hit rate here is the session's whole lifetime, the same as `asm session ID` and the app's
   Hit%; in the overview it was only the calls in the range.
 - `--calls` adds a line per call: `time · turn · model · prompt N · read N · write 5m N / 1h N ·
-  uncached N`, and `· rebuild` on the rebuilds. Use it to see when the call before a rebuild
-  was made and what it looked like, and which lifetime the session's writes used (the `5m` and
-  `1h` columns). Each rebuild with the call before it:
+  uncached N`, and `· rebuild` on the rebuilds. Use it to inspect the individual calls and which
+  lifetime the session's writes used (the `5m` and `1h` columns). Each rebuild with the call before it:
 
 ```
 $ asm cache 3c7e91a2 --calls | grep -B1 -- '· rebuild$' | head -2
-2026-11-13T09:31:12+08:00 · turn 7 · claude-sonnet-5-5 · prompt 136402 · read 134950 · write 5m 0 / 1h 1450 · uncached 2
-2026-11-13T09:41:37+08:00 · turn 9 · claude-opus-5-5 · prompt 140004 · read 0 · write 5m 0 / 1h 140000 · uncached 4 · rebuild
+2026-11-13 09:31 · turn 7 · claude-sonnet-5-5 · prompt 136,402 · read 134,950 · write 5m 0 / 1h 1,450 · uncached 2
+2026-11-13 09:41 · turn 9 · claude-opus-5-5 · prompt 140,004 · read 0 · write 5m 0 / 1h 140,000 · uncached 4 · rebuild
 ```
 
 The calls are in transcript order, so after a `/rewind` the call a rebuild continues can be
@@ -189,9 +189,12 @@ name only compaction, model_switch, effort, fast_mode and idle, and everything e
 sections below, and compaction, model_switch, effort, fast_mode, sign_in and request_settings
 come before idle. So a change is named even when the call came long after the one before it,
 when the cache had expired anyway: a session resumed days later is often a `request_settings`
-rebuild, and a `/model` typed after a long break a `model_switch`. Only idle rebuilds print the
-gap; for the others, compare the rebuild's time with the call above it in `--calls` (or the
-turns in `--outline`). Longer than the lifetime (one hour with one-hour writes): the change
+rebuild, and a `/model` typed after a long break a `model_switch`.
+Every rebuild prints an interval: idle uses the detector's gap; the others show
+`reply gap` to the ancestor call, which is not necessarily the preceding row after a rewind.
+Reply gaps are approximate evidence about idle time, since request-start times are not stored
+in the call results; `—` means the available reply timestamps cannot establish an interval.
+Longer than the lifetime (one hour with one-hour writes): the change
 cost nothing extra, and the rebuild belongs with the idle ones. On the machine this skill was
 written on, 6 of the 8 such rebuilds in one week were like that.
 
@@ -287,7 +290,7 @@ written on, 6 of the 8 such rebuilds in one week were like that.
 - **Check the lifetime before you talk about it.** When a rebuild lost (almost) everything, the
   lifetime shown is that of the start of the session's cache, which is often read from an
   earlier session in the same directory; its lifetime is not in the records, and `asm` then
-  assumes five minutes. So `TTL 300000ms` alone does not mean the session used five-minute
+  assumes five minutes. So `TTL 5m 0s` alone does not mean the session used five-minute
   caching: look at the `(1h N%)` on the input line and the `write 5m / 1h` columns of `--calls`.
   If the session wrote only one-hour entries, describe the gap, not the setting.
 
@@ -381,13 +384,13 @@ cent):
 
 ## Example: 「看看最近 7 天缓存命中得好不好，哪些重建本可以避免」
 
-The commands and the shape of their output are what `asm` printed in a real run (2026-11-17),
-trimmed; the projects, sessions, work and numbers are made up.
+The commands and output shape were checked with `asm` on synthetic data (2026-11-17);
+the projects, sessions, work and numbers below are made up.
 
 Overview first (output in section 1): 97.9% hit, 96 rebuilds for $61.92, mostly idle and
 compaction, five rebuilds from changes. The top session holds a model switch and a system
-change, so look at it (output in section 3), at the calls before those two rebuilds (the
-`grep -B1` in section 3 and the same for 19:20), then at the turns before them:
+change, so look at it (output in section 3), at their printed reply gaps (10m 25s and 8m 0s),
+then at the turns before them:
 
 ```
 $ asm transcript 3c7e91a2 --outline
@@ -436,7 +439,7 @@ The report:
 
 - **The range filters calls, the session view does not**: `asm cache ID` covers the whole
   session and rejects range, project, model, group and ranking options (exit 2).
-- **`TTL 300000ms` on a full miss may be an assumption**, see idle above.
+- **`TTL 5m 0s` on a full miss may be an assumption**, see idle above.
 - **Subagents count in tokens, not in rebuilds**: their calls are not judged, and their own
   short caches can pull a session's hit rate down.
 - **The current session is left out** of the overview; add `--include-self` when the user asks

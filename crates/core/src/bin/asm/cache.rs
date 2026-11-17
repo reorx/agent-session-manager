@@ -1,6 +1,6 @@
 //! Cache overview and lifetime details; all statistics come from core index queries.
 use std::{cmp::Ordering, collections::HashMap, io::Write, time::Instant};
-use agent_session_core::{claude::paths::home_dir, format::fmt_usd, model::*, pricing::normalize,
+use agent_session_core::{claude::paths::home_dir, format::{fmt_usd, fmt_datetime, parse_ts}, model::*, pricing::normalize,
     search::sessions::{ProjectMatcher, SessionFilter, select_sessions}};
 use anyhow::Result;
 use clap::{Args, ValueEnum};
@@ -110,9 +110,10 @@ impl App {
         let groups: Vec<_> = groups.into_iter().map(|(key, s)| json!({"key":key,"stats":stats_json(s)})).collect();
         let session = a.id.as_ref().map(|_| session_json(&sessions[0]));
         let breaks = if a.id.is_some() { db.cache_breaks(&sessions[0].id)? } else { vec![] };
-        let calls = if a.calls { db.cache_calls(&sessions[0].id)? } else { vec![] };
+        let indexed_calls = if a.calls || (a.id.is_some() && !a.json) { db.cache_calls(&sessions[0].id)? } else { vec![] };
+        let gaps = reply_gaps(&indexed_calls);
         let rebuilds: Vec<_> = breaks.iter().map(break_json).collect();
-        let calls: Vec<_> = calls.iter().map(|c| json!({"msg_id":c.facts.msg_id,"offset":c.byte_offset,"turn":c.turn,
+        let calls: Vec<_> = indexed_calls.iter().filter(|_| a.calls).map(|c| json!({"msg_id":c.facts.msg_id,"offset":c.byte_offset,"turn":c.turn,
             "time":c.facts.ts.and_then(rfc3339),"model":normalize(&c.facts.model),"prompt_tokens":c.facts.prompt,
             "prompt_cache_read":c.facts.read,"tokens":c.facts.tokens,"rebuild":breaks.iter().any(|b| b.msg_id == c.facts.msg_id)})).collect();
         let value = json!({"meta":{"command":"cache","query":a.id,"range":range.json(),"projects":a.projects,
@@ -120,44 +121,45 @@ impl App {
             "sort":a.id.is_none().then_some(sort.name()),"limit":a.id.is_none().then_some(limit),
             "index_refresh":refresh.as_str(),"elapsed_ms":started.elapsed().as_millis(),"total":total,"shown":shown,"truncated":shown<total},
             "totals":stats_json(&report.totals),"groups":groups,"results":results,"session":session,"rebuilds":rebuilds,"calls":calls});
-        if a.json { self.write_json(&value) } else { self.cache_text(&value, &report.totals, &range.label) }
+        if a.json { self.write_json(&value) } else { self.cache_text(&value, &report.totals, &range.label, &gaps) }
     }
 
-    fn cache_text(&mut self, v: &Value, s: &CacheStats, range: &str) -> Result<()> {
-        writeln!(self.out, "{range} · {} sessions · {} main-thread calls", v["meta"]["total"], s.main_thread_calls)?;
+    fn cache_text(&mut self, v: &Value, s: &CacheStats, range: &str, gaps: &HashMap<String, Option<i64>>) -> Result<()> {
+        writeln!(self.out, "{range} · {} · {}", counted(v["meta"]["total"].as_u64().unwrap(), "session", "sessions"),
+            counted(s.main_thread_calls, "main-thread call", "main-thread calls"))?;
         if !v["session"].is_null() { self.cache_session_line(&v["session"], None)?; }
         if s.calls == 0 && s.main_thread_calls == 0 { writeln!(self.out, "0 calls in range")?; }
-        writeln!(self.out, "input {} tokens: cache read {} · cache write {} (1h {}) · uncached {}", s.input_tokens,
+        writeln!(self.out, "input {} tokens: cache read {} · cache write {} (1h {}) · uncached {}", commas(s.input_tokens),
             percent(s.hit_rate), percent(s.write_rate), percent(s.write_1h_share), percent(s.uncached_rate))?;
-        writeln!(self.out, "rebuilds {} · {} tokens written · {}", s.rebuilds, s.written, money(s.cost_usd))?;
+        writeln!(self.out, "rebuilds {} · {} tokens written · {}", commas(s.rebuilds), commas(s.written), money(s.cost_usd))?;
         for (cause, c) in &s.causes {
-            let gap = c.median_gap_ms.map(|n| format!(" · median gap {:.1}m", n / 60000.0)).unwrap_or_default();
-            writeln!(self.out, "  {cause}  {} · {}{gap}", c.rebuilds, money(c.cost_usd))?;
+            let gap = c.median_gap_ms.map(|n| format!(" · median gap {}", duration(n as i64))).unwrap_or_default();
+            writeln!(self.out, "  {cause}  {} · {}{gap}", commas(c.rebuilds), money(c.cost_usd))?;
         }
         for g in v["groups"].as_array().unwrap() {
             let s = &g["stats"];
             writeln!(self.out, "{}  hit {} · write {} · rebuilds {} · {}", string(&g["key"]),
-                percent(s["hit_rate"].as_f64()), percent(s["write_rate"].as_f64()), s["rebuilds"], money(s["cost_usd"].as_f64()))?;
+                percent(s["hit_rate"].as_f64()), percent(s["write_rate"].as_f64()), count(&s["rebuilds"]), money(s["cost_usd"].as_f64()))?;
         }
         if !v["results"].as_array().unwrap().is_empty() { writeln!(self.out, "top sessions by {}:", string(&v["meta"]["sort"]))?; }
         for r in v["results"].as_array().unwrap() { self.cache_session_line(r, Some(&r["stats"]))?; }
-        if v["meta"]["truncated"] == true { writeln!(self.out, "showing {} of {} sessions, use -n for more", v["meta"]["shown"], v["meta"]["total"])?; }
+        if v["meta"]["truncated"] == true { writeln!(self.out, "showing {} of {} sessions, use -n for more", count(&v["meta"]["shown"]), count(&v["meta"]["total"]))?; }
         for b in v["rebuilds"].as_array().unwrap() {
-            writeln!(self.out, "turn {} · {} · {} · dropped {} · written {} · {}", number(&b["turn"]), string(&b["time"]),
-                cause_text(&b["cause"]), b["dropped"], b["written"], money(b["cost_usd"].as_f64()))?;
+            writeln!(self.out, "turn {} · {} · {} · dropped {} · written {} · {}", number(&b["turn"]), time(&b["time"]),
+                cause_text(&b["cause"], gaps.get(string(&b["msg_id"])).copied().flatten()), count(&b["dropped"]), count(&b["written"]), money(b["cost_usd"].as_f64()))?;
         }
         for c in v["calls"].as_array().unwrap() {
             let t = &c["tokens"];
-            writeln!(self.out, "{} · turn {} · {} · prompt {} · read {} · write 5m {} / 1h {} · uncached {}{}", string(&c["time"]),
-                number(&c["turn"]), string(&c["model"]), c["prompt_tokens"], c["prompt_cache_read"], t["cache_write_5m"], t["cache_write_1h"],
-                t["input"], if c["rebuild"] == true { " · rebuild" } else { "" })?;
+            writeln!(self.out, "{} · turn {} · {} · prompt {} · read {} · write 5m {} / 1h {} · uncached {}{}", time(&c["time"]),
+                number(&c["turn"]), string(&c["model"]), count(&c["prompt_tokens"]), count(&c["prompt_cache_read"]), count(&t["cache_write_5m"]), count(&t["cache_write_1h"]),
+                count(&t["input"]), if c["rebuild"] == true { " · rebuild" } else { "" })?;
         }
         Ok(())
     }
     fn cache_session_line(&mut self, r: &Value, stats: Option<&Value>) -> Result<()> {
-        let metrics = stats.map(|s| format!(" · hit {} · rebuilds {} · {}", percent(s["hit_rate"].as_f64()), s["rebuilds"], money(s["cost_usd"].as_f64()))).unwrap_or_default();
-        writeln!(self.out, "{}  {}  {}{metrics}  {}", string(&r["session_id"]), string(&r["updated_at"]), string(&r["project"]), string(&r["title"]))?;
-        if stats.is_none() { writeln!(self.out, "started {} · updated {}", string(&r["started_at"]), string(&r["updated_at"]))?; }
+        let metrics = stats.map(|s| format!(" · hit {} · rebuilds {} · {}", percent(s["hit_rate"].as_f64()), count(&s["rebuilds"]), money(s["cost_usd"].as_f64()))).unwrap_or_default();
+        writeln!(self.out, "{}  {}  {}{metrics}  {}", string(&r["session_id"]), time(&r["updated_at"]), string(&r["project"]), string(&r["title"]))?;
+        if stats.is_none() { writeln!(self.out, "started {} · updated {}", time(&r["started_at"]), time(&r["updated_at"]))?; }
         Ok(())
     }
 }
@@ -184,15 +186,55 @@ fn break_json(b: &IndexedCacheBreak) -> Value {
     json!({"msg_id":b.msg_id,"offset":b.byte_offset,"turn":b.turn,"time":b.rebuilt.ts.and_then(rfc3339),
         "model":normalize(&b.model),"dropped":b.rebuilt.dropped,"written":b.rebuilt.written,"cost_usd":b.rebuilt.cost_usd,"cause":cause})
 }
-fn cause_text(c: &Value) -> String {
+fn cause_text(c: &Value, gap: Option<i64>) -> String {
     let kind = string(&c["kind"]);
-    match kind {
-        "idle" => format!("idle · gap {}ms / TTL {}ms", c["gap_ms"], c["ttl_ms"]),
+    if kind == "idle" {
+        return format!("idle · gap {} / TTL {}", duration(c["gap_ms"].as_i64().unwrap()), duration(c["ttl_ms"].as_i64().unwrap()));
+    }
+    let cause = match kind {
         "model_switch" => format!("model_switch from {}", string(&c["from"])),
         "effort" => format!("effort {} → {}", string(&c["from"]), string(&c["to"])),
         "fast_mode" => format!("fast_mode on={}", c["on"]),
         _ => kind.to_string(),
+    };
+    format!("{cause} · reply gap {}", gap.map(duration).unwrap_or_else(|| "—".into()))
+}
+
+/// Mirror the tracker's ancestor/file-order fallback, using only earlier indexed calls.
+/// Request starts are not persisted; keep this explicitly a reply interval in text.
+fn reply_gaps(calls: &[IndexedCacheCall]) -> HashMap<String, Option<i64>> {
+    let mut seen: HashMap<&str, &IndexedCacheCall> = HashMap::new();
+    let mut last: Option<&IndexedCacheCall> = None;
+    let mut gaps = HashMap::new();
+    for c in calls {
+        let previous = c.parent_msg_id.as_deref().and_then(|id| seen.get(id).copied()).or(last);
+        let gap = c.facts.ts.zip(previous.and_then(|p| p.facts.ts)).map(|(a, b)| a.saturating_sub(b));
+        gaps.insert(c.facts.msg_id.clone(), gap);
+        seen.insert(&c.facts.msg_id, c);
+        last = Some(c);
     }
+    gaps
+}
+fn time(v: &Value) -> String {
+    v.as_str().and_then(parse_ts).map(|ms| fmt_datetime(Some(ms))).unwrap_or_else(|| "—".into())
+}
+fn commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { text.push(','); }
+        text.push(digit);
+    }
+    text
+}
+fn count(v: &Value) -> String { v.as_u64().map(commas).unwrap_or_else(|| "—".into()) }
+fn counted(n: u64, one: &str, many: &str) -> String { format!("{} {}", commas(n), if n == 1 { one } else { many }) }
+fn duration(ms: i64) -> String {
+    let seconds = ms.unsigned_abs() / 1000;
+    let text = if seconds >= 3600 { format!("{}h {}m", seconds / 3600, seconds % 3600 / 60) }
+        else if seconds >= 60 { format!("{}m {}s", seconds / 60, seconds % 60) }
+        else { format!("{seconds}s") };
+    if ms < 0 { format!("-{text}") } else { text }
 }
 fn string(v: &Value) -> &str { v.as_str().unwrap_or("—") }
 fn number(v: &Value) -> String { if v.is_null() { "—".into() } else { v.to_string() } }

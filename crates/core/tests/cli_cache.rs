@@ -234,3 +234,74 @@ fn auto_calls_never_inherit_the_previous_numbered_turn() {
     assert_eq!(text.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&text.stdout).contains("turn —"));
 }
+
+fn format_data() -> Data {
+    let d = Data::new();
+    let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+    let time = ts("2026-11-13T09:00:00Z");
+    let mut missing = call("missing", "d", time, "mystery", 30000, 0);
+    missing.as_object_mut().unwrap().remove("timestamp");
+    d.write("format", &[
+        json!({"type":"user","uuid":"u","timestamp":"2026-11-13T09:00:00Z","message":{"content":"format example"}}),
+        call("a", "u", time, "claude-sonnet-4-5", 30000, 0),
+        call("b", "a", ts("2026-11-13T09:05:00Z"), "claude-sonnet-4-5", 2000, 30000),
+        call("c", "a", ts("2026-11-13T09:10:25Z"), "claude-opus-4-5", 40000, 0),
+        call("d", "c", ts("2026-11-13T11:10:55Z"), "claude-opus-4-5", 45000, 0),
+        missing,
+    ]);
+    d
+}
+fn cache_text(d: &Data, args: &[&str]) -> String {
+    let o = d.cmd().args(args).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+#[test]
+fn cache_text_uses_local_dates_while_json_keeps_rfc3339() {
+    let d = format_data();
+    let text = cache_text(&d, &["cache", "format", "--calls"]);
+    assert!(text.contains("2026-11-13 09:10"), "{text}");
+    assert!(!text.contains("2026-11-13T"));
+    let local = d.cmd().env("TZ", "Asia/Singapore").args(["cache", "format", "--calls"]).output().unwrap();
+    assert!(local.status.success());
+    assert!(String::from_utf8_lossy(&local.stdout).contains("2026-11-13 17:10"));
+    let v = d.json(&["cache", "format", "--calls"]);
+    assert_eq!(v["calls"][2]["time"], "2026-11-13T09:10:25+00:00");
+    assert!(v["rebuilds"][0].get("gap_ms").is_none(), "no new JSON fields");
+}
+#[test]
+fn cache_text_groups_token_counts_but_json_keeps_numbers() {
+    let d = format_data();
+    let text = cache_text(&d, &["cache", "format", "--calls"]);
+    assert!(text.contains("input 177,000 tokens"), "{text}");
+    assert!(text.contains("dropped 30,000 · written 40,000"));
+    assert!(text.contains("prompt 32,000 · read 30,000 · write 5m 2,000 / 1h 0"));
+    let v = d.json(&["cache", "format", "--calls"]);
+    assert_eq!(v["totals"]["input_tokens"], 177000);
+    assert_eq!(v["calls"][1]["tokens"]["cache_read"], 30000);
+}
+#[test]
+fn cache_text_formats_idle_gap_ttl_and_median_as_durations() {
+    let d = format_data();
+    let text = cache_text(&d, &["cache", "format"]);
+    assert!(text.contains("idle · gap 2h 0m / TTL 5m 0s"), "{text}");
+    assert!(text.contains("median gap 2h 0m"));
+    assert!(!text.contains("7230000ms"));
+    let v = d.json(&["cache", "format"]);
+    assert_eq!(v["rebuilds"][1]["cause"]["gap_ms"], 7230000);
+    assert_eq!(v["rebuilds"][1]["cause"]["ttl_ms"], 300000);
+}
+#[test]
+fn cache_text_uses_singular_session_and_call_labels() {
+    let d = Data::new();
+    let text = cache_text(&d, &["cache", "zero"]);
+    assert!(text.starts_with("all time · 1 session · 1 main-thread call\n"), "{text}");
+}
+#[test]
+fn every_rebuild_shows_the_ancestor_reply_gap_without_requesting_calls() {
+    let d = format_data();
+    let text = cache_text(&d, &["cache", "format"]);
+    assert!(text.contains("model_switch from claude-sonnet-4-5 · reply gap 10m 25s"), "rewind must use a, not b: {text}");
+    assert!(text.contains("model_switch from claude-opus-4-5 · reply gap —"));
+    assert!(!text.contains(" · prompt "), "loading facts for gaps must not enable --calls");
+}

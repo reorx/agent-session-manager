@@ -58,8 +58,8 @@ rebuilt. The indexes in one directory share it, so the CLI's index and the app's
 ledger. Commands that refresh the index add what the refresh read; none of the commands here
 print from the ledger.
 
-The first command on a new index builds it from every transcript: about 25 seconds for 3,400
-sessions and 8 GB of records (measured 2026-11-17). Later refreshes take well under a second.
+The first command on a new index builds it from every transcript: about half a minute, up to a minute
+for 3,400 sessions and 8 GB of records (depending on file-cache warmth). Later refreshes take well under a second.
 
 ### The index and the write lock
 
@@ -727,6 +727,19 @@ remove tokens. Ranking puts unknown costs/hits last, then breaks ties by session
 updated time descending and ID ascending. Groups sort by key ascending, unknown
 last; causes by code ascending. Limit truncates only the session ranking, never
 totals, causes or groups. Sessions are counted if any matching fact exists.
+
+Cache text uses local `YYYY-MM-DD HH:MM` timestamps, comma-separated integer
+counts (`1,420,518,337` tokens), and singular `1 session` / `1 main-thread call`.
+Durations use the largest two units, truncated: `2h 0m`, `10m 25s`, `5m 0s`,
+`12s`; negative intervals retain their sign, unknown intervals print `—`.
+Every rebuild line shows its interval to the call it continues, not necessarily
+the immediately preceding row after a rewind. For idle, `gap … / TTL …` retains
+the detector's interval (request starts when both exist, otherwise replies).
+For other causes, `reply gap …` uses persisted reply times, since request-start
+times are not stored in the result tables. If the ancestor is missing, use the
+preceding indexed call, as the detector does; if either reply time is missing,
+show `reply gap —`. This is text-only: JSON keys and values remain unchanged,
+including numeric tokens, RFC3339 times and idle cause `gap_ms` / `ttl_ms`.
 
 ID mode ignores the current-session exclusion and rejects explicit time, project,
 model, include-self, by, sort and limit options (exit 2), even when their values
