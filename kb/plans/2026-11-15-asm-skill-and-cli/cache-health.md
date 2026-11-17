@@ -111,30 +111,29 @@ top sessions by rebuild cost:
 
 ### 方案
 
-索引保存按 byte_offset 排列的精简缓存事件（独立 `cache_events`），作为完整断点恢复；从表内事件重建 RecordFilter、祖先图和请求状态，再喂既有 CacheTracker，整体重写 `cache_calls` 与 `cache_breaks`。重放不读原文件，不改变判定算法、计费覆盖策略及单写线程事务顺序。
+按决定 39，主记录有变化时从文件起点重新计算该会话的缓存结果，只保存 cache_calls / cache_breaks；缓存事件、祖先图、两组去重、请求顺序均在解析阶段的内存里重建。保留决定 36 的结果约束：全量解析与任意追加断点最终相同，不接受断点造成祖先回退或判定差异。
 
-- **完整祖先与去重事实**：保存所有可被 Reader 解码记录的 uuid、parentUuid、两组去重类别和 sidechain 标记，含 tool-only user、无正文 assistant、同响应多个块的 uuid。先按 RecordFilter 去重（即使 sidechain 被剔除也占据 uuid），再更新图。沿已存图找祖先，只有原始链确实缺失或达到 Reader 的步数上限才走 Tracker 既有回退；不允许扫描断点造成差异。
-- **按位置保存请求事件**：主键 `(session_id, byte_offset)`，request_id 可空，重复 ID 按位置覆盖。先更新每个 querySource（含独立 None 桶）的 last_len，再处理 ID；长度为 keep.unwrap_or(0) 与 tail 数量的 u32 饱和相加。保存 shape 原字符串及规范 beta 集合，只在重放内计算 Reader 使用的指纹，不持久化 DefaultHasher 的跨版本哈希；tail 正文与 blob 内容均不保存。
-- **事件包含回合和 compact**：同时保留 boundary、summary、new_turn 与 AUTO 卡片边界，复现 compact→call→新 prompt 的清标记行为。编号随事件保存，缺失文件也可恢复；AUTO / 首 prompt 前的调用为 None。混合 tool_result 的 user 先按 Reader 处理工具结果，不误开回合。
-- **独立缓存投影**：缓存事件通过共享的 `transcript::Record` 字段级降级解析读取，位于搜索/计费预过滤之前，保证节点不被既有 tool-only / metadata 过滤丢掉。原 classify、搜索与计费路径不改；缓存投影只留下语义和图节点，不索引正文。真实全量核对缓存投影及 Reader 一致性，额外量读取成本。
-- 使用统一事件表替代独立 api_requests / session_compactions / ancestry 表，使无 ID 请求、重复 ID、重复 uuid 的历史顺序可精确恢复。被否决：仅给 api_usage 加列（首次缓存事实会被末次计费覆盖）、只存最终祖先图（未来节点会改变历史解析）、断点缺图就退回上一调用（违反一致性）。
+- 单个主文件使用同一已打开 handle，长度取扫描发现长度与 handle 长度的较小值，处理到最后完整换行；未完成行留待下次。冷建复用完整 feed 的缓存投影，追加时只补读旧前缀的投影，与增量 feed 已投影的新完整行合并，再重放；每个记录只投影一次。
+- 祖先节点、两组 UUID 去重与 sidechain、同响应多个块、重复 / 无 ID 请求、querySource 长度、shape / beta、compact / turn / AUTO 均沿用原投影与 CacheTracker 的顺序规则。缺时间及请求字段的未知语义不变。事件与指纹不落库，解析结束后释放。
+- 消息和计费用量继续只解析新增后缀，保留 api_usage 末条覆盖与缓存首条响应的独立语义。只变 subagent 时更新其计费用量，不读未变化的父主文件。
+- 被否决：仅给 api_usage 加列（首次缓存事实会被末次计费覆盖）；只存最终祖先图（未来节点会改变历史解析）；断点缺图就退回上一调用（违反一致性）；**持久化事件表**（评估索引 704→308 MB、冷建 36.7→27.0 s，自动扫描 0.57→0.67 s，隔 1/7 天扫描 2.6/13.3→2.2/11.2 s；两种方案都重写完整结果，重建索引时都无法恢复已删原文件，事件表没有额外的永久历史保证）。详见 `tmp/2026-11-14-asm-skill-cli/asmcli-p2-reread/report.md`。
 
 ### 数据变动
 
-- `cache_events (session_id, byte_offset, data)`：WITHOUT ROWID，session 外键级联删除。data 为强类型精简事件 JSON：uuid / parent / user_input / sidechain 及 Node、Request、Call、Compact、Turn、Auto 的有效载荷。Call 保留首条候选的 nullable ts、model、tokens、prompt/read、effort/speed、requestRef；每个合格候选块均保存，以恢复 uuid→msg_id。
-- `cache_calls`：以 `(session_id, msg_id)` 为键保存重放确定的首条缓存快照，含 byte_offset、nullable ts / turn、model、parent_msg_id、判定 prompt / read 及精简 payload。与 api_usage 的末条计费快照分离。
-- `cache_breaks`：以 `(session_id, msg_id)` 为键，byte_offset、nullable ts / turn、model、dropped、written、nullable cost_usd、cause 和完整 CacheBreak payload；显式原因码覆盖 compaction / model_switch / effort / fast_mode / sign_in / request_settings / idle / system_or_tools / earlier_messages / request_unchanged / unknown，附带 from/to/on/gap/ttl 无损往返，时间索引 `cache_breaks_ts`。
-- `model.rs` 添加缓存事件、调用与 `IndexedCacheBreak` 包装类型；CacheBreak 原公共字段不变，只增加序列化支持。api_usage、sessions 列及 SESSION_COLUMNS / row_to_session 的列序不变。
-- `SCHEMA_VERSION` 7 → 8，索引整库重建；账本不删不迁移，salvage 仍用原计费结构。
+- schema 9 删除 cache_events；两个结果表的键、列、索引、JSON 和对外类型保持 schema 8 的形状，不做调用表去冗余。
+- `cache_calls`：以 `(session_id, msg_id)` 为键保存首条缓存快照，含 byte_offset、nullable ts / turn、model、parent_msg_id、判定 prompt / read 及 payload。与 api_usage 的末条计费快照分离。
+- `cache_breaks`：以 `(session_id, msg_id)` 为键，保存 byte_offset、nullable ts / turn、model、dropped、written、nullable cost_usd、cause 和完整 CacheBreak payload；时间索引 `cache_breaks_ts` 不变。原因码和附带 from/to/on/gap/ttl 不变。
+- model.rs 的 CacheEvent 等投影类型仅作内存计算，IndexedCacheCall / IndexedCacheBreak 公共结果类型不变。api_usage、sessions、SESSION_COLUMNS / row_to_session、pricing、ledger 均不变。
+- SCHEMA_VERSION 8→9，索引重建前照旧 salvage 用量到账本；账本不删、不迁移。
 
 ### 逻辑变动
 
 **core**
 
-- `claude/cache.rs` 判定不改；`conversation.rs` Reader 保持独立，作为逐条对照基准。
-- 新增缓存事件投影 / 重放模块，复用 Record、RecordFilter、opens_turn、tokens_of、prompt_of；feed 返回 cache_events，subagent usage_only 不采集缓存事件。
-- `index` 独立缓存存取模块提供 `insert_cache_events`、`delete_cache_facts`、`refresh_cache_breaks`、`cache_events`、`cache_calls`、`cache_breaks`。每次追加仅写新事件，再按会话重放全部事件；只在写入事务内刷新派生表。
-- `indexer::write_parsed` 主文件非 Append 时清旧缓存事实；upsert session 后写事件并重放。文件仅缺失时保留事实、调用和重建（与 usage 保留同步）；真删 session / clear_all / schema 重建级联清理；subagent 单独删除只改计费用量，不改主线缓存。
+- `claude/cache_events.rs` 保留单一投影 / replay，CacheTracker 判定和独立 Conversation Reader 不改。
+- `parse_file` 在 rayon 解析阶段完成投影 / 重放，只把 calls / breaks 交给写事务，不保留事件集合到写库阶段。已冻结的文件前缀与消息 / 用量使用同一 handle；写事务中没有原文件 I/O。
+- `index/cache.rs::replace_cache_results` 原子替换两个结果表；扫描中复用外层事务，单独调用时自开 Db::transaction。保留 cache_calls / cache_breaks 读取接口，删除事件存取和从事件表刷新接口。
+- stale_files 校验拒绝过时扫描结果，账本先提交的顺序不变。截断 / 替换重算结果，缺失主文件保留已存结果，真删除 / clear_all / schema 重建级联清理；subagent 单独变化不触碰主线结果。
 
 **CLI（P2-2）**
 
@@ -164,7 +163,7 @@ top sessions by rebuild cost:
 ### 测试与验证
 
 - 先红后绿：全部 11 原因，延迟 compact、compact→调用→新 prompt，rewind 跨断点、tool-only 节点、同 msg_id 多块（usage 相同 / 不同），同 uuid 两组及 sidechain，请求缺字段 / 错类型 / 无 ID / 重复 ID / 缺 querySource，缺时间 / 时间倒序、EOF 半行、替换 / 截断 / 缺失 / 真删 / subagent 单独删除、未知模型金额。
-- 按每条记录与半行分割，比较落库事件、首条调用和重建的所有字段；与 read_conversation 逐条比较重建和编号，不只比较数量。
+- 按每条记录与半行分割，比较首条调用和重建结果的所有字段；与 read_conversation 逐条比较重建和编号，不只比较数量。
 - 冻结审计复用 `tmp/2026-11-16-cache-break-accuracy/cache-break-ref/{manifest.json,calls.jsonl,after.tsv}`，缺失文件用 `cbreak-tracker/r1/manifest.json` 已验证相同 SHA256 的备用前缀。3,398 文件、133,186 calls、842 rebuilds；完整键、原因、时间、量和金额对照。不用今日滚动范围替代，旧 30 天 455 次仅为旧算法历史基线。
 - `make test`、账本回归、隔离索引 `asm cost --compare` 与基线一致；parity 两次，遵循 brief 的动态会话差异判定。
 - 同一冻结副本测 HEAD 与完整存表版本：空库冷建（不宣称清 OS 缓存）、checkpoint 后索引大小、增量与重放时间。30 天聚合在 P2-2 用热库 --no-scan 量三次，另列默认扫描时间。
@@ -172,6 +171,6 @@ top sessions by rebuild cost:
 
 ### 风险与待定
 
-- 保存完整顺序和图会增加索引与扫描成本，按同输入实测；不能用探索阶段仅放行请求、尚未落库的零体积增量外推。
+- 变化的大会话每次需完整读取缓存投影；性能取决于文件缓存与会话大小，按同输入测冷建、无变化扫描和追加扫描。结果表仍不是永久历史账本。
 - 新缓存事实与计费首次 / 末次策略分离，异常多块响应可能呈现不同 token，属于各自既有语义，不可为统一显示改变 CacheTracker 或账本。
 - context / 长 prompt 切换到最后 message iteration 留待独立工作，本期严格不改（决定 37）。

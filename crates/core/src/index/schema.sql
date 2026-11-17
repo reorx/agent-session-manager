@@ -159,15 +159,6 @@ CREATE TABLE index_state (
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
--- Ordered, text-free Reader facts. Includes graph nodes and records rejected by RecordFilter:
--- rejected UUIDs must still be consumed when restoring the two duplicate sets.
-CREATE TABLE cache_events (
-  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  byte_offset INTEGER NOT NULL,
-  data TEXT NOT NULL,
-  PRIMARY KEY (session_id, byte_offset)
-) WITHOUT ROWID;
-
 -- First eligible cache snapshot, separate from api_usage's last-block billing snapshot.
 CREATE TABLE cache_calls (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

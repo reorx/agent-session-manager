@@ -14,7 +14,6 @@ fn cache_store_scanner_incremental_every_byte_including_partial_lines_matches_fu
     let path = sb.transcript(ALPHA, S1);
     let mut db = Db::open(&sb.db_path()).unwrap();
     fs::write(&path, FIXTURE).unwrap(); scan(&sb, &mut db);
-    let events = db.cache_events(S1).unwrap();
     let calls = db.cache_calls(S1).unwrap();
     let breaks = db.cache_breaks(S1).unwrap();
     assert_eq!(calls.len(), 3); assert_eq!(breaks.len(), 2);
@@ -25,7 +24,6 @@ fn cache_store_scanner_incremental_every_byte_including_partial_lines_matches_fu
         if *byte == b'\n' || i % 79 == 0 { scan(&sb, &mut db); }
     }
     scan(&sb, &mut db);
-    assert_eq!(db.cache_events(S1).unwrap(), events);
     assert_eq!(db.cache_calls(S1).unwrap(), calls);
     assert_eq!(db.cache_breaks(S1).unwrap(), breaks);
 }
@@ -41,7 +39,6 @@ fn cache_store_replacement_truncation_missing_reappearance_and_true_delete() {
     fs::remove_file(&path).unwrap(); scan(&sb, &mut db);
     assert!(db.messages(S1).unwrap().is_empty());
     assert_eq!(db.cache_breaks(S1).unwrap(), original);
-    db.refresh_cache_breaks(S1).unwrap(); // No transcript exists; replay still works.
     assert_eq!(db.cache_breaks(S1).unwrap(), original);
     fs::write(&path, FIXTURE).unwrap(); scan(&sb, &mut db);
     assert_eq!(db.cache_breaks(S1).unwrap(), original);
@@ -54,7 +51,7 @@ fn cache_store_replacement_truncation_missing_reappearance_and_true_delete() {
     assert!(db.cache_breaks(S1).unwrap().is_empty());
     fs::write(&path, FIXTURE).unwrap(); scan(&sb, &mut db);
     db.delete_session(S1).unwrap();
-    assert!(db.cache_events(S1).unwrap().is_empty()); assert!(db.cache_calls(S1).unwrap().is_empty()); assert!(db.cache_breaks(S1).unwrap().is_empty());
+    assert!(db.cache_calls(S1).unwrap().is_empty()); assert!(db.cache_breaks(S1).unwrap().is_empty());
 }
 
 #[test]
@@ -69,7 +66,7 @@ fn cache_store_subagent_deletion_and_schema_reset_do_not_mix_with_main_facts() {
     fs::remove_file(sub).unwrap(); scan(&sb, &mut db);
     assert!(db.session(S1).unwrap().unwrap().tokens_cache_write < before);
     assert_eq!(db.cache_breaks(S1).unwrap(), original);
-    db.clear_all().unwrap(); assert!(db.cache_events(S1).unwrap().is_empty()); assert!(db.cache_calls(S1).unwrap().is_empty());
+    db.clear_all().unwrap(); assert!(db.cache_calls(S1).unwrap().is_empty());
     scan(&sb, &mut db); db.set_user_version_for_test(7); drop(db);
     let db = Db::open(&sb.db_path()).unwrap(); assert!(db.cache_breaks(S1).unwrap().is_empty());
 }
@@ -93,31 +90,46 @@ mod cache_audit;
 #[ignore = "requires SHA256-verified frozen manifest and scratch paths"]
 fn real_indexed_cache_breaks() { cache_audit::run_index(); }
 
+
 #[test]
-#[ignore = "requires an explicitly isolated ASM_CACHE_BENCH_DB"]
-fn cache_store_replay_timings() {
-    use std::time::Instant;
-    let path = std::env::var("ASM_CACHE_BENCH_DB").expect("set isolated ASM_CACHE_BENCH_DB");
-    let db = Db::open(Path::new(&path)).unwrap();
-    let mut sessions = db.list_sessions(&Default::default()).unwrap();
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.file_size));
-    let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let most_events: String = conn.query_row("SELECT session_id FROM cache_events GROUP BY session_id ORDER BY count(*) DESC LIMIT 1", [], |r| r.get(0)).unwrap();
-    for (label, session) in [("largest-file", &sessions.first().unwrap().id), ("most-events", &most_events)] {
-        let expected = db.cache_breaks(session).unwrap();
-        let events = db.cache_events(session).unwrap().len();
-        for run in 1..=3 {
-            let start = Instant::now();
-            db.transaction(|db| db.refresh_cache_breaks(session)).unwrap();
-            let ms = start.elapsed().as_secs_f64() * 1000.;
-            assert_eq!(db.cache_breaks(session).unwrap(), expected);
-            eprintln!("{label} replay run={run} events={events} calls={} elapsed_ms={ms:.3}", db.cache_calls(session).unwrap().len());
+fn cache_results_need_no_persisted_event_table() {
+    let db = Db::open_in_memory().unwrap();
+    let count: i64 = db.conn().query_row("SELECT count(*) FROM sqlite_master WHERE name='cache_events'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn cache_results_from_a_stale_scan_never_replace_the_newer_writer() {
+    use agent_session_core::index::ScanEvent;
+    let sb = sandbox();
+    let path = sb.transcript(ALPHA, S1);
+    fs::write(&path, FIXTURE).unwrap();
+    let mut a = Db::open(&sb.db_path()).unwrap();
+    scan(&sb, &mut a);
+    append(&path, "{\"type\":\"system\",\"uuid\":\"planned-node\"}\n");
+    let mut b = Db::open(&sb.db_path()).unwrap();
+    let mut expected = None;
+    let report = Indexer::new(sb.claude.clone(), None).scan_streaming(&mut a, &mut |event| {
+        if matches!(event, ScanEvent::Progress(ref p) if p.phase == "scanning") && expected.is_none() {
+            append(&path, "{\"type\":\"assistant\",\"uuid\":\"later\",\"message\":{\"id\":\"later\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"later\"}],\"usage\":{\"input_tokens\":1,\"cache_creation_input_tokens\":40000}}}\n");
+            scan(&sb, &mut b);
+            expected = Some((b.cache_calls(S1).unwrap(), b.cache_breaks(S1).unwrap()));
         }
-    }
-    let start = Instant::now();
-    db.transaction(|db| {
-        for session in &sessions { db.refresh_cache_breaks(&session.id)?; }
-        Ok(())
     }).unwrap();
-    eprintln!("all-session replay sessions={} elapsed_ms={:.3}", sessions.len(), start.elapsed().as_secs_f64() * 1000.);
+    assert_eq!(report.files_stale, 1);
+    let expected = expected.unwrap();
+    assert_eq!(expected.0.len(), 4);
+    assert_eq!((a.cache_calls(S1).unwrap(), a.cache_breaks(S1).unwrap()), expected);
+}
+
+#[test]
+fn invalid_replacement_rolls_back_both_cache_result_tables() {
+    let sb = sandbox(); fs::write(sb.transcript(ALPHA, S1), FIXTURE).unwrap();
+    let mut db = Db::open(&sb.db_path()).unwrap(); scan(&sb, &mut db);
+    let calls = db.cache_calls(S1).unwrap(); let breaks = db.cache_breaks(S1).unwrap();
+    let duplicate = vec![calls[0].clone(), calls[0].clone()];
+    let err = db.replace_cache_results(S1, &duplicate, &[]).unwrap_err();
+    assert!(err.to_string().contains("UNIQUE constraint failed"));
+    assert_eq!(db.cache_calls(S1).unwrap(), calls);
+    assert_eq!(db.cache_breaks(S1).unwrap(), breaks);
 }

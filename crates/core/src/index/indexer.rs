@@ -77,7 +77,8 @@ enum Plan {
 }
 
 struct Parsed {
-    cache_events: Vec<crate::model::CacheEvent>,
+    cache_calls: Vec<crate::model::IndexedCacheCall>,
+    cache_breaks: Vec<crate::model::IndexedCacheBreak>,
     file: TranscriptFile,
     plan: Plan,
     delta: SessionDelta,
@@ -281,12 +282,19 @@ fn parse_file(file: TranscriptFile, plan: Plan, seen_user: HashSet<String>) -> R
         (true, Plan::Append(_)) => TranscriptParser::new(&file.session_id).seen_user_uuids(seen_user),
         (true, _) => TranscriptParser::new(&file.session_id),
     };
-    let feed = parser.feed(&bytes[from as usize..], from);
+    let mut feed = parser.feed(&bytes[from as usize..], from);
+    if is_session && from > 0 {
+        // Same mapped handle and frozen length as the incremental feed. The old prefix ends
+        // on a newline; the feed already projected the new complete lines, ignoring its tail.
+        feed.prepend_cache_prefix(&bytes[..from as usize]);
+    }
+    let (cache_calls, cache_breaks) = feed.cache_results();
     let subagents = if is_session { subagent_count(&file.path) } else { 0 };
     Ok(Parsed {
         plan,
         delta: parser.into_delta(),
-        cache_events: feed.cache_events,
+        cache_calls,
+        cache_breaks,
         messages: feed.messages,
         usage: feed.usage,
         indexed_offset: from + feed.consumed,
@@ -319,7 +327,6 @@ fn write_parsed(db: &Db, p: &Parsed) -> Result<()> {
     };
     let mut s = existing.unwrap_or_else(|| SessionSummary::transcript(&f.session_id, &f.project_key, &f.path));
     if !matches!(p.plan, Plan::Append(_)) {
-        db.delete_cache_facts(&f.session_id)?;
         db.delete_messages(&f.session_id)?;
         db.delete_usage(&f.session_id, Some(""))?;
     }
@@ -335,8 +342,7 @@ fn write_parsed(db: &Db, p: &Parsed) -> Result<()> {
     db.upsert_session(&s, project_id)?;
     db.insert_messages(&f.session_id, &p.messages)?;
     db.insert_usage(&f.session_id, "", &p.usage)?;
-    db.insert_cache_events(&f.session_id, &p.cache_events)?;
-    db.refresh_cache_breaks(&f.session_id)?;
+    db.replace_cache_results(&f.session_id, &p.cache_calls, &p.cache_breaks)?;
     db.refresh_session_usage(&f.session_id)?;
     db.set_index_state(&f.path, &index_state(p))?;
     Ok(())

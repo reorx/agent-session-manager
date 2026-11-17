@@ -1,26 +1,16 @@
-//! Cache facts are inserted and replayed on the index's single writer, inside its transaction.
+//! Cache results computed during parsing are replaced on the single database writer.
 use anyhow::Result;
 use rusqlite::params;
 use serde::de::DeserializeOwned;
-use crate::{claude::cache_events::replay, model::*};
+use crate::model::*;
 use super::Db;
 
 impl Db {
-    pub fn insert_cache_events(&self, session: &str, events: &[CacheEvent]) -> Result<()> {
-        let mut stmt = self.conn.prepare_cached("INSERT INTO cache_events(session_id, byte_offset, data) VALUES (?1, ?2, ?3)")?;
-        for event in events { stmt.execute(params![session, i64::try_from(event.byte_offset)?, serde_json::to_string(event)?])?; }
-        Ok(())
-    }
-
     pub fn delete_cache_facts(&self, session: &str) -> Result<()> {
-        for table in ["cache_events", "cache_calls", "cache_breaks"] {
+        for table in ["cache_calls", "cache_breaks"] {
             self.conn.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [session])?;
         }
         Ok(())
-    }
-
-    pub fn cache_events(&self, session: &str) -> Result<Vec<CacheEvent>> {
-        self.cache_rows("cache_events", session)
     }
 
     pub fn cache_calls(&self, session: &str) -> Result<Vec<IndexedCacheCall>> {
@@ -37,10 +27,12 @@ impl Db {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    /// Recompute derived rows exclusively from persisted events, never from transcript files.
-    /// The caller must hold a write transaction, as for refresh_session_usage.
-    pub fn refresh_cache_breaks(&self, session: &str) -> Result<()> {
-        let (calls, breaks) = replay(&self.cache_events(session)?);
+    /// Atomically replace both result tables. Scanner calls share its index/ledger transaction;
+    /// standalone callers get that same transaction boundary. No transcript I/O or replay here.
+    pub fn replace_cache_results(&self, session: &str, calls: &[IndexedCacheCall], breaks: &[IndexedCacheBreak]) -> Result<()> {
+        if self.conn.is_autocommit() {
+            return self.transaction(|db| db.replace_cache_results(session, calls, breaks));
+        }
         self.conn.execute("DELETE FROM cache_calls WHERE session_id = ?1", [session])?;
         self.conn.execute("DELETE FROM cache_breaks WHERE session_id = ?1", [session])?;
         let mut call_stmt = self.conn.prepare_cached("INSERT INTO cache_calls

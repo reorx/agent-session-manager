@@ -136,3 +136,14 @@ impl Replay {
 fn fingerprint(value: &impl Hash) -> u64 {
     let mut hash = DefaultHasher::new(); value.hash(&mut hash); hash.finish()
 }
+
+/// Project only complete records from a frozen prefix, without decoding billing/search again.
+pub(crate) fn project_prefix(bytes: &[u8]) -> Vec<CacheEvent> {
+    let mut events = Vec::new();
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', bytes) {
+        if let Some(event) = project(&bytes[start..end], start as u64) { events.push(event); }
+        start = end + 1;
+    }
+    events
+}

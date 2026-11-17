@@ -40,6 +40,21 @@ pub struct Feed {
     pub consumed: u64,
 }
 
+impl Feed {
+    /// Supply the already-indexed complete prefix for an incremental cache calculation.
+    /// Messages and billing usage in this feed remain strictly incremental.
+    pub fn prepend_cache_prefix(&mut self, bytes: &[u8]) {
+        let mut prefix = super::cache_events::project_prefix(bytes);
+        prefix.append(&mut self.cache_events);
+        self.cache_events = prefix;
+    }
+
+    /// Complete-prefix cache results; events are transient, never stored in SQLite.
+    pub fn cache_results(&self) -> (Vec<crate::model::IndexedCacheCall>, Vec<crate::model::IndexedCacheBreak>) {
+        super::cache_events::replay(&self.cache_events)
+    }
+}
+
 /// A fully parsed transcript file.
 #[derive(Debug)]
 pub struct ParsedTranscript {

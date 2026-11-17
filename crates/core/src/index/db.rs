@@ -16,7 +16,8 @@ use crate::model::{SessionUsage, MessageRow, ModelUsage, Role, SessionSummary, S
 /// Likewise when the parser derives something else from the same records (6: which user records
 /// are prompts, brief decisions 24 and 25; 7: bill usage.iterations, including compaction).
 /// 8: persist ordered cache facts, first response snapshots and replayed rebuilds.
-pub const SCHEMA_VERSION: i32 = 8;
+// 9: drop persisted cache events; recompute results from changed main-file prefixes.
+pub const SCHEMA_VERSION: i32 = 9;
 /// rusqlite's own default, kept for `Db::open`.
 const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SCHEMA: &str = include_str!("schema.sql");

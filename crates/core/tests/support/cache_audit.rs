@@ -186,7 +186,8 @@ fn audit_index(bytes: &[u8], conv: &agent_session_core::model::Conversation, fro
     let project = db.upsert_project("audit", None).unwrap();
     db.upsert_session(&SessionSummary::transcript("audit", "audit", std::path::Path::new("frozen.jsonl")), project).unwrap();
     let feed = TranscriptParser::new("audit").feed(bytes, 0);
-    db.insert_cache_events("audit", &feed.cache_events).unwrap(); db.refresh_cache_breaks("audit").unwrap();
+    let (calls, breaks) = feed.cache_results();
+    db.replace_cache_results("audit", &calls, &breaks).unwrap();
     let expected_calls = db.cache_calls("audit").unwrap();
     let expected = db.cache_breaks("audit").unwrap();
     assert_eq!(expected_calls.len(), frozen.len(), "all frozen calls were persisted");
@@ -207,11 +208,12 @@ fn audit_index(bytes: &[u8], conv: &agent_session_core::model::Conversation, fro
     // Several arbitrary byte cuts, including partial records; reconstruct the parser on each.
     let mut consumed = 0;
     for end in [bytes.len()/3, bytes.len()*2/3, bytes.len()] {
-        let part = TranscriptParser::new("audit").feed(&bytes[consumed..end], consumed as u64);
-        db.insert_cache_events("audit", &part.cache_events).unwrap(); db.refresh_cache_breaks("audit").unwrap();
+        let mut part = TranscriptParser::new("audit").feed(&bytes[consumed..end], consumed as u64);
+        part.prepend_cache_prefix(&bytes[..consumed]);
         consumed += part.consumed as usize;
+        let (calls, breaks) = part.cache_results();
+        db.replace_cache_results("audit", &calls, &breaks).unwrap();
     }
-    assert_eq!(db.cache_events("audit").unwrap(), feed.cache_events, "frozen incremental events");
     assert_eq!(db.cache_calls("audit").unwrap(), expected_calls, "frozen incremental calls");
     assert_eq!(db.cache_breaks("audit").unwrap(), expected, "frozen incremental breaks");
     expected

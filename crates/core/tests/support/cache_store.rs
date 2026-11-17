@@ -10,8 +10,8 @@ pub fn check(bytes: &[u8], conversation: &Conversation) {
     let project = db.upsert_project("sample", None).unwrap();
     db.upsert_session(&SessionSummary::transcript("sample", "sample", std::path::Path::new("sample.jsonl")), project).unwrap();
     let full = TranscriptParser::new("sample").feed(bytes, 0);
-    db.insert_cache_events("sample", &full.cache_events).unwrap();
-    db.refresh_cache_breaks("sample").unwrap();
+    let (calls, breaks) = full.cache_results();
+    db.replace_cache_results("sample", &calls, &breaks).unwrap();
     let breaks = db.cache_breaks("sample").unwrap();
     let calls = db.cache_calls("sample").unwrap();
     assert_eq!(breaks.iter().map(|b| (b.turn, b.rebuilt.clone())).collect::<Vec<_>>(), expected);
@@ -20,14 +20,15 @@ pub fn check(bytes: &[u8], conversation: &Conversation) {
     splits.push(bytes.len() / 2);
     for split in splits {
         db.delete_cache_facts("sample").unwrap();
-        let first = TranscriptParser::new("sample").feed(&bytes[..split], 0);
-        db.insert_cache_events("sample", &first.cache_events).unwrap();
-        db.refresh_cache_breaks("sample").unwrap();
-        let offset = first.consumed as usize;
-        let second = TranscriptParser::new("sample").feed(&bytes[offset..], offset as u64);
-        db.insert_cache_events("sample", &second.cache_events).unwrap();
-        db.refresh_cache_breaks("sample").unwrap();
-        assert_eq!(db.cache_events("sample").unwrap(), full.cache_events, "events split {split}");
+        let prefix = TranscriptParser::new("sample").feed(&bytes[..split], 0);
+        let (prefix_calls, prefix_breaks) = prefix.cache_results();
+        db.replace_cache_results("sample", &prefix_calls, &prefix_breaks).unwrap();
+        // A changed main file is reread from zero, including the previously incomplete line.
+        let offset = prefix.consumed as usize;
+        let mut tail = TranscriptParser::new("sample").feed(&bytes[offset..], offset as u64);
+        tail.prepend_cache_prefix(&bytes[..offset]);
+        let (full_calls, full_breaks) = tail.cache_results();
+        db.replace_cache_results("sample", &full_calls, &full_breaks).unwrap();
         assert_eq!(db.cache_calls("sample").unwrap(), calls, "calls split {split}");
         assert_eq!(db.cache_breaks("sample").unwrap(), breaks, "breaks split {split}");
     }
