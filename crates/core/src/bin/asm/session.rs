@@ -229,7 +229,7 @@ fn tokens_text(s: &SessionSummary) -> String {
     );
     if total > 0 {
         let pm = s.tokens_cache_read * 1000 / total;
-        text.push_str(&format!(" · hit {}.{}%", pm / 10, pm % 10));
+        text.push_str(&format!(" · hit {}", crate::agent::percent_text(pm)));
     }
     text
 }

@@ -305,3 +305,23 @@ fn every_rebuild_shows_the_ancestor_reply_gap_without_requesting_calls() {
     assert!(text.contains("model_switch from claude-opus-4-5 · reply gap —"));
     assert!(!text.contains(" · prompt "), "loading facts for gaps must not enable --calls");
 }
+
+#[test]
+fn cache_and_session_truncate_percentages_without_changing_json() {
+    let d = Data::new();
+    let mut record = call("rate", "u", chrono::Utc::now(), "claude-sonnet-4-5", 3316, 96684);
+    record["message"]["usage"]["cache_creation"] = json!({"ephemeral_5m_input_tokens":110,"ephemeral_1h_input_tokens":3206});
+    d.write("rates", &[record]);
+    for command in ["session", "cache"] {
+        let out = d.cmd().args([command, "rates"]).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let label = if command == "session" { "hit" } else { "cache read" };
+        assert!(text.contains(&format!("{label} 96.6%")), "{command}: {text}");
+        if command == "cache" {
+            assert!(text.contains("write 3.3%"), "{text}");
+            assert!(text.contains("(1h 96.6%)"), "{text}");
+        }
+    }
+    assert_eq!(d.json(&["cache", "rates"])["totals"]["hit_rate"], json!(0.96684));
+}

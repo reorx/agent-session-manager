@@ -375,3 +375,8 @@ pub fn current_dir_for(projects: &[String]) -> Result<PathBuf> {
     let Some(relative) = projects.iter().find(|p| ProjectMatcher::needs_cwd(p)) else { return Ok(PathBuf::new()) };
     std::env::current_dir().map_err(|e| anyhow::anyhow!("--project {relative} is relative, and the current directory cannot be read: {e}"))
 }
+
+/// Format a percentage already truncated to tenths (one part per thousand).
+pub fn percent_text(permille: u64) -> String {
+    format!("{}.{}%", permille / 10, permille % 10)
+}

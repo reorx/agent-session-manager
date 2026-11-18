@@ -728,6 +728,8 @@ updated time descending and ID ascending. Groups sort by key ascending, unknown
 last; causes by code ascending. Limit truncates only the session ranking, never
 totals, causes or groups. Sessions are counted if any matching fact exists.
 
+All text percentages are truncated to one decimal place, as in `asm session`; JSON ratios are unchanged.
+
 Cache text uses local `YYYY-MM-DD HH:MM` timestamps, comma-separated integer
 counts (`1,420,518,337` tokens), and singular `1 session` / `1 main-thread call`.
 Durations use the largest two units, truncated: `2h 0m`, `10m 25s`, `5m 0s`,

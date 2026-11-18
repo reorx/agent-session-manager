@@ -238,5 +238,5 @@ fn duration(ms: i64) -> String {
 }
 fn string(v: &Value) -> &str { v.as_str().unwrap_or("—") }
 fn number(v: &Value) -> String { if v.is_null() { "—".into() } else { v.to_string() } }
-fn percent(v: Option<f64>) -> String { v.map(|n| format!("{:.1}%", n * 100.0)).unwrap_or_else(|| "—".into()) }
+fn percent(v: Option<f64>) -> String { v.map(|n| crate::agent::percent_text((n * 1000.0) as u64)).unwrap_or_else(|| "—".into()) }
 fn money(v: Option<f64>) -> String { v.map(fmt_usd).unwrap_or_else(|| "unpriced".into()) }
