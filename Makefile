@@ -88,15 +88,6 @@ install-cli: ## Build a release asm and copy it to ~/.local/bin/asm (PREFIX=DIR 
 	@mkdir -p "$(PREFIX)/bin"
 	install -m 755 "$(TARGET_DIR)/release/asm" "$(PREFIX)/bin/asm"
 
-transcript-reader: ## Export compact text with XML-style tags, e.g. make transcript-reader ARGS="SESSION_ID -o session.txt"
-	@cargo build --release -p $(CORE) --bin transcript-reader -q
-	@$(TARGET_DIR)/release/transcript-reader $(ARGS)
-
-build-transcript-reader: ## Build a standalone release binary at dist/transcript-reader
-	@cargo build --release -p $(CORE) --bin transcript-reader -q
-	@mkdir -p dist
-	@install -m 755 "$(TARGET_DIR)/release/transcript-reader" dist/transcript-reader
-
 parity: ## Diff asm against the Python reference script on the real ~/.claude (outputs in tmp/<date>-python-parity)
 	@cargo build --release -p $(CORE) --bin asm -q
 	scripts/compare-with-python.sh "$(TARGET_DIR)/release/asm"
@@ -143,5 +134,5 @@ release-local: build-release ## The whole release chain locally into dist/releas
 clean: ## Remove this project's build artifacts only (the target dir is shared across projects)
 	cargo clean -p $(APP) -p $(CORE)
 
-.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident bin asm install-cli transcript-reader build-transcript-reader parity icon clean \
+.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident bin asm install-cli parity icon clean \
 	build-release notarize-app dmg notarize appcast test-release release-local

@@ -132,7 +132,7 @@ make release-local VERSION=0.9.0 BUILD_NUMBER=1   # 指定版本号和构建号
 make test-release      # 发布脚本的行为测试，不碰钥匙串、网络和签名
 ```
 
-需要本机钥匙串里有 Developer ID Application 证书和 `~/Sync/apple-developer/secrets.env`。产物在 `dist/release/`，与 `make build-transcript-reader` 的 `dist/transcript-reader` 分开（`release-local` 会先清空 `dist/release/`）。
+需要本机钥匙串里有 Developer ID Application 证书和 `~/Sync/apple-developer/secrets.env`。产物在 `dist/release/`（`release-local` 会先清空 `dist/release/`）。
 
 ## 发布后验收
 

@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "asm"
 path = "src/bin/asm/main.rs"
 
-[[bin]]
-name = "transcript-reader"
-path = "src/bin/transcript-reader.rs"
-
 [dependencies]
 aho-corasick = "1.1"
 anyhow.workspace = true

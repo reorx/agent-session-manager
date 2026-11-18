@@ -661,7 +661,7 @@ mod tests {
         let expected = agent_session_core::transcript::read_transcript(&src).unwrap();
         assert!(expected.skipped_lines >= 1);
         assert_eq!(until_exported(&events), (dest.clone(), Ok(expected.skipped_lines)));
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected.text, "what transcript-reader writes");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected.text, "what asm transcript writes");
 
         store.export(dir.path().join("gone.jsonl"), dir.path().join("gone.txt"));
         let (_, result) = until_exported(&events);

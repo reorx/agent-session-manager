@@ -60,7 +60,7 @@ tags:
 | 快捷键与菜单 | ✅ 部分 | 退出、`cmd-w` 关窗（留在菜单栏）、`ctrl-1` / `ctrl-2` 切换会话表与 Usage、折叠详情面板、`cmd-f`、`cmd-1..4`、`cmd-shift-r` 重建索引、`cmd-c` / `cmd-shift-c` 复制 ID / resume 命令、`[` / `]` 按回合跳转；File 菜单的 Close Window；View 菜单可显示 / 隐藏没有 prompt 的空 session；表格行有右键菜单。启动后和窗口重开后焦点在表格上，不需要先点击就能用快捷键 |
 | 设置与状态持久化 | ✅ 视图状态 / ⬜ 设置页 | 项目与时间过滤（含自定义区间）、排序、Preview 模式、空 session 开关、详情面板开合、选中行存 `state.json`，下次启动恢复 |
 | 安装与自动更新 | ✅ | 2026-10-28 发布 1.0：Homebrew cask（`brew install --cask reorx/tap/agent-session-manager`）或 GitHub Release 的 dmg，Apple Silicon、macOS 14 起，Developer ID 签名并经 Apple 公证；应用内每天检查一次更新（也可菜单 Check for Updates…），用户确认后安装并重启；About 面板显示版本。见 `release.md` |
-| 精简 TXT 导出 | ✅ CLI / ✅ GUI | 2026-10-10 完成 Transcript Reader：通过 Session ID、唯一前缀或文件路径导出用户输入、最终回复与工具计数，去掉思考和工具结果，见 `../notes/2026-10-10-transcript-reader.md`；2026-10-27 GUI 完成：详情标题行的导出按钮或右键菜单弹出系统保存对话框，内容与 CLI 相同；同日起被用户打断留下的 `[Request interrupted by user]` 不再当成用户输入导出 |
+| 精简 TXT 导出 | ✅ CLI / ✅ GUI | `asm transcript`：通过 Session ID、唯一前缀或文件路径导出用户输入、最终回复与工具计数，去掉思考和工具结果；2026-10-27 GUI 完成：详情标题行的导出按钮或右键菜单弹出系统保存对话框，内容与 CLI 相同；同日起被用户打断留下的 `[Request interrupted by user]` 不再当成用户输入导出 |
 | asm 命令行与 skill | ✅ 找会话 / ✅ 缓存检查 / ⬜ 随 app 发布 | 2026-11-17：`asm` 加上给 agent 用的命令。`search` 按会话找：每个 TERM 是一个概念，`\|` 分隔几种说法，会话里出现全部概念才算命中；prompt / reply / thinking / other 走全文索引（几十毫秒），工具输入输出扫原始文件（默认最近 30 天）；每个会话给出各类命中数、带回合号的片段和恢复命令，默认不含当前会话。`session` 是单个会话的卡片，`projects` 列项目，`transcript` 可以 `--outline` / `--turns` / `--grep` / `--tools` 按回合读；`--json`，输出不在终端时不带颜色。旧的 `search` / `session` 改名为 `search-old` / `session-old`，输出不变。`skills/asm/` 的 skill 教 Claude Code 用它找会话并给出恢复命令，在本仓库里打开的会话自动加载；`make install-cli` 把 `asm` 复制到 `~/.local/bin`（更新后要重跑）。开发期间 CLI 用自己的索引 `index-cli.sqlite`，和 app 共用收藏与用量账本。找会话的真实数据与新会话端到端验收已通过。2026-11-17 加上缓存检查：`cache` 给出一段时间（默认最近 7 天，按调用的时间算）的命中率、输入的读 / 写 / 未缓存占比、缓存重建的次数和各原因的次数与花费、按重建花费 / 命中率 / 输入量排的会话，`--by day\|project\|model` 分组；`cache ID` 列出一个会话的每次重建（回合、时间、原因、少读与写入的 token、花费，与详情回合卡一致），`--calls` 列出每次主线调用。重建在建索引时算好存表，查询不读原始文件。skill 的 `references/cache-health.md` 教 agent 读这些输出、按原因对照 Anthropic 官方文档给出建议；缓存检查的真实数据与新会话验收待做，随 app 发布（P4）未开始。见 `../plans/2026-11-15-asm-skill-and-cli/` |
 
 ## 3. 产品架构
@@ -144,7 +144,7 @@ Branch、Tools、ID 不作为列，只在详情面板的 Metadata 里显示（�
 
 - **resume 命令**：`cd '<项目目录>' && claude --resume <id>`，路径一律加单引号；项目目录已不存在时是 `claude --resume <id>`（Claude Code 2.1.223 起按 ID 跨项目查找）。
 - **置灰**：History session（记录文件已被清理）的 ★、Copy resume、在 Finder 中显示、导出置灰，提示 "The transcript is gone"；没有 session ID 的早期 History session 连复制 ID 也置灰（"This session has no ID"）；收藏过、原记录已被清理的只有 Copy resume 置灰（"Only the favorite copy is left; restoring from a favorite is not supported here yet"）；项目目录不存在时只有打开项目目录置灰（"The project folder no longer exists"）。
-- **导出 TXT**：弹出系统保存对话框，默认文件名 `<项目名>-<id 前 8 位>.txt`，默认目录是这次运行里上一次导出的目录（第一次是"下载"）。内容与 `transcript-reader` 相同，写完通知"已导出 <文件名>"，有解析不了的行时加一句"有 N 行无法解析，已跳过"。
+- **导出 TXT**：弹出系统保存对话框，默认文件名 `<项目名>-<id 前 8 位>.txt`，默认目录是这次运行里上一次导出的目录（第一次是"下载"）。内容与 `asm transcript` 相同，写完通知"已导出 <文件名>"，有解析不了的行时加一句"有 N 行无法解析，已跳过"。
 
 **Metadata tab**：Project、Branch、Path、ID、Started、Updated、Prompts、Tools、Size、Cost（自算，旁边是 Claude Code 记录的 `CC: $x`）、Tokens（输入 / 输出 / 缓存读 / 缓存写）、Context（最终占用 / 窗口 · 峰值）、算不了价的模型（有才显示）、Messages、Duration、Kind、Subagents、权限模式、Claude Code 版本、Models、Top tools、Files（改过的文件，写 `12 files`，项目目录下的写相对路径，先列 10 个，多的用 Show all 展开；没改过写 —）、PR、Resume 命令（不能 resume 时用灰字写原因），以及 First prompt / Last prompt / Last message 全文（各截到 2000 字）。
 

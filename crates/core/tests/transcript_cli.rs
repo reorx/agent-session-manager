@@ -90,22 +90,23 @@ fn resolves_exact_ids_unique_prefixes_and_paths_without_creating_an_index() {
 }
 
 #[test]
-fn both_cli_entrypoints_export_identical_text_and_refuse_overwriting_files() {
+fn cli_exports_identical_text_and_refuses_overwriting_files() {
     let sb = sandbox();
-    let standalone = Command::cargo_bin("transcript-reader").unwrap()
-        .env("ASM_CLAUDE_DIR", sb.root()).arg(S2).output().unwrap();
-    assert!(standalone.status.success(), "{}", String::from_utf8_lossy(&standalone.stderr));
-    let integrated = Command::cargo_bin("asm").unwrap()
-        .env("ASM_CLAUDE_DIR", sb.root()).args(["transcript", S2]).output().unwrap();
+    let cmd = || {
+        let mut c = Command::cargo_bin("asm").unwrap();
+        c.env("ASM_CLAUDE_DIR", sb.root()).env("ASM_DB", sb.db_path()).arg("transcript");
+        c
+    };
+    let integrated = cmd().arg(S2).output().unwrap();
     assert!(integrated.status.success());
-    assert_eq!(standalone.stdout, integrated.stdout);
+    assert_eq!(integrated.stdout, read_transcript(&sb.transcript(ALPHA, S2)).unwrap().text.as_bytes());
     let output = sb.tmp.path().join("session.txt");
-    Command::cargo_bin("transcript-reader").unwrap().env("ASM_CLAUDE_DIR", sb.root())
-        .arg(S2).arg("-o").arg(&output).assert().success().stdout("");
-    assert_eq!(std::fs::read(&output).unwrap(), standalone.stdout);
-    Command::cargo_bin("transcript-reader").unwrap().env("ASM_CLAUDE_DIR", sb.root())
-        .arg(S1).arg("-o").arg(&output).assert().failure();
-    assert_eq!(std::fs::read(&output).unwrap(), standalone.stdout);
+    cmd().arg(S2).arg("-o").arg(&output).assert().success().stdout("");
+    assert_eq!(std::fs::read(&output).unwrap(), integrated.stdout);
+    let refused = cmd().arg(S1).arg("-o").arg(&output).output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("output must not already exist"));
+    assert_eq!(std::fs::read(&output).unwrap(), integrated.stdout);
 }
 
 #[test]
@@ -820,40 +821,41 @@ fn every_hit_the_search_reports_is_shown_in_its_turn() {
 
 // --- the command line
 
-fn reader_cmd(bin: &str, tmp: &Path) -> Command {
-    let mut cmd = Command::cargo_bin(bin).unwrap();
-    cmd.env("ASM_CLAUDE_DIR", tmp.join("claude")).env("ASM_DB", tmp.join("index.sqlite")).env("TZ", "UTC").env_remove("CLAUDE_CONFIG_DIR");
-    if bin == "asm" {
-        cmd.arg("transcript");
-    }
+fn reader_cmd(tmp: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("asm").unwrap();
+    cmd.env("ASM_CLAUDE_DIR", tmp.join("claude")).env("ASM_DB", tmp.join("index.sqlite")).env_remove("CLAUDE_CONFIG_DIR");
+    cmd.arg("transcript");
     cmd
 }
 
 #[test]
-fn both_entrypoints_take_the_reading_options() {
+fn cli_takes_the_reading_options() {
     let tmp = tempfile::tempdir().unwrap();
     let path = wombat().write(tmp.path());
-    for args in [&["--outline"][..], &["--turns", "2", "--tools"], &["--grep", "wombat", "boom", "--context", "1", "--thinking", "--tools"]] {
-        let a = reader_cmd("asm", tmp.path()).arg(&path).args(args).output().unwrap();
-        let b = reader_cmd("transcript-reader", tmp.path()).arg(&path).args(args).output().unwrap();
+    for (args, opts) in [
+        (&["--outline"][..], TranscriptOptions { outline: true, ..TranscriptOptions::default() }),
+        (&["--turns", "2", "--tools"][..], TranscriptOptions { turns: range("2"), tools: true, ..TranscriptOptions::default() }),
+        (&["--grep", "wombat", "boom", "--context", "1", "--thinking", "--tools"][..], TranscriptOptions {
+            grep: grep(&["wombat", "boom"]), context: 1, thinking: true, tools: true, ..TranscriptOptions::default()
+        }),
+    ] {
+        let a = reader_cmd(tmp.path()).arg(&path).args(args).output().unwrap();
         assert!(a.status.success(), "{args:?}: {}", String::from_utf8_lossy(&a.stderr));
-        assert_eq!(a.stdout, b.stdout, "{args:?}");
-        assert_eq!(a.status.code(), b.status.code());
+        assert_eq!(String::from_utf8(a.stdout).unwrap(), read_with(&path, opts), "{args:?}");
     }
-    let out = reader_cmd("asm", tmp.path()).arg(&path).args(["--grep", "wombat", "--tools"]).output().unwrap();
+    let out = reader_cmd(tmp.path()).arg(&path).args(["--grep", "wombat", "--tools"]).output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.starts_with(&format!("<transcript session_id=\"{SA}\" turns=\"3\" matched=\"1\">\n\n<user turn=\"1\" ts=\"2026-11-01 10:02\">")), "{text}");
+    assert!(text.starts_with(&format!("<transcript session_id=\"{SA}\" turns=\"3\" matched=\"1\">\n\n<user turn=\"1\" ts=\"{}\">", at(2))), "{text}");
 }
 
 #[test]
-fn without_reading_options_both_entrypoints_print_read_transcript() {
+fn without_reading_options_cli_prints_read_transcript() {
     let tmp = tempfile::tempdir().unwrap();
     for path in [wombat().write(tmp.path()), fixture("reader.jsonl"), fixture("conversation.jsonl")] {
         let want = read_transcript(&path).unwrap().text;
-        for bin in ["asm", "transcript-reader"] {
-            let out = reader_cmd(bin, tmp.path()).arg(&path).output().unwrap();
-            assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{bin} {}", path.display());
-        }
+        let out = reader_cmd(tmp.path()).arg(&path).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "asm {}", path.display());
     }
 }
 
@@ -861,14 +863,12 @@ fn without_reading_options_both_entrypoints_print_read_transcript() {
 fn grep_notes_on_stderr_the_turns_whose_hits_need_tools() {
     let tmp = tempfile::tempdir().unwrap();
     let path = busy().write(tmp.path());
-    for bin in ["asm", "transcript-reader"] {
-        let out = reader_cmd(bin, tmp.path()).arg(&path).args(["--grep", "needle"]).output().unwrap();
-        assert!(out.status.success(), "{bin}");
-        assert_eq!(matched(&String::from_utf8_lossy(&out.stdout)), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "note: 1 turn has hits only in tool calls; add --tools to read them\n", "{bin}");
-        let out = reader_cmd(bin, tmp.path()).arg(&path).args(["--tools", "--grep", "needle"]).output().unwrap();
-        assert!(out.stderr.is_empty(), "{bin}: {}", String::from_utf8_lossy(&out.stderr));
-    }
+    let out = reader_cmd(tmp.path()).arg(&path).args(["--grep", "needle"]).output().unwrap();
+    assert!(out.status.success(), "asm");
+    assert_eq!(matched(&String::from_utf8_lossy(&out.stdout)), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "note: 1 turn has hits only in tool calls; add --tools to read them\n", "asm");
+    let out = reader_cmd(tmp.path()).arg(&path).args(["--tools", "--grep", "needle"]).output().unwrap();
+    assert!(out.stderr.is_empty(), "asm: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
@@ -878,52 +878,48 @@ fn a_grep_term_that_starts_with_a_dash_is_attached_with_an_equals_sign() {
     t.prompt("delete it").tool("r1", "Bash", json!({"command": "rm -rf build"}), "").reply("removed")
         .prompt("and foo too").reply("ok");
     let path = t.write(tmp.path());
-    for bin in ["asm", "transcript-reader"] {
-        let out = reader_cmd(bin, tmp.path()).arg(&path).args(["--tools", "--grep=-rf"]).output().unwrap();
-        assert!(out.status.success(), "{bin}: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(shown_turns(&String::from_utf8_lossy(&out.stdout)), [1]);
-        // the other TERMs go to their own --grep, before or after it
-        for args in [&["--grep", "foo", "--grep=-rf"][..], &["--grep=-rf", "--grep", "foo"]] {
-            let out = reader_cmd(bin, tmp.path()).arg(&path).arg("--tools").args(args).output().unwrap();
-            assert!(out.status.success(), "{bin} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(shown_turns(&String::from_utf8_lossy(&out.stdout)), [1, 2], "{bin} {args:?}");
-        }
-        // a word after `--grep=TERM` is not another TERM
-        let out = reader_cmd(bin, tmp.path()).arg(&path).args(["--grep=-rf", "foo"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(2), "{bin}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument 'foo'"), "{bin}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = reader_cmd(tmp.path()).arg(&path).args(["--tools", "--grep=-rf"]).output().unwrap();
+    assert!(out.status.success(), "asm: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(shown_turns(&String::from_utf8_lossy(&out.stdout)), [1]);
+    // the other TERMs go to their own --grep, before or after it
+    for args in [&["--grep", "foo", "--grep=-rf"][..], &["--grep=-rf", "--grep", "foo"]] {
+        let out = reader_cmd(tmp.path()).arg(&path).arg("--tools").args(args).output().unwrap();
+        assert!(out.status.success(), "asm {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(shown_turns(&String::from_utf8_lossy(&out.stdout)), [1, 2], "asm {args:?}");
     }
+    // a word after `--grep=TERM` is not another TERM
+    let out = reader_cmd(tmp.path()).arg(&path).args(["--grep=-rf", "foo"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "asm");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument 'foo'"), "asm: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
 fn invalid_reading_options_exit_2_and_a_turn_past_the_end_exits_1() {
     let tmp = tempfile::tempdir().unwrap();
     let path = wombat().write(tmp.path());
-    for bin in ["asm", "transcript-reader"] {
-        for (args, says) in [
-            (&["--regex"][..], "--grep"),
-            (&["--context", "1"], "--grep"),
-            (&["--turns", "0"], "turns start at 1"),
-            (&["--turns", "3-2"], "3-2"),
-            (&["--turns", "two"], "two"),
-            (&["--grep", ""], "term 1 has nothing to match"),
-            (&["--grep", "a", "|"], "term 2 has nothing to match"),
-            (&["--regex", "--grep", "x*"], "term 1 can match empty text"),
-        ] {
-            let out = reader_cmd(bin, tmp.path()).arg(&path).args(args).output().unwrap();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(2), "{bin} {args:?}: {stderr}");
-            assert!(stderr.contains(says), "{bin} {args:?}: {stderr}");
-            assert!(out.stdout.is_empty());
-        }
-        let out = reader_cmd(bin, tmp.path()).arg(&path).args(["--turns", "4"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{bin}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("turn 4 is beyond the last turn (3)"), "{bin}: {}", String::from_utf8_lossy(&out.stderr));
-        // a regex that does not compile is literal text, and stderr says so
-        let out = reader_cmd(bin, tmp.path()).arg(&path).args(["--regex", "--grep", "wombats ("]).output().unwrap();
-        assert!(out.status.success(), "{bin}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("term 1 is not a valid regular expression, matched as literal text"));
+    for (args, says) in [
+        (&["--regex"][..], "--grep"),
+        (&["--context", "1"], "--grep"),
+        (&["--turns", "0"], "turns start at 1"),
+        (&["--turns", "3-2"], "3-2"),
+        (&["--turns", "two"], "two"),
+        (&["--grep", ""], "term 1 has nothing to match"),
+        (&["--grep", "a", "|"], "term 2 has nothing to match"),
+        (&["--regex", "--grep", "x*"], "term 1 can match empty text"),
+    ] {
+        let out = reader_cmd(tmp.path()).arg(&path).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "asm {args:?}: {stderr}");
+        assert!(stderr.contains(says), "asm {args:?}: {stderr}");
+        assert!(out.stdout.is_empty());
     }
+    let out = reader_cmd(tmp.path()).arg(&path).args(["--turns", "4"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "asm");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("turn 4 is beyond the last turn (3)"), "asm: {}", String::from_utf8_lossy(&out.stderr));
+    // a regex that does not compile is literal text, and stderr says so
+    let out = reader_cmd(tmp.path()).arg(&path).args(["--regex", "--grep", "wombats ("]).output().unwrap();
+    assert!(out.status.success(), "asm");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("term 1 is not a valid regular expression, matched as literal text"));
 }
 
 #[test]

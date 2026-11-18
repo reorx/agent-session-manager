@@ -60,15 +60,10 @@ Claude Code sessions started in this repository load it automatically.
 Export a local Claude Code session as compact text (`.txt`) with XML-style delimiters for another agent:
 
 ```sh
-make transcript-reader ARGS="SESSION_ID -o session.txt"
-make asm ARGS="transcript SESSION_ID" > session.txt
-# Build a portable binary in this project (macOS Apple Silicon):
-make build-transcript-reader
-./dist/transcript-reader SESSION_ID -o session.txt
-# Or install the standalone command:
-cargo install --path crates/core --bin transcript-reader
-transcript-reader 3c7e91a2 -o session.txt
-transcript-reader /path/to/transcript.jsonl > session.txt
+make asm ARGS="transcript 3c7e91a2 -o session.txt"
+# Or use the installed CLI (make install-cli):
+asm transcript 3c7e91a2 -o session.txt
+asm transcript /path/to/transcript.jsonl > session.txt
 ```
 
 Accepts full session IDs, unique prefixes, or JSONL paths. `--claude-dir` / `ASM_CLAUDE_DIR`

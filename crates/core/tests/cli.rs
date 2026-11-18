@@ -1384,7 +1384,6 @@ fn output_cut_short_by_its_reader_is_not_an_error() {
         ("asm", &["projects", "-n", "0", "--json"]),
         ("asm", &["transcript", &ids[0]]),
         ("asm", &["search-old", "login", "-d", "0"]),
-        ("transcript-reader", &[&ids[0]]),
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);

@@ -189,7 +189,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 |---|---|---|---|
 | `Conversation` | `Store::read_conversation` | 读记录文件 | `Conversation` |
 | `History` | `Store::read_history(session_id, project_key, matcher)` | 读 `history.jsonl` 里这个 History session 的 prompt（core `history_prompts`，分组和表格一致），每个 prompt 一张卡（`conversation_from_history`） | `Conversation`，和记录文件的同一种事件 |
-| `Export` | `Store::export(记录文件, 目标路径)` | core `read_transcript` 得到和 `transcript-reader` 逐字相同的 TXT，写到目标路径 | `Exported { dest, result }`：成功是跳过的坏行数，失败是说明。不走 `Failed`，那个事件会把状态栏改成索引出错 |
+| `Export` | `Store::export(记录文件, 目标路径)` | core `read_transcript` 得到和 `asm transcript` 逐字相同的 TXT，写到目标路径 | `Exported { dest, result }`：成功是跳过的坏行数，失败是说明。不走 `Failed`，那个事件会把状态栏改成索引出错 |
 
 - **新请求取代旧请求，做法照搬搜索，只对 `Conversation` / `History` 生效。** 它们共用一个 `seq`，发请求时加一。线程每次醒来先把队列里积压的请求取完，其中的导出按到达顺序全部执行，`Conversation` / `History` 只读最后一个；开始读之前和读完之后各看一次最新的 `seq`，过期就不发。所以快速换行时只有最后选中的那个 session 被读，界面收到的 `Conversation` 事件序号只增不减；界面仍要按 `seq` 和当前选中的 session 核对再用。导出没有 `seq`，换行再快也不会被丢掉（`store.rs` 的 `an_export_is_not_superseded_by_a_conversation_request`）
 - **History session 走同一条路。** 选中它（`SessionRow.transcript_path` 为 `None`）时 `AppRoot::read_conversation` 发的是 `read_history`，返回同一种 `Conversation` 事件，取代、核对、搜索重读都一样。`ConversationView.history` 为 true，每张卡是 `prompt_only`：只有卡头（`TURN n`、时间、prompt），行表里一张卡就是一行 `Row::Head`，没有状态灯、刻度和卡尾；顶栏写 `N prompts from history.jsonl`，顶栏下面一块虚线框说明记录文件已被清理。搜索模式不读 history（和 Python 脚本一致），所以搜索时表格不会列出 History session，它的卡片在界面上碰不到命中标记；读取线程照样会标（`store.rs` 的测试）
