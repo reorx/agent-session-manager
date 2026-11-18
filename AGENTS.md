@@ -8,16 +8,14 @@ M0–M4 和 1.0 发布已完成。下一个里程碑是 M5（主要剩实时监�
 
 用量统计（`kb/plans/2026-11-16-usage-stats/`，四期）已完成（2026-11-17）：用量账本（含状态栏 Today、4:00 分日、自动扫描，真实账本已从索引备份导入）、常驻菜单栏、Usage 视图、从 Usage 下钻回会话表。
 
-asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话已完成（2026-11-17）：面向 agent 的 `search` / `session` / `projects`、`transcript` 按范围读、`skills/asm/`，真实数据与 skill 端到端验收都已通过。
+asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话已完成（2026-11-17）：面向 agent 的 `search` / `session` / `projects`、`transcript` 按范围读、`skills/asm/`，真实数据与 skill 端到端验收都已通过。P2 缓存检查已完成（2026-11-18）：缓存重建与主线调用在建索引时算好存表，`asm cache` 给出一段时间或一个会话的命中率、重建次数与原因、花费，skill 的 `references/cache-health.md` 教 agent 按原因给建议；60 天真实数据 842 次重建逐条一致、新会话端到端通过，记录在 `kb/sessions/2026-11-17-asm-p2-accept.md`。P3（可插拔文本索引）、P4（随 app 发布）未排期。
 
 缓存失效判定（`kb/plans/2026-11-16-cache-break-accuracy.md`）已完成（2026-11-17）：用量按 `iterations` 计费、按祖先调用比较、请求记录给出原因、分段时长，60 天真实数据与参考脚本逐条一致，记录在 `tmp/2026-11-16-cache-break-accuracy/`。
 
-接下来：asm P2（缓存检查，`kb/plans/2026-11-15-asm-skill-and-cli/cache-health.md`），协调记录在 `tmp/2026-11-14-asm-skill-cli/status.md`。
-
 ## 结构
 
-- `crates/core`（`agent-session-core`，无 gpui 依赖）：JSONL 解析（`claude/`）、增量 SQLite 索引（`index/`）、FTS5 / 正则搜索与 `asm search` 的会话级搜索（`search/`：TERM 在 `query.rs`，索引路径 `sessions.rs`，扫描路径 `scan.rs` + 字节预过滤 `prefilter.rs`）、app 和 CLI 共用的会话事实（`session.rs`：恢复命令、会话种类、改过的文件）、费用（`pricing.rs`、`cost.rs`）、收藏、用量账本（`ledger.rs`，索引同目录的 `usage-ledger.sqlite`，app 和 `asm` 的索引共用一份）、用量日与内存里的用量聚合（`usage.rs`）、`asm` CLI（`bin/asm/`：面向 agent 的 `search.rs` / `session.rs` / `projects.rs` 及共用的 `agent.rs`，与 Python 脚本比对的旧命令在 `old.rs`）与 `transcript-reader`（`bin/`）
-- `skills/asm/`：英文的 asm skill，教 agent 用 CLI 找会话。`SKILL.md` 是总说明，`references/cli.md` 是 CLI 的规范（先改规范再实现，`bin/asm/spec.rs` 的测试要求每个命令和参数在里面都有），`references/finding-sessions.md` 是找会话的方法。仓库里的 `.claude/skills/asm` 链接到它；`README.md` 有一节 CLI，改命令时要同步
+- `crates/core`（`agent-session-core`，无 gpui 依赖）：JSONL 解析（`claude/`）、增量 SQLite 索引（`index/`；缓存结果解析时由 `claude/cache_events.rs` 投影重放，`index/cache.rs` 写表，`index/cache_query.rs` 供 `asm cache` 查询）、FTS5 / 正则搜索与 `asm search` 的会话级搜索（`search/`：TERM 在 `query.rs`，索引路径 `sessions.rs`，扫描路径 `scan.rs` + 字节预过滤 `prefilter.rs`）、app 和 CLI 共用的会话事实（`session.rs`：恢复命令、会话种类、改过的文件）、费用（`pricing.rs`、`cost.rs`）、收藏、用量账本（`ledger.rs`，索引同目录的 `usage-ledger.sqlite`，app 和 `asm` 的索引共用一份）、用量日与内存里的用量聚合（`usage.rs`）、`asm` CLI（`bin/asm/`：面向 agent 的 `search.rs` / `session.rs` / `projects.rs` / `cache.rs` 及共用的 `agent.rs`，与 Python 脚本比对的旧命令在 `old.rs`；`asm transcript` 的参数处理在 `bin/support/transcript.rs`）
+- `skills/asm/`：英文的 asm skill，教 agent 用 CLI 找会话、检查缓存。`SKILL.md` 是总说明，`references/cli.md` 是 CLI 的规范（先改规范再实现，`bin/asm/spec.rs` 的测试要求每个命令和参数在里面都有），`references/finding-sessions.md` 是找会话的方法，`references/cache-health.md` 是读 `asm cache` 输出、按重建原因对照官方文档给建议的方法。仓库里的 `.claude/skills/asm` 链接到它；`README.md` 有一节 CLI，改命令时要同步
 - `crates/app`（`agent-session-manager`）：gpui-kit 界面，保持薄。界面向三条后台线程发请求，线程回事件：
   - `asm-store`（`store.rs`）独占 `Db`：启动先读索引出表，再流式增量扫描
   - `asm-search`（`search.rs`）自带只读连接：文本模式走 FTS，正则模式流式扫描 transcript
@@ -36,9 +34,9 @@ asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话�
 - 费用由 core 按 `message.usage` × `pricing.rs` 价格表自算，按 `message.id` 去重，subagent 计入父 session；Claude Code 记录的 `cost-state` 只作对照
 - 成本分析：主模型是花费最高的模型。Cost tab 和 `asm cost --model … --as …` 把主模型的 token 按另一个模型重新计价，其他模型原价。计价在 core `pricing.rs::price_tokens` / `cost.rs::compare`，app 用 `SessionRow.model_usage` 现算，不走后台请求
 - Context 窗口优先读 Claude 数据目录的 `cache/model-catalog/`，缺失时回退内置表；启动与扫描后重读，窗口变了刷新整表，不用重建索引
-- 缓存失效：读 Conversation 时由 core `claude/cache.rs::CacheTracker` 按接续的祖先调用比较，少读缓存 ≥ 10k token 记重建；请求记录提供原因和开始时间，缓存时长按丢失段计算，缺请求记录且其他原因不成立时退回不明
+- 缓存失效：读 Conversation 时由 core `claude/cache.rs::CacheTracker` 按接续的祖先调用比较，少读缓存 ≥ 10k token 记重建；请求记录提供原因和开始时间，缓存时长按丢失段计算，缺请求记录且其他原因不成立时退回不明。索引扫描时用同一个 `CacheTracker` 把结果存表（见 core 编码规则），`asm cache` 只查表、不读记录文件
 - 收藏的快照存到索引旁的 `favorites/claude/`；取消收藏是移到废纸篓
-- 导出 TXT：CLI（`transcript-reader` / `asm transcript`）和界面共用 `transcript::read_transcript`，输出是 XML 风格标签分隔的精简文本，不要求是标准 XML。CLI 的阅读选项（`--outline` / `--turns` / `--grep`）在 `transcript/reading.rs`，显示 `asm search` 搜的全部 item，不带选项时输出与完整导出逐字相同
+- 导出 TXT：`asm transcript` 和界面共用 `transcript::read_transcript`，输出是 XML 风格标签分隔的精简文本，不要求是标准 XML。CLI 的阅读选项（`--outline` / `--turns` / `--grep`）在 `transcript/reading.rs`，显示 `asm search` 搜的全部 item，不带选项时输出与完整导出逐字相同
 - 发布：打 `v*` tag 触发 GitHub Actions（构建、签名、公证、本仓库 Release、`reorx/homebrew-tap` 的 cask）。应用内更新用 Sparkle 2，`updater.rs` 运行时加载 bundle 里的 framework，debug 二进制没有更新器
 
 ## 开发命令
@@ -47,7 +45,7 @@ asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话�
 
 - `make dev`：编译并启动 app（`run` 会先 pkill 旧实例）。手动起的 app 验证后必须 kill，用 `pgrep -fl agent-session-manager` 检查。关窗不会退出（常驻菜单栏），用菜单 Quit 或 `pkill -f agent-session-manager`
 - 测试：`cargo test -p agent-session-core`、`cargo test -p agent-session-manager`（纯逻辑，加上无界面窗口里的键盘测试）、`make test` 全跑
-- `make asm ARGS="…"` 跑 `asm` CLI，`make transcript-reader ARGS="SESSION_ID -o session.txt"` 导出精简 TXT；子命令和参数看 `--help`。`make install-cli` 把 release `asm` 复制到 `~/.local/bin/asm`：是副本不是链接（开发中的构建会提升 `SCHEMA_VERSION`，链接会让全局 `asm` 悄悄变成开发版），代码更新后要重跑。改价格表或用量解析后跑一次 `asm cost --compare`（自算费用与 `cost-state` 的偏差）
+- `make asm ARGS="…"` 跑 `asm` CLI，导出精简 TXT 用 `make asm ARGS="transcript SESSION_ID -o session.txt"`；子命令和参数看 `--help`。`make install-cli` 把 release `asm` 复制到 `~/.local/bin/asm`：是副本不是链接（开发中的构建会提升 `SCHEMA_VERSION`，链接会让全局 `asm` 悄悄变成开发版），代码更新后要重跑。改价格表或用量解析后跑一次 `asm cost --compare`（自算费用与 `cost-state` 的偏差）
 - `make parity`：在真实 `~/.claude` 上把 `asm` 的 `list`、`session-old`、`search-old` 与 Python 脚本（`~/Code/scripts/claude_session_search.py`，本项目的行为基准）逐字比对；改解析器、清理逻辑、`regex.rs` 或输出格式后必须跑。两边的列表顺序一致（开始时间降序，并列时按更新时间降序、再按 id），改排序要两边一起改（脚本的测试在它旁边的 `tests/test_claude_session_search.py`）。比对期间有 session 正在写入时 search 组偶尔失败，重跑即过
 - 截图：`make screenshot`、`screenshot-search`、`screenshot-detail`、`screenshot-cost` 由 app 的 autoplay 自己走流程；`screenshot-clicks` 用 cliclick 真点击，坐标写在 `scripts/screenshot-clicks.sh`，改布局后要校对。都跑在真实索引上，输出到 `tmp/<date>-screenshots/`（`SHOT_DIR=` 可改）。各脚本截哪些图、怎么用 `ASM_AUTOPLAY_*` 指定 session 和查询，见 `kb/docs/gpui-kit-guide.md`「脚本化交互与截图」。`make screenshot-usage`（状态栏 Today、文件驱动的扫描 / 重建）例外：必须设 `ASM_DB`、`ASM_CLAUDE_DIR` 指向副本。`make screenshot-usage-view`（Usage 视图导览，18 张：范围、按小时 / 按天、悬停、点进某天、窄窗口、空状态、两步下钻、会话表窄窗口）要设 `ASM_DB`，账本放在它旁边。`make screenshot-resident`（菜单栏常驻：关窗、重开、菜单；`RESIDENT_CLICK=1` 改用真点击）和它的行为测试 `make test-screenshot-resident`：验收以退出码为准，不看日志里的 passed
 - 量耗时：搜索用 `ASM_BENCH_DB=<索引副本> cargo test -p agent-session-manager real_index_timings -- --ignored --nocapture`（`ASM_BENCH_QUERIES`、`ASM_BENCH_REGEX` 可换查询）；详情打开速度看 app 日志的 `detail:` 行（read / build / first frame），量的时候要停在 Conversation tab，停在 Metadata 上首帧要等切回来才打点。不要用截图脚本日志里的耗时，刚唤醒屏幕后的数字可以偏高 4–8 倍
@@ -77,6 +75,7 @@ asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话�
 - 改 `schema.sql` 必须同步 `db.rs` 的 `SESSION_COLUMNS` 和 `row_to_session` 的列序。索引没有迁移：打开时版本号不符，或磁盘上的 schema 与本版本建出的不一致，都会整库重建。schema 的变化会被自动发现；schema 看不出的变化要提升 `SCHEMA_VERSION`，包括改 `pricing.rs` 的价格和改解析结果（费用在索引时算好存进 `api_usage`，不重建就不会变）
 - 用量按 API 响应一行存在 `api_usage`（主键 `session_id, agent, msg_id`，subagent 文件的 `agent` 为文件名 stem）。`sessions` 上的费用 / token 列只由 `refresh_session_usage` 从这张表汇总写入，`upsert_session` 不写它们。同一次响应会被增量扫描切成两半，所以去重只能靠这张表，不能在 `SessionDelta` 里累加
 - `session_model_usage`（用量按模型 × fast × prompt 是否超过 `LONG_PROMPT` 分组）也只由 `refresh_session_usage` 重写，`SessionSummary::set_usage` 在内存里按同样规则分组（有测试断言两者一致）。启动时直接读这张表，不要改回读 session 时对 `api_usage` 现做 GROUP BY（冷缓存多 350ms）
+- 缓存检查只存结果（schema 9）：`cache_calls` 每次主线调用一行（首条缓存输入，与 `api_usage` 取的末条计费快照不同），`cache_breaks` 每次重建一行，不存逐条事件。扫描时主记录有变化，就把这个文件的完整行从头整份重读、重算这个会话，在写事务里整体替换两张表；只有 subagent 变化时不重算。原因：存事件表时索引 704 MB、冷建更慢，只存结果是 308 MB（`kb/sessions/2026-11-17-asm-p2-store.md`）。全量与任意断点增量的结果必须一致（有测试）；改 `CacheTracker` 的判定或投影要提升 `SCHEMA_VERSION`
 - 一个 `Db` 只在一个线程用；rayon 只用于解析，写库在调用线程的单个事务里
 - 用量账本（`ledger.rs`、`ledger.sql`）只增不删，有自己的版本号和迁移，不能套用索引「版本不符就删库重建」的做法。`Db` 另开一个连接写账本：`Db::transaction` 先提交账本再提交索引，事务外的用量写入也先开内部事务；索引重建前 `build_schema` 先 `salvage_into_ledger`。账本的错误保留 SQLite 错误链（`is_busy` 认得出锁）但带 `LedgerFailure` 来源标记，不能被 `open_with` 当成索引损坏去删索引。账本存 token 不存费用，改价格不用动账本。改用量解析要提升 `SCHEMA_VERSION`，重建后按响应主键覆盖账本 token 并重算小时汇总；记录文件已删的响应保留旧值
 - `SessionDelta::apply` 必须保持「全量解析 == 多次增量解析」（有测试断言）；新字段要归类为 first（只设一次）、last（覆盖）、count（累加）或 max（取较大值，如 `context_peak`）
@@ -135,7 +134,7 @@ plans / notes / sessions（当时的方案、实测与取舍），改到对应�
 - `kb/plans/2026-11-12-columns-and-cache-breaks.md` — 列开关、命中率、缓存失效的判定与原因；改表格列、`claude/cache.rs` 或回合卡说明行前读
 - `kb/plans/2026-11-16-usage-stats/` — 用量统计四期（账本、常驻菜单栏、Usage 视图、下钻）：各期共用的口径（4:00 分日、按调用时间归日、In 的定义、账本只增不删）在 `index.md`，各期一份 spec；改账本、`usage.rs`、自动扫描、状态栏 Today、会话表的时间预设、常驻菜单栏（`resident.rs`）或 Usage 视图前读。各期的实现与验收在 `kb/sessions/2026-11-16-usage-p*-*.md`
 - `kb/plans/2026-11-16-cache-break-accuracy.md` — 缓存重建判定：用量明细（`iterations`）、按祖先调用比较、请求记录（`api-request`）给出的原因、分段时长与冻结数据审计；改用量解析、`claude/cache.rs::CacheTracker` 或回合卡失效文案前读
-- `kb/plans/2026-11-15-asm-skill-and-cli/` — asm skill 与 CLI 四期（找会话、缓存检查、可插拔文本索引、分发）：文本类别、会话级匹配等共用概念在 `index.md`，P1 的方案在 `session-search.md`；改 `asm` 的 search / session / projects、`transcript` 的阅读选项、`messages.kind` 或 skill 前读。P1 各任务的实现与验收在 `kb/sessions/2026-11-1*-asm-p1-*.md`
+- `kb/plans/2026-11-15-asm-skill-and-cli/` — asm skill 与 CLI 四期（找会话、缓存检查、可插拔文本索引、分发）：文本类别、会话级匹配等共用概念在 `index.md`，P1 的方案在 `session-search.md`，P2 的方案在 `cache-health.md`；改 `asm` 的 search / session / projects、`transcript` 的阅读选项、`messages.kind` 或 skill 前读，改 `asm cache` 或缓存结果表前读 `cache-health.md`。各任务的实现与验收在 `kb/sessions/2026-11-1*-asm-p1-*.md`、`kb/sessions/2026-11-1*-asm-p2-*.md`
 - `kb/plans/2026-10-26-favorites.md` — 收藏快照、目录迁移、去重优先级、索引根目录守卫；改收藏流程前读
 - `kb/notes/2026-10-10-transcript-reader-xml.md`（导出格式）、`kb/notes/2026-10-10-transcript-reader.md`（压缩规则）；改导出内容前读
 - `kb/sessions/2026-10-28-release-1.0.md` — 1.0 发布的决定、升级测试证据、Sparkle 延后弹提示的原因

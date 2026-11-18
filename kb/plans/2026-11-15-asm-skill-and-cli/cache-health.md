@@ -157,8 +157,10 @@ top sessions by rebuild cost:
   - 2026-11-17，提交 `ece1712`，证据：[P2-2 总结](../../sessions/2026-11-17-asm-p2-store.md)「协调者摘要（asmcli-p2-store-cli）」；691 项测试通过，30 天 `--no-scan` 中位 0.12 s，冻结 842 条重建与原因分布一致。
 - [x] 5. cache-health skill、路由及相关文档（含决定 33 的虚构例子清理）。
   - 2026-11-17，提交为 P2-3 的文档提交（`Add cache health guide to the asm skill`），证据：[P2-3 总结](../../sessions/2026-11-17-asm-p2-skill.md)；`skills/asm/references/cache-health.md`、SKILL.md 路由、README、product-prd，官方依据于当日核对线上页面。
-- [ ] 6. 真实数据与新会话 skill 验收。
-- [ ] 7. 协调者更新共享文档和状态、安排 CLI 安装及收尾。
+- [x] 6. 真实数据与新会话 skill 验收。
+  - 2026-11-18，被验收提交 `1cc1689`，记录：[P2-4 验收](../../sessions/2026-11-17-asm-p2-accept.md)；7 条全过（60 天 842 次重建与 after.tsv 0 差异，30 天 `--no-scan` 约 0.1 s，新会话端到端通过）。验收提出的文字命中率取整不一致（F1）由 P2-5 统一为截断（`18a4829`）。
+- [x] 7. 协调者更新共享文档和状态、安排 CLI 安装及收尾。
+  - 2026-11-18，记录：[P2-5](../../sessions/2026-11-18-asm-p2-fix.md)、[P2-6 收尾](../../sessions/2026-11-18-asm-p2-docs.md)。`make install-cli` 由 P2-5 完成，全局 `asm` 是 P2-5 的提交 `370d850`；独立的 `transcript-reader` 同时删除，导出用 `asm transcript … -o`。AGENTS.md、known-issues、todo、计划与 product-prd 由 P2-6 同步。
 
 ### 测试与验证
 

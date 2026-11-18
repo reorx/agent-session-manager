@@ -1,1 +1,5 @@
 - session inspect and analyze
+- `asm cache` 总览显示 idle 重建的空闲间隔分布（如 5–60 分钟 / 1–3 小时 / 3–12 小时 / 12 小时以上）——现在要逐个会话跑 `asm cache ID` 才能知道空闲重建多是隔了多久，判断缓存时长该用 5 分钟还是 1 小时离不开它
+- 重建原因是 `request_settings` 时显示具体是哪个 beta 变了——现在只能自己读原始 JSONL 的请求记录才知道，给不出针对性的建议
+- 重建原因是 `system_or_tools` 时显示是 system 变了还是哪些工具变了——同上，现在要读原始记录才知道是哪个 MCP 或工具列表变动引起的
+- 提供一个无界面的方式打印回合卡上的缓存说明（如 `asm session-old --conversation` 在回合行下带上重建说明）——现在核对 app 回合卡和 `asm cache` 是否一致只能截图，验收没法逐条对照

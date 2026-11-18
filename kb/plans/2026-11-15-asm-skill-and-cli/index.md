@@ -103,16 +103,16 @@ P1 和 P2 期间，在本机通过 `make` 安装 CLI，在本仓库里使用 ski
 ### 实施步骤
 
 - [x] P1 找会话，见 [session-search.md](session-search.md)（2026-11-17 完成）
-- [ ] P2 缓存检查，见 [cache-health.md](cache-health.md)
-- [ ] P3 可插拔文本索引，见 [pluggable-text-index.md](pluggable-text-index.md)（开工前先调研选型，补 Tech Design）
-- [ ] P4 分发，见 [distribution.md](distribution.md)（开工前补 Tech Design）
+- [x] P2 缓存检查，见 [cache-health.md](cache-health.md)（2026-11-18 完成，验收记录 [2026-11-17-asm-p2-accept](../../sessions/2026-11-17-asm-p2-accept.md)）
+- [ ] P3 可插拔文本索引，见 [pluggable-text-index.md](pluggable-text-index.md)（未排期；开工前先调研选型，补 Tech Design）
+- [ ] P4 分发，见 [distribution.md](distribution.md)（未排期；开工前补 Tech Design）
 
 ### 各期都要更新的文档
 
 - `skills/asm/references/cli.md`（先于实现）和对应的场景文档。
-- `AGENTS.md`：「当前状态」加一行、「开发命令」里 `make asm` 的命令清单、`make parity` 的说明（改名）。
+- `AGENTS.md`：「当前状态」加一句，「结构」加新模块，有新的跨模块规则时写进对应的编码规则；命令清单不写进 AGENTS.md（看 `--help`），`make parity` 比对的命令改名时同步它的说明。
 - `README.md` 的 CLI 一节（如果列了命令）。
-- `kb/docs/product-prd.md` 的状态表；`kb/known-issues.md`（失效误判的两条由 cache-break-accuracy 删掉）。
+- `kb/docs/product-prd.md` 的状态表；`kb/known-issues.md`（记本期留下的问题，删掉本期解决的）。
 
 ### 跨期的风险
 

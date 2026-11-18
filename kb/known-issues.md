@@ -2,6 +2,12 @@
 
 > 当前 app 已知、待后续处理的问题：缺陷、简化实现、未验收项、待建流程。只反映最新状态——解决了就删掉条目，经过记到 `kb/sessions/`。
 
+## 缓存失效：会话开头读到的缓存时长未知，按 5 分钟算，5–60 分钟的间隔可能被误判为空闲超时
+
+- 记录：2026-11-18（asm P2-3 发现，`kb/sessions/2026-11-17-asm-p2-skill.md`「交给协调者」②；P2-4 验收第 6 条量了 60 天，`kb/sessions/2026-11-17-asm-p2-accept.md`）
+- 会话第一次调用读到的缓存是在本会话之外写的（例如同样前缀的其他会话、resume 之前的运行），记录里看不到这一段的缓存时长，`claude/cache.rs::segment_ttl` 按 5 分钟算。如果它其实是 1 小时缓存，之后隔 5–60 分钟丢掉这段时，会被记成 `idle`（TTL 5m），真正的原因被盖住；app 的回合卡、`asm cache` 和照着 skill 给建议的 agent 都会说「空闲太久」。60 天真实数据 490 次 idle 里有 101 次落在这种只写过 1 小时缓存的会话，其中间隔在 5–60 分钟的只有 1 次（`3ab39cd0`，38.6 分钟），其余都超过 60 分钟、怎么算都是 idle。
+- 处理方向（推测）：未知段沿用本会话第一次写入的缓存时长；改判定要提升 `SCHEMA_VERSION`，并在冻结的 842 条上重新对照（`kb/plans/2026-11-16-cache-break-accuracy.md`）。
+
 ## 会话表与 asm：闲置会话被 Claude Code 追加记录后，更新时间变成刚才
 
 - 记录：2026-11-16（asm P1-4 跑 parity 时发现，`kb/sessions/2026-11-16-asm-p1-cmds.md`「交给协调者」第 4 条）；2026-11-17 P1-7 验收实证（`kb/sessions/2026-11-17-asm-p1-accept.md` F1）
@@ -155,3 +161,9 @@
 - 记录：2026-11-03（有意的简化；`kb/plans/2026-11-03-context-window-from-catalog.md`）
 - Ctx 使用当前缓存声明的窗口，不还原会话当时的账号、`CLAUDE_CODE_DISABLE_1M_CONTEXT`、Claude Code 内置上限或 GrowthBook 调整。受这些条件影响时，表格、Metadata 和 CLI 虽然一致，百分比仍可能低于或高于实际占用；本机当前 8 种模型的目录与内置窗口一致。
 - 后续判断依据：出现真实的窗口不一致样本时核对运行时口径；当前保持只读本机目录和静默回退。
+
+## Context 与费用：用量带 compaction 明细时，Ctx、峰值和 Haiku 长 prompt 计价按各项之和算，会偏大
+
+- 记录：2026-11-18（asm P2 决定 37，探索报告 T10：`tmp/2026-11-14-asm-skill-cli/asmcli-p2-explore/report.md`）
+- 服务端 compaction 会在 `usage.iterations` 里先记一个 `compaction` 项再记 `message` 项，最后一项才是压缩后的实际 context（`kb/refs/claude-api-compaction-threshold.md`）。缓存判定已经只取最后一个 `message` 项（`parse.rs::prompt_of`），但 `UsageRow::prompt_tokens` 仍取各项之和：Ctx 列、Context 峰值、`asm cost` 的 context，以及 Haiku 5.5 超过 `LONG_PROMPT` 的加价判断都用它。有 compaction 项的调用上，Ctx 和峰值会偏大，Haiku 的调用可能被按长 prompt 多算钱。两者只在有 compaction 项时不同；本机真实数据目前没有，所以现在不影响任何数字，这个简化只在 Claude Code 不写 compaction 项时成立。
+- 处理方向：context 与长 prompt 判断改取最后一个 `message` 项，计费 token 仍取各项之和；要同时改 `pricing.rs`、`SessionSummary` 与 `session_model_usage` 的分组、账本的分组和旧 schema 的 salvage，提升 `SCHEMA_VERSION`。出现第一份带 compaction 项的真实记录时就该做。
