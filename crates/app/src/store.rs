@@ -16,8 +16,10 @@
 //! A second thread, `asm-reader`, reads transcripts for the detail panel straight from the file
 //! (no `Db`), so a conversation shows up while a scan holds the store thread. It also reads the
 //! prompts of a history-only session from `history.jsonl`, and writes TXT exports. Conversation
-//! and history requests supersede each other like searches do (`seq`, see `search.rs`); exports
-//! all run. Its `Conversation` and `Exported` events go out on the same channel.
+//! and history requests supersede each other like searches do (`seq`, see `search.rs`), but only
+//! within their `ReadLane`: the session table's detail panel and the Usage view's drawer each
+//! have their own newest read; exports all run. Its `Conversation` and `Exported` events go out
+//! on the same channel.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,20 +86,67 @@ pub enum StoreEvent {
 pub struct Store {
     requests: mpsc::Sender<StoreRequest>,
     reads: mpsc::Sender<ReadRequest>,
-    latest: Arc<AtomicU64>,
+    newest: Arc<Newest>,
+}
+
+/// Which panel a transcript read is for. A read supersedes the older ones of its own lane only:
+/// the Usage drawer opening a session must not drop the read the session table's detail panel
+/// is waiting for (a filter change in Usage selects another row there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadLane {
+    /// The detail panel of the session table.
+    Table,
+    /// The drawer of the Usage view.
+    Usage,
+}
+
+impl ReadLane {
+    const ALL: [ReadLane; 2] = [ReadLane::Table, ReadLane::Usage];
+
+    fn ix(self) -> usize {
+        self as usize
+    }
+}
+
+/// The `seq` of the newest read of each lane. `seq`s come from one counter, so they are unique
+/// across lanes.
+#[derive(Default)]
+struct Newest {
+    counter: AtomicU64,
+    lanes: [AtomicU64; ReadLane::ALL.len()],
+}
+
+impl Newest {
+    /// A `seq` for a new read of `lane`, which is its newest from now on.
+    fn issue(&self, lane: ReadLane) -> u64 {
+        let seq = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        self.lanes[lane.ix()].fetch_max(seq, Ordering::SeqCst);
+        seq
+    }
+
+    /// A newer read of the same lane was asked for since.
+    fn is_stale(&self, lane: ReadLane, seq: u64) -> bool {
+        self.lanes[lane.ix()].load(Ordering::SeqCst) != seq
+    }
+
+    /// Whether `seq`, of whichever lane, is still the newest read of its lane.
+    fn is_current(&self, seq: u64) -> bool {
+        self.lanes.iter().any(|newest| newest.load(Ordering::SeqCst) == seq)
+    }
 }
 
 enum ReadRequest {
-    Conversation { seq: u64, session_id: String, path: PathBuf, project_path: String, matcher: Option<Matcher> },
-    History { seq: u64, session_id: String, project_key: String, matcher: Option<Matcher> },
+    Conversation { lane: ReadLane, seq: u64, session_id: String, path: PathBuf, project_path: String, matcher: Option<Matcher> },
+    History { lane: ReadLane, seq: u64, session_id: String, project_key: String, matcher: Option<Matcher> },
     Export { src: PathBuf, dest: PathBuf },
 }
 
 impl ReadRequest {
-    /// Requests for the detail panel have one; a newer one supersedes them. Exports have none.
-    fn seq(&self) -> Option<u64> {
+    /// Requests for a detail panel have a lane and a `seq`; a newer one of the lane supersedes
+    /// them. Exports have none.
+    fn lane_and_seq(&self) -> Option<(ReadLane, u64)> {
         match self {
-            ReadRequest::Conversation { seq, .. } | ReadRequest::History { seq, .. } => Some(*seq),
+            ReadRequest::Conversation { lane, seq, .. } | ReadRequest::History { lane, seq, .. } => Some((*lane, *seq)),
             ReadRequest::Export { .. } => None,
         }
     }
@@ -108,17 +157,17 @@ impl Store {
         let (requests, request_rx) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
         let (reads, read_rx) = mpsc::channel();
-        let latest = Arc::new(AtomicU64::new(0));
-        let (reader_latest, reader_events, reader_claude) = (latest.clone(), event_tx.clone(), claude.clone());
+        let newest = Arc::new(Newest::default());
+        let (reader_newest, reader_events, reader_claude) = (newest.clone(), event_tx.clone(), claude.clone());
         std::thread::Builder::new()
             .name("asm-store".into())
             .spawn(move || run(claude, db_path, favorites, request_rx, event_tx))
             .expect("failed to spawn the store thread");
         std::thread::Builder::new()
             .name("asm-reader".into())
-            .spawn(move || serve_reads(read_rx, reader_latest, reader_events, reader_claude))
+            .spawn(move || serve_reads(read_rx, reader_newest, reader_events, reader_claude))
             .expect("failed to spawn the reader thread");
-        (Store { requests, reads, latest }, events)
+        (Store { requests, reads, newest }, events)
     }
 
     /// False when the store thread is gone (it stops when the index cannot be opened): the
@@ -127,20 +176,20 @@ impl Store {
         self.requests.send(request).is_ok()
     }
 
-    /// Read a transcript for the detail panel on the reader thread, superseding any read that
-    /// has not started yet. Returns the `seq` the `Conversation` event carries; events of older
-    /// requests are stale from now on.
-    pub fn read_conversation(&self, session_id: String, path: PathBuf, project_path: String, matcher: Option<Matcher>) -> u64 {
-        let seq = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
-        self.reads.send(ReadRequest::Conversation { seq, session_id, path, project_path, matcher }).ok();
+    /// Read a transcript for a detail panel on the reader thread, superseding any read of the
+    /// same `lane` that has not started yet. Returns the `seq` the `Conversation` event carries;
+    /// events of older requests of the lane are stale from now on.
+    pub fn read_conversation(&self, lane: ReadLane, session_id: String, path: PathBuf, project_path: String, matcher: Option<Matcher>) -> u64 {
+        let seq = self.newest.issue(lane);
+        self.reads.send(ReadRequest::Conversation { lane, seq, session_id, path, project_path, matcher }).ok();
         seq
     }
 
     /// Like `read_conversation`, for a history-only session: its prompts in `history.jsonl`,
     /// one card each.
-    pub fn read_history(&self, session_id: String, project_key: String, matcher: Option<Matcher>) -> u64 {
-        let seq = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
-        self.reads.send(ReadRequest::History { seq, session_id, project_key, matcher }).ok();
+    pub fn read_history(&self, lane: ReadLane, session_id: String, project_key: String, matcher: Option<Matcher>) -> u64 {
+        let seq = self.newest.issue(lane);
+        self.reads.send(ReadRequest::History { lane, seq, session_id, project_key, matcher }).ok();
         seq
     }
 
@@ -151,40 +200,42 @@ impl Store {
     }
 }
 
-/// Reader thread body: of the conversation and history requests only the newest is read;
-/// whatever queued up before it, or was superseded while being read, is dropped. Every export
-/// runs, in order. Never touches the index, so a scan never delays it.
-fn serve_reads(requests: mpsc::Receiver<ReadRequest>, latest: Arc<AtomicU64>, events: Sender<StoreEvent>, claude: ClaudeDir) {
-    let stale = |seq: u64| latest.load(Ordering::SeqCst) != seq;
+/// Reader thread body: of the conversation and history requests only the newest of each lane is
+/// read; whatever queued up before it, or was superseded while being read, is dropped. Every
+/// export runs, in order. Never touches the index, so a scan never delays it.
+fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, events: Sender<StoreEvent>, claude: ClaudeDir) {
     while let Ok(first) = requests.recv() {
         let mut queued = vec![first];
         queued.extend(requests.try_iter());
-        let newest = queued.iter().rposition(|r| r.seq().is_some());
+        let last_of = ReadLane::ALL.map(|lane| queued.iter().rposition(|r| r.lane_and_seq().is_some_and(|(l, _)| l == lane)));
         for (ix, request) in queued.into_iter().enumerate() {
-            let event = match request {
-                ReadRequest::Export { src, dest } => export(src, dest),
-                _ if Some(ix) != newest || request.seq().is_some_and(stale) => continue,
-                request => read(request, &claude),
+            let event = match request.lane_and_seq() {
+                None => match request {
+                    ReadRequest::Export { src, dest } => export(src, dest),
+                    _ => continue,
+                },
+                Some((lane, seq)) if last_of[lane.ix()] != Some(ix) || newest.is_stale(lane, seq) => continue,
+                Some(_) => read(request, &claude),
             };
-            if !event_is_stale(&event, &stale) {
+            if !event_is_stale(&event, &newest) {
                 events.send_blocking(event).ok();
             }
         }
     }
 }
 
-fn event_is_stale(event: &StoreEvent, stale: impl Fn(u64) -> bool) -> bool {
-    matches!(event, StoreEvent::Conversation { seq, .. } if stale(*seq))
+fn event_is_stale(event: &StoreEvent, newest: &Newest) -> bool {
+    matches!(event, StoreEvent::Conversation { seq, .. } if !newest.is_current(*seq))
 }
 
 fn read(request: ReadRequest, claude: &ClaudeDir) -> StoreEvent {
     let started = Instant::now();
     let (seq, session_id, project_path, matcher, conversation) = match request {
-        ReadRequest::Conversation { seq, session_id, path, project_path, matcher } => {
+        ReadRequest::Conversation { seq, session_id, path, project_path, matcher, .. } => {
             let conversation = read_conversation(&path, matcher.as_ref());
             (seq, session_id, project_path, matcher, conversation)
         }
-        ReadRequest::History { seq, session_id, project_key, matcher } => {
+        ReadRequest::History { seq, session_id, project_key, matcher, .. } => {
             let conversation = history_prompts(claude, &project_key, &session_id).map(|prompts| conversation_from_history(&prompts, matcher.as_ref()));
             (seq, session_id, String::new(), matcher, conversation)
         }
@@ -550,7 +601,7 @@ mod tests {
         let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
         until_settled(&events);
 
-        let seq = store.read_conversation(S1.into(), transcript(S1), ALPHA.into(), None);
+        let seq = store.read_conversation(ReadLane::Table, S1.into(), transcript(S1), ALPHA.into(), None);
         let seen = until_conversation(&events, seq);
         let (_, session_id, view) = conversation_of(seen.last().unwrap());
         let view = view.as_ref().unwrap();
@@ -559,7 +610,7 @@ mod tests {
         assert!(view.pattern.is_none() && view.hits.is_empty());
 
         let matcher = Matcher::words("parser").unwrap();
-        let seq = store.read_conversation(S1.into(), transcript(S1), ALPHA.into(), Some(matcher.clone()));
+        let seq = store.read_conversation(ReadLane::Table, S1.into(), transcript(S1), ALPHA.into(), Some(matcher.clone()));
         let seen = until_conversation(&events, seq);
         let view = conversation_of(seen.last().unwrap()).2.as_ref().unwrap();
         assert_eq!(view.pattern.as_deref(), Some(matcher.pattern()), "the view says which search it was marked for");
@@ -576,7 +627,7 @@ mod tests {
         let (store, events) = spawn(fixture_claude(), db_path);
 
         let asked = Instant::now();
-        let seq = store.read_conversation(S1.into(), transcript(S1), ALPHA.into(), None);
+        let seq = store.read_conversation(ReadLane::Table, S1.into(), transcript(S1), ALPHA.into(), None);
         let seen = until_conversation(&events, seq);
         assert!(asked.elapsed() < Duration::from_secs(3), "served at once, not after the busy timeout gave up: {:?}", asked.elapsed());
         assert!(conversation_of(seen.last().unwrap()).2.is_ok());
@@ -593,25 +644,69 @@ mod tests {
         // queued requests: only the newest one is read
         let (requests, queue) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
-        let latest = Arc::new(AtomicU64::new(3));
         for (seq, id) in [(1, S1), (2, S2), (3, S1)] {
-            requests.send(ReadRequest::Conversation { seq, session_id: id.into(), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
+            requests.send(ReadRequest::Conversation { lane: ReadLane::Table, seq, session_id: id.into(), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, latest, event_tx, fixture_claude());
+        serve_reads(queue, newest(3, 0), event_tx, fixture_claude());
         let served: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| conversation_of(&e).0).collect();
         assert_eq!(served, [3]);
 
         // through the store: whatever arrives for the older request arrives before the newer one
         let dir = tempfile::tempdir().unwrap();
         let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
-        let old = store.read_conversation(S1.into(), transcript(S1), ALPHA.into(), None);
-        let new = store.read_conversation(S2.into(), transcript(S2), ALPHA.into(), None);
+        let old = store.read_conversation(ReadLane::Table, S1.into(), transcript(S1), ALPHA.into(), None);
+        let new = store.read_conversation(ReadLane::Table, S2.into(), transcript(S2), ALPHA.into(), None);
         assert!(new > old);
         let seen = until_conversation(&events, new);
         let conversations: Vec<(u64, &str)> = seen.iter().filter(|e| matches!(e, StoreEvent::Conversation { .. })).map(|e| { let (seq, id, _) = conversation_of(e); (seq, id) }).collect();
         assert_eq!(conversations.last(), Some(&(new, S2)));
         assert!(conversations[..conversations.len() - 1].iter().all(|(seq, _)| *seq == old), "{conversations:?}");
+    }
+
+    /// What the reader thread knows when the newest requests are `table` and `usage` (0: none).
+    fn newest(table: u64, usage: u64) -> Arc<Newest> {
+        Arc::new(Newest { counter: AtomicU64::new(table.max(usage)), lanes: [AtomicU64::new(table), AtomicU64::new(usage)] })
+    }
+
+    #[test]
+    fn reads_of_the_two_panels_do_not_supersede_each_other() {
+        // queued: the session table's #1, the Usage drawer's #2, the table's #3. A newer read
+        // supersedes only the ones of its own panel: #1 is dropped, #2 and #3 are read.
+        let (requests, queue) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        for (lane, seq, id) in [(ReadLane::Table, 1, S1), (ReadLane::Usage, 2, S2), (ReadLane::Table, 3, S1)] {
+            requests.send(ReadRequest::Conversation { lane, seq, session_id: id.into(), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
+        }
+        drop(requests);
+        serve_reads(queue, newest(3, 2), event_tx, fixture_claude());
+        let served: Vec<(u64, String)> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| { let (seq, id, _) = conversation_of(&e); (seq, id.to_string()) }).collect();
+        assert_eq!(served, [(2, S2.to_string()), (3, S1.to_string())]);
+
+        // a read the panel's newer one overtook while it waited is dropped too, and so is its answer
+        let (requests, queue) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        requests.send(ReadRequest::Conversation { lane: ReadLane::Usage, seq: 4, session_id: S2.into(), path: transcript(S2), project_path: ALPHA.into(), matcher: None }).unwrap();
+        drop(requests);
+        serve_reads(queue, newest(3, 5), event_tx, fixture_claude());
+        assert!(events.try_recv().is_err(), "the drawer asked again since");
+
+        // through the store: each panel's read is answered although the other asked in between
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
+        let table = store.read_conversation(ReadLane::Table, S1.into(), transcript(S1), ALPHA.into(), None);
+        let drawer = store.read_conversation(ReadLane::Usage, S2.into(), transcript(S2), ALPHA.into(), None);
+        assert!(drawer > table);
+        let mut answered = Vec::new();
+        while answered.len() < 2 {
+            if let ev @ StoreEvent::Conversation { .. } = events.recv_blocking().expect("store threads ended early") {
+                let (seq, id, view) = conversation_of(&ev);
+                assert!(view.is_ok());
+                answered.push((seq, id.to_string()));
+            }
+        }
+        answered.sort();
+        assert_eq!(answered, [(table, S1.to_string()), (drawer, S2.to_string())]);
     }
 
     #[test]
@@ -621,7 +716,7 @@ mod tests {
         let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
 
         let matcher = Matcher::words("flaky").unwrap();
-        let seq = store.read_history(S4.into(), "-Users-me-Code-alpha".into(), Some(matcher.clone()));
+        let seq = store.read_history(ReadLane::Table, S4.into(), "-Users-me-Code-alpha".into(), Some(matcher.clone()));
         let seen = until_conversation(&events, seq);
         let (_, session_id, view) = conversation_of(seen.last().unwrap());
         let view = view.as_ref().unwrap();
@@ -632,7 +727,7 @@ mod tests {
         assert!(second.prompt.text.contains("Fix the flaky test") && second.prompt.text.contains("line1\nline2\nline3"), "pasted text restored: {:?}", second.prompt.text);
         assert_eq!((view.pattern.as_deref(), view.hits.len()), (Some(matcher.pattern()), 1), "marked like a transcript");
 
-        let seq = store.read_history("history:-Users-me-Code-beta:1748736000000".into(), "-Users-me-Code-beta".into(), None);
+        let seq = store.read_history(ReadLane::Table, "history:-Users-me-Code-beta:1748736000000".into(), "-Users-me-Code-beta".into(), None);
         let seen = until_conversation(&events, seq);
         assert_eq!(conversation_of(seen.last().unwrap()).2.as_ref().unwrap().cards.len(), 2, "an anonymous session is its time group");
     }
@@ -674,13 +769,13 @@ mod tests {
         let dest = dir.path().join("s1.txt");
         let (requests, queue) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
-        let conversation = |seq, id| ReadRequest::Conversation { seq, session_id: String::from(id), path: transcript(id), project_path: ALPHA.into(), matcher: None };
+        let conversation = |seq, id| ReadRequest::Conversation { lane: ReadLane::Table, seq, session_id: String::from(id), path: transcript(id), project_path: ALPHA.into(), matcher: None };
         requests.send(conversation(1, S1)).unwrap();
         requests.send(ReadRequest::Export { src: transcript(S1), dest: dest.clone() }).unwrap();
         requests.send(conversation(2, S2)).unwrap();
         requests.send(conversation(3, S1)).unwrap();
         drop(requests);
-        serve_reads(queue, Arc::new(AtomicU64::new(3)), event_tx, fixture_claude());
+        serve_reads(queue, newest(3, 0), event_tx, fixture_claude());
 
         let served: Vec<StoreEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(matches!(&served[..], [StoreEvent::Exported { result: Ok(_), .. }, StoreEvent::Conversation { seq: 3, .. }]), "{served:?}");
@@ -692,12 +787,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
         let gone = dir.path().join("gone.jsonl");
-        let seq = store.read_conversation(S1.into(), gone, ALPHA.into(), None);
+        let seq = store.read_conversation(ReadLane::Table, S1.into(), gone, ALPHA.into(), None);
         let seen = until_conversation(&events, seq);
         let Err(message) = conversation_of(seen.last().unwrap()).2 else { panic!("a missing file cannot be read") };
         assert!(message.contains("gone.jsonl"), "{message}");
 
-        let seq = store.read_conversation(S1.into(), transcript(S1), ALPHA.into(), None);
+        let seq = store.read_conversation(ReadLane::Table, S1.into(), transcript(S1), ALPHA.into(), None);
         let seen = until_conversation(&events, seq);
         assert!(conversation_of(seen.last().unwrap()).2.is_ok(), "the reader thread is still there");
     }

@@ -18,8 +18,9 @@ use gpui_kit::*;
 
 use crate::actions::{Availability, CopyResume, CopySessionId, SessionActions};
 use crate::conversation::{Card, ConversationView, Row, StepBody, card_rows, row_of, rows};
-use crate::model::SessionRow;
+use crate::model::{MainView, SessionRow};
 use crate::style::{self, FluentBuilder};
+use crate::usage_drawer::{DRAWER_CLOSE_SELECTOR, DRAWER_TITLE_SELECTOR};
 use crate::AppRoot;
 
 pub const DETAIL_W: f32 = 580.;
@@ -392,6 +393,7 @@ fn action_button(id: &'static str, icon: Icon, label: Option<&'static str>, allo
         .border_color(style::control_border())
         .rounded(px(5.))
         .disabled(allowed.is_err())
+        .debug_selector(move || format!("detail-button-{id}"))
         .when_some(allowed.err(), |b, reason| b.opacity(0.4).tooltip(reason))
         .child(icon.with_size(px(14.)));
     match label {
@@ -407,6 +409,11 @@ fn tip(button: Button, allowed: Availability, text: &'static str, shortcut: Opti
         (Ok(()), Some((action, context))) => button.tooltip_with_action(text, action, context),
         (Ok(()), None) => button.tooltip(text),
     }
+}
+
+/// The shortcut a table button's tooltip names; none in the drawer, where the keys do not work.
+fn hint<'a>(drawer: bool, action: &'a dyn Action, context: Option<&'a str>) -> Option<(&'a dyn Action, Option<&'a str>)> {
+    (!drawer).then_some((action, context))
 }
 
 fn meta_pair(label: &'static str, value: AnyElement) -> Div {
@@ -425,14 +432,39 @@ fn mono_value(value: SharedString, cx: &App) -> Div {
 }
 
 impl AppRoot {
+    /// The session whose detail is on screen: the table's selection, or the Usage drawer's.
+    /// Each view has a detail panel of its own (`DetailState`), and only one is drawn at a time.
+    pub(crate) fn shown_session(&self) -> Option<&Arc<SessionRow>> {
+        match self.view {
+            MainView::Sessions => self.selected.as_ref(),
+            MainView::Usage => self.usage_drawer.session.as_ref(),
+        }
+    }
+
+    /// The `DetailState` that is drawn: the one of `shown_session`. What belongs to the table's
+    /// selection alone (`select_row`, hits, `sync_projection`, the timing line) uses `detail`.
+    pub(crate) fn shown_detail(&self) -> &DetailState {
+        match self.view {
+            MainView::Sessions => &self.detail,
+            MainView::Usage => &self.usage_drawer.detail,
+        }
+    }
+
+    pub(crate) fn shown_detail_mut(&mut self) -> &mut DetailState {
+        match self.view {
+            MainView::Sessions => &mut self.detail,
+            MainView::Usage => &mut self.usage_drawer.detail,
+        }
+    }
+
     pub fn set_detail_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
-        self.detail.tab = tab;
+        self.shown_detail_mut().tab = tab;
         self.sync_projection(cx);
         cx.notify();
     }
 
     pub fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let Some(row) = self.selected.clone() else {
+        let Some(row) = self.shown_session().cloned() else {
             return div()
                 .size_full()
                 .flex()
@@ -447,7 +479,7 @@ impl AppRoot {
             .min_h_0()
             .bg(style::white())
             .child(self.render_detail_header(&row, cx))
-            .child(match self.detail.tab {
+            .child(match self.shown_detail().tab {
                 DetailTab::Metadata => self.render_metadata(&row, cx).into_any_element(),
                 DetailTab::Conversation => self.render_conversation(cx).into_any_element(),
                 DetailTab::Cost => self.render_cost(&row, cx).into_any_element(),
@@ -455,10 +487,30 @@ impl AppRoot {
             .into_any_element()
     }
 
+    /// The title; in the Usage drawer a link to the session table (`reveal_session`), only as wide
+    /// as its text so that a click beside it hits nothing.
+    fn render_detail_title(&self, row: &SessionRow, cx: &mut Context<Self>) -> Div {
+        let text = |el: Div| el.min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).line_height(px(18.));
+        if self.view == MainView::Sessions {
+            return text(div().flex_1().mr(px(6.))).child(row.title.clone());
+        }
+        let id = row.id.clone();
+        div().flex_1().min_w_0().mr(px(6.)).flex().child(
+            text(div())
+                .id("drawer-title")
+                .cursor_pointer()
+                .debug_selector(|| DRAWER_TITLE_SELECTOR.into())
+                .hover(|el| el.text_color(style::accent()).text_decoration_1())
+                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Show in session table").build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| this.reveal_session(&id, window, cx)))
+                .child(row.title.clone()),
+        )
+    }
+
     fn render_detail_header(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let dot = || div().text_color(style::dot_sep()).child("·");
         let summary = format!("{} prompts · {} tools · {}", row.prompts, row.tools, row.size_fmt);
-        let tab_ix = DetailTab::ALL.iter().position(|t| *t == self.detail.tab).unwrap_or(0);
+        let tab_ix = DetailTab::ALL.iter().position(|t| *t == self.shown_detail().tab).unwrap_or(0);
         v_flex()
             .flex_none()
             .pt(px(10.))
@@ -469,7 +521,7 @@ impl AppRoot {
             .child(
                 h_flex()
                     .gap(px(4.))
-                    .child(div().flex_1().min_w_0().mr(px(6.)).truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).line_height(px(18.)).child(row.title.clone()))
+                    .child(self.render_detail_title(row, cx))
                     .child(self.render_action_buttons(row, cx)),
             )
             .child(
@@ -507,31 +559,46 @@ impl AppRoot {
             )
     }
 
-    /// ★, Copy resume, copy ID, reveal, project folder, export: each runs the selected session's
-    /// action (`actions.rs`), greyed out with the reason when the session does not allow it.
+    /// ★, Copy resume, copy ID, reveal, project folder, export, and in the Usage drawer ✕: each
+    /// runs the action (`actions.rs`) on the session of this panel (not the table's selection),
+    /// greyed out with the reason when the session does not allow it. The drawer's tooltips name
+    /// no shortcut: they only work on the table.
     fn render_action_buttons(&self, row: &SessionRow, cx: &mut Context<Self>) -> Div {
-        let a = &self.detail.actions;
+        let a = &self.shown_detail().actions;
+        let drawer = self.view == MainView::Usage;
         let icon = |name: IconName| Icon::new(name).text_color(style::text_secondary());
         let star = match row.favorite {
             true => Icon::new(IconName::StarFill).text_color(style::favorite()),
             false => icon(IconName::Star),
         };
         let favorite_tip = if row.favorite { "Unfavorite" } else { "Favorite" };
+        let id = row.id.clone();
+        let shortcut = |action, context| hint(drawer, action, context);
+        let on = |act: fn(&mut AppRoot, Option<&str>, &mut Window, &mut Context<AppRoot>)| {
+            let id = id.clone();
+            cx.listener(move |this, _, window, cx| act(this, Some(&id), window, cx))
+        };
         h_flex()
             .flex_none()
             .gap(px(4.))
-            .child(tip(action_button("favorite-session", star, None, a.favorite, cx), a.favorite, favorite_tip, Some((&crate::ToggleFavorite, None))).on_click(cx.listener(|this, _, window, cx| this.toggle_favorite(window, cx))))
-            .child(
-                tip(action_button("copy-resume", icon(IconName::SquareTerminal), Some("Copy resume"), a.copy_resume, cx), a.copy_resume, "Copy resume command", Some((&CopyResume { id: None }, Some("DataTable"))))
-                    .on_click(cx.listener(|this, _, window, cx| this.copy_resume(None, window, cx))),
-            )
-            .child(
-                tip(action_button("copy-id", icon(IconName::Copy), None, a.copy_id, cx), a.copy_id, "Copy session ID", Some((&CopySessionId { id: None }, Some("DataTable"))))
-                    .on_click(cx.listener(|this, _, window, cx| this.copy_session_id(None, window, cx))),
-            )
-            .child(tip(action_button("reveal-transcript", icon(IconName::FileSearch), None, a.reveal, cx), a.reveal, "Reveal transcript in Finder", None).on_click(cx.listener(|this, _, window, cx| this.reveal_transcript(None, window, cx))))
-            .child(tip(action_button("open-folder", icon(IconName::FolderOpen), None, a.open_folder, cx), a.open_folder, "Open project folder", None).on_click(cx.listener(|this, _, window, cx| this.open_project_folder(None, window, cx))))
-            .child(tip(action_button("export-txt", icon(IconName::Download), None, a.export, cx), a.export, "Export transcript as TXT…", None).on_click(cx.listener(|this, _, window, cx| this.export_transcript(None, window, cx))))
+            .child(tip(action_button("favorite-session", star, None, a.favorite, cx), a.favorite, favorite_tip, shortcut(&crate::ToggleFavorite, None)).on_click({
+                let id = id.clone();
+                cx.listener(move |this, _, window, cx| this.favorite_session(&id, window, cx))
+            }))
+            .child(tip(action_button("copy-resume", icon(IconName::SquareTerminal), None, a.copy_resume, cx), a.copy_resume, "Copy resume command", shortcut(&CopyResume { id: None }, Some("DataTable"))).on_click(on(AppRoot::copy_resume)))
+            .child(tip(action_button("copy-id", icon(IconName::Copy), None, a.copy_id, cx), a.copy_id, "Copy session ID", shortcut(&CopySessionId { id: None }, Some("DataTable"))).on_click(on(AppRoot::copy_session_id)))
+            .child(tip(action_button("reveal-transcript", icon(IconName::FileSearch), None, a.reveal, cx), a.reveal, "Reveal transcript in Finder", None).on_click(on(AppRoot::reveal_transcript)))
+            .child(tip(action_button("open-folder", icon(IconName::FolderOpen), None, a.open_folder, cx), a.open_folder, "Open project folder", None).on_click(on(AppRoot::open_project_folder)))
+            .child(tip(action_button("export-txt", icon(IconName::Download), None, a.export, cx), a.export, "Export transcript as TXT…", None).on_click(on(AppRoot::export_transcript)))
+            .when(drawer, |el| {
+                el.child(
+                    div().debug_selector(|| DRAWER_CLOSE_SELECTOR.into()).child(
+                        action_button("drawer-close", icon(IconName::Close), None, Ok(()), cx)
+                            .tooltip("Close")
+                            .on_click(cx.listener(|this, _, window, cx| this.close_drawer(window, cx))),
+                    ),
+                )
+            })
     }
 
     fn render_metadata(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -613,7 +680,7 @@ impl AppRoot {
         if row.files_touched.is_empty() {
             return None;
         }
-        let open = self.detail.files_open || row.files_touched.len() <= FILES_SHOWN;
+        let open = self.shown_detail().files_open || row.files_touched.len() <= FILES_SHOWN;
         let shown = if open { row.files_touched.len() } else { FILES_SHOWN };
         let link = (row.files_touched.len() > FILES_SHOWN).then(|| {
             div()
@@ -624,10 +691,11 @@ impl AppRoot {
                 .cursor_default()
                 .hover(|el| el.text_decoration_1())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.detail.files_open = !this.detail.files_open;
+                    let detail = this.shown_detail_mut();
+                    detail.files_open = !detail.files_open;
                     cx.notify();
                 }))
-                .child(if self.detail.files_open { "Show less".into() } else { format!("Show all · {}", row.files_fmt) })
+                .child(if self.shown_detail().files_open { "Show less".into() } else { format!("Show all · {}", row.files_fmt) })
         });
         // under the value column of `meta_pair` (label 64px + gap 8px)
         Some(
@@ -645,7 +713,7 @@ impl AppRoot {
 
     /// The command Copy resume copies, or why there is none.
     fn resume_value(&self, cx: &App) -> AnyElement {
-        let actions = &self.detail.actions;
+        let actions = &self.shown_detail().actions;
         match (&actions.resume, actions.copy_resume) {
             (Some(command), _) => mono_value(command.clone().into(), cx).text_color(style::text_secondary()).into_any_element(),
             (None, Err(reason)) => div().truncate().text_size(px(11.)).text_color(style::muted()).child(reason).into_any_element(),

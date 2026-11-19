@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use crate::conversation::{Card, CompactCard, Folded, InputKind, Row, RunStyle, Segment, Status, StepBody, StepView, Tail, TickKind, TurnCard, text_runs};
 use crate::detail::{DetailTab, Load};
+use crate::model::MainView;
 use crate::style::{self, FluentBuilder};
 use crate::AppRoot;
 
@@ -222,24 +223,24 @@ impl AppRoot {
     /// The bar, the cards; for a history-only session (`3 prompts from history.jsonl`) a note
     /// between them says where its replies went.
     pub(crate) fn render_conversation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let body = match (&self.detail.load, &self.detail.view) {
+        let body = match (&self.shown_detail().load, &self.shown_detail().view) {
             (Load::Failed(message), _) => conversation_note(message.clone(), style::error_text()).into_any_element(),
             (Load::Ready, Some(view)) if view.cards.is_empty() => conversation_note("No messages in this session".into(), style::muted_light()).into_any_element(),
             (Load::Ready, Some(_)) => self.render_list(cx).into_any_element(),
             _ => skeleton().into_any_element(),
         };
-        let note = self.detail.view.as_ref().is_some_and(|v| v.history).then(history_note);
+        let note = self.shown_detail().view.as_ref().is_some_and(|v| v.history).then(history_note);
         v_flex().flex_1().min_h_0().child(self.render_conversation_bar(cx)).children(note).child(body)
     }
 
     /// `9 turns · 214 tool calls`, the `[ ]` hint or `▲ 3 / 9 hits ▼`, Expand all.
     fn render_conversation_bar(&self, cx: &mut Context<Self>) -> Div {
-        let view = self.detail.view.as_ref();
+        let view = self.shown_detail().view.as_ref();
         let has_steps = view.is_some_and(|v| v.cards.iter().any(|c| matches!(c, Card::Turn(t) if !t.steps.is_empty())));
-        let all_open = self.detail.all_open();
-        let hit_position = self.detail.hit_position();
-        // a search's hit navigation takes the place of the hint
-        let hint = hit_position.is_none() && view.is_some_and(|v| v.cards.iter().any(|c| matches!(c, Card::Turn(_))));
+        let all_open = self.shown_detail().all_open();
+        let hit_position = self.shown_detail().hit_position();
+        // a search's hit navigation takes the place of the hint; `[` `]` only work on the table
+        let hint = self.view == MainView::Sessions && hit_position.is_none() && view.is_some_and(|v| v.cards.iter().any(|c| matches!(c, Card::Turn(_))));
         h_flex()
             .flex_none()
             .h(px(28.))
@@ -263,7 +264,7 @@ impl AppRoot {
                         .cursor_default()
                         .hover(|el| el.text_decoration_1())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.detail.expand_all(!all_open);
+                            this.shown_detail_mut().expand_all(!all_open);
                             cx.notify();
                         }))
                         .child(if all_open { "Collapse all" } else { "Expand all" }),
@@ -315,27 +316,29 @@ impl AppRoot {
     fn render_list(&self, cx: &mut Context<Self>) -> Div {
         let view = cx.entity();
         // `list` calls back with `&mut App`: rows are rendered through the entity
-        let rows = list(self.detail.list.clone(), move |ix, window, cx| view.update(cx, |this, cx| this.render_row(ix, window, cx))).size_full().pb(px(10.));
+        let rows = list(self.shown_detail().list.clone(), move |ix, window, cx| view.update(cx, |this, cx| this.render_row(ix, window, cx))).size_full().pb(px(10.));
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .bg(style::conversation_bg())
             .child(rows)
-            .vertical_scrollbar(&self.detail.list)
+            .vertical_scrollbar(&self.shown_detail().list)
             .children(self.first_frame_probe(cx))
     }
 
     /// Paints after the rows of a session's first frame with content and reports the time it
     /// took since the row was selected (`detail:` line, see `report_first_frame`).
     fn first_frame_probe(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        // the timing is of the table's selection: the Usage drawer paints no probe
+        (self.view == MainView::Sessions).then_some(())?;
         self.detail_timing.as_ref()?.loaded?;
         let view = cx.entity().downgrade();
         Some(canvas(|_, _, _| {}, move |_, _, _, cx| view.update(cx, |this, _| this.report_first_frame()).unwrap_or(())).absolute().size(px(1.)))
     }
 
     fn render_row(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(view), Some(&row)) = (self.detail.view.clone(), self.detail.rows.get(ix)) else { return div().into_any_element() };
+        let (Some(view), Some(&row)) = (self.shown_detail().view.clone(), self.shown_detail().rows.get(ix)) else { return div().into_any_element() };
         match (row, view.cards.get(row.card())) {
             (Row::Head(c), Some(Card::Turn(t))) => self.render_head(c, t, cx).into_any_element(),
             (Row::Step(c, s), Some(Card::Turn(t))) => self.render_step(c, s, t, cx).into_any_element(),
@@ -351,7 +354,7 @@ impl AppRoot {
     }
 
     fn is_current(&self, card: usize, part: Part) -> bool {
-        self.detail.current_place() == Some(&HitPlace { item: card, part })
+        self.shown_detail().current_place() == Some(&HitPlace { item: card, part })
     }
 
     /// A folded text of `part`, its hits marked. A prompt, process text or reply shows in
@@ -391,7 +394,7 @@ impl AppRoot {
             });
         }
         let marker = match layouts {
-            Some((top, Some((layout, at)))) if current && self.detail.reveal.get() => Some(reveal_marker(self.detail.reveal.clone(), top, layout, at)),
+            Some((top, Some((layout, at)))) if current && self.shown_detail().reveal.get() => Some(reveal_marker(self.shown_detail().reveal.clone(), top, layout, at)),
             _ => None,
         };
         v_flex().relative().children(pieces).children(marker)
@@ -401,14 +404,14 @@ impl AppRoot {
     /// prompt or output can leave far below; so while a park is still to be shown, a block of
     /// the current hit place gets a marker that asks the list to bring the hit near the top.
     fn revealing(&self, text: StyledText, first_hit: Option<usize>, current: bool) -> Div {
-        let marker = first_hit.filter(|_| current && self.detail.reveal.get()).map(|at| reveal_marker(self.detail.reveal.clone(), text.layout().clone(), text.layout().clone(), at));
+        let marker = first_hit.filter(|_| current && self.shown_detail().reveal.get()).map(|at| reveal_marker(self.shown_detail().reveal.clone(), text.layout().clone(), text.layout().clone(), at));
         div().relative().child(text).children(marker)
     }
 
     /// `Show all · 18 lines` under a folded text, `Show less` once it is open.
     fn fold_link(&self, text: &Folded, card: usize, part: Part, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         text.fold?;
-        let open = self.detail.unfolded.contains(&(card, part));
+        let open = self.shown_detail().unfolded.contains(&(card, part));
         Some(
             div()
                 .id(element_id("fold", card, part_ix(part)))
@@ -419,7 +422,7 @@ impl AppRoot {
                 .cursor_default()
                 .hover(|el| el.text_decoration_1())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.detail.toggle_fold(card, part);
+                    this.shown_detail_mut().toggle_fold(card, part);
                     cx.notify();
                 }))
                 .child(if open { "Show less".into() } else { text.more.clone() }),
@@ -433,7 +436,7 @@ impl AppRoot {
         } else {
             (style::user_bg(), style::user_border(), style::accent(), style::user_time())
         };
-        let prompt_open = self.detail.unfolded.contains(&(c, Part::Prompt));
+        let prompt_open = self.shown_detail().unfolded.contains(&(c, Part::Prompt));
         let prompt = v_flex()
             .flex_1()
             .min_w_0()
@@ -489,7 +492,7 @@ impl AppRoot {
 
     /// `● 29 steps · 14m 48s · 1 error   2 hits   Show steps ▸`, the ticks and the stats line.
     fn render_status(&self, c: usize, t: &TurnCard, cx: &mut Context<Self>) -> Div {
-        let open = self.detail.open_turns.contains(&c);
+        let open = self.shown_detail().open_turns.contains(&c);
         let lamp = match t.status {
             Status::Ok => style::turn_ok(),
             Status::Failed => style::turn_err(),
@@ -534,7 +537,7 @@ impl AppRoot {
                                 .cursor_default()
                                 .hover(|el| el.text_decoration_1())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.detail.toggle_turn(c);
+                                    this.shown_detail_mut().toggle_turn(c);
                                     cx.notify();
                                 }))
                                 .child(if open { "Hide steps ▾" } else { "Show steps ▸" }),
@@ -558,12 +561,12 @@ impl AppRoot {
     /// for the current hit, yellow for other hits. Each sits in a wider transparent cell that
     /// takes the hover and the click.
     fn render_ticks(&self, c: usize, t: &TurnCard, cx: &mut Context<Self>) -> Div {
-        let current = match self.detail.current_place() {
+        let current = match self.shown_detail().current_place() {
             Some(HitPlace { item, part: Part::Step(step) }) if *item == c => Some(*step),
             _ => None,
         };
         h_flex().flex_wrap().items_center().mt(px(4.)).mb(px(3.)).children(t.ticks.iter().enumerate().map(|(s, tick)| {
-            let pointed = self.detail.hover_tick == Some((c, s)) || self.detail.pointed == Some((c, s));
+            let pointed = self.shown_detail().hover_tick == Some((c, s)) || self.shown_detail().pointed == Some((c, s));
             let rings = if pointed {
                 vec![ring(style::accent(), 2.5), ring(style::white(), 1.)]
             } else if current == Some(s) {
@@ -587,7 +590,7 @@ impl AppRoot {
                 .justify_center()
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_tick(c, s, *hovered, cx)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.detail.point_at(c, s);
+                    this.shown_detail_mut().point_at(c, s);
                     cx.notify();
                 }))
                 .child(mark.when(!rings.is_empty(), |el| el.shadow(rings)))
@@ -597,9 +600,9 @@ impl AppRoot {
     fn hover_tick(&mut self, card: usize, step: usize, hovered: bool, cx: &mut Context<Self>) {
         let tick = Some((card, step));
         if hovered {
-            self.detail.hover_tick = tick;
-        } else if self.detail.hover_tick == tick {
-            self.detail.hover_tick = None;
+            self.shown_detail_mut().hover_tick = tick;
+        } else if self.shown_detail().hover_tick == tick {
+            self.shown_detail_mut().hover_tick = None;
         } else {
             return;
         }
@@ -609,7 +612,7 @@ impl AppRoot {
     /// `Read 12 · Bash 11 · text 2`, or what the hovered tick's step is:
     /// `14 / 29  Bash  cargo test …  error · 46 lines`.
     fn render_stats(&self, c: usize, t: &TurnCard, cx: &mut Context<Self>) -> Div {
-        let hovered = match self.detail.hover_tick {
+        let hovered = match self.shown_detail().hover_tick {
             Some((card, step)) if card == c => t.steps.get(step).map(|view| hover_line(step, t.steps.len(), view)),
             _ => None,
         };
@@ -633,7 +636,7 @@ impl AppRoot {
 
     /// Process text between tool calls: shown like a reply, never collapsed to a row.
     fn render_process_text(&self, c: usize, s: usize, step: &StepView, text: &Folded, cx: &mut Context<Self>) -> Div {
-        let open = self.detail.unfolded.contains(&(c, Part::Step(s)));
+        let open = self.shown_detail().unfolded.contains(&(c, Part::Step(s)));
         let fg = style::muted_light();
         v_flex().child(
             h_flex()
@@ -642,7 +645,7 @@ impl AppRoot {
                 .pl(px(10.))
                 .pr(px(12.))
                 .py(px(5.))
-                .when(self.detail.pointed == Some((c, s)), |el| el.bg(style::lit_bg()))
+                .when(self.shown_detail().pointed == Some((c, s)), |el| el.bg(style::lit_bg()))
                 .child(label_column(Some("ASST".into()), step.time.clone(), fg, fg, cx))
                 .child(
                     v_flex()
@@ -658,8 +661,8 @@ impl AppRoot {
     /// A tool call or a thinking: one row (time, ▶, name, argument, result), and its input /
     /// output (or the thinking's text) once open.
     fn render_step_row(&self, c: usize, s: usize, step: &StepView, cx: &mut Context<Self>) -> Div {
-        let open = self.detail.open_steps.contains(&(c, s));
-        let lit = self.detail.pointed == Some((c, s));
+        let open = self.shown_detail().open_steps.contains(&(c, s));
+        let lit = self.shown_detail().pointed == Some((c, s));
         let thinking = step.kind == TickKind::Thinking;
         let name = if thinking {
             div().flex_none().font_family(style::sans(cx)).italic().text_color(style::muted_light()).child(step.label.clone())
@@ -679,7 +682,7 @@ impl AppRoot {
             .cursor_default()
             .map(|el| if lit { el.bg(style::lit_bg()) } else { el.hover(|el| el.bg(style::row_hover())) })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.detail.toggle_step(c, s);
+                this.shown_detail_mut().toggle_step(c, s);
                 cx.notify();
             }))
             .child(div().w(px(LABEL_W)).flex_none().text_size(px(10.)).text_color(style::muted_light()).child(step.time.clone()))
@@ -725,7 +728,7 @@ impl AppRoot {
         let caption = |text: &'static str| div().text_size(px(10.)).line_height(px(13.)).text_color(style::muted()).mb(px(2.)).child(text);
         let content = match &step.body {
             StepBody::Tool { input, output } => {
-                let output_open = self.detail.unfolded.contains(&(c, Part::Step(s)));
+                let output_open = self.shown_detail().unfolded.contains(&(c, Part::Step(s)));
                 v_flex()
                     .gap(px(6.))
                     .when(!step.full_name.is_empty(), |el| {
@@ -753,7 +756,7 @@ impl AppRoot {
                                         .cursor_default()
                                         .hover(|el| el.text_decoration_1())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.detail.toggle_fold(c, Part::Step(s));
+                                            this.shown_detail_mut().toggle_fold(c, Part::Step(s));
                                             cx.notify();
                                         }))
                                         .child(if output_open { "Show less".into() } else { out.more.clone() }),
@@ -780,7 +783,7 @@ impl AppRoot {
 
     /// The reply, the interruption or the API error, and the card's bottom edge.
     fn render_tail(&self, c: usize, t: &TurnCard, cx: &mut Context<Self>) -> Div {
-        let open = self.detail.unfolded.contains(&(c, Part::Reply));
+        let open = self.shown_detail().unfolded.contains(&(c, Part::Reply));
         let body = match &t.tail {
             Tail::Empty => None,
             Tail::Reply { time, text } => Some(
@@ -852,7 +855,7 @@ impl AppRoot {
 
     /// `──── context compacted · 22:05  summary · 9.8k chars ▸ ────`, and the summary once open.
     fn render_compact(&self, c: usize, k: &CompactCard, cx: &mut Context<Self>) -> Div {
-        let open = self.detail.unfolded.contains(&(c, Part::Summary));
+        let open = self.shown_detail().unfolded.contains(&(c, Part::Summary));
         let rule = || div().flex_1().h(px(1.)).bg(style::compact_rule());
         v_flex()
             .w_full()
@@ -880,7 +883,7 @@ impl AppRoot {
                                 .cursor_default()
                                 .hover(|el| el.text_decoration_1())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.detail.toggle_fold(c, Part::Summary);
+                                    this.shown_detail_mut().toggle_fold(c, Part::Summary);
                                     cx.notify();
                                 }))
                                 .child(k.summary_label.clone())

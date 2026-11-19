@@ -2592,16 +2592,236 @@ fn a_notice_on_screen_does_not_cover_the_sessions_card_s_arrow(cx: &mut TestAppC
     assert_eq!(view(cx, &h), MainView::Sessions, "the click reached the arrow");
 }
 
+/// What a click on a row of the most expensive sessions does: open it in the drawer.
+fn open_in_drawer(cx: &mut TestAppContext, h: &Harness, id: &str) {
+    let app = h.app.clone();
+    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.open_in_drawer(id, window, cx)));
+    cx.run_until_parked();
+}
+
+fn drawer_ready(app: &AppRoot, _: &App) -> bool {
+    app.usage_drawer.detail.load == crate::detail::Load::Ready
+}
+
+fn table_detail_ready(app: &AppRoot, _: &App) -> bool {
+    app.detail.load == crate::detail::Load::Ready
+}
+
+/// The id of the session the drawer shows, `None` for no session.
+fn drawer_session(cx: &mut TestAppContext, h: &Harness) -> Option<String> {
+    h.app.read_with(cx, |app, _| app.usage_drawer.session.as_ref().map(|row| row.id.to_string()))
+}
+
+fn selected_id(cx: &mut TestAppContext, h: &Harness) -> Option<String> {
+    h.app.read_with(cx, |app, _| app.selected.as_ref().map(|row| row.id.to_string()))
+}
+
 #[gpui_kit::test]
-fn a_click_on_a_session_line_in_usage_reveals_it(cx: &mut TestAppContext) {
+fn a_click_on_a_session_line_in_usage_opens_it_in_the_drawer(cx: &mut TestAppContext) {
     use crate::model::MainView;
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
     usage_on(cx, &h, september());
     let top = h.app.read_with(cx, |app, _| app.usage_view.snapshot.sessions[0].id.to_string());
+    let selected = selected_id(cx, &h);
+    assert!(h.app.read_with(cx, |app, _| !app.usage_drawer.open));
+
     click_on(cx, &h, crate::usage_view::SESSION_LINE_SELECTOR);
+    assert_eq!(view(cx, &h), MainView::Usage, "Usage stays");
+    assert_eq!(drawer_session(cx, &h).as_deref(), Some(top.as_str()));
+    assert!(h.app.read_with(cx, |app, _| app.usage_drawer.open));
+    assert_eq!(selected_id(cx, &h), selected, "the session table's selection is not touched");
+    wait_until(cx, &h, "the drawer's conversation", drawer_ready);
+    assert_eq!(view_focus(cx, &h), (true, false), "the keys stay on Usage");
+    assert!(notices(cx, &h).is_empty());
+
+    // another line swaps the drawer; the one it shows already changes nothing
+    let other = h.app.read_with(cx, |app, _| app.usage_view.snapshot.sessions.iter().find(|s| s.listed && s.id != top).map(|s| s.id.to_string())).expect("a second session");
+    open_in_drawer(cx, &h, &other);
+    assert_eq!(drawer_session(cx, &h).as_deref(), Some(other.as_str()));
+    wait_until(cx, &h, "the other conversation", drawer_ready);
+    let seq = h.app.read_with(cx, |app, _| app.usage_drawer.seq);
+    open_in_drawer(cx, &h, &other);
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.seq), seq, "not read again");
+    assert!(h.app.read_with(cx, drawer_ready));
+}
+
+#[gpui_kit::test]
+fn the_drawer_s_title_shows_the_session_in_the_session_table(cx: &mut TestAppContext) {
+    use crate::model::MainView;
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    let top = h.app.read_with(cx, |app, _| app.usage_view.snapshot.sessions[0].id.to_string());
+    open_in_drawer(cx, &h, &top);
+    wait_until(cx, &h, "the drawer's conversation", drawer_ready);
+
+    click_on(cx, &h, crate::usage_drawer::DRAWER_TITLE_SELECTOR);
     assert_eq!(view(cx, &h), MainView::Sessions);
-    assert_eq!(h.app.read_with(cx, |app, _| app.selected.as_ref().unwrap().id.to_string()), top);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(top.as_str()));
+    assert_eq!(view_focus(cx, &h), (false, true), "the keys go to the table");
+    assert!(h.app.read_with(cx, |app, _| app.detail_visible), "the detail panel shows it");
+}
+
+#[gpui_kit::test]
+fn the_drawer_and_the_detail_panel_keep_their_own_sessions(cx: &mut TestAppContext) {
+    use crate::model::MainView;
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    // a filter changed in Usage selects another row in the table, and the drawer asks for its own
+    // read before the reader thread has the table's: neither may drop the other
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| {
+        app.update(cx, |app, cx| {
+            let row = app.table.read(cx).delegate().position_of(S1).expect("S1 is listed");
+            app.select_row(row, cx);
+            app.open_in_drawer(S2, window, cx);
+        })
+    });
+    wait_until(cx, &h, "both conversations", |app, cx| table_detail_ready(app, cx) && drawer_ready(app, cx));
+
+    press(cx, &h, "ctrl-1");
+    assert_eq!(view(cx, &h), MainView::Sessions);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(S1));
+    h.app.read_with(cx, |app, _| {
+        assert_eq!(app.shown_session().map(|row| row.id.as_ref()), Some(S1));
+        assert!(app.detail.has_conversation() && app.detail.load == crate::detail::Load::Ready, "the panel shows S1, read to the end");
+    });
+
+    press(cx, &h, "ctrl-2");
+    assert_eq!(view(cx, &h), MainView::Usage);
+    assert_eq!(drawer_session(cx, &h).as_deref(), Some(S2), "the drawer kept S2");
+    h.app.read_with(cx, |app, _| {
+        assert!(app.usage_drawer.open);
+        assert_eq!(app.shown_session().map(|row| row.id.as_ref()), Some(S2));
+    });
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(S1), "and the table's selection is still S1");
+}
+
+#[gpui_kit::test]
+fn the_drawer_s_buttons_act_on_its_session(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    select(cx, &h, S1);
+    usage_on(cx, &h, september());
+    open_in_drawer(cx, &h, S2);
+    wait_until(cx, &h, "the drawer's conversation", drawer_ready);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(S1));
+
+    click_on(cx, &h, "detail-button-copy-id");
+    assert_eq!(clipboard(cx).as_deref(), Some(S2), "the drawer's session, not the table's selection");
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(S1));
+    assert_eq!(view_focus(cx, &h), (true, false));
+}
+
+#[gpui_kit::test]
+fn the_drawer_s_cross_closes_it(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    open_in_drawer(cx, &h, S2);
+    click_on(cx, &h, crate::usage_drawer::DRAWER_CLOSE_SELECTOR);
+    assert!(h.app.read_with(cx, |app, _| !app.usage_drawer.open));
+    assert_eq!(drawer_session(cx, &h).as_deref(), Some(S2), "kept for ⌘\\");
+    assert_eq!(view_focus(cx, &h), (true, false));
+}
+
+#[gpui_kit::test]
+fn escape_in_usage_closes_the_drawer_before_leaving_the_day(cx: &mut TestAppContext) {
+    use agent_session_core::usage::UsageRange;
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    assert!(h.app.update(cx, |app, cx| app.drill_into_day(s1_day(), cx)));
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.range), UsageRange::Day);
+    open_in_drawer(cx, &h, S2);
+    assert_eq!(view_focus(cx, &h), (true, false));
+
+    press(cx, &h, "escape");
+    assert!(h.app.read_with(cx, |app, _| !app.usage_drawer.open), "the drawer first");
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.range), UsageRange::Day, "the day is still open");
+    assert_eq!(view_focus(cx, &h), (true, false));
+
+    press(cx, &h, "escape");
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.range), UsageRange::Custom, "then the day");
+    assert_eq!(view_focus(cx, &h), (true, false));
+}
+
+#[gpui_kit::test]
+fn cmd_backslash_in_usage_hides_and_shows_the_drawer(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    let detail_visible = h.app.read_with(cx, |app, _| app.detail_visible);
+
+    press(cx, &h, "cmd-\\");
+    assert!(h.app.read_with(cx, |app, _| !app.usage_drawer.open), "no session was opened yet: nothing to show");
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail_visible), detail_visible, "the table's panel is not toggled");
+
+    open_in_drawer(cx, &h, S2);
+    press(cx, &h, "cmd-\\");
+    assert!(h.app.read_with(cx, |app, _| !app.usage_drawer.open));
+    assert_eq!(view_focus(cx, &h), (true, false));
+    press(cx, &h, "cmd-\\");
+    assert!(h.app.read_with(cx, |app, _| app.usage_drawer.open));
+    assert_eq!(drawer_session(cx, &h).as_deref(), Some(S2));
+    assert_eq!(view_focus(cx, &h), (true, false));
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail_visible), detail_visible);
+}
+
+#[gpui_kit::test]
+fn a_session_without_a_row_opens_no_drawer(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    ledger_only(cx, &h, GONE, "alpha", "2026-09-03T08:00:00Z");
+
+    open_in_drawer(cx, &h, GONE);
+    assert_eq!(notices(cx, &h), [crate::drilldown::GONE_NOTICE]);
+    assert!(h.app.read_with(cx, |app, _| !app.usage_drawer.open && app.usage_drawer.session.is_none()));
+
+    // one the drawer shows stays when another has no row
+    open_in_drawer(cx, &h, S2);
+    open_in_drawer(cx, &h, GONE);
+    assert_eq!(drawer_session(cx, &h).as_deref(), Some(S2));
+    assert!(h.app.read_with(cx, |app, _| app.usage_drawer.open));
+}
+
+/// Where things are laid out, read from the debug bounds of the elements (the test platform
+/// paints nothing, but it does lay out): the Usage cards side by side without the drawer and
+/// stacked with it, the drawer's header with its ✕ at the end and Copy resume as a square icon.
+#[gpui_kit::test]
+fn the_usage_panels_stack_by_the_width_the_drawer_leaves_them(cx: &mut TestAppContext) {
+    use crate::usage_view::CARD_SELECTORS;
+    use gpui_kit::{VisualTestContext, px, size};
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    let mut window = VisualTestContext::from_window(h.window, cx);
+    window.simulate_resize(size(px(1440.), px(1600.)));
+    window.run_until_parked();
+    let (first, fourth) = (window.debug_bounds(CARD_SELECTORS[0]).expect("card 0"), window.debug_bounds(CARD_SELECTORS[3]).expect("card 3"));
+    assert_eq!(first.origin.y, fourth.origin.y, "five cards in a row in a window this wide");
+    drop(window);
+    let content_w = |cx: &mut TestAppContext| in_window(cx, &h, |window, cx| h.app.read(cx).usage_content_width(window, cx));
+    assert_eq!(content_w(cx), px(1440.), "the whole window without the drawer");
+
+    open_in_drawer(cx, &h, S2);
+    let mut window = VisualTestContext::from_window(h.window, cx);
+    window.run_until_parked();
+    let (first, fourth) = (window.debug_bounds(CARD_SELECTORS[0]).expect("card 0"), window.debug_bounds(CARD_SELECTORS[3]).expect("card 3"));
+    assert!(fourth.origin.y > first.origin.y, "the cards stack: {first:?} / {fourth:?}");
+    let title = window.debug_bounds(crate::usage_drawer::DRAWER_TITLE_SELECTOR).expect("the title");
+    let (resume, id, close) = (window.debug_bounds("detail-button-copy-resume").expect("Copy resume"), window.debug_bounds("detail-button-copy-id").expect("copy ID"), window.debug_bounds(crate::usage_drawer::DRAWER_CLOSE_SELECTOR).expect("the ✕"));
+    assert_eq!(resume.size.width, px(22.), "Copy resume is an icon, as wide as the other buttons: {resume:?}");
+    assert_eq!(resume.size.width, id.size.width);
+    assert!(title.right() <= resume.left(), "the title ends before the buttons: {title:?} / {resume:?}");
+    assert!(close.left() >= id.right() && close.right() <= px(1440.), "the ✕ closes the row of buttons, inside the window: {close:?}");
+    assert!(first.origin.x < title.left() && title.right() < close.left(), "the content is left of the drawer");
+    drop(window);
+    let narrowed = content_w(cx);
+    assert!(narrowed < px(1440. - 300.), "the drawer takes its width off the content: {narrowed:?}");
 }
 
 /// The arrow sits on the project's row, whose own click sets (or unsets) the Project filter: a

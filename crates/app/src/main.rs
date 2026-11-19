@@ -40,6 +40,7 @@ mod toolbar;
 mod turn_cards;
 mod updater;
 mod usage_chart;
+mod usage_drawer;
 mod usage_view;
 
 use std::path::PathBuf;
@@ -69,10 +70,11 @@ use crate::model::{DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry
 use crate::resident::{Resident, ResidentCommand, ResidentView, ScanRecord};
 use crate::search::{RowHit, SearchMode, SearchOptions, SearchSummary, Searcher};
 use crate::settings::{SortDir, ViewState, default_state_path};
-use crate::store::{Store, StoreEvent, StoreRequest};
+use crate::store::{ReadLane, Store, StoreEvent, StoreRequest};
 use crate::table::{PREVIEW_MIN_W, ROW_H, SessionTableDelegate, ShowAllColumns, ToggleColumn};
 use crate::updater::{About, CheckForUpdates};
 use crate::style::FluentBuilder;
+use crate::usage_drawer::UsageDrawer;
 use crate::usage_view::UsageState;
 
 gpui_kit::actions!(
@@ -237,6 +239,8 @@ pub struct AppRoot {
     /// The session table or the Usage view.
     view: MainView,
     usage_view: UsageState,
+    /// The session opened from Usage, in its own detail panel on the right of the view.
+    usage_drawer: UsageDrawer,
     /// The search results are out of date and were not searched again while Usage was shown:
     /// that happens on the way back to the session table (`set_view`).
     search_stale: Option<StaleSearch>,
@@ -341,6 +345,7 @@ impl AppRoot {
         });
 
         let mut observed_sort = table.read(cx).delegate().sort_state();
+        let drawer_resizable = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
             cx.subscribe_in(&table, window, Self::on_table_event),
             cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, window, cx| match ev {
@@ -377,6 +382,8 @@ impl AppRoot {
                 }
                 this.focus_view(window, cx);
             }),
+            // the drawer's width decides whether the Usage panels stack (`usage_content_width`)
+            cx.observe(&drawer_resizable, |_, _, cx| cx.notify()),
             // back to the window after working elsewhere: show what happened meanwhile
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -421,6 +428,7 @@ impl AppRoot {
 
         let auto_scan = Self::spawn_auto_scan(cx);
         let usage_view = UsageState::new(&saved, usage_picker, cx.focus_handle());
+        let usage_drawer = UsageDrawer::new(drawer_resizable);
 
         let mut this = Self {
             claude: paths.claude,
@@ -480,6 +488,7 @@ impl AppRoot {
             resident_view: None,
             view: saved.view,
             usage_view,
+            usage_drawer,
             search_stale: None,
             launched: Instant::now(),
             first_rows_ms: None,
@@ -575,8 +584,11 @@ impl AppRoot {
                     usage_changed = true;
                 }
                 StoreEvent::Conversation { seq, session_id, conversation, read, build } => {
+                    // the session table's panel and the Usage drawer each have their own reads
                     if seq == self.conversation_seq && self.selected.as_ref().is_some_and(|row| row.id == session_id) {
                         self.show_conversation(conversation, read, build);
+                    } else {
+                        self.show_in_drawer(&session_id, seq, conversation);
                     }
                 }
                 StoreEvent::Exported { dest, result } => self.exported(&dest, result, window, cx),
@@ -612,6 +624,7 @@ impl AppRoot {
             // the user did not ask for this refresh: the selected session keeps its place in view
             // or out of it, the table is not scrolled back to it
             self.relocate_selection(false, cx);
+            self.refresh_drawer_row(cx);
         }
         if usage_changed {
             self.roll_day(now_ms(), cx);
@@ -721,8 +734,8 @@ impl AppRoot {
         self.conversation_pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
         let (id, matcher) = (row.id.to_string(), self.matcher.clone());
         self.conversation_seq = match row.transcript_path.clone() {
-            Some(path) => self.store.read_conversation(id, path, row.project_path.to_string(), matcher),
-            None => self.store.read_history(id, row.project_key.to_string(), matcher),
+            Some(path) => self.store.read_conversation(ReadLane::Table, id, path, row.project_path.to_string(), matcher),
+            None => self.store.read_history(ReadLane::Table, id, row.project_key.to_string(), matcher),
         };
     }
 
@@ -1715,9 +1728,11 @@ impl Render for AppRoot {
             .line_height(px(16.))
             .on_action(cx.listener(|this, _: &ShowSessions, window, cx| this.set_view(MainView::Sessions, window, cx)))
             .on_action(cx.listener(|this, _: &ShowUsage, window, cx| this.set_view(MainView::Usage, window, cx)))
-            .on_action(cx.listener(|this, _: &LeaveDay, _, cx| this.leave_day(cx)))
-            .on_action(cx.listener(|this, _: &ToggleDetail, _, cx| {
+            .on_action(cx.listener(|this, _: &LeaveDay, window, cx| this.usage_escape(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleDetail, window, cx| {
                 if this.view == MainView::Usage {
+                    // the drawer is Usage's detail panel
+                    this.toggle_drawer(window, cx);
                     return;
                 }
                 this.detail_visible = !this.detail_visible;
@@ -1761,7 +1776,7 @@ impl Render for AppRoot {
             }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| match this.view {
                 MainView::Sessions => this.clear_search(window, cx),
-                MainView::Usage => this.leave_day(cx),
+                MainView::Usage => this.usage_escape(window, cx),
             }))
             .on_action(cx.listener(|this, _: &ToggleRegex, _, cx| {
                 if this.view == MainView::Sessions {

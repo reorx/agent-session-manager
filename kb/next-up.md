@@ -11,3 +11,9 @@
 
 - 来源：2026-11-17 usage-p4-drill 发现（`kb/sessions/2026-11-16-usage-p4-drill.md`「交给协调者（r1）」）
 - 第 3 期在工具栏加了 `Sessions | Usage` 切换后，脚本里写死的 x 坐标就偏了：现在 Project 在 164–270、Updated 在 381–523、Kind 在 529–614，脚本点的却是 54 / 274 / 383。要真点击才能校对，照 AGENTS.md「验收流程」的点击规则做。校对完删掉本条
+
+## 屏幕解锁后：Usage 抽屉的实机验收（截图和真点击）
+
+- 来源：2026-11-19 Usage 抽屉（`kb/docs/app-architecture.md`「Usage 抽屉」）。实现和测试都已做完，导览的逻辑判定全过（`drawer`、`jump-session`、`empty` 的状态行和日志），但跑的时候屏幕是锁着的（`CGSSessionScreenIsLocked`），`screencapture` 全部失败，没能 `Read` 截图看版面，也没能真点击
+- 先确认用户在、屏幕已解锁，再跑：`ASM_DB=$PWD/tmp/2026-11-19-usage-drawer/data/index.sqlite SHOT_DIR=$PWD/tmp/2026-11-19-usage-drawer/screenshots make screenshot-usage-view`（`data/` 里的索引和账本副本还在；过期了就按 `kb/docs/gpui-kit-guide.md` 重新备份）。逐张 `Read`：`15-drawer`（Usage 堆叠布局、那一行高亮、抽屉里是这个 session 的 Conversation、Copy resume 只有图标、头部末尾有 ✕）、`16-jump-session`（会话表选中了它）、`18-empty`（没有抽屉）；再跑 `make screenshot-detail` 看会话表详情头部的 Copy resume 只有图标
+- 真点击（照 AGENTS.md「验收流程」，每次点击前用 `winid.swift --at` 确认点到的是本应用的窗口）：在 Usage 里点行打开抽屉，悬停标题出现 `Show in session table` 提示，点标题跳到会话表。验收完 kill 掉 app。通过后删掉本条

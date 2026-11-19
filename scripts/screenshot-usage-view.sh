@@ -19,22 +19,28 @@
 #   14-jump-project.png the project's ↗ (kb/plans/2026-11-16-usage-stats/usage-drilldown.md): the
 #                       table with that project, Updated any time, the `Active …` tag, only the
 #                       sessions with a call in This month
-#   15-jump-session.png the most expensive session the table has, as a click on it in Usage: it is
-#                       selected, in the detail panel, the keys on the table
-#   16-sessions-narrow.png  the session table in a window 700 px wide, the `Active …` tag still on:
+#   15-drawer.png       back in Usage, a click on the most expensive session the table has: it opens
+#                       in the drawer on the right (its line lit, the panels stacked by the width
+#                       left, its Conversation, Copy resume with only an icon, ✕ at the end of the
+#                       header's buttons); Usage did not change view
+#   16-jump-session.png the drawer's title (the path of a click on it): the session table with that
+#                       session selected, in the detail panel, the keys on the table
+#   17-sessions-narrow.png  the session table in a window 700 px wide, the `Active …` tag still on:
 #                       its toolbar on more rows, every control in the window
-#   17-empty.png        a range without calls: $0.00, empty axes, "No calls in this range"
-#   18-no-usage.png     a second launch on an empty data directory: "No usage recorded yet"
+#   18-empty.png        a range without calls: $0.00, empty axes, "No calls in this range", the
+#                       drawer closed
+#   19-no-usage.png     a second launch on an empty data directory: "No usage recorded yet"
 #
 # The app prints its state with each step (`autoplay-usage-view: <step> · view=… range=…
 # chart=hourly/24 hover=… empty=… calls=… project=… width=… today-matches=… active=… updated=…
-# rows=… selected=… detail=… focus=… usage-sessions=… toolbar=…`) and holds it until
+# rows=… selected=… detail=… focus=… drawer=… drawer-load=… usage-sessions=… toolbar=…`) and holds it until
 # the script has captured it (`<step>.shot` in the gate directory). The script checks the state:
 # today by the hour with its cost equal to the status bar's Today, 30 bars a day, the metric
 # switched, a tooltip pinned, the drill by the hour and back to 30 days, the project picked and
 # kept in the session table, the narrow width, the jumps (the Active filter on and Updated any
-# time, the rows those of the notice's count; the revealed session selected with the keys on the
-# table), the session table's toolbar wrapped inside a narrow window, the empty states. The rows of the project jump go to the log as `jump-rows: <ids>`, to
+# time, the rows those of the notice's count; the session of the drawer's title selected with the
+# keys on the table), the drawer (Usage kept, its session read, the keys on Usage, `drawer: <id>` in
+# the log), the session table's toolbar wrapped inside a narrow window, the empty states. The rows of the project jump go to the log as `jump-rows: <ids>`, to
 # compare with the ledger (see gpui-kit-guide.md). A failed check prints FAILED and
 # the run goes on; it exits 1 at the end. A step the app skipped (no calls to hover or drill into)
 # is not captured and fails too. Nothing is typed or clicked, and the app never comes to the
@@ -65,7 +71,7 @@ build_winid
 wake-screen
 
 STAMP=$(date +%H%M%S)
-STEPS="today today-hover yesterday d30 d30-in d30-hit d30-hover drill back project month narrow sessions jump-project jump-session sessions-narrow empty"
+STEPS="today today-hover yesterday d30 d30-in d30-hit d30-hover drill back project month narrow sessions jump-project drawer jump-session sessions-narrow empty"
 if [ -n "${ASM_USAGE_VIEW_STEPS:-}" ]; then
   STEPS=$(echo "$ASM_USAGE_VIEW_STEPS" | tr ',' ' ')
 fi
@@ -182,6 +188,13 @@ check() {
       unlisted=$(grep -E "^notice: 这段时间还有 [0-9]+ 个" "$LOG" | tail -1 | sed -nE 's/^notice: 这段时间还有 ([0-9]+) 个.*/\1/p' || true)
       [ $((rows + ${unlisted:-0})) = "$usage" ] || fail_check "jump-project: $rows rows + ${unlisted:-0} unlisted is not Usage's $usage sessions"
       ;;
+    drawer)
+      # the click opens the session in the drawer and stays in Usage, keys and all
+      has drawer view=usage ; has drawer focus=usage ; has drawer drawer-load=ready ; lacks drawer drawer=-
+      local shown
+      shown=$(echo "$LINE" | sed -nE 's/.* drawer=([^ ]+) .*/\1/p')
+      grep -q "^drawer: $shown$" "$LOG" || fail_check "drawer: $shown is not the session opened"
+      ;;
     jump-session)
       has jump-session view=sessions ; lacks jump-session selected=- ; has jump-session detail=yes ; has jump-session focus=table
       local sel
@@ -198,7 +211,7 @@ check() {
         *) fail_check "sessions-narrow: a toolbar control is out of the window ($toolbar)" ;;
       esac
       ;;
-    empty) has empty view=usage ; has empty empty=no-calls ; has empty calls=0 ; has empty project=- ;;
+    empty) has empty view=usage ; has empty empty=no-calls ; has empty calls=0 ; has empty project=- ; has empty drawer=- ;;
   esac
 }
 

@@ -23,16 +23,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::date_picker::DatePickerState;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, h_resizable, resizable_panel, v_flex};
 use gpui_kit::*;
 
 use crate::AppRoot;
+use crate::detail::DETAIL_W;
 use crate::model::{Filter, MainView};
 use crate::resident::thousands;
 use crate::settings::ViewState;
 use crate::style::{self, FluentBuilder};
 use crate::toolbar::{segment, segmented};
 use crate::usage_chart::UsageChart;
+use crate::usage_drawer::{CONTENT_MIN_W, DRAWER_MAX_W, DRAWER_MIN_W};
 
 /// The key context of the view: `escape` leaves a day clicked on the chart there.
 pub const KEY_CONTEXT: &str = "Usage";
@@ -978,7 +980,8 @@ impl AppRoot {
 pub const CHART_ID: &str = "usage-chart";
 /// The chart area's height.
 pub const CHART_H: f32 = 236.;
-/// Below this window width the side-by-side panels stack.
+/// Below this width of the Usage content (the window, less the drawer when open) the side-by-side
+/// panels stack.
 const NARROW_W: f32 = 960.;
 /// The width of a number column of the tables.
 const NUM_W: f32 = 76.;
@@ -998,6 +1001,8 @@ pub const CARD_VALUE_SELECTORS: [&str; 5] = ["usage-card-value-0", "usage-card-v
 impl AppRoot {
     /// The Usage view under the toolbar: five cards, the chart, then "Where the money goes" next
     /// to "By model" and "By project" next to "Most expensive sessions"; stacked when narrow.
+    /// With the drawer open (`usage_drawer.rs`) that is the left part of a resizable pair and the
+    /// session's detail panel the right one; it stacks by the width the content has then.
     pub(crate) fn render_usage(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let u = &self.usage_view;
         let snap = &u.snapshot;
@@ -1013,17 +1018,40 @@ impl AppRoot {
         if snap.empty == Empty::Unavailable {
             return base.child(h_flex().size_full().justify_center().items_center().text_size(px(13.)).text_color(style::muted()).child(UNAVAILABLE));
         }
-        let narrow = window.viewport_size().width < px(NARROW_W);
+        let narrow = self.usage_content_width(window, cx) < px(NARROW_W);
+        let content = div().id("usage-scroll").size_full().overflow_y_scrollbar().child(
+            v_flex()
+                .w_full()
+                .child(render_cards(&snap.cards, narrow, self.render_sessions_jump(cx), cx))
+                .child(self.render_chart_panel(cx))
+                .child(grid2(narrow, self.render_parts(cx), self.render_models(cx)))
+                .child(grid2(narrow, self.render_projects(cx), self.render_sessions(cx))),
+        );
+        if !self.usage_drawer.open {
+            return base.child(content);
+        }
         base.child(
-            div().id("usage-scroll").size_full().overflow_y_scrollbar().child(
-                v_flex()
-                    .w_full()
-                    .child(render_cards(&snap.cards, narrow, self.render_sessions_jump(cx), cx))
-                    .child(self.render_chart_panel(cx))
-                    .child(grid2(narrow, self.render_parts(cx), self.render_models(cx)))
-                    .child(grid2(narrow, self.render_projects(cx), self.render_sessions(cx))),
-            ),
+            h_resizable("usage-main")
+                .with_state(&self.usage_drawer.resizable)
+                .child(resizable_panel().size(px(crate::WINDOW_W - DETAIL_W)).size_range(px(CONTENT_MIN_W)..px(4000.)).child(content))
+                .child(
+                    resizable_panel()
+                        .size(px(DETAIL_W))
+                        .size_range(px(DRAWER_MIN_W)..px(DRAWER_MAX_W))
+                        .child(div().size_full().border_l_1().border_color(style::border()).child(self.render_detail(cx))),
+                ),
         )
+    }
+
+    /// How wide the Usage content is: the window, or what the drawer leaves of it (its dragged
+    /// size once laid out, as `sync_preview_width` takes the table's).
+    pub(crate) fn usage_content_width(&self, window: &Window, cx: &App) -> Pixels {
+        let viewport_w = window.viewport_size().width;
+        if !self.usage_drawer.open {
+            return viewport_w;
+        }
+        let laid_out = self.usage_drawer.resizable.read(cx).sizes().first().copied().filter(|w| *w > px(0.));
+        laid_out.unwrap_or(viewport_w - px(DETAIL_W))
     }
 
     /// The chart's panel: title, range, metric switch and legend over the chart area, which
@@ -1177,10 +1205,12 @@ impl AppRoot {
             .when(snap.projects.is_empty(), |el| el.child(empty_note(snap.empty)))
     }
 
-    /// The sessions that cost the most inside the range; a click on one shows it in the session
-    /// table. One without a row there has a grey id that says why.
+    /// The sessions that cost the most inside the range; a click on one opens it in the drawer
+    /// (the one the drawer shows is lit). One without a row in the session table has a grey id
+    /// that says why.
     fn render_sessions(&self, cx: &mut Context<Self>) -> Div {
         let snap = &self.usage_view.snapshot;
+        let opened = self.usage_drawer.session.as_ref().filter(|_| self.usage_drawer.open).map(|row| row.id.clone());
         let rows: Vec<Stateful<Div>> = snap.sessions.iter().enumerate().map(|(ix, s)| {
             let short_id = div()
                 .id(("usage-session-id", ix))
@@ -1202,13 +1232,13 @@ impl AppRoot {
                 .cursor_pointer()
                 .hover(|s| s.bg(style::hover_bg()))
                 .when(ix == 0, |el| el.debug_selector(|| SESSION_LINE_SELECTOR.into()))
-                .child(table_row(false, false).child(name_cell(cell)).child(num_cell(s.input.clone(), cx)).child(num_cell(s.cost.clone(), cx)))
-                .on_click(cx.listener(move |this, _, window, cx| this.reveal_session(&id, window, cx)))
+                .child(table_row(false, opened.as_deref() == Some(s.id.as_ref())).child(name_cell(cell)).child(num_cell(s.input.clone(), cx)).child(num_cell(s.cost.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_in_drawer(&id, window, cx)))
         }).collect();
         panel()
             .border_t_1()
             .border_color(style::hairline())
-            .child(panel_head("Most expensive sessions", "cost inside the range, click one to see it"))
+            .child(panel_head("Most expensive sessions", "cost inside the range, click one to open it here"))
             .child(header_row("Session", &["In", "Cost"]))
             .children(rows)
             .when(snap.sessions.is_empty(), |el| el.child(empty_note(snap.empty)))
@@ -1408,7 +1438,7 @@ fn usage_kind_counts(data: &UsageData) -> [usize; 3] {
 }
 
 /// The steps of the Usage view's autoplay (`ASM_USAGE_VIEW_AUTOPLAY`), in order.
-pub const AUTOPLAY_STEPS: [&str; 17] = [
+pub const AUTOPLAY_STEPS: [&str; 18] = [
     "today",
     "today-hover",
     "yesterday",
@@ -1423,6 +1453,7 @@ pub const AUTOPLAY_STEPS: [&str; 17] = [
     "narrow",
     "sessions",
     "jump-project",
+    "drawer",
     "jump-session",
     "sessions-narrow",
     "empty",
@@ -1450,15 +1481,25 @@ impl AppRoot {
     /// - `jump-project`: from Usage, the most expensive project's `↗` (`show_active_sessions`):
     ///   the table with that project, Updated any time and the Active filter; the rows listed go to
     ///   the log as `jump-rows: <id>,<id>,…`;
-    /// - `jump-session`: from Usage, the most expensive session the table has a row for, as a
-    ///   click on it does (`reveal_session`): selected, in the detail panel, the keys on the table;
+    /// - `drawer`: back in Usage (the project still set), the most expensive session the table has
+    ///   a row for opened in the drawer (`open_in_drawer`, a click on its line); the capture waits
+    ///   for its conversation (`drawer-load=ready`);
+    /// - `jump-session`: the drawer's title path: from Usage, the most expensive session the table
+    ///   has a row for, as a click on the title does (`reveal_session`): selected, in the detail
+    ///   panel, the keys on the table;
     /// - `sessions-narrow`: the session table in a window 700 px wide, the Active tag still on:
     ///   its toolbar wraps (the state's `toolbar=<rows>/<inside|overflow>`), its width restored
     ///   after the capture;
-    /// - `empty`: Usage, no project, a Custom range in 2000 (no calls).
+    /// - `empty`: Usage with the drawer closed, no project, a Custom range in 2000 (no calls).
     pub(crate) fn usage_view_autoplay(&self, gate: PathBuf, window: &Window, cx: &mut Context<Self>) -> Task<()> {
         let only: Option<Vec<String>> = std::env::var("ASM_USAGE_VIEW_STEPS").ok().filter(|v| !v.trim().is_empty()).map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
-        let settled = |this: &AppRoot| !this.scan_in_flight && !this.today_label.is_empty() && matches!(this.index_status, crate::IndexStatus::Idle(_));
+        // the drawer's conversation is read on another thread: a capture waits for it
+        let settled = |this: &AppRoot| {
+            !this.scan_in_flight
+                && !this.today_label.is_empty()
+                && matches!(this.index_status, crate::IndexStatus::Idle(_))
+                && this.usage_drawer.detail.load != crate::detail::Load::Loading
+        };
         cx.spawn_in(window, async move |this, cx| {
             if !crate::autoplay_wait(&this, cx, 1200, |this, _| settled(this)).await {
                 println!("autoplay-usage-view: never settled");
@@ -1555,6 +1596,11 @@ impl AppRoot {
                 let ids: Vec<&str> = delegate.ix.iter().map(|i| delegate.rows[*i].id.as_ref()).collect();
                 println!("jump-rows: {}", ids.join(","));
             }
+            "drawer" => {
+                self.set_view(MainView::Usage, window, cx);
+                let id = self.usage_view.snapshot.sessions.iter().find(|s| s.listed).map(|s| s.id.clone()).ok_or("no session of the range in the table")?;
+                self.open_in_drawer(&id, window, cx);
+            }
             "jump-session" => {
                 self.set_view(MainView::Usage, window, cx);
                 let id = self.usage_view.snapshot.sessions.iter().find(|s| s.listed).map(|s| s.id.clone()).ok_or("no session of the range in the table")?;
@@ -1568,6 +1614,7 @@ impl AppRoot {
             }
             "empty" => {
                 self.set_view(MainView::Usage, window, cx);
+                self.close_drawer(window, cx);
                 self.set_project(None, cx);
                 let (first, last) = (NaiveDate::from_ymd_opt(2000, 1, 3).expect("a date"), NaiveDate::from_ymd_opt(2000, 1, 9).expect("a date"));
                 // as a pick in the date picker would, which then shows it
@@ -1583,7 +1630,9 @@ impl AppRoot {
     /// chart=daily/30 hover=12 empty=no calls=1234 cost=$… project=<key> width=1440 today=Today $…
     /// today-matches=yes`, then the session table's side: `active=2026-11-01..2026-11-16
     /// updated=any|limited rows=12 selected=<short id> detail=yes focus=table|search|usage|-
-    /// usage-sessions=14` (Usage's Sessions card) `toolbar=2/inside` (rows of the session table's
+    /// drawer=<short id>|- drawer-load=idle|loading|ready|failed usage-sessions=14` (Usage's
+    /// Sessions card; `drawer`: the session the Usage drawer shows, `-` when it is closed)
+    /// `toolbar=2/inside` (rows of the session table's
     /// toolbar and whether all its controls are in the window; `-` in Usage). The script checks
     /// these.
     fn usage_autoplay_state(&self, window: &Window, cx: &App) -> String {
@@ -1620,10 +1669,16 @@ impl AppRoot {
         } else {
             "-"
         };
+        let drawer_load = match self.usage_drawer.detail.load {
+            crate::detail::Load::Idle => "idle",
+            crate::detail::Load::Loading => "loading",
+            crate::detail::Load::Failed(_) => "failed",
+            crate::detail::Load::Ready => "ready",
+        };
         let usage_sessions = snap.cards.iter().find(|c| c.label == "Sessions").map_or(String::from("-"), |c| c.value.replace(',', ""));
         format!(
             "view={} range={} metric={metric} chart={}/{} hover={} empty={empty} calls={} cost={} project={} width={:.0} {} today-matches={today_matches} \
-             active={} updated={} rows={} selected={} detail={} focus={focus} usage-sessions={usage_sessions} toolbar={}",
+             active={} updated={} rows={} selected={} detail={} focus={focus} drawer={} drawer-load={drawer_load} usage-sessions={usage_sessions} toolbar={}",
             if self.view == MainView::Usage { "usage" } else { "sessions" },
             snap.range_label,
             if chart.hourly { "hourly" } else { "daily" },
@@ -1639,6 +1694,7 @@ impl AppRoot {
             delegate.ix.len(),
             self.selected.as_ref().map_or("-", |row| row.short_id.as_ref()),
             if self.detail_visible { "yes" } else { "no" },
+            self.usage_drawer.session.as_ref().filter(|_| self.usage_drawer.open).map_or("-", |row| row.short_id.as_ref()),
             match (self.view, self.session_toolbar.get()) {
                 (MainView::Usage, _) => "-".to_string(),
                 (MainView::Sessions, (rows, inside)) => format!("{rows}/{}", if inside { "inside" } else { "overflow" }),

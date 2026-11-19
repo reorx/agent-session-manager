@@ -1,6 +1,7 @@
 //! From the Usage view back to the session table: a session of "Most expensive sessions" shown
-//! and selected there (`reveal_session`), or the sessions with a call in Usage's days
-//! (`show_active_sessions`, the Active filter).
+//! and selected there (`reveal_session`, a click on the title of the drawer a click on its line
+//! opens: `usage_drawer.rs`), or the sessions with a call in Usage's days (`show_active_sessions`,
+//! the Active filter).
 //!
 //! Which sessions had a call in the Active filter's days comes from the usage data, not from
 //! the rows: `sync_active_ids` works them out and hands them to the table's delegate, and
@@ -88,10 +89,10 @@ impl AppRoot {
         true
     }
 
-    /// A click on a row of "Most expensive sessions": the session table with this session
-    /// selected, scrolled to, in the detail panel, the keys on the table. Whatever hides it is
-    /// relaxed (and said); a session without a row, or of a hidden project, stays in Usage with
-    /// a notice instead.
+    /// A click on the title of the Usage drawer (the session of a "Most expensive sessions" line
+    /// it was opened from): the session table with this session selected, scrolled to, in the
+    /// detail panel, the keys on the table. Whatever hides it is relaxed (and said); a session
+    /// without a row, or of a hidden project, stays in Usage with a notice instead.
     pub(crate) fn reveal_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.table.read(cx).delegate().row_by_id(id).cloned() else {
             self.say(GONE_NOTICE, window, cx);
