@@ -530,6 +530,94 @@ fn command_c_copies_the_session_id_and_shift_command_c_the_resume_command(cx: &m
 }
 
 #[gpui_kit::test]
+fn dragging_conversation_text_copies_the_selected_tool_output_input_prompt_and_reply(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, VisualTestContext, point, px, size};
+    use crate::conversation::Card;
+
+    let h = launch(cx);
+    press(cx, &h, "cmd-alt-r");
+    h.app.update(cx, |app, _| app.search_opts.scope.tools = true);
+    press(cx, &h, "cmd-f");
+    type_text(cx, &h, r"Cargo\.toml");
+    press(cx, &h, "enter");
+    wait_until(cx, &h, "the search", search_done);
+    wait_until(cx, &h, "the conversation with tool hits", |app, _| app.detail.hit_position() == Some((1, 2)));
+    h.app.read_with(cx, |app, _| {
+        let Card::Turn(turn) = &app.detail.view.as_ref().unwrap().cards[0] else { panic!("the first turn") };
+        assert_eq!(turn.steps[1].label, "Bash");
+        assert!(app.detail.open_steps.contains(&(0, 1)), "the search opened the tool output");
+    });
+
+    // Starting a selection in the conversation takes focus from the search input.
+    press(cx, &h, "cmd-f");
+    let mut window = VisualTestContext::from_window(h.window, cx);
+    window.simulate_resize(size(px(1440.), px(1600.)));
+    window.run_until_parked();
+
+    for (selector, y, expected) in [
+        ("conversation-text-0-4", 37.5, "Cargo.toml"),
+        ("conversation-input-0-1-0", 7.5, "# List files"),
+        ("conversation-text-1-0", 8., "Please refactor the parser to handle nested arrays"),
+        ("conversation-text-3-1", 8., "Done. The parser now handles nested arrays; 14 tests pass."),
+    ] {
+        let bounds = window.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} on screen"));
+        let start = point(bounds.left() + px(0.5), bounds.top() + px(y));
+        let end = point(bounds.right() - px(1.), start.y);
+        drag_text(&mut window, start, end);
+        press(&mut window, &h, "cmd-c");
+        assert_eq!(clipboard(&mut window).as_deref(), Some(expected), "{selector}");
+    }
+
+    let first = window.debug_bounds("conversation-input-0-1-0").unwrap();
+    let last = window.debug_bounds("conversation-input-0-1-1").unwrap();
+    drag_text(&mut window, point(last.right() - px(1.), last.top() + px(22.5)), point(first.left() + px(0.5), first.center().y));
+    press(&mut window, &h, "cmd-c");
+    assert_eq!(clipboard(&mut window).as_deref(), Some("# List files\n$ ls -la\nfind . -name '*.rs'"));
+
+    window.simulate_click(first.center(), Modifiers::none());
+    press(&mut window, &h, "cmd-c");
+    assert_eq!(clipboard(&mut window).as_deref(), Some(S1), "clicking without a drag clears the selection");
+}
+
+#[gpui_kit::test]
+fn dragging_conversation_text_copies_across_prose_and_code_in_the_usage_drawer(cx: &mut TestAppContext) {
+    use agent_session_core::model::ConvItem;
+    use gpui_kit::{VisualTestContext, point, px, size};
+    use crate::conversation::tests::{text, turn, view_of};
+
+    let h = launch(cx);
+    press(cx, &h, "ctrl-2");
+    open_in_drawer(cx, &h, S1);
+    wait_until(cx, &h, "the drawer's conversation", drawer_ready);
+    h.app.update(cx, |app, cx| {
+        let mut turn = turn(Some(1), None, "Prompt", Vec::new());
+        turn.reply.as_mut().unwrap().text = text("Use `路径`.\n\n```text\n    first\n    second\n```");
+        app.usage_drawer.detail.set_conversation(view_of(vec![ConvItem::Turn(turn)]).into(), false);
+        cx.notify();
+    });
+
+    let mut window = VisualTestContext::from_window(h.window, cx);
+    window.simulate_resize(size(px(1440.), px(900.)));
+    window.run_until_parked();
+    let prose = window.debug_bounds("conversation-text-0-1-0").expect("the prose");
+    let code = window.debug_bounds("conversation-text-0-1-1").expect("the fenced code");
+    let start = point(prose.left() + px(0.5), prose.center().y);
+    let end = point(code.right() - px(10.), code.top() + px(29.5));
+    drag_text(&mut window, start, end);
+    press(&mut window, &h, "cmd-c");
+    assert_eq!(clipboard(&mut window).as_deref(), Some("Use `路径`.\n    first\n    second"));
+    assert_eq!(view_focus(&mut window, &h), (true, false), "Usage shortcuts work after a drag");
+}
+
+fn drag_text(window: &mut gpui_kit::VisualTestContext, start: gpui_kit::Point<gpui_kit::Pixels>, end: gpui_kit::Point<gpui_kit::Pixels>) {
+    use gpui_kit::{Modifiers, MouseButton};
+    window.simulate_mouse_move(start, None, Modifiers::none());
+    window.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    window.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    window.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+}
+
+#[gpui_kit::test]
 fn command_c_in_the_search_box_does_not_copy_the_session_id(cx: &mut TestAppContext) {
     let h = launch(cx);
     select(cx, &h, S1);

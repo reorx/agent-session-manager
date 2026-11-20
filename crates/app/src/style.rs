@@ -35,6 +35,10 @@ pub fn accent() -> Hsla {
     hex(0x2563eb)
 }
 
+pub fn conversation_selection() -> Hsla {
+    accent().opacity(0.28)
+}
+
 // Surfaces & borders
 pub fn border() -> Hsla {
     hex(0xdcdce0)

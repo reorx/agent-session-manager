@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-11-16
+updated: 2026-11-20
 tags:
   - gpui
   - gpui-kit
@@ -179,6 +179,12 @@ prompt、过程文字和回复按段显示（`conversation::segments`）：围�
 **代码块**是一个单独的框（`turn_cards.rs::code_block`）：`.whitespace_nowrap()` 让文字不按宽度折行（`TextLayout` 只在 `WhiteSpace::Normal` 时给折行宽度，换行符照常分行），`.overflow_hidden()` 加 `.min_w_0()` 把超宽的部分裁掉；框里的命中照常用 `with_highlights`。
 
 **分段后命中的停靠标记**（`reveal_marker`）要两份布局：命中所在那段的 `TextLayout`（算命中的位置），和第一段的（算整段文字的顶端）。只看命中那段的顶端，命中排在一个长代码块后面时就会以为它离顶端很近而不滚动。
+
+## 对话文字选择
+
+`turn_cards.rs::ConversationText` 让已有的 `StyledText` 参与组件库 `Root` 的窗口级选区。每个可见文字块在 paint 时用 `TextSelectionHandle` 注册，选择、命中定位和绘制共用同一个 `TextLayout`。注册放在 paint，因为命中跳转可让虚拟列表舍弃一次 prepaint 后重新布局。选区半透明地盖在搜索和行内代码高亮上。
+
+选区按会话、面板以及回合内的阅读顺序识别文字块。代码段和工具输入的各个字段是独立的选择块，拖过多个块时按阅读顺序用换行连接。虚拟列表回收离开视口的文字块后，一次拖选以当前仍在布局中的内容为限。
 
 ## 不定高的长列表：`list` 与 `ListState`
 

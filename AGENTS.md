@@ -24,6 +24,7 @@ asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话�
 各功能要先知道的事（对应文档在文末 Documentation）：
 
 - 详情面板：`detail.rs` 用 GPUI 的 `list` + `ListState` 按行表渲染回合卡（`turn_cards.rs`），一行是卡片的一段；Usage 抽屉复用这个渲染，抽屉有自己的 `DetailState`。跟会话表选中绑定的逻辑（`select_row`、`sync_projection`、命中导航、`detail_timing`）直接用 `self.detail` / `self.selected`，只有渲染和它们的监听器走 `shown_*` 访问器
+- 对话文字选择：`turn_cards.rs::ConversationText` 把现有的 `StyledText` 布局接入 GPUI 的窗口级选区，保留搜索高亮与行内代码。选中对话文字时 `⌘C` 复制选区，表格上没有选区时复制 session ID
 - 用量账本：用量一旦被读到就永久留在账本里，删记录文件、重建索引、索引损坏都不影响；会话表的费用仍来自索引。store 线程在第一次 `Loaded` 之后发账本的全部用量（`StoreEvent::Usage { full: true }`），之后每次扫描只发写过的 session；`AppRoot` 在主线程算状态栏的 Today（`roll_day` / `refresh_today`）。用量日从本地 4:00 开始，全应用（时间预设、Today）只用 core `usage.rs` 的 `usage_day` / `day_start_ms`
 - 自动扫描：应用开着时窗口激活和每 10 分钟（Usage 视图开着时 60 秒）各触发一次安静的增量扫描（30 秒节流）。安静的扫描不发进度，写过的行等事务提交后才发，遇到索引或账本被锁只发 `ScanSkipped`；菜单发起的扫描照旧流式更新
 - 常驻菜单栏（`resident.rs`，NSStatusItem + NSMenu）：关窗（`⌘W`、红色按钮）只隐藏窗口并切到 Accessory，Dock 图标消失，应用留在菜单栏；第一次关窗弹说明框（`state.json` 的 `resident_notice_shown`）。`⌘Q` 或菜单 Quit 才退出，Open Sessions / Open Usage、Finder 重开把窗口带回前台。macOS 26 上用户把状态项拖出菜单栏，系统会关掉「系统设置 › 菜单栏 › 允许在菜单栏中显示」里的本应用，之后启动也不显示

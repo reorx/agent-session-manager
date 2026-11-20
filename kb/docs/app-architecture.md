@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-11-17
+updated: 2026-11-20
 tags:
   - architecture
   - threads
@@ -225,6 +225,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 复制 resume 命令、复制 session ID、在 Finder 中显示记录文件、打开项目目录、导出 TXT、收藏，都在 `actions.rs`。详情标题行的按钮、表格行的右键菜单、`⌘C` / `⇧⌘C` 三个入口派发同一组 action，处理函数只写一遍：
 
 - **action 带 `id: Option<String>`。** 右键菜单派发 `Some(那一行的 id)`，作用于右键点中的行（不一定是选中的行，右键不改选中）；快捷键绑定的是 `None`，和标题行按钮一样作用于选中的行
+- **`⌘C` 优先复制 Conversation 的文字选区。** 在会话表里没有文字选区时复制 session ID。Usage 抽屉走组件库的 Copy action，由应用写入选区以保留代码的空白。搜索框处理自己的复制，复制 ID 按钮和行右键继续执行指定的会话操作
 - **能不能做由纯函数 `actions::available(row, 原记录在不在, 项目目录在不在)` 决定**，每项是 `Ok` 或带英文原因的 `Err`。不能做时标题行按钮置灰、悬停提示写原因，菜单项置灰，快捷键弹通知说明原因、什么也不复制
 - **可用性要碰文件系统（`is_dir`、收藏的原记录 `is_file`），只在需要时由 `actions::check` 做**：选中一行时（`select_row`，结果存在 `DetailState::actions`，标题行和 Metadata 的 Resume 一行读它）、打开右键菜单时、执行 action 时各做一次，每次两三个 stat。不放进 `SessionRow::from_summary`：那是整表加载的路径，几千行逐个 stat 不值得。`SessionTableDelegate` 创建时带着 `ClaudeDir`，菜单才能查收藏的原记录
 - **恢复命令**：项目目录在时 `cd '<项目目录>' && claude --resume <id>`（路径总是单引号，里面的单引号写成 `'\''`），目录不在时 `claude --resume <id>`（Claude Code 2.1.223 起按 id 在所有项目里找）；只剩收藏副本时不提供。依据见 `kb/sessions/2026-10-27-asm-m4b-resume.md`
@@ -310,6 +311,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 | `ctrl-1` / `ctrl-2`、View 菜单的 Sessions / Usage、工具栏的切换、状态栏的 `Today $…` | 切到的视图：表格或 Usage 视图（`usage_view.focus`，key context `Usage`） |
 | `cmd-f` | 搜索框（在 Usage 里先切回会话表） |
 | 搜索框里按 Enter 或 Escape | 表格 |
+| 在 Conversation 列表内按下鼠标左键 | 当前视图（`focus_view`），拖选文字后仍可按原来的快捷键导航 |
 | 在日期区间选择器里选完区间（或点了快捷项） | 表格；Usage 工具栏的那个选择器还给 Usage 视图 |
 | 导出 TXT 的保存对话框、更换收藏目录的文件选择器、取消最后一份收藏的确认框关闭 | 当前视图（`focus_view`）：更换收藏目录在 Usage 里也能用，那时表格不在屏幕上，焦点给它就等于没有焦点（审阅 R1） |
 | 窗口重新显示，不管关窗前焦点在哪 | Open Sessions：表格；Open Usage：Usage 视图；Finder / Spotlight 再次打开（`ResidentCommand::Reopen`）：关窗前的那个视图 |

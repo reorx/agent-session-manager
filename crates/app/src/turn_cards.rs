@@ -9,6 +9,7 @@
 use std::ops::Range;
 
 use agent_session_core::model::{HitPlace, Part};
+use gpui_kit::base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{h_flex, v_flex};
@@ -49,11 +50,124 @@ fn part_ix(part: Part) -> usize {
     }
 }
 
-/// A folded text as it shows now: folded (up to the fold, or a notification's gist), or whole
-/// once opened; with the hits of what shows.
-fn folded_text(text: &Folded, open: bool, marks: HighlightStyle) -> StyledText {
-    let (shown, hits) = if open { (&text.text, &text.hits) } else { (&text.short, &text.short_hits) };
-    StyledText::new(shown.clone()).with_highlights(hits.iter().map(|r| (r.clone(), marks)))
+/// Stable reading order through list splices. Each card has a slot for its prompt, two for
+/// every step (input, then body), and a final slot for its reply. A slot holds the runs of a block.
+const TEXT_SLOT: u64 = 1 << 20;
+
+fn text_order(card: usize, part: Part) -> u64 {
+    let slot = match part {
+        Part::Prompt | Part::Summary => 0,
+        Part::Step(step) => 2 + 2 * step as u64,
+        Part::Reply => TEXT_SLOT - 1,
+    };
+    (card as u64 * TEXT_SLOT + slot) * TEXT_SLOT
+}
+
+/// Adapts the existing styled layout to the window selection layer. The same layout drives
+/// search-hit scrolling, hit testing and selection painting.
+struct ConversationText {
+    order: u64,
+    text: SharedString,
+    styled: StyledText,
+}
+
+impl ConversationText {
+    fn highlighted(order: u64, text: &SharedString, hits: &[Range<usize>], marks: HighlightStyle) -> Self {
+        let styled = StyledText::new(text.clone()).with_highlights(hits.iter().map(|r| (r.clone(), marks)));
+        Self { order, text: text.clone(), styled }
+    }
+}
+
+impl IntoElement for ConversationText {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ConversationText {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(("conversation-text", self.order).into())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, id: Option<&GlobalElementId>, inspector: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        self.styled.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        self.styled.prepaint(id, inspector, bounds, &mut (), window, cx);
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.styled.paint(id, inspector, bounds, &mut (), &mut (), window, cx);
+        if self.text.is_empty() || !bounds.intersects(&hitbox.content_mask.bounds) {
+            return;
+        }
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        // Register only after the list commits prepaint. Revealing a search hit can discard a
+        // prepaint pass and lay out a different set of rows.
+        let handle = window.with_element_state(id.expect("conversation text has an ID"), |previous: Option<(SharedString, TextSelectionHandle)>, window| {
+            let state = previous.filter(|(text, _)| text == &self.text).unwrap_or_else(|| {
+                let handle = TextSelectionHandle::new("", cx);
+                handle.refresh_window_on_change(window, cx).detach();
+                (self.text.clone(), handle)
+            });
+            (state.1.clone(), state)
+        });
+        let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
+            .with_document_order(self.order)
+            .with_text_bounds(vec![bounds]);
+        handle.register(registration, window, cx);
+        let layout = self.styled.layout();
+        let run = TextSelectionRun::new(self.text.clone(), layout.clone(), bounds).with_document_order(self.order);
+        let projection = handle.update_runs(&[run], cx);
+        if let Some(range) = &projection.ranges()[0] {
+            paint_selection(layout, range, window);
+        }
+    }
+}
+
+fn paint_selection(layout: &TextLayout, range: &Range<usize>, window: &mut Window) {
+    let (Some(start), Some(end)) = (layout.position_for_index(range.start), layout.position_for_index(range.end)) else { return };
+    let line = layout.line_height();
+    let bounds = layout.bounds();
+    // Paint above search and inline-code backgrounds so the selection stays visible on them.
+    let color = style::conversation_selection();
+    if start.y == end.y {
+        window.paint_quad(fill(Bounds::from_corners(start, point(end.x, end.y + line)), color));
+        return;
+    }
+    window.paint_quad(fill(Bounds::from_corners(start, point(bounds.right(), start.y + line)), color));
+    if end.y > start.y + line {
+        window.paint_quad(fill(Bounds::from_corners(point(bounds.left(), start.y + line), point(bounds.right(), end.y)), color));
+    }
+    window.paint_quad(fill(Bounds::from_corners(point(bounds.left(), end.y), point(end.x, end.y + line)), color));
 }
 
 /// Segments that are the whole text, as it is: nothing to cut.
@@ -79,7 +193,7 @@ fn run_highlight(run: RunStyle, marks: HighlightStyle) -> HighlightStyle {
 
 /// A fenced code block (mockup 2's `.block`): mono on light gray in a thin frame; lines never
 /// wrap, what is too wide is cut off. `after` / `before`: text comes before / after it.
-fn code_block(text: StyledText, after: bool, before: bool, cx: &App) -> Div {
+fn code_block(text: ConversationText, after: bool, before: bool, cx: &App) -> Div {
     div()
         .when(after, |el| el.mt(px(6.)))
         .when(before, |el| el.mb(px(6.)))
@@ -313,15 +427,19 @@ impl AppRoot {
         }
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> Div {
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
+        let pane = if self.view == MainView::Usage { "drawer-conversation" } else { "session-conversation" };
+        let session = self.shown_session().map(|row| row.id.clone()).unwrap_or_default();
         // `list` calls back with `&mut App`: rows are rendered through the entity
         let rows = list(self.shown_detail().list.clone(), move |ix, window, cx| view.update(cx, |this, cx| this.render_row(ix, window, cx))).size_full().pb(px(10.));
         div()
+            .id((ElementId::from(pane), session))
             .relative()
             .flex_1()
             .min_h_0()
             .bg(style::conversation_bg())
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_view(window, cx)))
             .child(rows)
             .vertical_scrollbar(&self.shown_detail().list)
             .children(self.first_frame_probe(cx))
@@ -362,8 +480,10 @@ impl AppRoot {
     fn marked(&self, text: &Folded, open: bool, card: usize, part: Part, cx: &App) -> Div {
         let (shown, hits, segments) = if open { (&text.text, &text.hits, &text.segments) } else { (&text.short, &text.short_hits, &text.short_segments) };
         let (marks, current) = (self.marks(card, part), self.is_current(card, part));
+        let order = text_order(card, part);
         if is_plain(segments, shown.len()) {
-            return self.revealing(folded_text(text, open, marks), hits.first().map(|hit| hit.start), current);
+            return self.revealing(ConversationText::highlighted(order, shown, hits, marks), hits.first().map(|hit| hit.start), current)
+                .debug_selector(|| format!("conversation-text-{card}-{}", part_ix(part)));
         }
         let mono = style::mono(cx);
         let mut pieces = Vec::with_capacity(segments.len());
@@ -380,18 +500,20 @@ impl AppRoot {
                 Segment::Text { inline_code, .. } => {
                     let code: Vec<Range<usize>> = inline_code.iter().map(|r| r.start - range.start..r.end - range.start).collect();
                     let runs = text_runs(&code, &piece_hits);
-                    StyledText::new(piece).with_highlights(runs.into_iter().map(|(r, run)| (r, run_highlight(run, marks)))).with_font_family_overrides(code.into_iter().map(|r| (r, mono.clone())))
+                    StyledText::new(piece.clone()).with_highlights(runs.into_iter().map(|(r, run)| (r, run_highlight(run, marks)))).with_font_family_overrides(code.into_iter().map(|r| (r, mono.clone())))
                 }
-                Segment::Code { .. } => StyledText::new(piece).with_highlights(piece_hits.iter().map(|r| (r.clone(), marks))),
+                Segment::Code { .. } => StyledText::new(piece.clone()).with_highlights(piece_hits.iter().map(|r| (r.clone(), marks))),
             };
             let (_, hit) = layouts.get_or_insert_with(|| (styled.layout().clone(), None));
             if hit.is_none() && let Some(first) = piece_hits.first() {
                 *hit = Some((styled.layout().clone(), first.start));
             }
-            pieces.push(match segment {
-                Segment::Text { .. } => div().child(styled),
-                Segment::Code { .. } => code_block(styled, ix > 0, ix + 1 < segments.len(), cx),
-            });
+            let text = ConversationText { order: order + ix as u64, text: piece, styled };
+            let piece = match segment {
+                Segment::Text { .. } => div().child(text),
+                Segment::Code { .. } => code_block(text, ix > 0, ix + 1 < segments.len(), cx),
+            };
+            pieces.push(piece.debug_selector(|| format!("conversation-text-{card}-{}-{ix}", part_ix(part))));
         }
         let marker = match layouts {
             Some((top, Some((layout, at)))) if current && self.shown_detail().reveal.get() => Some(reveal_marker(self.shown_detail().reveal.clone(), top, layout, at)),
@@ -403,8 +525,9 @@ impl AppRoot {
     /// `text` in a block. Parking scrolls to the top of the row with the hit, which a long
     /// prompt or output can leave far below; so while a park is still to be shown, a block of
     /// the current hit place gets a marker that asks the list to bring the hit near the top.
-    fn revealing(&self, text: StyledText, first_hit: Option<usize>, current: bool) -> Div {
-        let marker = first_hit.filter(|_| current && self.shown_detail().reveal.get()).map(|at| reveal_marker(self.shown_detail().reveal.clone(), text.layout().clone(), text.layout().clone(), at));
+    fn revealing(&self, text: ConversationText, first_hit: Option<usize>, current: bool) -> Div {
+        let layout = text.styled.layout();
+        let marker = first_hit.filter(|_| current && self.shown_detail().reveal.get()).map(|at| reveal_marker(self.shown_detail().reveal.clone(), layout.clone(), layout.clone(), at));
         div().relative().child(text).children(marker)
     }
 
@@ -729,16 +852,18 @@ impl AppRoot {
         let content = match &step.body {
             StepBody::Tool { input, output } => {
                 let output_open = self.shown_detail().unfolded.contains(&(c, Part::Step(s)));
+                let input_order = text_order(c, Part::Step(s)) - TEXT_SLOT;
                 v_flex()
                     .gap(px(6.))
                     .when(!step.full_name.is_empty(), |el| {
                         el.child(div().font_family(style::mono(cx)).text_size(px(10.)).line_height(px(13.)).text_color(style::muted()).child(step.full_name.clone()))
                     })
                     .when(!input.is_empty(), |el| {
-                        el.child(v_flex().child(caption("input")).child(code_box(cx).children(input.iter().map(|line| {
+                        el.child(v_flex().child(caption("input")).child(code_box(cx).children(input.iter().enumerate().map(|(ix, line)| {
                             div()
+                                .debug_selector(|| format!("conversation-input-{c}-{s}-{ix}"))
                                 .text_color(if line.kind == InputKind::Description { style::muted() } else { style::asst_text() })
-                                .child(self.revealing(StyledText::new(line.text.clone()).with_highlights(line.hits.iter().map(|r| (r.clone(), marks))), line.hits.first().map(|hit| hit.start), current))
+                                .child(self.revealing(ConversationText::highlighted(input_order + ix as u64, &line.text, &line.hits, marks), line.hits.first().map(|hit| hit.start), current))
                                 .when(!line.cut.is_empty(), |el| el.child(cut_line(line.cut.clone())))
                         }))))
                     })
@@ -840,7 +965,7 @@ impl AppRoot {
                                     .rounded(px(4.))
                                     .px(px(8.))
                                     .py(px(4.))
-                                    .child(folded_text(text, open, style::hit_highlight())),
+                                    .child(self.marked(text, open, c, Part::Reply, cx)),
                             )
                             .children(self.fold_link(text, c, Part::Reply, cx)),
                     ),

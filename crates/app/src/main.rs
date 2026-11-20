@@ -1764,7 +1764,16 @@ impl Render for AppRoot {
             }))
             .on_action(cx.listener(|this, action: &ToggleColumn, _, cx| this.update_columns(|d| d.toggle_column(&action.key), cx)))
             .on_action(cx.listener(|this, _: &ShowAllColumns, _, cx| this.update_columns(|d| d.set_hidden_columns([]), cx)))
-            .on_action(cx.listener(|this, action: &CopySessionId, window, cx| this.copy_session_id(action.id.as_deref(), window, cx)))
+            .on_action(cx.listener(|this, action: &CopySessionId, window, cx| {
+                if action.id.is_some() || !copy_selected_text(window, cx) {
+                    this.copy_session_id(action.id.as_deref(), window, cx);
+                }
+            }))
+            .on_action(|_: &gpui_kit::component::input::Copy, window, cx| {
+                if !copy_selected_text(window, cx) {
+                    cx.propagate();
+                }
+            })
             .on_action(cx.listener(|this, action: &CopyResume, window, cx| this.copy_resume(action.id.as_deref(), window, cx)))
             .on_action(cx.listener(|this, action: &RevealTranscript, window, cx| this.reveal_transcript(action.id.as_deref(), window, cx)))
             .on_action(cx.listener(|this, action: &OpenProjectFolder, window, cx| this.open_project_folder(action.id.as_deref(), window, cx)))
@@ -1922,6 +1931,16 @@ fn gate_command(gate: &std::path::Path, n: usize) -> Option<String> {
 /// `ASM_AUTOPLAY_STEP`, or `cut-output` for the older `ASM_AUTOPLAY_CUT_OUTPUT=1`.
 fn autoplay_step() -> Option<String> {
     std::env::var("ASM_AUTOPLAY_STEP").ok().filter(|v| !v.is_empty()).or_else(|| std::env::var_os("ASM_AUTOPLAY_CUT_OUTPUT").map(|_| "cut-output".into()))
+}
+
+/// Copy the selection verbatim, including indentation and trailing whitespace.
+fn copy_selected_text(window: &mut Window, cx: &mut App) -> bool {
+    let selection = gpui_kit::base::TextSelection::selected_text(window, cx);
+    if selection.is_empty() {
+        return false;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(selection));
+    true
 }
 
 fn bind_keys(cx: &mut App) {
