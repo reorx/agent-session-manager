@@ -3,3 +3,4 @@
 - 重建原因是 `request_settings` 时显示具体是哪个 beta 变了——现在只能自己读原始 JSONL 的请求记录才知道，给不出针对性的建议
 - 重建原因是 `system_or_tools` 时显示是 system 变了还是哪些工具变了——同上，现在要读原始记录才知道是哪个 MCP 或工具列表变动引起的
 - 提供一个无界面的方式打印回合卡上的缓存说明（如 `asm session-old --conversation` 在回合行下带上重建说明）——现在核对 app 回合卡和 `asm cache` 是否一致只能截图，验收没法逐条对照
+- 扫描时缓存投影只给 user 记录解码正文——`claude/cache_events.rs` 现在对每条记录都调 `r.content()`，assistant 记录其实只用到 usage；改成主记录变化就整份重读之后，76 MB 的大会话每追加一次，扫描从 0.058 s 变成 0.21 s，要压扫描耗时先做这一处（P2-1 审阅 R2）
