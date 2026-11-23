@@ -4,6 +4,8 @@ macOS 桌面应用（Rust + GPUI / gpui-kit），以表格列出本机所有 Cla
 
 ## 当前状态
 
+Codex 本机会话接入已完成规划，尚未实施。涉及双来源会话、Codex 历史库读取或用量归属前，先读 `kb/plans/2026-11-23-codex-integration/index.md`，再按发现与恢复、搜索与阅读、用量与缓存、CLI 四期进入对应规格。
+
 M0–M4 和 1.0 发布已完成。下一个里程碑是 M5（主要剩实时监听、subagent 查看、设置页；打包和图标已随 1.0 做完），定义在 `kb/plans/2026-09-08-agent-session-manager-prd.md` §3（开发任务的总入口，需求 R1–R13 也在里面；§2 架构未随实现更新）。各功能的实现状态在 `kb/docs/product-prd.md` §2，未解决的问题在 `kb/known-issues.md`。
 
 用量统计（`kb/plans/2026-11-16-usage-stats/`，四期）已完成（2026-11-17）：用量账本（含状态栏 Today、4:00 分日、自动扫描，真实账本已从索引备份导入）、常驻菜单栏、Usage 视图、从 Usage 下钻回会话表。
