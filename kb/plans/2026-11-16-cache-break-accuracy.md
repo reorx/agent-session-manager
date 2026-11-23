@@ -282,6 +282,7 @@ tags:
 
 - [x] 1. **参考脚本**：在 `tmp/<date>-cache-break-accuracy/expected_breaks.py` 用 Python 独立实现本 plan 的规则，在 60 天数据上输出每次重建（会话、回复时间、原因、少读、写入、间隔、时长）的 TSV，同时按现行规则输出一份，生成前后对比表。可以复用 `tmp/2026-11-16-cache-accuracy-plan/` 里的脚本。
   - 2026-11-17 完成，已按更正后的 compact 规则更新（`tmp/2026-11-16-cache-break-accuracy/`：`expected_breaks.py` 与 19 个行为测试、冻结输入 `calls.jsonl` / `manifest.json`、`before.tsv` / `after.tsv`、`comparison.md`、`changes-explained.tsv`；报告 `cache-break-ref/report.md`，以「协调者摘要（cache-break-ref-r2）」为准）。60 天 133,186 次调用：现行 845 次重建，新规则 842 次（compact 276、空闲 490、换模型 35、不明 9、更早的消息 2、system 或工具 3、登录方式 11、请求设置 9、请求没变 7），差异 708 处，其中原因变化 46 处。
+  - 2026-11-23：脚本和 19 个测试已提交到 `scripts/cache-breaks/`，判定逻辑没改，只把 `--out` 改成必填；用法写在脚本 docstring。冻结数据和上面列的输出仍只在 tmp，不进 git。
 - [x] 2. **iterations**：
   - 2026-11-17 完成，提交 `e0d9f82`；非空 iterations 全项计费、prompt_of、SCHEMA_VERSION 7 与账本升级测试，见 [iter 总结](../sessions/2026-11-17-cache-break-iter.md)。
   - `gen_fixtures.py` 加一个外层全 0、明细有数的响应，和一个带 `compaction` 项的响应，`uv run` 重跑并提交；
@@ -303,7 +304,7 @@ tags:
 - [x] 6. **真实数据核对**：
   - 2026-11-17 完成，提交 `12ad8f0`；3398 个冻结前缀、842 条重建与参考 TSV 逐字节一致，账本与性能结果见 [audit 总结](../sessions/2026-11-17-cache-break-audit.md)。R1 `51ec13f` 后重跑仍为 0 diff。
   - 新增 `#[ignore]` 测试 `real_transcripts_cache_breaks`（`crates/core/tests/conversation.rs`）：显式指定冻结 manifest / 调用事实 / scratch / 输出路径（见下节），对校验过的文件前缀跑 `read_conversation`，输出与步骤 1 同格式的 TSV；不支持 `ASM_CACHE_AUDIT_DAYS`，不按当前日期重选文件；
-  - 与参考脚本逐条比对，差异逐条解释，存进任务的 tmp 目录。参考脚本先按 2026-11-17 定的 compact 规则更新（见步骤 1）。比对用步骤 1 冻结的 `calls.jsonl` / manifest 作输入，对齐毫秒单位、文件筛选和完整的调用键；要重扫实时数据，就用参考脚本重新生成一对新旧 TSV 再比；
+  - 与参考脚本逐条比对，差异逐条解释，存进任务的 tmp 目录。参考脚本先按 2026-11-17 定的 compact 规则更新（见步骤 1）。比对用步骤 1 冻结的 `calls.jsonl` / manifest 作输入，对齐毫秒单位、文件筛选和完整的调用键；要重扫实时数据，就用参考脚本（现在是 `scripts/cache-breaks/expected_breaks.py`）重新生成一对新旧 TSV 再比；
   - 跑 `asm cost --compare`、`make test`、`make parity`；
   - 账本：在真实账本的副本上（`sqlite3 "file:…/usage-ledger.sqlite?mode=ro" ".backup <副本>"`，`ASM_DB` 指向副本旁的索引，不碰真实数据目录）重建一次，核对这 4 次响应的新值和 Usage 视图的变化；
   - 用 `asm session-old ID --conversation` 的 `read_ms` 在最大的几个会话上量读取耗时，与改动前比较。
@@ -329,6 +330,7 @@ tags:
 `crates/core/tests/conversation.rs` 的两个 ignored 测试由 `tests/support/cache_audit.rs` 支持，复跑命令见 [audit 总结](../sessions/2026-11-17-cache-break-audit.md)：
 
 - `real_transcripts_cache_breaks` 要求 `ASM_CACHE_AUDIT_MANIFEST`、`ASM_CACHE_AUDIT_FACTS`、`ASM_CACHE_AUDIT_OUT`、`ASM_CACHE_AUDIT_SCRATCH`。manifest 指定原文件路径、冻结字节数和 SHA256，facts 为步骤 1 的 `calls.jsonl`。只读并校验这些前缀，文件变短或摘要不符即失败；文件内全部调用参与，不按回复时间再裁剪。真实 Reader 与调用事实重放的完整 CacheBreak 向量须相同，再将输出 TSV 与参考 `after.tsv` 逐字节比较。非 idle 的 gap / TTL 是按冻结事实推导的诊断列，并非 Reader 输出字段；idle 两列还与实际原因附带值核对。
+- 参考脚本：`scripts/cache-breaks/expected_breaks.py`（2026-11-23 从 tmp 提交进仓库，测试 `test_expected_breaks.py` 在同目录）。它的 docstring 写了跑测试、在实时数据上生成、按冻结 manifest 重读、`--replay` 重放 `calls.jsonl`，以及用上面的 ignored 测试对照的命令。改 `CacheTracker` 的判定或投影后，用它生成一份新的 manifest / facts / `after.tsv`，再让 Rust 测试的输出与 `after.tsv` 逐字节比较；规则本身要改时两边一起改。
 - 原清单及 facts 在 `tmp/2026-11-16-cache-break-accuracy/cache-break-ref/`。R1 重跑时有一个原文件已删，从既有快照恢复了 SHA256 完全相同的前缀；可用 `cbreak-tracker/r1/manifest.json` 的替代路径复跑，facts 不变，恢复来源见 [R1 总结](../sessions/2026-11-17-cache-break-tracker.md)。不能删除缺失样本或换成实时输入冒充同一批数据。
 - `real_usage_ledger_correction` 要求 `ASM_CACHE_LEDGER_BEFORE`、`ASM_CACHE_LEDGER_AFTER`、`ASM_CACHE_LEDGER_OUT`，只打开明确指定的账本副本，通过生产用量聚合检查四个会话的用量日增量。副本需先用只读 SQLite backup 取得，再让隔离索引重建写入，不能指向真实库。
 
