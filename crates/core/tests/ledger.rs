@@ -660,3 +660,45 @@ fn the_new_default_indexes_have_names_of_their_own_and_know_the_old_ones() {
     assert_eq!(legacy_index(Path::new("/tmp/x.sqlite")), None, "an index named on purpose has no old one");
     assert_eq!(ledger_path(Path::new("/d/index-multi.sqlite")), PathBuf::from("/d/usage-ledger.sqlite"), "the same ledger");
 }
+
+/// `asm stats` on index `db`, run in directory `cwd`.
+fn asm_stats_in(cwd: &std::path::Path, sb: &Sandbox, db: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_asm"))
+        .current_dir(cwd)
+        .arg("--db")
+        .arg(db)
+        .arg("stats")
+        .env("ASM_CLAUDE_DIR", sb.root())
+        .env("TZ", "UTC")
+        .env("NO_COLOR", "1")
+        .env_remove("ASM_DB")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .output()
+        .unwrap()
+}
+
+/// The copy still owed is the old index beside the new one, whatever directory the open that
+/// failed was run from: a retry from another directory, by the absolute path, copies it, and not
+/// another old index found at the same relative path there.
+#[test]
+fn a_salvage_retried_from_another_directory_copies_the_old_index_beside_the_new_one() {
+    let sb = sandbox();
+    let (a, b) = (sb.tmp.path().join("a"), sb.tmp.path().join("b"));
+    let old = old_index(&a.join("data"), &["m1", "m2"]);
+    old_index(&b.join("data"), &["m9"]);
+
+    let lock = Connection::open(&old).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE; SELECT count(*) FROM api_usage;").unwrap();
+    let out = asm_stats_in(&a, &sb, std::path::Path::new("data/index-multi.sqlite"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ledger = || Connection::open(a.join("data/usage-ledger.sqlite")).unwrap();
+    assert!(ledger_responses(&ledger()).is_empty(), "the old index was locked");
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+
+    let out = asm_stats_in(&b, &sb, &a.join("data/index-multi.sqlite"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ids: Vec<String> = ledger_responses(&ledger()).into_iter().map(|r| r.0).collect();
+    assert_eq!(ids, ["m1", "m2"], "the copy comes from a/data/index.sqlite");
+}

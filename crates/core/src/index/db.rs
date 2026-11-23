@@ -255,9 +255,15 @@ impl Db {
     fn build_schema(&mut self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if let Some(why) = schema_mismatch(&tx)? {
-            // a copy still owed survives a rebuild of the new index
+            // a copy still owed survives a rebuild of the new index; the note is the old file's
+            // name, found beside the index whatever directory it is opened from
             let legacy = match why {
-                Mismatch::New => self.path.as_deref().and_then(legacy_index).filter(|p| p.is_file()).map(|p| p.display().to_string()),
+                Mismatch::New => self
+                    .path
+                    .as_deref()
+                    .and_then(legacy_index)
+                    .filter(|p| p.is_file())
+                    .and_then(|p| p.file_name().map(|name| name.to_string_lossy().into_owned())),
                 _ => pending_legacy(&tx)?,
             };
             self.salvage_into_ledger(&tx)?;
@@ -274,9 +280,11 @@ impl Db {
     /// (`paths::legacy_index`); building it notes that the usage only that one may still hold
     /// (its transcripts can be gone) is owed to the ledger they share. This copies it: only the
     /// responses the ledger lacks (`Ledger::add_missing`: the old index can be behind the ledger),
-    /// reading the old file, never changing or removing it. Until a copy succeeds the note stays
-    /// and every open tries again; an old file that is no database (or no longer there) is given
-    /// up. Failures are reported, never fatal: they only cost that copy.
+    /// reading the old file, never changing or removing it. The note names the old file, which is
+    /// looked for beside the index as this open names it, so the directory an open runs from does
+    /// not matter. Until a copy succeeds the note stays and every open tries again; an old file
+    /// that is no database, or certainly no longer there, is given up. Failures are reported,
+    /// never fatal: they only cost that copy.
     fn salvage_pending_legacy(&self, busy_timeout: std::time::Duration) {
         if let Err(e) = self.try_salvage_pending_legacy(busy_timeout) {
             eprintln!("salvage usage from the older index: {e:#} (tried again on the next open)");
@@ -284,10 +292,13 @@ impl Db {
     }
 
     fn try_salvage_pending_legacy(&self, busy_timeout: std::time::Duration) -> Result<()> {
-        let Some(legacy) = self.meta(LEGACY_SALVAGE)?.map(PathBuf::from) else { return Ok(()) };
+        let Some(note) = self.meta(LEGACY_SALVAGE)? else { return Ok(()) };
+        // an index opened without a path has no old file beside it; the note waits
+        let Some(legacy) = self.path.as_deref().and_then(|index| beside(index, &note)) else { return Ok(()) };
         // a ledger of a newer version is that version's business; the note waits for this one's
         if self.ledger.borrow().is_none() { return Ok(()); }
-        let copied = match legacy.is_file() {
+        let there = legacy.try_exists().with_context(|| format!("look for {}", legacy.display()))?;
+        let copied = match there {
             true => open_query_only(&legacy, busy_timeout).and_then(|old| self.add_missing_to_ledger(&old)),
             false => Ok(()),
         };
@@ -1102,6 +1113,12 @@ fn open_query_only(path: &Path, busy_timeout: std::time::Duration) -> Result<Con
 
 /// `meta` key of the older index whose usage is still owed to the ledger (`build_schema`).
 const LEGACY_SALVAGE: &str = "legacy_salvage";
+
+/// The file `note` names, in the directory of `index`. Only the note's last component counts:
+/// notes written before this one kept the whole path, as the open that wrote them named it.
+fn beside(index: &Path, note: &str) -> Option<PathBuf> {
+    Some(index.with_file_name(Path::new(note).file_name()?))
+}
 
 /// The older index noted in an index being rebuilt; none in an index from before the note.
 fn pending_legacy(conn: &Connection) -> Result<Option<String>> {

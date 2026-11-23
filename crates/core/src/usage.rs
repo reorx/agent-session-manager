@@ -1,5 +1,5 @@
 //! Local usage days and in-memory totals, priced with the current price table.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use chrono::{Duration, NaiveDate, TimeZone};
 use crate::{model::{SessionUsage, Tokens}, pricing::{self, CostLines, ModelPrice}};
 
@@ -158,14 +158,25 @@ impl UsageFilter {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Summary {pub totals:Totals,pub by_model:Vec<(String,Totals)>,pub by_project:Vec<ProjectUsage>,pub by_session:Vec<SessionTotal>,pub sessions:usize,pub projects:usize}
+/// `aliases`: the Claude directory names (`LedgerSession::project_key`) of the project's sessions,
+/// which a filter saved before projects were keyed by path names it by (`covers`).
 #[derive(Clone, Debug)]
-pub struct ProjectUsage {pub key:String,pub name:String,pub totals:Totals,pub sessions:usize}
+pub struct ProjectUsage {pub key:String,pub name:String,pub totals:Totals,pub sessions:usize,pub aliases:BTreeSet<String>}
 #[derive(Clone, Debug)]
 pub struct SessionTotal {pub id:String,pub title:String,pub project_name:String,pub totals:Totals}
 #[derive(Clone, Debug, Default)]
 pub struct SlotTotals {pub totals:Totals,pub by_model:[Totals;5]}
+/// `aliases` as in `ProjectUsage`.
 #[derive(Clone, Debug)]
-pub struct ProjectEntry {pub key:String,pub name:String,pub sessions:usize}
+pub struct ProjectEntry {pub key:String,pub name:String,pub sessions:usize,pub aliases:BTreeSet<String>}
+impl ProjectUsage {
+    /// `project`, as a `UsageFilter` names it, picks this project: by its key or a directory name of it.
+    pub fn covers(&self,project:&str)->bool {self.key==project||self.aliases.contains(project)}
+}
+impl ProjectEntry {
+    /// As `ProjectUsage::covers`.
+    pub fn covers(&self,project:&str)->bool {self.key==project||self.aliases.contains(project)}
+}
 impl Totals {
     pub fn add(&mut self,other:&Self) {self.responses+=other.responses;self.tokens.add(&other.tokens);self.cost.add(&other.cost);self.unpriced_responses+=other.unpriced_responses;}
 }
@@ -195,7 +206,8 @@ impl UsageData {
             result.totals.add(&t); models.entry(pricing::normalize(&h.model).into()).or_default().add(&t);
             let fresh=!sessions.contains_key(&s.id);
             sessions.entry(s.id.clone()).or_insert_with(||SessionTotal{id:s.id.clone(),title:s.title.clone(),project_name:project_name(s),totals:Totals::default()}).totals.add(&t);
-            let p=projects.entry(project_key(s).to_string()).or_insert_with(||ProjectUsage{key:project_key(s).to_string(),name:project_name(s),totals:Totals::default(),sessions:0}); p.totals.add(&t); p.sessions+=usize::from(fresh);
+            let p=projects.entry(project_key(s).to_string()).or_insert_with(||ProjectUsage{key:project_key(s).to_string(),name:project_name(s),totals:Totals::default(),sessions:0,aliases:BTreeSet::new()}); p.totals.add(&t); p.sessions+=usize::from(fresh);
+            if fresh {p.aliases.insert(s.project_key.clone());}
         });
         result.by_model=models.into_iter().collect();result.by_project=projects.into_values().collect();result.by_session=sessions.into_values().collect();
         result.by_model.sort_by(|a,b|b.1.cost.total().total_cmp(&a.1.cost.total()));
@@ -234,7 +246,10 @@ impl UsageData {
     }
     pub fn project_entries(&self)->Vec<ProjectEntry> {
         let mut entries=BTreeMap::<String,ProjectEntry>::new();
-        for s in self.sessions.values().filter(|s|s.hours.iter().any(|h|h.responses>0)) {entries.entry(project_key(&s.session).to_string()).or_insert_with(||ProjectEntry{key:project_key(&s.session).to_string(),name:project_name(&s.session),sessions:0}).sessions+=1;}
+        for s in self.sessions.values().filter(|s|s.hours.iter().any(|h|h.responses>0)) {
+            let e=entries.entry(project_key(&s.session).to_string()).or_insert_with(||ProjectEntry{key:project_key(&s.session).to_string(),name:project_name(&s.session),sessions:0,aliases:BTreeSet::new()});
+            e.sessions+=1; e.aliases.insert(s.session.project_key.clone());
+        }
         entries.into_values().collect()
     }
     /// Sessions with at least one call inside `span`, their subagents' calls included, of `model`

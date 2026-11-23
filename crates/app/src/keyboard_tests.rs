@@ -3169,3 +3169,40 @@ fn a_codex_twin_of_a_listed_session_stays_apart_in_the_app(cx: &mut TestAppConte
     jump(cx, &h, None);
     assert_eq!(h.app.read_with(cx, listed), [S1]);
 }
+
+// ---- Codex P0 rework 2: a project saved by its directory name, in both views (N2) ------------
+
+/// The checked choices of a Project dropdown, and any it lists without sessions: (key, name, count).
+fn checked_or_empty(choices: Vec<crate::toolbar::ProjectChoice>) -> Vec<(String, String, usize)> {
+    choices.into_iter().filter(|c| c.checked || c.count == 0).map(|c| (c.key.to_string(), c.name.to_string(), c.count)).collect()
+}
+
+/// N2: a project saved by its directory name (1.0's `state.json`) is one pick in both views: each
+/// Project dropdown checks the project, and lists no extra entry for the name; the Usage row
+/// shows as picked, and one click on it goes back to all projects.
+#[gpui_kit::test]
+fn a_project_saved_by_directory_name_is_one_checked_pick_in_both_views(cx: &mut TestAppContext) {
+    use crate::toolbar::{project_choices, usage_project_choices};
+    let state = crate::settings::ViewState { project_key: Some(ALPHA.into()), ..Default::default() };
+    let h = launch_with(cx, |dir| state.save(&dir.join("state.json")).unwrap());
+    wait_until(cx, &h, "the ledger", usage_loaded);
+
+    // the Sessions view
+    h.app.read_with(cx, |app, cx| {
+        let got = checked_or_empty(project_choices(&app.projects, app.current_filter(cx).project.as_ref()));
+        assert_eq!(got.iter().map(|(key, name, _)| (key.as_str(), name.as_str())).collect::<Vec<_>>(), [(ALPHA_PATH, "alpha")], "{got:?}");
+    });
+
+    // the Usage view
+    usage_on(cx, &h, september());
+    h.app.read_with(cx, |app, cx| {
+        let got = checked_or_empty(usage_project_choices(&app.usage_view.projects, app.current_filter(cx).project.as_ref()));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].0.as_str(), got[0].1.as_str()), (ALPHA_PATH, "alpha"));
+        assert!(got[0].2 > 0, "the project with its calls: {got:?}");
+        let rows: Vec<(&str, bool)> = app.usage_view.snapshot.projects.iter().map(|r| (r.name.as_ref(), r.selected)).collect();
+        assert_eq!(rows, [("alpha", true)]);
+    });
+    click_on(cx, &h, crate::usage_view::PROJECT_ROW_SELECTOR);
+    assert_eq!(h.app.read_with(cx, |app, cx| app.current_filter(cx).project), None, "one click goes back to all projects");
+}

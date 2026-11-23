@@ -616,7 +616,7 @@ fn projects(by_project: &[agent_session_core::usage::ProjectUsage], total: f64, 
                 cost: fmt_money(cost).into(),
                 share: share(cost, total).into(),
                 sessions: thousands(p.sessions as u64).into(),
-                selected: picked == Some(p.key.as_str()),
+                selected: picked.is_some_and(|picked| p.covers(picked)),
             }
         })
         .collect();
@@ -993,6 +993,7 @@ pub const UNLISTED_TIP: &str = "Transcript cleaned up: only its usage is kept";
 /// (tests click them).
 pub const SESSION_LINE_SELECTOR: &str = "usage-session-line-0";
 pub const PROJECT_JUMP_SELECTOR: &str = "usage-project-jump-0";
+pub const PROJECT_ROW_SELECTOR: &str = "usage-project-row-0";
 pub const SESSIONS_JUMP_SELECTOR: &str = "usage-sessions-jump";
 /// The five cards and their big numbers (tests).
 pub const CARD_SELECTORS: [&str; 5] = ["usage-card-0", "usage-card-1", "usage-card-2", "usage-card-3", "usage-card-4"];
@@ -1186,6 +1187,7 @@ impl AppRoot {
                         let picked = r.selected;
                         div()
                             .id(("usage-project-row", ix))
+                            .when(ix == 0, |el| el.debug_selector(|| PROJECT_ROW_SELECTOR.into()))
                             .cursor_pointer()
                             .hover(|s| s.bg(style::hover_bg()))
                             .child(row)

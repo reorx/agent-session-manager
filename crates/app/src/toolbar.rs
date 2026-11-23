@@ -13,7 +13,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
 
-use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, RangePreset, ScopeSet, entry_for};
+use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, entry_for};
 use crate::usage_view::{RANGE_BUTTONS, fmt_day_in};
 use agent_session_core::pricing::{display_name, normalize};
 use agent_session_core::usage::UsageRange;
@@ -139,6 +139,39 @@ fn menu_row(name: SharedString, hint: SharedString, hint_mono: bool, cx: &App) -
                     .child(hint),
             )
         })
+}
+
+/// One project of a Project dropdown, as the menu lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProjectChoice {
+    pub key: SharedString,
+    pub name: SharedString,
+    pub count: usize,
+    /// The pick is this project.
+    pub checked: bool,
+}
+
+/// The session table's projects, as the Sessions view's Project dropdown lists them after the
+/// hidden ones.
+pub(crate) fn project_choices(projects: &[ProjectEntry], current: Option<&SharedString>) -> Vec<ProjectChoice> {
+    projects
+        .iter()
+        .map(|p| ProjectChoice { key: p.key.clone(), name: p.name.clone(), count: p.count, checked: current.is_some_and(|key| p.covers(key)) })
+        .collect()
+}
+
+/// The Usage view's Project dropdown: every project with calls in the ledger, checked when the
+/// pick is its key or a directory name of it (`ProjectEntry::covers`). A pick no project covers
+/// stays listed, so it can be undone.
+pub(crate) fn usage_project_choices(projects: &[agent_session_core::usage::ProjectEntry], current: Option<&SharedString>) -> Vec<ProjectChoice> {
+    let mut choices: Vec<ProjectChoice> = projects
+        .iter()
+        .map(|p| ProjectChoice { key: p.key.clone().into(), name: p.name.clone().into(), count: p.sessions, checked: current.is_some_and(|key| p.covers(key)) })
+        .collect();
+    if let Some(key) = current.filter(|k| !projects.iter().any(|p| p.covers(k))) {
+        choices.insert(0, ProjectChoice { key: key.clone(), name: key.clone(), count: 0, checked: true });
+    }
+    choices
 }
 
 pub(crate) fn menu_item(
@@ -451,6 +484,7 @@ impl AppRoot {
         let projects = self.projects.clone();
         let hidden = self.hidden_projects.clone();
         let picked = current.as_ref().and_then(|key| entry_for(&projects, key)).cloned();
+        let choices = project_choices(&projects, current.as_ref());
         move |menu, _, _| {
             let this_all = this.clone();
             let mut menu = menu.min_w(px(248.)).max_h(px(420.)).scrollable(true).item(menu_item(
@@ -484,19 +518,13 @@ impl AppRoot {
             if picked.is_some() || !hidden.is_empty() {
                 menu = menu.separator();
             }
-            for project in &projects {
+            for choice in &choices {
                 let this = this.clone();
-                let pick = project.key.clone();
-                menu = menu.item(menu_item(
-                    project.name.clone(),
-                    project.count.to_string().into(),
-                    true,
-                    current.as_ref().is_some_and(|key| project.covers(key)),
-                    move |cx| {
-                        let pick = pick.clone();
-                        this.update(cx, |app, cx| app.set_project(Some(pick), cx)).ok();
-                    },
-                ));
+                let pick = choice.key.clone();
+                menu = menu.item(menu_item(choice.name.clone(), choice.count.to_string().into(), true, choice.checked, move |cx| {
+                    let pick = pick.clone();
+                    this.update(cx, |app, cx| app.set_project(Some(pick), cx)).ok();
+                }));
             }
             menu
         }
@@ -816,8 +844,9 @@ impl AppRoot {
         }
         let custom = u.range == UsageRange::Custom;
         let project = match &filter.project {
-            // a directory name from an older saved state: named as the session table names it
-            Some(key) => u.projects.iter().find(|p| p.key == key.as_ref()).map(|p| p.name.clone().into())
+            // a directory name from an older saved state names a project by it
+            Some(key) => u.projects.iter().find(|p| p.key == key.as_ref()).or_else(|| u.projects.iter().find(|p| p.covers(key)))
+                .map(|p| p.name.clone().into())
                 .or_else(|| entry_for(&self.projects, key).map(|p| p.name.clone()))
                 .unwrap_or_else(|| key.clone()),
             None => "All".into(),
@@ -869,12 +898,8 @@ impl AppRoot {
     fn usage_project_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.entity().downgrade();
         let current = self.current_filter(cx).project;
-        let mut projects: Vec<(SharedString, SharedString, usize)> = self.usage_view.projects.iter().map(|p| (p.key.clone().into(), p.name.clone().into(), p.sessions)).collect();
-        // a pick without calls in the ledger stays listed, so it can be undone
-        if let Some(key) = current.as_ref().filter(|k| !projects.iter().any(|p| p.0 == **k)) {
-            projects.insert(0, (key.clone(), key.clone(), 0));
-        }
-        let total: usize = projects.iter().map(|p| p.2).sum();
+        let projects = usage_project_choices(&self.usage_view.projects, current.as_ref());
+        let total: usize = projects.iter().map(|p| p.count).sum();
         move |menu, _, _| {
             let all = this.clone();
             let mut menu = menu.min_w(px(248.)).max_h(px(420.)).scrollable(true).item(menu_item("All projects".into(), total.to_string().into(), true, current.is_none(), move |cx| {
@@ -883,9 +908,9 @@ impl AppRoot {
             if !projects.is_empty() {
                 menu = menu.separator();
             }
-            for (key, name, sessions) in &projects {
-                let (this, pick) = (this.clone(), key.clone());
-                menu = menu.item(menu_item(name.clone(), sessions.to_string().into(), true, current.as_ref() == Some(key), move |cx| {
+            for choice in &projects {
+                let (this, pick) = (this.clone(), choice.key.clone());
+                menu = menu.item(menu_item(choice.name.clone(), choice.count.to_string().into(), true, choice.checked, move |cx| {
                     let pick = pick.clone();
                     this.update(cx, |app, cx| app.set_project(Some(pick), cx)).ok();
                 }));
