@@ -54,7 +54,7 @@ tags:
 |---|---|
 | 状态库 `state_5.sqlite` 的 `threads` | 687 条线程，全部 `history_mode = paginated`，无归档；`thread_spawn_edges` 22 条 |
 | 历史库 `thread_history_1.sqlite` | 687 条线程全部有 `thread_turns` 和 `thread_items`；194 个明文 rollout 的 `thread_history_projection_state.next_rollout_byte_offset` 都等于文件大小，投影没有滞后。条目 JSON 共 486 MB，其中命令输出 449 MB |
-| rollout 文件 | 194 个明文 `rollout-*.jsonl`（1.5 GB），490 个压缩的 `rollout-*.jsonl.zst`（750 MB），3 条线程两者都没有。`threads.rollout_path` 始终写 `.jsonl` 路径，压缩后的文件是它加 `.zst` 后缀。分界是创建日期：7 天没用的被压缩。Codex 自己能读压缩文件 |
+| rollout 文件 | 194 个明文 `rollout-*.jsonl`（1.5 GB），490 个压缩的 `rollout-*.jsonl.zst`（750 MB），3 条线程两者都没有。本机快照里 `threads.rollout_path` 都写 `.jsonl` 路径，压缩后的文件是它加 `.zst` 后缀；但归档压缩线程、回填、取消归档之后它可以以 `.jsonl.zst` 结尾（隔离目录实测，`kb/sessions/2026-11-23-cdx-p1-probe.md` a、d）。分界是创建日期：7 天没用的被压缩。Codex 自己能读压缩文件 |
 | 用量 | 194 个明文文件共 31,314 条 `token_usage_record`、31,463 条 `event_msg.token_count`；抽查的压缩文件里同样有逐响应记录。`response_id` 全局无重复；4 个 fork 文件带 `history_base`，累计计数继承父线程 |
 | `history.jsonl` | 1009 个 `session_id`，其中 386 个已不在状态库（推测是被 `codex delete` 删掉的线程，未逐条证实）；只有 `session_id/text/ts`，没有工作目录 |
 
@@ -85,7 +85,7 @@ SELECT thread_id, next_rollout_byte_offset FROM thread_history_projection_state;
 
 ### 实施顺序与文档
 
-- [ ] [P0 来源身份与项目键](provider-identity.md)。只在 Claude 数据上引入来源身份、项目真实路径键、新索引文件名和按来源隔离的账本批次；用现有测试、`make parity` 和真实索引前后对比把关。同步 `kb/docs/app-architecture.md`。
+- [x] [P0 来源身份与项目键](provider-identity.md)。只在 Claude 数据上引入来源身份、项目真实路径键、新索引文件名和按来源隔离的账本批次；用现有测试、`make parity` 和真实索引前后对比把关。同步 `kb/docs/app-architecture.md`。
 - [ ] [P1 发现与恢复](sessions.md)。完成 Codex 根配置、扫描与 UI 表格；补双来源数据说明。
 - [ ] [P2 搜索与阅读](conversation-search.md)。接通历史库对话及自包含收藏。更新搜索和导出说明、GPUI 验收入口。
 - [ ] [P3 用量与缓存](usage-cache.md)。按响应对账，通过新旧账本共存验证。更新费用、缓存与 Usage 口径。入账验证通过后恢复 `mac-dev-cleanup` 的 codex 删除（`kb/next-up.md`）。

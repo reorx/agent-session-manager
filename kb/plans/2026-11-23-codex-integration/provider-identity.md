@@ -83,13 +83,13 @@ tags:
 
 ### 实施步骤
 
-- [ ] 先写会失败的行为测试：身份与行键互转、项目按路径归并与别名查找（同名不同路径不合并、路径未知时退回 `encoded_dir`）、旧 `state.json` 的隐藏与选中能还原、新旧索引文件并存时的 salvage 只入账一次。
-- [ ] 在冻结的真实数据副本上，用改动前的二进制导出基线：会话列表、每条会话的费用与 token、`cache_calls` / `cache_breaks` 全表、`asm` 各命令的输出。
-- [ ] 改 schema、`model.rs`、`db.rs`、`indexer.rs`，让现有测试通过。
-- [ ] 改账本批次、`session.rs`、`favorites.rs`、app 与 `asm` 的调用点。
-- [ ] 对照基线逐条比较（I1、I3），跑 `make test`、`make parity`、`asm cost --compare`。
-- [ ] 量热启动、过滤与排序、搜索（`real_index_timings`），与改动前同机对比（I4）。
-- [ ] 用隔离的数据目录交替启动已安装的 1.0 和新版，核对两个索引文件和账本（I5）。
+- [x] 先写会失败的行为测试：身份与行键互转、项目按路径归并与别名查找（同名不同路径不合并、路径未知时退回 `encoded_dir`）、旧 `state.json` 的隐藏与选中能还原、新旧索引文件并存时的 salvage 只入账一次。
+- [x] 在冻结的真实数据副本上，用改动前的二进制导出基线：会话列表、每条会话的费用与 token、`cache_calls` / `cache_breaks` 全表、`asm` 各命令的输出。
+- [x] 改 schema、`model.rs`、`db.rs`、`indexer.rs`，让现有测试通过。
+- [x] 改账本批次、`session.rs`、`favorites.rs`、app 与 `asm` 的调用点。
+- [x] 对照基线逐条比较（I1、I3），跑 `make test`、`make parity`、`asm cost --compare`。
+- [x] 量热启动、过滤与排序、搜索（`real_index_timings`），与改动前同机对比（I4）。
+- [x] 用隔离的数据目录交替启动已安装的 1.0 和新版，核对两个索引文件和账本（I5）。
 
 ### 测试与验证
 

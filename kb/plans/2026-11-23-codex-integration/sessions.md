@@ -41,7 +41,7 @@ tags:
 | 本地资料 | 采用的事实 | 读不到时 |
 |---|---|---|
 | `state_*.sqlite` 的 `threads` 与 `thread_spawn_edges` | 线程列表的唯一来源：ID、名称与标题、时间、cwd、git、版本、模型、`source` / `originator` / `thread_source`、归档、`rollout_path` 和父子边。只按检测到的表列读取 | 降级为扫 rollout 目录，读每个文件首行的 `session_meta`（压缩文件解到第一行为止），有多少显示多少 |
-| `sessions/YYYY/MM/DD/` 与 `archived_sessions/` 下的 `rollout-*.jsonl`、`rollout-*.jsonl.zst` | 存在性和形态：`rollout_path` 在不在，不在时看 `rollout_path + ".zst"`，供定位器回答能否定位原件、P3 从哪里读用量。另读首行 `session_meta` 的 `forked_from_id` 与 `history_base`（压缩文件解到第一行为止）：fork 关系只记在这里，状态库没有 | 行照常显示，定位原件不可用，fork 关系未知 |
+| `sessions/YYYY/MM/DD/` 与 `archived_sessions/` 下的 `rollout-*.jsonl`、`rollout-*.jsonl.zst` | 存在性和形态：依次看 `rollout_path`、`rollout_path + ".zst"`、（以 `.zst` 结尾时）去掉后缀，再按文件名里的 UUID 在 `sessions/**`、`archived_sessions/` 里找；每次使用前重新探测，不缓存形态（规则见 `kb/sessions/2026-11-23-cdx-p1-probe.md`「给 P1 的规则清单」），供定位器回答能否定位原件、P3 从哪里读用量。另读首行 `session_meta` 的 `forked_from_id` 与 `history_base`（压缩文件解到第一行为止）：fork 关系只记在这里，状态库没有 | 行照常显示，定位原件不可用，fork 关系未知 |
 | `thread_history_*.sqlite` | 本期只查线程在不在历史库，供定位器回答能否读对话；正文在 P2 读 | 行照常显示，标明内容不可读 |
 | `history.jsonl`（`session_id/text/ts`）、`session_index.jsonl`（`id/thread_name/updated_at`） | 状态库里已没有的 `session_id` 聚成仅历史的行，prompt 来自前者；后者补名称 | 没有仅历史的行 |
 
@@ -61,7 +61,7 @@ tags:
 - 定位器给 UI 的能力标志：明文 rollout、压缩 rollout、归档 rollout、历史库条目、收藏快照、仅输入历史、仅元数据。扫描时识别子线程和 fork 两种关系（fork 的 `session_meta` 带 `forked_from_id` 和 `history_base`，`source` 是普通字符串；子线程的 `source` 是结构化的 `subagent`），保留可读线程身份，费用归属在 P3 确定。
 - 项目按 `threads.cwd` 的绝对路径归并到 P0 的项目键；先精确匹配路径，再考虑能解析到同一路径的符号链接。目录已删时保留记录中的完整路径；同 basename、未知路径不强行合并。
 - Kind 保留 Claude 的 CLI / SDK / BG / History。Codex 的 Kind 不能只看 `source`：本机 `source = vscode` 的 262 条里，221 条的 `originator` 是 `codex-tui`、`thread_source` 是 `user`，是终端里的交互会话。判定顺序：
-  1. `thread_source = subagent` 或 `source` 是结构化的 `subagent`：子线程。
+  1. `thread_source = subagent` 或 `source` 是结构化的 `subagent`：子线程。`thread_source` 可以为空（本机 41 条，都是 `originator = vibench_dispatcher`），空值不算匹配，继续往下判定。子线程和 fork 两种关系可以同时成立（本机 18 个文件），不互斥建模。
   2. `originator = codex_exec` 或 `source = exec`：非交互执行。
   3. `originator = codex-tui`：CLI。
   4. 其他 `originator`（本机有 `vibench_dispatcher`、`probe`）：经 app-server 接入的客户端，单列一种 Kind，原始值进 Metadata。
@@ -72,9 +72,9 @@ tags:
 
 ### 刷新与操作
 
-沿用 `Indexer::scan` 的后台发现、单写事务和 `asm-store` 通知；不改 Claude 的 append 路径。Codex 的增量靠状态库：每次扫描读一遍 `threads` 的轻量列（687 行，毫秒级），和索引里存的每条线程的更新时间、归档标志、rollout 形态比较，只重写变了的行。SQLite 变化即使只写入 WAL 也要触发检查。明文变压缩、移动到归档都只是同一线程的定位变了，行键不变，不删行重建。性能按 P4 的无变化扫描验收。
+沿用 `Indexer::scan` 的后台发现、单写事务和 `asm-store` 通知；不改 Claude 的 append 路径。Codex 的增量靠状态库：每次扫描读一遍 `threads` 的轻量列（687 行，毫秒级），和索引里存的每条线程的更新时间、归档标志、rollout 形态比较，只重写变了的行。SQLite 变化即使只写入 WAL 也要触发检查。明文变压缩、移动到归档都只是同一线程的定位变了，行键不变，不删行重建。归档、取消归档、resume 都会把 `threads.updated_at` 刷成当时（隔离目录实测），所以增量比较会把这些线程重写一次，表格的「更新时间」不能直接取 `threads.updated_at`，要用客户端的活动时间。性能按 P4 的无变化扫描验收。
 
-`session.rs::resume_command` 在 P0 已按来源分发。Codex 分支用 `codex resume <原始 UUID>`，有可用目录时用 `-C` 指定（已核对本机 `codex resume --help`），复用 `shell_quote`；自定义 Codex 根要传给子进程。普通、压缩、归档、仅历史的实际可恢复条件用隔离目录验证，只有已验证的组合才启用按钮。Finder 只定位具体的 rollout 或快照文件，共用的数据库不能冒充某条会话的文件。更新 `app/src/{model,settings,table,toolbar,main,actions,store}.rs` 及 Usage 抽屉共用的动作可用性；新增 Source 过滤，参与计数、搜索重跑和状态恢复（`state.json` 新增字段，旧版读到会忽略）。
+`session.rs::resume_command` 在 P0 已按来源分发。Codex 分支用 `codex resume <原始 UUID>`，有可用目录时用 `-C` 指定（已核对本机 `codex resume --help`），复用 `shell_quote`；自定义 Codex 根要传给子进程。普通、压缩、归档、仅历史的实际可恢复条件已在隔离目录实测（`kb/sessions/2026-11-23-cdx-p1-probe.md` b、e）：压缩行可恢复（Codex 就地解压），归档行可恢复（Codex 会弹确认），工作目录不存在时不可恢复，fork 线程要整条祖先链的 rollout 都在才可恢复（缺祖先时不可恢复，要有行为测试）。数据库目录的优先级是 `config.toml` 的 `sqlite_home`、`CODEX_SQLITE_HOME`、Codex 根。Finder 只定位具体的 rollout 或快照文件，共用的数据库不能冒充某条会话的文件。更新 `app/src/{model,settings,table,toolbar,main,actions,store}.rs` 及 Usage 抽屉共用的动作可用性；新增 Source 过滤，参与计数、搜索重跑和状态恢复（`state.json` 新增字段，旧版读到会忽略）。
 
 ### 实施与验证
 
@@ -85,6 +85,5 @@ tags:
 
 ### 风险与待定
 
-- 压缩过的线程被 `codex resume` 后，Codex 是把文件解回 `.jsonl` 还是另写新文件，没有验证。在隔离目录里试一次，按结果决定定位的更新规则。
-- 归档后 `rollout_path` 是否改写、文件是否移到 `archived_sessions/`，本机没有样本，用隔离目录验证。
+- ~~压缩过的线程被 `codex resume` 后的文件形态；归档后 `rollout_path` 与文件位置~~：已在隔离目录实测，结论见 `kb/sessions/2026-11-23-cdx-p1-probe.md` a、b。
 - 第 4 类 Kind 的名称和徽章要在界面上定；在此之前按原始 `originator` 显示。
