@@ -10,7 +10,7 @@ tags:
 
 ## PRD
 
-本期对应[总计划](index.md) P4，依赖 [P1](sessions.md)、[P2](conversation-search.md) 和 [P3](usage-cache.md)。
+本期对应[总计划](index.md) P4，依赖 [P0](provider-identity.md)、[P1](sessions.md)、[P2](conversation-search.md) 和 [P3](usage-cache.md)。
 
 ### 从 agent 完成同一件事
 
@@ -19,7 +19,7 @@ tags:
 ### 验收标准
 
 - C1 两个客户端分别完成「找到另一个来源的那次对话」和「解释最近的缓存命中」；能排除正在提问的会话，能区分 ID 歧义。
-- C2 混合项目、仅单一来源、归档与收藏、未知用量在文本与机器可读输出中有一致的意义；旧 Claude 脚本回归通过。
+- C2 混合项目、仅单一来源、压缩、归档与收藏、未知用量在文本与机器可读输出中有一致的意义；旧 Claude 脚本回归通过。
 - C3 在固定混合数据上记录启动、扫描、搜索和打开详情的性能，核对 Claude 的结果和响应速度。
 
 ## Tech Design
@@ -31,7 +31,7 @@ tags:
 | 命令 | 接入方式与兼容约定 |
 |---|---|
 | `search`、`projects` | 跨来源检索和按真实路径分组，保留 TERM、范围、--in、--tool、--same-message、时间与排序。会话结果带 provider 和原始 ID，项目结果给两种来源的计数。--provider 应先于 limit、统计及前缀匹配生效。 |
-| `session`、`transcript` | 原始 ID 或唯一前缀跨源解析；歧义列出来源、ID、项目，用户加 --provider 即可。transcript 还支持文件路径；明确路径时按内容识别格式，来源选项冲突报参数错误。按 ID 能直接定位到 rollout、SQL-only 或快照。保留现有直接读取且不建 ASM 索引的路径，以及 --outline / --turns / --grep / --thinking / --tools / -o 不覆盖文件等规则。 |
+| `session`、`transcript` | 原始 ID 或唯一前缀跨源解析；歧义列出来源、ID、项目，用户加 --provider 即可。transcript 还支持文件路径：Claude 记录文件和 ASM 快照按内容识别；给的是 Codex rollout 路径时，从首行取线程 ID 再按 ID 读取，因为 Codex 的对话只从历史库读（[P2](conversation-search.md)）。来源选项与路径冲突报参数错误。按 ID 能直接定位到 Claude 记录文件、Codex 历史库或快照。保留现有直接读取且不建 ASM 索引的路径，以及 --outline / --turns / --grep / --thinking / --tools / -o 不覆盖文件等规则。 |
 | `cost`、`cache` | 总览、指定会话、--as、--windows 与分组沿用各自时间及过滤规则，表示估价及不支持的维度。cost --compare 只在有客户端对照金额的记录上比较，给出缺数据数；cache 聚合的调用与下降/重建解释见 [P3](usage-cache.md)。 |
 | `favorite`、`unfavorite`、`favorites-dir` | 前两者同样解析来源及歧义，--yes 原语义保留。迁移目录同时处理两种命名空间，按来源保留重复检查与失败恢复。 |
 | `index`、`stats` | index 刷新/重建配置的两根并报告每源数量，stats 可按来源解释索引与缺记录数量。查询范围不改 index 根签名；--no-scan、写锁等待、首次建库与重建期间的旧约定仍适用。 |
@@ -47,8 +47,8 @@ tags:
 
 ### 实施与验证
 
-- [ ] C1：先为上述入口写 CLI 行为用例，覆盖默认混查、来源过滤和同 ID/同前缀、当前线程排除与 --include-self、退出码和 JSON。为 transcript 增加直接路径、SQL-only、快照与数据库不可用用例。执行 `bin/asm/spec.rs` 规范覆盖测试。
+- [ ] C1：先为上述入口写 CLI 行为用例，覆盖默认混查、来源过滤和同 ID/同前缀、当前线程排除与 --include-self、退出码和 JSON。为 transcript 增加直接路径（含 Codex rollout 路径）、历史库、快照与数据库不可用用例。执行 `bin/asm/spec.rs` 规范覆盖测试。
 - [ ] C2：扩展 skill 并在新的 Claude、Codex 会话中各运行两项任务。记录所用命令、命中回合、来源、恢复命令、诊断证据及和 GUI 的核对。对旧命令逐字比较；对历史原件已删、缺费用的会话确认 agent 能说明哪些数据可查。
-- [ ] C3：开工前固定 Claude-only、Codex-only、混合三套输入，记下线程数、文件/历史库字节数、最大会话与已索引消息数。在基线提交和最终提交分别用 release、同机、相同冷热缓存条件测启动、无变化/单线程续写扫描、20 个筛选/排序操作、相同查询的 FTS/正则、最大会话和 SQL-only 会话首帧。记录中位数及慢尾，记录文件/数据库读量；单个活跃线程追加不能退化为每次解码整个语料。
+- [ ] C3：开工前固定 Claude-only、Codex-only、混合三套输入，记下线程数、文件/历史库字节数、最大会话与已索引消息数。在基线提交和最终提交分别用 release、同机、相同冷热缓存条件测启动、无变化/单线程续写扫描、20 个筛选/排序操作、相同查询的 FTS/正则、最大的 Claude 会话和最大的 Codex 会话首帧。Codex 正则搜索的方案和基准取自 P2 的实测记录。记录中位数及慢尾，记录文件/数据库读量；单个活跃线程追加不能退化为每次解码整个语料。
 - [ ] 对照[产品性能目标](../../docs/product-prd.md)：热启动 <300ms、过滤/排序 <16ms、FTS <100ms、正则 <500ms、基准大记录详情首帧 <200ms；标明基准规模与冷读慢尾。混合语料按实际大小另报，历史基线本就超标的场景列出前后数字及原因。确认核心响应目标和 Claude-only 无新增可复现回退后再验收。
-- [ ] 依次执行最终 `make test`、`make parity` 与真实数据对账。实机步骤遵守仓库的桌面验收规则，使用隔离的两源、状态、索引、账本、收藏根；修改布局后同时校对 `scripts/screenshot-clicks.sh` 坐标。截图覆盖 Default All、单来源、SQL-only 命中、Usage 抽屉和不可估价展示，最后退出测试实例。
+- [ ] 依次执行最终 `make test`、`make parity` 与真实数据对账。实机步骤遵守仓库的桌面验收规则，使用隔离的两源、状态、索引、账本、收藏根；修改布局后同时校对 `scripts/screenshot-clicks.sh` 坐标。截图覆盖 Default All、单来源、Codex 命中、压缩与仅历史的行、Usage 抽屉和不可估价展示，最后退出测试实例。
