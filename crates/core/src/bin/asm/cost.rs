@@ -87,12 +87,12 @@ impl App {
     pub(crate) fn cost(&mut self, args: CostArgs) -> Result<()> {
         let catalog = ModelCatalog::load(&self.claude);
         let db = self.open_db(!args.no_scan)?;
-        let project_keys = match &args.project {
+        let encoded_dirs = match &args.project {
             Some(arg) => Some(self.resolve_project_keys(arg, &db)?),
             None => None,
         };
         let filter = ListFilter {
-            project_keys,
+            encoded_dirs,
             since_ms: args.since.and_then(local_midnight),
             until_ms: args.until.and_then(|d| d.succ_opt()).and_then(local_midnight),
             ..Default::default()
@@ -127,7 +127,7 @@ impl App {
         writeln!(self.out, "{bold}{:>9} {:>9} {:>5}  {:<16}  {:<8}  {:<16}  TITLE{reset}", "COST", "CC", "CTX", "UPDATED", "SESSION", "PROJECT")?;
         let usd = |c: Option<f64>| c.map_or_else(|| "—".to_string(), fmt_usd);
         for s in sessions.iter().take(args.limit) {
-            let id: String = if s.id_known { s.id.chars().take(8).collect() } else { "(none)".into() };
+            let id: String = if s.id_known { s.id.row_key().chars().take(8).collect() } else { "(none)".into() };
             let title = agent_session_core::claude::clean::one_line(s.display_title(), COST_TITLE_LEN);
             writeln!(
                 self.out,
@@ -172,7 +172,7 @@ impl App {
         let usd = |c: Option<f64>| c.map_or_else(|| "—".to_string(), fmt_usd);
         let comparisons: Vec<Option<Comparison>> = sessions.iter().map(|s| compare(&s.model_usage, target)).collect();
         for (s, c) in sessions.iter().zip(&comparisons).take(limit) {
-            let id: String = if s.id_known { s.id.chars().take(8).collect() } else { "(none)".into() };
+            let id: String = if s.id_known { s.id.row_key().chars().take(8).collect() } else { "(none)".into() };
             let title = agent_session_core::claude::clean::one_line(s.display_title(), COST_TITLE_LEN);
             let (predicted, change, model) = match c {
                 Some(c) => (Some(c.predicted_total()), c.actual_total().map_or_else(|| "—".into(), |a| fmt_change(a, c.predicted_total())), display_name(&c.source)),
@@ -266,7 +266,7 @@ impl App {
         writeln!(self.out, "\nsessions with context data: {with_context} · Ctx changed: {}", changed.len())?;
         changed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
         for s in changed.into_iter().take(limit) {
-            writeln!(self.out, "  {}  {}  {}  {} → {}", fmt_datetime(Some(s.updated_at)), s.id.chars().take(8).collect::<String>(),
+            writeln!(self.out, "  {}  {}  {}  {} → {}", fmt_datetime(Some(s.updated_at)), s.id.row_key().chars().take(8).collect::<String>(),
                 s.context_model.as_deref().unwrap_or("—"), context_cell(s, &builtin), context_cell(s, catalog))?;
         }
         Ok(())
@@ -299,7 +299,7 @@ impl App {
             writeln!(self.out, "\nlargest differences:")?;
         }
         for (s, o, c) in worst.iter().take(limit) {
-            writeln!(self.out, "  {:>9} vs {:>9}  {:+6.1}%  {}  {}", fmt_usd(*o), fmt_usd(*c), off(*o, *c) * 100.0, &s.id[..s.id.len().min(8)], project_name(s))?;
+            writeln!(self.out, "  {:>9} vs {:>9}  {:+6.1}%  {}  {}", fmt_usd(*o), fmt_usd(*c), off(*o, *c) * 100.0, &s.id.row_key()[..s.id.row_key().len().min(8)], project_name(s))?;
         }
         Ok(())
     }

@@ -25,7 +25,7 @@ These go before or after the command name and apply to every command.
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `--claude-dir DIR` | directory | `$ASM_CLAUDE_DIR`, else `$CLAUDE_CONFIG_DIR`, else `~/.claude` | Claude Code data directory to read |
-| `--db FILE` | file | `$ASM_DB`, else `~/Library/Application Support/dev.reorx.AgentSessionManager/index-cli.sqlite` | The SQLite index, see Where the index is |
+| `--db FILE` | file | `$ASM_DB`, else `~/Library/Application Support/dev.reorx.AgentSessionManager/index-cli-multi.sqlite` | The SQLite index, see Where the index is |
 | `--color WHEN` | `auto`, `always`, `never` | `auto` | ANSI colors. `auto`: only when stdout is a terminal and `NO_COLOR` is unset or empty. `always` wins over `NO_COLOR` |
 | `--no-color` | — | — | Same as `--color never`, and wins over `--color` when both are given |
 | `--version`, `--help` | — | — | Print the version (`asm 0.1.0`) or the help, then exit 0. The version is the crate's and never changes, so it cannot tell what the CLI can do; see Checking the CLI below |
@@ -44,11 +44,14 @@ until `make install-cli` runs again.
 
 ### Where the index is
 
-While these commands are developed, `asm` keeps an index of its own, `index-cli.sqlite`, next to
-the app's `index.sqlite` in `~/Library/Application Support/dev.reorx.AgentSessionManager/`: the
-CLI's index has a newer layout than the released app's, and one file shared by both would be
+While these commands are developed, `asm` keeps an index of its own, `index-cli-multi.sqlite`,
+next to the app's `index-multi.sqlite` in `~/Library/Application Support/dev.reorx.AgentSessionManager/`:
+the CLI's index has a newer layout than the released app's, and one file shared by both would be
 rebuilt from scratch whenever the other opened it. The two are merged again when the app ships
-with these commands (plan P4). `--db` / `ASM_DB` still pick any file, the app's included.
+with these commands (plan P4). The released app keeps `index.sqlite` in the same directory (and
+older `asm` builds `index-cli.sqlite`); a new index copies the usage only the old one of its kind
+still holds into the shared ledger the first time it is built, and leaves the old file as it
+was. `--db` / `ASM_DB` still pick any file, the app's included.
 Favorites and their settings live in the same directory and stay shared: a session favorited in
 the app is a favorite here too.
 

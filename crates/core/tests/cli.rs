@@ -1354,8 +1354,11 @@ fn without_asm_db_the_cli_keeps_an_index_of_its_own_next_to_the_apps() {
     let (code, stdout, stderr) = run(asm(&sb).arg("projects").env_remove("ASM_DB").env("HOME", &home));
     assert_eq!(code, Some(0), "{stderr}");
     assert!(steady(&stdout).starts_with("3 projects · all time · "), "{stdout}");
-    assert!(data.join("index-cli.sqlite").is_file(), "the CLI's index");
-    assert!(!data.join("index.sqlite").exists(), "the app's index is left alone");
+    assert!(data.join("index-cli-multi.sqlite").is_file(), "the CLI's index");
+    assert!(!data.join("index-multi.sqlite").exists(), "the app's index is left alone");
+    for old in ["index.sqlite", "index-cli.sqlite"] {
+        assert!(!data.join(old).exists(), "{old}: the names the installed 1.0 uses are not taken");
+    }
     // the favorites (and their configuration) stay the app's: next to both indexes
     let (_, stdout, _) = run(asm(&sb).arg("favorites-dir").env_remove("ASM_DB").env("HOME", &home));
     assert_eq!(stdout, format!("{}\n", data.join("favorites").display()));

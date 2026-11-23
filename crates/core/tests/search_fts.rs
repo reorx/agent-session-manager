@@ -3,6 +3,7 @@
 mod common;
 
 use agent_session_core::index::{Db, Indexer};
+use agent_session_core::model::SessionId;
 use agent_session_core::search::Matcher;
 use agent_session_core::search::fts::{FtsQuery, FtsRoles, needs_like, search, search_sessions, to_fts_query};
 use common::*;
@@ -36,8 +37,8 @@ fn hits_are_grouped_per_session_with_a_count_and_first_snippet() {
     let hits = search_sessions(&db, &q("parser")).unwrap();
     assert_eq!(hits.len(), 1);
     let h = &hits[0];
-    assert_eq!(h.session_id, S1);
-    assert_eq!(h.project_key, ALPHA);
+    assert_eq!(h.session_id.row_key(), S1);
+    assert_eq!(h.encoded_dir.as_deref(), Some(ALPHA));
     assert_eq!(h.count, 3);
     assert!(h.first.text.contains("parser"), "snippet: {:?}", h.first.text);
     assert!(!h.first.ranges.is_empty(), "the snippet carries highlight ranges");
@@ -85,7 +86,7 @@ fn cjk_queries_work_for_three_chars_via_fts_and_two_chars_via_like() {
     let db = indexed(&sb);
     let three = search_sessions(&db, &q("解析器")).unwrap();
     assert_eq!(three.len(), 1);
-    assert_eq!(three[0].session_id, S3);
+    assert_eq!(three[0].session_id.row_key(), S3);
     assert_eq!(three[0].count, 3);
     let two = search_sessions(&db, &q("谢谢")).unwrap();
     assert_eq!(two.len(), 1);
@@ -101,11 +102,11 @@ fn sessions_are_ordered_newest_first_and_limited() {
     let sb = sandbox();
     let db = indexed(&sb);
     let hits = search_sessions(&db, &q("the")).unwrap();
-    let ids: Vec<&str> = hits.iter().map(|h| h.session_id.as_str()).collect();
+    let ids: Vec<&str> = hits.iter().map(|h| h.session_id.row_key()).collect();
     assert_eq!(ids, vec![S2, S1]);
     let one = search_sessions(&db, &FtsQuery { limit: 1, ..q("the") }).unwrap();
     assert_eq!(one.len(), 1);
-    assert_eq!(one[0].session_id, S2);
+    assert_eq!(one[0].session_id.row_key(), S2);
 }
 
 #[test]
@@ -130,8 +131,8 @@ fn the_outcome_reports_totals_beyond_the_limit_and_honours_a_session_filter() {
     assert_eq!(one.total_sessions, 2, "but the caller learns there were more");
     assert_eq!(one.total_matches, all.total_matches);
 
-    let only_s1 = search(&db, &FtsQuery { sessions: Some([S1.to_string()].into()), ..q("the") }).unwrap();
-    assert_eq!(only_s1.hits.iter().map(|h| h.session_id.as_str()).collect::<Vec<_>>(), [S1]);
+    let only_s1 = search(&db, &FtsQuery { sessions: Some([SessionId::claude(S1)].into()), ..q("the") }).unwrap();
+    assert_eq!(only_s1.hits.iter().map(|h| h.session_id.row_key()).collect::<Vec<_>>(), [S1]);
     assert_eq!(only_s1.total_sessions, 1, "sessions outside the filter do not count");
 }
 
@@ -187,7 +188,7 @@ fn text_on_the_user_side_that_opens_no_turn_still_counts_as_user_text() {
     let db = indexed(&sb);
     assert_eq!(kinds_matching(&db, "后台任务"), ["other"]);
     let user = FtsQuery { roles: FtsRoles { user: true, assistant: false }, ..q("后台任务") };
-    assert_eq!(search_sessions(&db, &user).unwrap()[0].session_id, S3);
+    assert_eq!(search_sessions(&db, &user).unwrap()[0].session_id.row_key(), S3);
     let assistant = FtsQuery { roles: FtsRoles { user: false, assistant: true }, ..q("延续自之前") };
     assert!(search_sessions(&db, &assistant).unwrap().is_empty(), "a compact summary is user text");
     assert_eq!(search_sessions(&db, &q("延续自之前")).unwrap()[0].count, 1);

@@ -80,7 +80,7 @@ fn hourly_costs_add_up_to_the_per_response_costs() {
     let mut db=Db::open(&sb.db_path()).unwrap();
     Indexer::new(sb.claude.clone(),None).scan(&mut db,&mut |_|{}).unwrap();
     let sessions=db.ledger_usage(None).unwrap().unwrap();
-    let expected: f64=sessions.iter().flat_map(|s|db.usage(&s.session.id).unwrap()).filter_map(|r|pricing::cost(&r)).sum();
+    let expected: f64=sessions.iter().flat_map(|s|db.usage(&SessionId::claude(s.session.id.as_str())).unwrap()).filter_map(|r|pricing::cost(&r)).sum();
     let mut data=UsageData::default();
     data.replace_all(sessions);
     assert!((data.totals(0,i64::MAX).cost.total()-expected).abs()<1e-10);

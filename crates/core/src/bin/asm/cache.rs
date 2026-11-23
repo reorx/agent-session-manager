@@ -87,7 +87,7 @@ impl App {
         let model = a.model.as_deref().map(|m| normalize(m).to_string());
         let report = db.query_cache(&CacheQuery { since_ms: range.since_ms, until_ms: range.until_ms,
             model: model.clone(), group: a.by.map(Group::core) }, &sessions)?;
-        let metadata: HashMap<&str, &SessionSummary> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+        let metadata: HashMap<&str, &SessionSummary> = sessions.iter().map(|s| (s.id.row_key(), s)).collect();
         let sort = a.sort.unwrap_or(Sort::RebuildCost);
         let limit = a.limit.unwrap_or(10);
         let mut ranked: Vec<_> = report.sessions.iter().collect();

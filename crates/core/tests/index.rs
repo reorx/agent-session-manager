@@ -5,7 +5,7 @@ mod common;
 
 use agent_session_core::claude::parse::parse_transcript;
 use agent_session_core::index::{Db, Indexer, ListFilter, Order, SCHEMA_VERSION, ScanEvent, is_busy};
-use agent_session_core::model::{Role, SessionSummary, Source, TextKind};
+use agent_session_core::model::{Origin, Role, SessionId, SessionSummary, TextKind};
 use common::*;
 
 fn ms(iso: &str) -> i64 {
@@ -29,8 +29,8 @@ fn first_scan_indexes_transcripts_and_fills_gaps_from_history() {
 
     let all = db.list_sessions(&ListFilter::default()).unwrap();
     assert_eq!(all.len(), 8);
-    let s1 = db.session(S1).unwrap().unwrap();
-    assert_eq!(s1.source, Source::Transcript);
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
+    assert_eq!(s1.origin, Origin::Transcript);
     assert_eq!(s1.user_msg_count, 3);
     assert_eq!(s1.subagent_count, 1);
     assert_eq!(s1.title.as_deref(), Some("Parser refactor"));
@@ -38,14 +38,14 @@ fn first_scan_indexes_transcripts_and_fills_gaps_from_history() {
     assert_eq!(s1.project_path.as_deref(), Some("/Users/me/Code/alpha"));
     assert_eq!(s1.tool_counts.get("Bash"), Some(&2));
     assert_eq!(s1.files_touched.len(), 1);
-    assert_eq!(db.messages(S1).unwrap().len(), 12);
+    assert_eq!(db.messages(&SessionId::claude(S1)).unwrap().len(), 12);
 
-    let s4 = db.session(S4).unwrap().unwrap();
-    assert_eq!(s4.source, Source::History);
+    let s4 = db.session(&SessionId::claude(S4)).unwrap().unwrap();
+    assert_eq!(s4.origin, Origin::History);
     assert_eq!((s4.cost_usd, s4.tokens_in, s4.context_tokens), (None, 0, None), "history knows nothing of usage");
     assert_eq!(s4.user_msg_count, 4);
     assert_eq!(s4.first_prompt, "Fix the flaky test\n\nline1\nline2\nline3");
-    assert!(db.session(S6).unwrap().is_some(), "project known only from history");
+    assert!(db.session(&SessionId::claude(S6)).unwrap().is_some(), "project known only from history");
 
     let mut projects = db.projects().unwrap();
     projects.sort_by(|a, b| a.key.cmp(&b.key));
@@ -54,9 +54,9 @@ fn first_scan_indexes_transcripts_and_fills_gaps_from_history() {
     assert_eq!(
         keys,
         vec![
-            (ALPHA, Some("/Users/me/Code/alpha"), 4),
-            (BETA, Some("/Users/me/Code/beta"), 3),
-            (GAMMA, Some("/Users/me/Code/gamma"), 1),
+            ("/Users/me/Code/alpha", Some("/Users/me/Code/alpha"), 4),
+            ("/Users/me/Code/beta", Some("/Users/me/Code/beta"), 3),
+            ("/Users/me/Code/gamma", Some("/Users/me/Code/gamma"), 1),
         ]
     );
 }
@@ -68,25 +68,25 @@ fn list_filters_by_project_and_time_and_orders_like_the_reference() {
     scan(&sb, &mut db);
 
     let alpha = db
-        .list_sessions(&ListFilter { project_keys: Some(vec![ALPHA.into()]), ..Default::default() })
+        .list_sessions(&ListFilter { encoded_dirs: Some(vec![ALPHA.into()]), ..Default::default() })
         .unwrap();
-    let ids: Vec<&str> = alpha.iter().map(|s| s.id.as_str()).collect();
+    let ids: Vec<&str> = alpha.iter().map(|s| s.id.row_key()).collect();
     assert_eq!(ids, vec![S2, S1, S4, S5], "started desc, sessions without a start last");
 
     let recent = db
         .list_sessions(&ListFilter {
-            project_keys: Some(vec![ALPHA.into()]),
+            encoded_dirs: Some(vec![ALPHA.into()]),
             since_ms: Some(ms("2026-09-02T00:00:00Z")),
             ..Default::default()
         })
         .unwrap();
-    let ids: Vec<&str> = recent.iter().map(|s| s.id.as_str()).collect();
+    let ids: Vec<&str> = recent.iter().map(|s| s.id.row_key()).collect();
     assert_eq!(ids, vec![S2, S5], "filter applies to updated_at");
 
     let by_updated = db
         .list_sessions(&ListFilter { order: Order::UpdatedDesc, ..Default::default() })
         .unwrap();
-    let ids: Vec<&str> = by_updated.iter().map(|s| s.id.as_str()).collect();
+    let ids: Vec<&str> = by_updated.iter().map(|s| s.id.row_key()).collect();
     assert_eq!(&ids[..4], &[S6, S3, S2, S5]);
 }
 
@@ -95,8 +95,8 @@ fn prefix_lookup_finds_transcript_and_history_sessions() {
     let sb = sandbox();
     let mut db = Db::open(&sb.db_path()).unwrap();
     scan(&sb, &mut db);
-    assert_eq!(db.find_by_prefix("4444").unwrap()[0].id, S4);
-    assert_eq!(db.find_by_prefix("11111111-aaaa").unwrap()[0].id, S1);
+    assert_eq!(db.find_by_prefix("4444").unwrap()[0].id.row_key(), S4);
+    assert_eq!(db.find_by_prefix("11111111-aaaa").unwrap()[0].id.row_key(), S1);
     assert!(db.find_by_prefix("zzz").unwrap().is_empty());
     let anon = db.find_by_prefix("").unwrap();
     assert_eq!(anon.len(), 8, "empty prefix matches everything, anonymous ones included");
@@ -111,7 +111,7 @@ fn unchanged_files_are_skipped_on_the_next_scan() {
     assert_eq!(report.files_unchanged, 4);
     assert_eq!(report.files_parsed, 0);
     assert_eq!(db.list_sessions(&ListFilter::default()).unwrap().len(), 8, "history import is idempotent");
-    assert_eq!(db.messages(S1).unwrap().len(), 12);
+    assert_eq!(db.messages(&SessionId::claude(S1)).unwrap().len(), 12);
 }
 
 #[test]
@@ -132,13 +132,13 @@ fn appended_lines_are_parsed_incrementally() {
     assert_eq!(report.files_unchanged, 3);
     assert_eq!(report.bytes_parsed, std::fs::metadata(&path).unwrap().len() - before, "only the tail is parsed");
 
-    let s2 = db.session(S2).unwrap().unwrap();
+    let s2 = db.session(&SessionId::claude(S2)).unwrap().unwrap();
     assert_eq!(s2.user_msg_count, 2);
     assert_eq!(s2.first_prompt, "Say hello in exactly three words.");
     assert_eq!(s2.last_prompt.as_deref(), Some("And now in French"));
     assert_eq!(s2.last_message.as_deref(), Some("Bonjour mon ami."));
     assert_eq!(s2.updated_at, MTIME_S2 + 60_000);
-    let msgs = db.messages(S2).unwrap();
+    let msgs = db.messages(&SessionId::claude(S2)).unwrap();
     assert_eq!(msgs.len(), 4);
     assert_eq!(msgs[2].byte_offset, before);
     assert_eq!(msgs[3].role, Role::Assistant);
@@ -257,8 +257,8 @@ fn two_cold_scans_of_a_new_index_at_once_leave_it_as_one_scan_would() {
         }
         assert_eq!(look.list_sessions(&ListFilter::default()).unwrap().len(), fresh.list_sessions(&ListFilter::default()).unwrap().len());
         for sid in [S1, S2, S3, S5] {
-            assert_eq!(look.messages(sid).unwrap(), fresh.messages(sid).unwrap(), "round {round}: {sid} indexed once");
-            let (got, want) = (look.session(sid).unwrap().unwrap(), fresh.session(sid).unwrap().unwrap());
+            assert_eq!(look.messages(&SessionId::claude(sid)).unwrap(), fresh.messages(&SessionId::claude(sid)).unwrap(), "round {round}: {sid} indexed once");
+            let (got, want) = (look.session(&SessionId::claude(sid)).unwrap().unwrap(), fresh.session(&SessionId::claude(sid)).unwrap().unwrap());
             assert_eq!((got.user_msg_count, got.cost_usd), (want.user_msg_count, want.cost_usd), "round {round}: {sid}");
         }
     }
@@ -318,8 +318,8 @@ fn new_files_and_subagents_another_writer_indexed_first_are_not_written_again() 
     let mut fresh = Db::open(&sb.tmp.path().join("fresh.sqlite")).unwrap();
     scan(&sb, &mut fresh);
     for sid in [S1, S2, S3, S5] {
-        assert_eq!(a.messages(sid).unwrap(), fresh.messages(sid).unwrap(), "{sid}");
-        let (got, want) = (a.session(sid).unwrap().unwrap(), fresh.session(sid).unwrap().unwrap());
+        assert_eq!(a.messages(&SessionId::claude(sid)).unwrap(), fresh.messages(&SessionId::claude(sid)).unwrap(), "{sid}");
+        let (got, want) = (a.session(&SessionId::claude(sid)).unwrap().unwrap(), fresh.session(&SessionId::claude(sid)).unwrap().unwrap());
         assert_eq!((got.user_msg_count, got.cost_usd), (want.user_msg_count, want.cost_usd), "{sid}, the subagent's late reply counted in");
     }
     assert_eq!(a.index_state(&transcript).unwrap(), fresh.index_state(&transcript).unwrap());
@@ -359,8 +359,8 @@ fn a_writer_that_planned_before_another_one_committed_does_not_index_the_same_li
 
     let mut fresh = Db::open(&sb.tmp.path().join("fresh.sqlite")).unwrap();
     scan(&sb, &mut fresh);
-    assert_eq!(a.messages(S2).unwrap(), fresh.messages(S2).unwrap(), "each line indexed once");
-    let (got, want) = (a.session(S2).unwrap().unwrap(), fresh.session(S2).unwrap().unwrap());
+    assert_eq!(a.messages(&SessionId::claude(S2)).unwrap(), fresh.messages(&SessionId::claude(S2)).unwrap(), "each line indexed once");
+    let (got, want) = (a.session(&SessionId::claude(S2)).unwrap().unwrap(), fresh.session(&SessionId::claude(S2)).unwrap().unwrap());
     assert_eq!((got.user_msg_count, got.assistant_msg_count, got.tool_use_count, &got.tool_counts), (want.user_msg_count, want.assistant_msg_count, want.tool_use_count, &want.tool_counts));
     assert_eq!(a.index_state(&path).unwrap(), fresh.index_state(&path).unwrap());
     assert_eq!(scan(&sb, &mut a).files_appended, 0, "and nothing is left over for the next scan");
@@ -419,10 +419,10 @@ fn a_repeated_prompt_in_a_file_another_writer_appended_meanwhile_opens_no_second
 
     let mut fresh = Db::open(&sb.tmp.path().join("fresh.sqlite")).unwrap();
     scan(&sb, &mut fresh);
-    let kinds: Vec<TextKind> = a.messages(S2).unwrap().iter().map(|m| m.kind).collect();
+    let kinds: Vec<TextKind> = a.messages(&SessionId::claude(S2)).unwrap().iter().map(|m| m.kind).collect();
     assert_eq!(kinds, [TextKind::Prompt, TextKind::Reply, TextKind::Prompt, TextKind::Other, TextKind::Prompt]);
-    assert_eq!(a.messages(S2).unwrap(), fresh.messages(S2).unwrap(), "appending == indexing the whole file");
-    assert_eq!(a.session(S2).unwrap().unwrap().user_msg_count, fresh.session(S2).unwrap().unwrap().user_msg_count);
+    assert_eq!(a.messages(&SessionId::claude(S2)).unwrap(), fresh.messages(&SessionId::claude(S2)).unwrap(), "appending == indexing the whole file");
+    assert_eq!(a.session(&SessionId::claude(S2)).unwrap().unwrap().user_msg_count, fresh.session(&SessionId::claude(S2)).unwrap().unwrap().user_msg_count);
     assert_eq!(a.index_state(&path).unwrap(), fresh.index_state(&path).unwrap());
 }
 
@@ -442,12 +442,12 @@ fn an_appended_copy_of_an_indexed_prompt_opens_no_second_turn() {
     ));
     set_mtime(&path, MTIME_S2 + 60_000);
     assert_eq!(scan(&sb, &mut db).files_appended, 1);
-    let kinds: Vec<TextKind> = db.messages(S2).unwrap().iter().map(|m| m.kind).collect();
+    let kinds: Vec<TextKind> = db.messages(&SessionId::claude(S2)).unwrap().iter().map(|m| m.kind).collect();
     assert_eq!(kinds, [TextKind::Prompt, TextKind::Reply, TextKind::Other, TextKind::Prompt]);
 
     let mut fresh = Db::open(&sb.tmp.path().join("fresh.sqlite")).unwrap();
     scan(&sb, &mut fresh);
-    assert_eq!(db.messages(S2).unwrap(), fresh.messages(S2).unwrap(), "appending == indexing the whole file");
+    assert_eq!(db.messages(&SessionId::claude(S2)).unwrap(), fresh.messages(&SessionId::claude(S2)).unwrap(), "appending == indexing the whole file");
 }
 
 #[test]
@@ -461,7 +461,7 @@ fn a_partial_last_line_waits_for_its_newline() {
     append(&path, &line[..line.len() / 2]);
     set_mtime(&path, MTIME_S2 + 1_000);
     scan(&sb, &mut db);
-    assert_eq!(db.session(S2).unwrap().unwrap().user_msg_count, 1);
+    assert_eq!(db.session(&SessionId::claude(S2)).unwrap().unwrap().user_msg_count, 1);
     assert_eq!(db.index_state(&path).unwrap().unwrap().indexed_offset, size, "offset stays at the last newline");
 
     append(&path, &line[line.len() / 2..]);
@@ -469,8 +469,8 @@ fn a_partial_last_line_waits_for_its_newline() {
     set_mtime(&path, MTIME_S2 + 2_000);
     let report = scan(&sb, &mut db);
     assert_eq!(report.files_appended, 1);
-    assert_eq!(db.session(S2).unwrap().unwrap().user_msg_count, 2);
-    assert_eq!(db.session(S2).unwrap().unwrap().last_prompt.as_deref(), Some("Half written"));
+    assert_eq!(db.session(&SessionId::claude(S2)).unwrap().unwrap().user_msg_count, 2);
+    assert_eq!(db.session(&SessionId::claude(S2)).unwrap().unwrap().last_prompt.as_deref(), Some("Half written"));
 }
 
 #[test]
@@ -486,12 +486,12 @@ fn a_rewritten_file_is_reindexed_from_scratch() {
 
     let report = scan(&sb, &mut db);
     assert_eq!(report.files_rebuilt, 1);
-    let s1 = db.session(S1).unwrap().unwrap();
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     assert_eq!(s1.user_msg_count, 1);
     assert_eq!(s1.first_prompt, "Say hello in exactly three words.");
     assert_eq!(s1.title, None, "stale fields from the old content are gone");
     assert_eq!(s1.tool_use_count, 0);
-    assert_eq!(db.messages(S1).unwrap().len(), 2);
+    assert_eq!(db.messages(&SessionId::claude(S1)).unwrap().len(), 2);
     assert_close(s1.cost_usd, HAIKU_REPLY + SUBAGENT, "the old main usage is gone, the subagent's stays");
     assert_eq!(s1.context_model.as_deref(), Some("claude-haiku-4-5-20251001"));
 }
@@ -504,11 +504,11 @@ fn a_deleted_transcript_keeps_its_row_marked_missing_and_drops_its_messages() {
     std::fs::remove_file(sb.transcript(ALPHA, S1)).unwrap();
     let report = scan(&sb, &mut db);
     assert_eq!(report.files_missing, 1);
-    let s1 = db.session(S1).unwrap().unwrap();
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     assert!(s1.transcript_missing);
     assert_eq!(s1.user_msg_count, 3, "metadata gathered while the file existed is kept");
     assert_close(s1.cost_usd, S1_MAIN + SUBAGENT, "and so is what it cost");
-    assert!(db.messages(S1).unwrap().is_empty());
+    assert!(db.messages(&SessionId::claude(S1)).unwrap().is_empty());
     assert!(db.index_state(&sb.transcript(ALPHA, S1)).unwrap().is_none());
     // a second scan does not report it again
     assert_eq!(scan(&sb, &mut db).files_missing, 0);
@@ -530,8 +530,9 @@ fn a_new_transcript_and_new_history_rows_show_up() {
     ));
     let report = scan(&sb, &mut db);
     assert_eq!(report.files_parsed, 1);
-    assert_eq!(db.session(new_id).unwrap().unwrap().first_prompt, "brand new");
-    assert_eq!(db.session("88888888-aaaa-4bbb-8ccc-000000000008").unwrap().unwrap().project_key, "-Users-me-Code-delta");
+    assert_eq!(db.session(&SessionId::claude(new_id)).unwrap().unwrap().first_prompt, "brand new");
+    let late = db.session(&SessionId::claude("88888888-aaaa-4bbb-8ccc-000000000008")).unwrap().unwrap();
+    assert_eq!((late.project_key.as_str(), late.encoded_dir.as_deref()), ("/Users/me/Code/delta", Some("-Users-me-Code-delta")));
     assert_eq!(db.list_sessions(&ListFilter::default()).unwrap().len(), 10);
 }
 
@@ -572,7 +573,7 @@ fn an_index_whose_schema_differs_from_this_build_is_rebuilt_even_if_the_version_
     let mut db = Db::open(&sb.db_path()).unwrap();
     assert!(db.list_sessions(&ListFilter::default()).unwrap().is_empty(), "the stale schema is dropped");
     scan(&sb, &mut db);
-    assert!(!db.session(S1).unwrap().unwrap().model_usage.is_empty(), "and the missing table is back");
+    assert!(!db.session(&SessionId::claude(S1)).unwrap().unwrap().model_usage.is_empty(), "and the missing table is back");
 }
 
 /// A read-only file is not a locked one: opening it says the file cannot be written and which
@@ -607,7 +608,7 @@ fn rebuild_drops_everything_and_rescans() {
     std::fs::remove_file(sb.transcript(ALPHA, S2)).unwrap();
     let report = Indexer::new(sb.claude.clone(), None).rebuild(&mut db, &mut |_| {}).unwrap();
     assert_eq!(report.files_parsed, 3);
-    assert!(db.session(S2).unwrap().is_none(), "a rebuild forgets sessions that have no source left");
+    assert!(db.session(&SessionId::claude(S2)).unwrap().is_none(), "a rebuild forgets sessions that have no source left");
     let stats = db.stats().unwrap();
     assert_eq!(stats.sessions, 7);
     assert_eq!(stats.projects, 3);
@@ -659,12 +660,14 @@ fn a_cold_scan_streams_every_session_exactly_as_the_index_stores_it() {
     for s in &streamed {
         let mut indexed = db.session(&s.id).unwrap().unwrap();
         if s.project_path.is_none() {
-            // S5 has no cwd: its project's real path is only learned from a session written later
+            // S5 has no cwd: its project's real path (its key since) is only learned from a
+            // session written later
             indexed.project_path = None;
+            indexed.project_key = s.project_key.clone();
         }
         assert_eq!(s, &indexed, "streamed row for {} matches the index", s.id);
     }
-    let s1 = streamed.iter().find(|s| s.id == S1).unwrap();
+    let s1 = streamed.iter().find(|s| s.id.row_key() == S1).unwrap();
     assert_eq!(s1.project_path.as_deref(), Some("/Users/me/Code/alpha"), "rows are usable by the UI without a reload");
 }
 
@@ -681,13 +684,13 @@ fn a_rescan_streams_only_the_sessions_that_changed() {
     ));
     set_mtime(&path, MTIME_S2 + 60_000);
     let streamed = scan_streaming(&sb, &mut db);
-    assert_eq!(streamed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [S2]);
+    assert_eq!(streamed.iter().map(|s| s.id.row_key()).collect::<Vec<_>>(), [S2]);
     assert_eq!(streamed[0].last_prompt.as_deref(), Some("And now in French"));
     assert_eq!(streamed[0].updated_at, MTIME_S2 + 60_000);
 
     std::fs::remove_file(sb.transcript(ALPHA, S1)).unwrap();
     let streamed = scan_streaming(&sb, &mut db);
-    assert_eq!(streamed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [S1]);
+    assert_eq!(streamed.iter().map(|s| s.id.row_key()).collect::<Vec<_>>(), [S1]);
     assert!(streamed[0].transcript_missing, "the UI learns that the row turned history-only");
 }
 
@@ -702,8 +705,8 @@ fn a_new_history_row_is_streamed_once() {
         ms("2026-09-16T00:00:00Z")
     ));
     let streamed = scan_streaming(&sb, &mut db);
-    assert_eq!(streamed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [new_id]);
-    assert_eq!(streamed[0].source, Source::History);
+    assert_eq!(streamed.iter().map(|s| s.id.row_key()).collect::<Vec<_>>(), [new_id]);
+    assert_eq!(streamed[0].origin, Origin::History);
     assert!(scan_streaming(&sb, &mut db).is_empty());
 }
 
@@ -735,11 +738,11 @@ fn a_scan_blocked_by_another_writer_fails_as_busy_and_leaves_the_index_answering
     let error = Indexer::new(sb.claude.clone(), None).scan(&mut db, &mut |_| {}).unwrap_err();
     assert!(is_busy(&error), "{error:#}");
     assert_eq!(db.list_sessions(&ListFilter::default()).unwrap().len(), before, "nothing of the blocked scan was kept");
-    assert!(db.session(new_id).unwrap().is_none());
+    assert!(db.session(&SessionId::claude(new_id)).unwrap().is_none());
 
     app.execute_batch("COMMIT").unwrap();
     scan(&sb, &mut db);
-    assert!(db.session(new_id).unwrap().is_some(), "the next scan catches up");
+    assert!(db.session(&SessionId::claude(new_id)).unwrap().is_some(), "the next scan catches up");
     assert!(!is_busy(&anyhow::anyhow!("database is locked")), "only SQLite's own busy / locked errors count");
 }
 
@@ -775,15 +778,15 @@ fn sessions_carry_their_cost_tokens_and_context_with_subagents_counted_in() {
     let sb = sandbox();
     let mut db = Db::open(&sb.db_path()).unwrap();
     scan(&sb, &mut db);
-    let s1 = db.session(S1).unwrap().unwrap();
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     assert_close(s1.cost_usd, S1_MAIN + SUBAGENT, "S1");
     assert_eq!((s1.tokens_in, s1.tokens_out, s1.tokens_cache_read, s1.tokens_cache_write), (12 + 50, 1050 + 500, 89_000, 2900 + 1000));
     assert_eq!((s1.context_tokens, s1.context_peak), (Some(14_305), Some(40_001)), "the subagent's calls are not the session's context");
     assert_eq!(s1.context_model.as_deref(), Some("claude-opus-5"));
     assert_eq!(s1.total_cost_usd, Some(1.2345), "Claude Code's own figure is still there");
     assert!(s1.unpriced_models.is_empty());
-    assert_close(db.session(S2).unwrap().unwrap().cost_usd, HAIKU_REPLY, "S2 (its <synthetic> record is free)");
-    assert_eq!(db.session(S5).unwrap().unwrap().cost_usd, None, "a session without any API call has no cost");
+    assert_close(db.session(&SessionId::claude(S2)).unwrap().unwrap().cost_usd, HAIKU_REPLY, "S2 (its <synthetic> record is free)");
+    assert_eq!(db.session(&SessionId::claude(S5)).unwrap().unwrap().cost_usd, None, "a session without any API call has no cost");
 }
 
 #[test]
@@ -799,7 +802,7 @@ fn a_response_cut_between_two_scans_is_counted_once() {
     set_mtime(&path, MTIME_S2 + 2_000);
     let report = scan(&sb, &mut db);
     assert_eq!(report.files_appended, 1);
-    let s2 = db.session(S2).unwrap().unwrap();
+    let s2 = db.session(&SessionId::claude(S2)).unwrap().unwrap();
     let full = parse_transcript(&path).unwrap().summary;
     assert_close(s2.cost_usd, full.cost_usd.unwrap(), "incremental == full parse");
     assert_close(s2.cost_usd, HAIKU_REPLY + (100.0 + 10.0 * 5.0) / 1e6, "the second half adds nothing");
@@ -822,7 +825,7 @@ fn a_subagent_that_grows_raises_its_parents_cost_and_streams_the_parent_again() 
         })
         .unwrap();
     assert_eq!((report.files_appended, report.subagents_parsed), (0, 1), "only the subagent file changed");
-    assert_eq!(streamed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [S1], "the parent row is sent once");
+    assert_eq!(streamed.iter().map(|s| s.id.row_key()).collect::<Vec<_>>(), [S1], "the parent row is sent once");
     assert_close(streamed[0].cost_usd, S1_MAIN + SUBAGENT + 2.0, "a million Sonnet 5 input tokens");
     assert_eq!(streamed[0].context_tokens, Some(14_305), "the context is still the main thread's");
     assert!(scan_streaming(&sb, &mut db).is_empty(), "and the next scan is quiet again");
@@ -835,8 +838,8 @@ fn a_deleted_subagent_takes_its_cost_along_but_leaves_the_parent_alone() {
     scan(&sb, &mut db);
     std::fs::remove_file(subagent_path(&sb)).unwrap();
     let streamed = scan_streaming(&sb, &mut db);
-    assert_eq!(streamed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [S1]);
-    let s1 = db.session(S1).unwrap().unwrap();
+    assert_eq!(streamed.iter().map(|s| s.id.row_key()).collect::<Vec<_>>(), [S1]);
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     assert_close(s1.cost_usd, S1_MAIN, "S1 without its subagent");
     assert!(!s1.transcript_missing, "the session's own transcript is still there");
     assert!(db.index_state(&subagent_path(&sb)).unwrap().is_none());
@@ -853,7 +856,7 @@ fn a_new_subagent_of_an_unchanged_session_is_picked_up() {
     std::fs::write(dir.join("agent-zz.jsonl"), reply("msg-zz", "claude-opus-5", 1_000_000, 0, true)).unwrap();
     let report = scan(&sb, &mut db);
     assert_eq!((report.subagents_seen, report.subagents_parsed), (2, 1));
-    let s3 = db.session(S3).unwrap().unwrap();
+    let s3 = db.session(&SessionId::claude(S3)).unwrap().unwrap();
     assert_close(s3.cost_usd, 2.0 * (10.0 * 5.0 + 20.0 * 25.0) / 1e6 + 5.0, "two own replies + a million Opus 5 input tokens");
 }
 
@@ -862,9 +865,9 @@ fn rebuild_clears_the_usage_too() {
     let sb = sandbox();
     let mut db = Db::open(&sb.db_path()).unwrap();
     scan(&sb, &mut db);
-    let before = db.session(S1).unwrap().unwrap().cost_usd;
+    let before = db.session(&SessionId::claude(S1)).unwrap().unwrap().cost_usd;
     Indexer::new(sb.claude.clone(), None).rebuild(&mut db, &mut |_| {}).unwrap();
-    assert_eq!(db.session(S1).unwrap().unwrap().cost_usd, before, "a rebuild counts every response exactly once again");
+    assert_eq!(db.session(&SessionId::claude(S1)).unwrap().unwrap().cost_usd, before, "a rebuild counts every response exactly once again");
 }
 
 #[test]
@@ -875,7 +878,7 @@ fn a_cleaned_up_session_keeps_what_its_subagents_cost() {
     std::fs::remove_file(sb.transcript(ALPHA, S1)).unwrap();
     std::fs::remove_dir_all(sb.root().join("projects").join(ALPHA).join(S1)).unwrap();
     let streamed = scan_streaming(&sb, &mut db);
-    assert_eq!(streamed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [S1], "sent once, as history only");
+    assert_eq!(streamed.iter().map(|s| s.id.row_key()).collect::<Vec<_>>(), [S1], "sent once, as history only");
     assert!(streamed[0].transcript_missing);
     assert_close(streamed[0].cost_usd, S1_MAIN + SUBAGENT, "Claude Code removed both files; the money was still spent");
 }
@@ -885,7 +888,7 @@ fn sessions_carry_their_usage_grouped_by_what_decides_the_price() {
     let sb = sandbox();
     let mut db = Db::open(&sb.db_path()).unwrap();
     scan(&sb, &mut db);
-    let s1 = db.session(S1).unwrap().unwrap();
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     let groups: Vec<(&str, bool, bool)> = s1.model_usage.iter().map(|g| (g.model.as_str(), g.fast, g.long_prompt)).collect();
     assert_eq!(groups, [("claude-opus-5", false, false), ("claude-opus-5", true, false), ("claude-sonnet-5", false, false)]);
     assert_eq!(s1.model_usage.iter().map(|g| g.responses).sum::<u64>(), 5 + 1, "five main calls (one fast), one subagent call");
@@ -897,10 +900,10 @@ fn sessions_carry_their_usage_grouped_by_what_decides_the_price() {
     assert_eq!(s1.input_tokens_total(), s1.tokens_in + s1.tokens_cache_read + s1.tokens_cache_write);
     assert_close(Some(s1.model_usage.iter().filter_map(|g| g.cost_usd).sum()), s1.cost_usd.unwrap(), "groups add up to the session's cost");
     let listed = db.list_sessions(&Default::default()).unwrap();
-    assert_eq!(listed.iter().find(|s| s.id == S1).unwrap().model_usage, s1.model_usage, "the list carries the same groups");
-    assert!(listed.iter().find(|s| s.id == S5).unwrap().model_usage.is_empty(), "no calls, no groups");
+    assert_eq!(listed.iter().find(|s| s.id.row_key() == S1).unwrap().model_usage, s1.model_usage, "the list carries the same groups");
+    assert!(listed.iter().find(|s| s.id.row_key() == S5).unwrap().model_usage.is_empty(), "no calls, no groups");
     let full = parse_transcript(&sb.transcript(ALPHA, S2)).unwrap().summary;
-    assert_eq!(full.model_usage, db.session(S2).unwrap().unwrap().model_usage, "a parse in memory groups like the index");
+    assert_eq!(full.model_usage, db.session(&SessionId::claude(S2)).unwrap().unwrap().model_usage, "a parse in memory groups like the index");
 }
 
 #[test]
@@ -910,7 +913,7 @@ fn calls_with_a_prompt_over_100k_are_grouped_apart() {
     scan(&sb, &mut db);
     append(&subagent_path(&sb), &reply("msg-sub-long", "claude-sonnet-5", 100_001, 0, true));
     scan(&sb, &mut db);
-    let s1 = db.session(S1).unwrap().unwrap();
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     let long: Vec<_> = s1.model_usage.iter().filter(|g| g.long_prompt).collect();
     assert_eq!(long.len(), 1);
     assert_eq!((long[0].model.as_str(), long[0].responses, long[0].tokens.input), ("claude-sonnet-5", 1, 100_001));

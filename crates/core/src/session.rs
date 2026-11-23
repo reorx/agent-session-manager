@@ -1,11 +1,16 @@
 //! Facts about a session that the app and the `asm` CLI both show: how to resume it, what kind
 //! of session it is, which files it wrote. One copy, so the two never disagree.
 
-use crate::model::SessionSummary;
+use crate::model::{Carrier, Provider, SessionId, SessionSummary};
 
 /// `cd '<project>' && claude --resume <id>`, or without the `cd` once the folder is gone (Claude
-/// Code looks the id up in every project). `None` for an id that is not a plain session id.
-pub fn resume_command(id: &str, project_path: &str, dir_exists: bool) -> Option<String> {
+/// Code looks the id up in every project). `None` for an id that is not a plain session id, and
+/// for a session of another provider (resuming those comes with them).
+pub fn resume_command(id: &SessionId, project_path: &str, dir_exists: bool) -> Option<String> {
+    if id.provider() != Provider::Claude {
+        return None;
+    }
+    let id = id.native();
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
@@ -33,7 +38,7 @@ pub enum SessionKind {
 
 impl SessionKind {
     pub fn of(s: &SessionSummary) -> SessionKind {
-        if s.history_only() {
+        if s.locator().carrier == Carrier::History {
             SessionKind::History
         } else {
             Self::from_metadata(s.is_background, s.entrypoint.as_deref())
@@ -86,13 +91,14 @@ mod tests {
 
     #[test]
     fn the_resume_command_changes_into_the_project_folder_quoted() {
-        assert_eq!(resume_command(ID, "/Users/me/Code/alpha", true).as_deref(), Some(format!("cd '/Users/me/Code/alpha' && claude --resume {ID}").as_str()));
+        assert_eq!(resume_command(&SessionId::claude(ID), "/Users/me/Code/alpha", true).as_deref(), Some(format!("cd '/Users/me/Code/alpha' && claude --resume {ID}").as_str()));
         assert_eq!(
-            resume_command(ID, "/Users/me/O'Brien $HOME `x`", true).as_deref(),
+            resume_command(&SessionId::claude(ID), "/Users/me/O'Brien $HOME `x`", true).as_deref(),
             Some(format!(r"cd '/Users/me/O'\''Brien $HOME `x`' && claude --resume {ID}").as_str())
         );
-        assert_eq!(resume_command(ID, "/missing", false), Some(format!("claude --resume {ID}")));
-        assert_eq!(resume_command("1111; rm -rf x", "/p", true), None);
+        assert_eq!(resume_command(&SessionId::claude(ID), "/missing", false), Some(format!("claude --resume {ID}")));
+        assert_eq!(resume_command(&SessionId::claude("1111; rm -rf x"), "/p", true), None);
+        assert_eq!(resume_command(&SessionId::codex(ID), "/Users/me/Code/alpha", true), None);
     }
 
     #[test]

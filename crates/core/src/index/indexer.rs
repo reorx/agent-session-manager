@@ -17,7 +17,7 @@ use crate::claude::discover::{TranscriptFile, discover_all, subagent_count};
 use crate::claude::history::{history_sessions, load_history};
 use crate::claude::parse::{SessionDelta, TranscriptParser, map_file};
 use crate::claude::paths::ClaudeDir;
-use crate::model::{MessageRow, SessionSummary, Source, UsageRow};
+use crate::model::{MessageRow, Origin, Provider, SessionId, SessionSummary, UsageRow};
 
 pub struct Indexer {
     claude: ClaudeDir,
@@ -110,12 +110,11 @@ impl Indexer {
     pub fn scan_streaming(&self, db: &mut Db, emit: &mut dyn FnMut(ScanEvent)) -> Result<ScanReport> {
         let started = Instant::now();
         let mut report = ScanReport::default();
-        let claude_root = crate::config::canonical_root(self.claude.root())?.to_string_lossy().into_owned();
-        let favorites_root = self.favorites.as_ref().map(|f| crate::config::canonical_root(f.root())).transpose()?.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        check_roots(db, &claude_root, &favorites_root)?;
+        let roots = self.roots()?;
+        check_roots(db, &roots)?;
         let discovered = discover_all(&self.claude, self.favorites.as_ref())?;
         let files = discovered.sessions; let subagents = discovered.subagents;
-        let live_ids: HashSet<String> = files.iter().map(|f| f.session_id.clone()).collect();
+        let live_ids: HashSet<SessionId> = files.iter().map(TranscriptFile::id).collect();
         let on_disk: HashSet<PathBuf> = files.iter().chain(&subagents).map(|f| f.path.clone()).collect();
         report.files_seen = files.len();
         report.subagents_seen = subagents.len();
@@ -126,7 +125,7 @@ impl Indexer {
             .into_iter()
             .chain(subagents)
             .map(|f| {
-                let plan = if superseded.contains(&f.session_id) { Plan::Full } else { plan_for(&f, states.get(&f.path)) };
+                let plan = if superseded.contains(&f.id()) { Plan::Full } else { plan_for(&f, states.get(&f.path)) };
                 (f, plan)
             })
             .collect();
@@ -139,7 +138,7 @@ impl Indexer {
         // Re-planning inside the transaction instead would mean re-reading both.
         let mut seen_user: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         for (f, _) in to_parse.iter().filter(|(f, p)| f.agent.is_empty() && matches!(p, Plan::Append(_))) {
-            seen_user.insert(f.path.clone(), db.user_uuids(&f.session_id)?);
+            seen_user.insert(f.path.clone(), db.user_uuids(&f.id())?);
         }
         emit(ScanEvent::Progress(Progress { done: report.files_unchanged, total: report.files_seen, phase: "scanning" }));
         let t = Instant::now();
@@ -158,19 +157,20 @@ impl Indexer {
         let t = Instant::now();
         db.transaction(|db| {
             // another process may have built the index from other roots while this one waited
-            check_roots(db, &claude_root, &favorites_root)?;
-            db.set_meta("claude_root", &claude_root)?;
-            db.set_meta("favorites_root", &favorites_root)?;
+            check_roots(db, &roots)?;
+            for (key, root) in &roots {
+                db.set_meta(key, root)?;
+            }
             for (path, state) in &gone.sessions {
                 if live_ids.contains(&state.session_id) { db.delete_index_state(path)?; report.files_superseded += 1; }
             }
             // Subagent usage first, so every session row written below already counts it.
             // Sessions whose subagents changed but whose own transcript did not are sent at the end.
-            let mut touched: BTreeSet<String> = forget_subagents(db, &gone.subagents, &live_ids)?;
+            let mut touched: BTreeSet<SessionId> = forget_subagents(db, &gone.subagents, &live_ids)?;
             let stale = stale_files(db, &parsed)?;
             for p in subagents.iter().filter(|p| !stale.contains(&p.file.path)) {
                 write_subagent(db, p)?;
-                touched.insert(p.file.session_id.clone());
+                touched.insert(p.file.id());
                 report.subagents_parsed += 1;
                 report.bytes_parsed += p.bytes_parsed;
             }
@@ -181,8 +181,8 @@ impl Indexer {
                     continue;
                 }
                 write_parsed(db, p)?;
-                emit_session(db, &p.file.session_id, emit)?;
-                touched.remove(&p.file.session_id);
+                emit_session(db, &p.file.id(), emit)?;
+                touched.remove(&p.file.id());
                 match p.plan {
                     Plan::Full => report.files_parsed += 1,
                     Plan::Append(_) => report.files_appended += 1,
@@ -229,22 +229,36 @@ impl Indexer {
         self.scan(db, progress)
     }
 
+    /// The directories a scan reads, with the `meta` key each is recorded under: a provider's
+    /// data directory under `<provider>_root`, Claude's favorites under `favorites_root`.
+    fn roots(&self) -> Result<Vec<(String, String)>> {
+        let canonical = |root: &std::path::Path| -> Result<String> { Ok(crate::config::canonical_root(root)?.to_string_lossy().into_owned()) };
+        let favorites = self.favorites.as_ref().map(|f| canonical(f.root())).transpose()?.unwrap_or_default();
+        Ok(vec![(root_key(Provider::Claude), canonical(self.claude.root())?), ("favorites_root".into(), favorites)])
+    }
+
     /// Sessions that exist only in history.jsonl (transcript gone or never indexed). Rows that
-    /// are already indexed unchanged are left alone, so rescans stay quiet.
+    /// are already indexed unchanged are left alone, so rescans stay quiet. Each goes to the
+    /// project of the path it was typed in.
     fn import_history(&self, db: &Db, emit: &mut dyn FnMut(ScanEvent)) -> Result<usize> {
         let by_project = load_history(&self.claude.history_file())?;
         let cache = self.claude.paste_cache_dir();
         let sources = db.session_sources()?;
         let mut written = 0;
         for (key, rows) in &by_project {
-            let project_id = db.upsert_project(key, rows.first().map(|r| r.project.as_str()))?;
+            let first_path = rows.first().map(|r| r.project.as_str());
+            let group_project = db.upsert_project(Some(key), first_path)?;
             for s in history_sessions(key, rows, &cache) {
-                if sources.get(&s.id) == Some(&Source::Transcript) {
+                if sources.get(&s.id) == Some(&Origin::Transcript) {
                     continue;
                 }
                 if sources.contains_key(&s.id) && db.session(&s.id)?.as_ref() == Some(&s) {
                     continue;
                 }
+                let project_id = match s.project_path.as_deref() {
+                    path if path == first_path => group_project,
+                    path => db.upsert_project(Some(key), path)?,
+                };
                 db.upsert_session(&s, project_id)?;
                 emit_session(db, &s.id, emit)?;
                 written += 1;
@@ -252,6 +266,11 @@ impl Indexer {
         }
         Ok(written)
     }
+}
+
+/// The `meta` key of a provider's data directory: `claude_root`.
+fn root_key(provider: Provider) -> String {
+    format!("{}_root", provider.as_str())
 }
 
 fn plan_for(f: &TranscriptFile, state: Option<&IndexState>) -> Plan {
@@ -321,29 +340,32 @@ fn stale_files(db: &Db, parsed: &[Parsed]) -> Result<HashSet<PathBuf>> {
 
 fn write_parsed(db: &Db, p: &Parsed) -> Result<()> {
     let f = &p.file;
+    let id = f.id();
     let existing = match p.plan {
-        Plan::Append(_) => db.session(&f.session_id)?.filter(|s| s.source == Source::Transcript),
+        Plan::Append(_) => db.session(&id)?.filter(|s| s.origin == Origin::Transcript),
         _ => None,
     };
-    let mut s = existing.unwrap_or_else(|| SessionSummary::transcript(&f.session_id, &f.project_key, &f.path));
+    let mut s = existing.unwrap_or_else(|| SessionSummary::transcript(&f.session_id, &f.encoded_dir, &f.path));
     if !matches!(p.plan, Plan::Append(_)) {
-        db.delete_messages(&f.session_id)?;
-        db.delete_usage(&f.session_id, Some(""))?;
+        db.delete_messages(&id)?;
+        db.delete_usage(&id, Some(""))?;
     }
     p.delta.apply(&mut s);
+    s.encoded_dir = Some(f.encoded_dir.clone());
     s.file_path = Some(f.path.clone());
     s.favorite = f.favorite;
-    s.source = Source::Transcript;
+    s.origin = Origin::Transcript;
     s.transcript_missing = false;
     s.updated_at = f.mtime_ms;
     s.file_size = Some(f.size);
     s.subagent_count = p.subagent_count;
-    let project_id = db.upsert_project(&f.project_key, s.cwd.as_deref())?;
+    // the project of the session's first working directory, else whatever its directory is in
+    let project_id = db.upsert_project(Some(&f.encoded_dir), s.cwd.as_deref())?;
     db.upsert_session(&s, project_id)?;
-    db.insert_messages(&f.session_id, &p.messages)?;
-    db.insert_usage(&f.session_id, "", &p.usage)?;
-    db.replace_cache_results(&f.session_id, &p.cache_calls, &p.cache_breaks)?;
-    db.refresh_session_usage(&f.session_id)?;
+    db.insert_messages(&id, &p.messages)?;
+    db.insert_usage(&id, "", &p.usage)?;
+    db.replace_cache_results(&id, &p.cache_calls, &p.cache_breaks)?;
+    db.refresh_session_usage(&id)?;
     db.set_index_state(&f.path, &index_state(p))?;
     Ok(())
 }
@@ -352,17 +374,18 @@ fn write_parsed(db: &Db, p: &Parsed) -> Result<()> {
 /// exist yet; its totals are refreshed once it is written.
 fn write_subagent(db: &Db, p: &Parsed) -> Result<()> {
     let f = &p.file;
+    let id = f.id();
     if !matches!(p.plan, Plan::Append(_)) {
-        db.delete_usage(&f.session_id, Some(&f.agent))?;
+        db.delete_usage(&id, Some(&f.agent))?;
     }
-    db.insert_usage(&f.session_id, &f.agent, &p.usage)?;
+    db.insert_usage(&id, &f.agent, &p.usage)?;
     db.set_index_state(&f.path, &index_state(p))?;
     Ok(())
 }
 
 fn index_state(p: &Parsed) -> IndexState {
     IndexState {
-        session_id: p.file.session_id.clone(),
+        session_id: p.file.id(),
         agent: p.file.agent.clone(),
         size: p.file.size,
         mtime_ns: p.file.mtime_ns,
@@ -371,7 +394,7 @@ fn index_state(p: &Parsed) -> IndexState {
     }
 }
 
-fn emit_session(db: &Db, id: &str, emit: &mut dyn FnMut(ScanEvent)) -> Result<()> {
+fn emit_session(db: &Db, id: &SessionId, emit: &mut dyn FnMut(ScanEvent)) -> Result<()> {
     if let Some(s) = db.session(id)? {
         emit(ScanEvent::Session(s));
     }
@@ -396,7 +419,7 @@ impl<'a> Gone<'a> {
 
 /// Session transcripts that are gone: keep the session row (and what it cost), flag it, drop
 /// the messages. Returns the session ids that were newly marked.
-fn mark_missing(db: &Db, gone: &[(&PathBuf, &IndexState)]) -> Result<Vec<String>> {
+fn mark_missing(db: &Db, gone: &[(&PathBuf, &IndexState)]) -> Result<Vec<SessionId>> {
     let mut missing = Vec::new();
     for (path, state) in gone {
         db.mark_transcript_missing(&state.session_id)?;
@@ -410,7 +433,7 @@ fn mark_missing(db: &Db, gone: &[(&PathBuf, &IndexState)]) -> Result<Vec<String>
 /// Subagent transcripts that are gone. While their session's own transcript is still there the
 /// subagent was deleted on its own and its usage goes too; when the whole session was cleaned up
 /// its usage stays, like the session's own. Returns the sessions whose totals changed.
-fn forget_subagents(db: &Db, gone: &[(&PathBuf, &IndexState)], live_ids: &HashSet<String>) -> Result<BTreeSet<String>> {
+fn forget_subagents(db: &Db, gone: &[(&PathBuf, &IndexState)], live_ids: &HashSet<SessionId>) -> Result<BTreeSet<SessionId>> {
     let mut touched = BTreeSet::new();
     for (path, state) in gone {
         if live_ids.contains(&state.session_id) {
@@ -422,11 +445,11 @@ fn forget_subagents(db: &Db, gone: &[(&PathBuf, &IndexState)], live_ids: &HashSe
     Ok(touched)
 }
 
-/// The index must hold the sessions of one Claude directory and one favorites directory: the
-/// ones it was built from.
-fn check_roots(db: &Db, claude_root: &str, favorites_root: &str) -> Result<()> {
-    for (key, value) in [("claude_root", claude_root), ("favorites_root", favorites_root)] {
-        if db.meta(key)?.is_some_and(|previous| previous != value) { return Err(RootsChanged.into()); }
+/// The index must hold the sessions of one directory per provider and one favorites directory:
+/// the ones it was built from (`Indexer::roots`).
+fn check_roots(db: &Db, roots: &[(String, String)]) -> Result<()> {
+    for (key, value) in roots {
+        if db.meta(key)?.is_some_and(|previous| previous != *value) { return Err(RootsChanged.into()); }
     }
     Ok(())
 }

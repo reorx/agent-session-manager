@@ -2,7 +2,7 @@
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::{Path, PathBuf}, time::Duration};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use crate::model::{HourlyUsage, LedgerSession, SessionUsage, Tokens, UsageRow};
+use crate::model::{HourlyUsage, LedgerSession, Provider, SessionId, SessionUsage, Tokens, UsageRow};
 
 pub const LEDGER_VERSION: i32 = 1;
 const SCHEMA: &str = include_str!("ledger.sql");
@@ -22,14 +22,37 @@ impl std::fmt::Display for LedgerFailure {
 }
 impl std::error::Error for LedgerFailure {}
 
+/// What one provider's ledger gets from an index transaction. Sessions are keyed by their native
+/// id (for Claude also its row key), projects by Claude's encoded directory name, as the ledger
+/// stored them before providers existed.
 #[derive(Default)]
 pub struct LedgerBatch {
+    /// (native session id, agent, response)
     pub responses: Vec<(String, String, UsageRow)>,
+    /// (encoded directory name, real path)
     pub projects: Vec<(String, Option<String>)>,
+    /// Native ids whose metadata and hourly rows are written again.
     pub sessions: BTreeSet<String>,
 }
 impl LedgerBatch {
     pub fn is_empty(&self) -> bool { self.responses.is_empty() && self.projects.is_empty() && self.sessions.is_empty() }
+}
+
+/// Ledger writes split by provider: each provider's usage goes to a ledger of its own, so the
+/// Claude ledger only ever holds Claude's calls. Only the Claude batch is written so far; the
+/// Codex ledger comes with Codex usage (plan `2026-11-23-codex-integration`, P3).
+#[derive(Default)]
+pub struct ProviderBatches {
+    pub claude: LedgerBatch,
+    pub codex: LedgerBatch,
+}
+impl ProviderBatches {
+    pub fn of(&mut self, provider: Provider) -> &mut LedgerBatch {
+        match provider {
+            Provider::Claude => &mut self.claude,
+            Provider::Codex => &mut self.codex,
+        }
+    }
 }
 
 pub struct Ledger { conn: Connection }
@@ -97,10 +120,11 @@ impl Ledger {
     /// The caller should open `source` read-only. Uses the same salvage reader and atomic
     /// upserts as index upgrades; repeated imports keep the same responses and hourly totals.
     pub fn salvage_into_ledger(&self, source: &Connection) -> Result<()> {
-        let batch = read_responses(source, None)?;
-        self.write(&batch, source)
+        let batches = read_responses(source, None)?;
+        self.write(&batches.claude, source)
     }
 
+    /// Write Claude's `batch`, reading the sessions' metadata from `index`.
     pub fn write(&self, batch: &LedgerBatch, index: &Connection) -> Result<()> {
         // Read the index before starting a ledger transaction, preserving source error identity.
         let sessions = read_sessions(index, &batch.sessions)?;
@@ -207,13 +231,27 @@ fn write_project(conn: &Connection, key: &str, path: Option<&str>) -> Result<()>
     Ok(())
 }
 pub(crate) fn missing_schema(e: &rusqlite::Error) -> bool {
-    matches!(e, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.starts_with("no such table:") || msg.starts_with("no such column:"))
+    let msg = match e {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg,
+        // what `prepare` reports, with where in the statement
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        _ => return false,
+    };
+    msg.starts_with("no such table:") || msg.starts_with("no such column:")
 }
+/// The ledger's metadata of Claude sessions `ids` (native ids), from an index of this version or
+/// of an older one (before providers, sessions were keyed by bare id and projects by name).
 fn read_sessions(index: &Connection, ids: &BTreeSet<String>) -> Result<Vec<LedgerSession>> {
-    let mut stmt = match index.prepare(
-        "SELECT s.id,p.encoded_dir,p.path,s.title,s.first_prompt,s.entrypoint,s.is_background,s.started_at,s.updated_at
-         FROM sessions s JOIN projects p ON p.id=s.project_id WHERE s.id=?1 AND s.source='transcript'") {
-        Err(e) if missing_schema(&e) => return Ok(Vec::new()),
+    const CURRENT: &str = "SELECT s.native_id,s.encoded_dir,p.path,s.title,s.first_prompt,s.entrypoint,s.is_background,s.started_at,s.updated_at
+         FROM sessions s JOIN projects p ON p.id=s.project_id
+         WHERE s.provider='claude' AND s.native_id=?1 AND s.source='transcript' AND s.encoded_dir IS NOT NULL";
+    const BEFORE_PROVIDERS: &str = "SELECT s.id,p.encoded_dir,p.path,s.title,s.first_prompt,s.entrypoint,s.is_background,s.started_at,s.updated_at
+         FROM sessions s JOIN projects p ON p.id=s.project_id WHERE s.id=?1 AND s.source='transcript'";
+    let mut stmt = match index.prepare(CURRENT) {
+        Err(e) if missing_schema(&e) => match index.prepare(BEFORE_PROVIDERS) {
+            Err(e) if missing_schema(&e) => return Ok(Vec::new()),
+            result => result?,
+        },
         result => result?,
     };
     let mut out=Vec::new();
@@ -230,15 +268,17 @@ fn read_sessions(index: &Connection, ids: &BTreeSet<String>) -> Result<Vec<Ledge
     Ok(out)
 }
 
-/// Read old indexes without depending on their current schema version or stored costs.
-pub(crate) fn read_responses(source: &Connection, ids: Option<&BTreeSet<String>>) -> Result<LedgerBatch> {
-    let mut batch=LedgerBatch::default();
+/// Read old indexes without depending on their current schema version or stored costs. `ids`
+/// are row keys; the responses come back split by the provider their row key names (an index
+/// from before providers has Claude's only).
+pub(crate) fn read_responses(source: &Connection, ids: Option<&BTreeSet<String>>) -> Result<ProviderBatches> {
+    let mut batches=ProviderBatches::default();
     let mut sql = "SELECT session_id,agent,msg_id,model,ts,input,cache_write_5m,cache_write_1h,cache_read,output,web_search,fast FROM api_usage".to_owned();
     if ids.is_some() {
         sql.push_str(" WHERE session_id IN (SELECT value FROM json_each(?1))");
     }
     let mut stmt=match source.prepare(&sql) {
-        Err(e) if missing_schema(&e) => return Ok(batch),
+        Err(e) if missing_schema(&e) => return Ok(batches),
         result => result?,
     };
     let mut rows = match ids {
@@ -246,21 +286,25 @@ pub(crate) fn read_responses(source: &Connection, ids: Option<&BTreeSet<String>>
         None => stmt.query([])?,
     };
     while let Some(r)=rows.next()? {
-        let sid:String=r.get(0)?;
-        batch.sessions.insert(sid.clone());
-        batch.responses.push((sid,r.get(1)?,UsageRow {msg_id:r.get(2)?,model:r.get(3)?,ts:r.get(4)?,input:r.get::<_,i64>(5)? as u64,
+        let id=SessionId::from_row_key(&r.get::<_,String>(0)?);
+        let batch=batches.of(id.provider());
+        batch.sessions.insert(id.native().to_owned());
+        batch.responses.push((id.native().to_owned(),r.get(1)?,UsageRow {msg_id:r.get(2)?,model:r.get(3)?,ts:r.get(4)?,input:r.get::<_,i64>(5)? as u64,
             cache_write_5m:r.get::<_,i64>(6)? as u64,cache_write_1h:r.get::<_,i64>(7)? as u64,cache_read:r.get::<_,i64>(8)? as u64,output:r.get::<_,i64>(9)? as u64,web_search:r.get::<_,i64>(10)? as u64,fast:r.get(11)?,cost_usd:None}));
     }
     if ids.is_none() {
         match source.prepare("SELECT id FROM sessions WHERE source='transcript'") {
             Ok(mut stmt) => {
-                batch.sessions.extend(stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+                for key in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                    let id=SessionId::from_row_key(&key?);
+                    batches.of(id.provider()).sessions.insert(id.native().to_owned());
+                }
             }
             Err(e) if missing_schema(&e) => {}
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(batch)
+    Ok(batches)
 }
 
 // As for the index, simultaneous WAL switches can fail immediately instead of honoring

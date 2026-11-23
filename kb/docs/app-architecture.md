@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-11-20
+updated: 2026-11-23
 tags:
   - architecture
   - threads
@@ -193,14 +193,14 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 
 ## 详情的读取
 
-`Store::read_conversation(session_id, 记录文件路径, 项目目录, matcher)` 把请求交给 `asm-reader` 线程，返回这次请求的 `seq`。线程读文件（core 的 `read_conversation`，给了 matcher 就顺便标出命中），再在同一条线程上转换成回合卡（app 的 `conversation::build`），发出 `Conversation` 事件。
+`Store::read_conversation(session_id, 记录文件路径, 项目目录, matcher)` 把请求交给 `asm-reader` 线程，返回这次请求的 `seq`。线程读文件（core 的 `read_conversation`，给了 matcher 就顺便标出命中），再在同一条线程上转换成回合卡（app 的 `conversation::build`），发出 `Conversation` 事件。`session_id` 是 core 的 `SessionId`（来源 + 原始 ID），事件带回同一个值，主线程用它和行的 `SessionRow.session_id` 比较，不比行的字符串 id。
 
 读取线程的队列里是 `ReadRequest`，三种：
 
 | 请求 | 入口 | 做什么 | 回应 |
 |---|---|---|---|
 | `Conversation` | `Store::read_conversation(lane, …)` | 读记录文件 | `Conversation` |
-| `History` | `Store::read_history(lane, session_id, project_key, matcher)` | 读 `history.jsonl` 里这个 History session 的 prompt（core `history_prompts`，分组和表格一致），每个 prompt 一张卡（`conversation_from_history`） | `Conversation`，和记录文件的同一种事件 |
+| `History` | `Store::read_history(lane, session_id, encoded_dir, matcher)`（`session_id` 是带来源的 `SessionId`，`encoded_dir` 是 `history.jsonl` 分组用的目录名） | 读 `history.jsonl` 里这个 History session 的 prompt（core `history_prompts`，分组和表格一致），每个 prompt 一张卡（`conversation_from_history`） | `Conversation`，和记录文件的同一种事件 |
 | `Export` | `Store::export(记录文件, 目标路径)` | core `read_transcript` 得到和 `asm transcript` 逐字相同的 TXT，写到目标路径 | `Exported { dest, result }`：成功是跳过的坏行数，失败是说明。不走 `Failed`，那个事件会把状态栏改成索引出错 |
 
 - **新请求取代旧请求，做法照搬搜索，只对 `Conversation` / `History` 生效，按通道（`ReadLane`）分开取代。** 会话表的详情面板（`Table`）和 Usage 的抽屉（`Usage`）各有一条通道：`seq` 仍由一个全局计数器分配、全局唯一，`Newest` 按通道记各自最新的 `seq`。线程每次醒来先把队列里积压的请求取完，其中的导出按到达顺序全部执行，`Conversation` / `History` 每条通道只读它最后一个；开始读之前和读完之后各看一次这条通道最新的 `seq`，过期就不发。所以快速换行时只有最后选中的那个 session 被读，界面收到的同一通道的 `Conversation` 事件序号只增不减；界面仍要按 `seq` 和对应面板的 session 核对再用（`conversation_seq` 属于会话表，`usage_drawer.seq` 属于抽屉）。分通道的原因：在 Usage 里改 Project / Kind / Model 会让会话表重新选中一行（`relocate_selection` → `open_conversation`），这时马上在抽屉里开一个 session，单通道的话会话表那次读取被丢掉，详情面板停在 Loading；`reads_of_the_two_panels_do_not_supersede_each_other` 和 `the_drawer_and_the_detail_panel_keep_their_own_sessions` 守着这一点。导出没有 `seq`，换行再快也不会被丢掉（`store.rs` 的 `an_export_is_not_superseded_by_a_conversation_request`）
@@ -342,6 +342,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 - **凡是可能改变上述状态的操作之后都尝试保存，内容与上次保存的相同就不写盘。** 表格的任何变动都会触发一次尝试，包括与视图状态无关的变动，所以比较是必须的
 - **读取时尽量宽容。** 文件不存在或内容损坏用默认值；缺少的字段取默认值，不认识的字段忽略。新版本加字段不需要迁移，旧文件照常可用。新加的字段必须有合理的默认值，例如 Kind 筛选的默认是全选
 - **选中还在等待恢复时保存，写进去的是等待恢复的那个 id。** 否则启动后行还没出现就改了一次过滤条件，上次的选中就丢了
+- **项目筛选和隐藏的项目按目录名保存，界面里按项目键用。** 行的 `project_key` 是项目的真实路径（没有路径时才是 `~/.claude/projects/` 下的目录名），`Filter.project` / `Filter.hidden_projects` 存的也是它；写 `state.json` 时用 `model::saved_project_name` 换回目录名（行的 `encoded_dir`，没有行时把路径编码成目录名），所以 1.0 写的文件和新版写的文件格式相同，旧版也读得懂。读回来后行每次变化都跑 `Filter::resolve_saved_projects`：不是任何行项目键的名字，按目录名找到行，换成那一行的项目键（同一个目录名对应几个项目时取最近更新的）；隐藏的名字换成全部对应的项目键。行还没到时名字原样留着，不影响过滤
 - 文件是索引同目录下的 `state.json`，环境变量 `ASM_STATE` 可以改到别处。验收时用一次性的文件，保证从默认视图开始
 
 ## 出错时

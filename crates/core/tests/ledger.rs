@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use agent_session_core::{index::{Db, Indexer, SCHEMA_VERSION}, ledger::{Ledger, LedgerBatch, LEDGER_VERSION}, claude::paths::ledger_path, model::UsageRow};
+use agent_session_core::{index::{Db, Indexer, SCHEMA_VERSION}, ledger::{Ledger, LedgerBatch, LEDGER_VERSION}, claude::paths::ledger_path, model::{SessionId, UsageRow}};
 use rusqlite::Connection;
 
 fn scan(sb: &Sandbox, db: &mut Db) { Indexer::new(sb.claude.clone(),None).scan(db,&mut |_|{}).unwrap(); }
@@ -55,13 +55,13 @@ fn ledger_upserts_keep_the_first_timestamp_and_refresh_all_price_groups() {
 fn a_scan_writes_responses_sessions_projects_and_hourly_rows_to_the_ledger() {
     let sb=sandbox(); let mut db=Db::open(&sb.db_path()).unwrap(); scan(&sb,&mut db);
     assert_eq!(count(&ledger(&sb),"responses"),count(db.conn(),"api_usage"));
-    let u=db.ledger_usage(Some(&[S1.into()])).unwrap().unwrap();
-    let s=db.session(S1).unwrap().unwrap();
+    let u=db.ledger_usage(Some(&[SessionId::claude(S1)])).unwrap().unwrap();
+    let s=db.session(&SessionId::claude(S1)).unwrap().unwrap();
     assert_eq!(u.len(),1); assert_eq!(u[0].session.project_key,ALPHA);
     assert_eq!(u[0].session.title,s.display_title()); assert_eq!(u[0].session.entrypoint,s.entrypoint);
     assert_eq!(u[0].session.project_path,s.project_path);
     for s in db.ledger_usage(None).unwrap().unwrap() {
-        let rows=db.usage(&s.session.id).unwrap();
+        let rows=db.usage(&SessionId::claude(s.session.id.as_str())).unwrap();
         let mut tokens=agent_session_core::model::Tokens::default();
         for r in &rows {tokens.add(&r.tokens());}
         let mut hourly=agent_session_core::model::Tokens::default();
@@ -85,21 +85,21 @@ fn deleting_transcripts_then_scanning_and_rebuilding_leaves_the_ledger_unchanged
     let sb=sandbox(); let mut db=Db::open(&sb.db_path()).unwrap(); scan(&sb,&mut db);
     let before=snapshot(&sb); remove_s1(&sb); scan(&sb,&mut db);
     Indexer::new(sb.claude.clone(),None).rebuild(&mut db,&mut |_|{}).unwrap();
-    assert_eq!(snapshot(&sb),before); assert!(db.usage(S1).unwrap().is_empty());
+    assert_eq!(snapshot(&sb),before); assert!(db.usage(&SessionId::claude(S1)).unwrap().is_empty());
 }
 #[test]
 fn a_subagent_deleted_on_its_own_leaves_the_index_but_stays_in_the_ledger() {
     let sb=sandbox(); let mut db=Db::open(&sb.db_path()).unwrap(); scan(&sb,&mut db);
-    let before=snapshot(&sb); let n=db.usage(S1).unwrap().len();
+    let before=snapshot(&sb); let n=db.usage(&SessionId::claude(S1)).unwrap().len();
     std::fs::remove_dir_all(sb.root().join("projects").join(ALPHA).join(S1)).unwrap(); scan(&sb,&mut db);
-    assert!(db.usage(S1).unwrap().len()<n); assert_eq!(snapshot(&sb),before);
+    assert!(db.usage(&SessionId::claude(S1)).unwrap().len()<n); assert_eq!(snapshot(&sb),before);
 }
 #[test]
 fn a_rewritten_transcript_does_not_remove_ledger_rows() {
     let sb=sandbox(); let mut db=Db::open(&sb.db_path()).unwrap(); scan(&sb,&mut db);
-    let before=snapshot(&sb); let n=db.usage(S1).unwrap().len();
+    let before=snapshot(&sb); let n=db.usage(&SessionId::claude(S1)).unwrap().len();
     std::fs::write(sb.transcript(ALPHA,S1),"").unwrap(); scan(&sb,&mut db);
-    assert!(db.usage(S1).unwrap().len()<n); assert_eq!(snapshot(&sb),before);
+    assert!(db.usage(&SessionId::claude(S1)).unwrap().len()<n); assert_eq!(snapshot(&sb),before);
 }
 #[test]
 fn an_index_of_another_version_is_copied_into_the_ledger_before_it_is_rebuilt() {
@@ -131,7 +131,7 @@ fn a_corrupt_ledger_is_renamed_aside_and_refilled_from_the_index() {
     std::fs::write(ledger_path(&sb.db_path()),b"garbage").unwrap();
     let db=Db::open(&sb.db_path()).unwrap();
     assert_eq!(snapshot(&sb),before); assert_eq!(count(db.conn(),"index_state"),states);
-    assert!(db.session(S1).unwrap().is_some());
+    assert!(db.session(&SessionId::claude(S1)).unwrap().is_some());
     assert!(std::fs::read_dir(sb.tmp.path()).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with("usage-ledger.corrupt-")));
 }
 #[test]
@@ -168,19 +168,19 @@ fn two_indexes_in_one_directory_share_the_ledger_without_double_counting() {
 #[test]
 fn a_failed_scan_leaves_nothing_in_the_ledger() {
     let db=Db::open_in_memory().unwrap();
-    let err=db.transaction::<()>(|db|{ db.insert_usage("s","",&[row("a")])?; anyhow::bail!("deliberate failure") }).unwrap_err();
+    let err=db.transaction::<()>(|db|{ db.insert_usage(&SessionId::claude("s"),"",&[row("a")])?; anyhow::bail!("deliberate failure") }).unwrap_err();
     assert!(err.to_string().contains("deliberate failure"));
-    db.upsert_project("p",None).unwrap(); // would flush stale pending
+    db.upsert_project(Some("p"),None).unwrap(); // would flush stale pending
     assert!(db.ledger_usage(None).unwrap().unwrap().is_empty());
     assert_eq!(count(db.conn(),"api_usage"),0);
 }
 #[test]
 fn session_info_survives_a_rebuild_that_brings_the_session_back_from_history() {
     let sb=sandbox(); let mut db=Db::open(&sb.db_path()).unwrap(); scan(&sb,&mut db);
-    let before=db.ledger_usage(Some(&[S1.into()])).unwrap().unwrap();
+    let before=db.ledger_usage(Some(&[SessionId::claude(S1)])).unwrap().unwrap();
     remove_s1(&sb); Indexer::new(sb.claude.clone(),None).rebuild(&mut db,&mut |_|{}).unwrap();
-    assert_eq!(db.session(S1).unwrap().unwrap().source,agent_session_core::model::Source::History);
-    assert_eq!(db.ledger_usage(Some(&[S1.into()])).unwrap().unwrap(),before);
+    assert_eq!(db.session(&SessionId::claude(S1)).unwrap().unwrap().origin,agent_session_core::model::Origin::History);
+    assert_eq!(db.ledger_usage(Some(&[SessionId::claude(S1)])).unwrap().unwrap(),before);
 }
 
 #[test]
@@ -188,11 +188,11 @@ fn a_failed_ledger_write_rolls_back_the_index_and_clears_pending() {
     let sb=sandbox(); let db=Db::open(&sb.db_path()).unwrap();
     db.set_meta("sentinel","keep").unwrap();
     ledger(&sb).execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON responses BEGIN SELECT RAISE(ABORT,'deliberate ledger failure'); END;").unwrap();
-    let err=db.transaction(|db|db.insert_usage("s","",&[row("a")])).unwrap_err();
+    let err=db.transaction(|db|db.insert_usage(&SessionId::claude("s"),"",&[row("a")])).unwrap_err();
     assert!(format!("{err:#}").contains("deliberate ledger failure"));
     assert_eq!(count(db.conn(),"api_usage"),0);
     ledger(&sb).execute_batch("DROP TRIGGER fail_write;").unwrap();
-    db.upsert_project("p",None).unwrap();
+    db.upsert_project(Some("p"),None).unwrap();
     assert!(db.ledger_usage(None).unwrap().unwrap().is_empty());
     assert_eq!(db.meta("sentinel").unwrap().as_deref(),Some("keep"));
 }
@@ -269,12 +269,12 @@ fn corruption_during_a_write_recovers_uncommitted_index_usage() {
     let before=count(db.conn(),"api_usage");
     ledger(&sb).execute_batch("PRAGMA writable_schema=ON; UPDATE sqlite_master SET rootpage=2147483647 WHERE name='responses'; PRAGMA schema_version=9001; PRAGMA writable_schema=OFF;").unwrap();
     db.transaction(|db| {
-        db.insert_usage(S1,"",&[row("after-damage")])?;
-        db.refresh_session_usage(S1)
+        db.insert_usage(&SessionId::claude(S1),"",&[row("after-damage")])?;
+        db.refresh_session_usage(&SessionId::claude(S1))
     }).unwrap();
     assert_eq!(count(db.conn(),"api_usage"),before+1);
     assert_eq!(count(&ledger(&sb),"responses"),before+1);
-    assert!(db.session(S1).unwrap().is_some());
+    assert!(db.session(&SessionId::claude(S1)).unwrap().is_some());
 }
 
 #[test]
@@ -282,16 +282,16 @@ fn the_ledger_commits_before_the_index_and_retry_does_not_double_count() {
     let sb=sandbox(); let mut db=Db::open(&sb.db_path()).unwrap(); scan(&sb,&mut db);
     let before=count(db.conn(),"api_usage");
     let err=db.transaction(|db| {
-        db.conn().execute_batch("PRAGMA defer_foreign_keys=ON; INSERT INTO sessions(id,project_id) VALUES('invalid',-1);")?;
-        db.insert_usage(S1,"",&[row("before-commit")])?;
-        db.refresh_session_usage(S1)
+        db.conn().execute_batch("PRAGMA defer_foreign_keys=ON; INSERT INTO sessions(id,native_id,project_id) VALUES('invalid','invalid',-1);")?;
+        db.insert_usage(&SessionId::claude(S1),"",&[row("before-commit")])?;
+        db.refresh_session_usage(&SessionId::claude(S1))
     }).unwrap_err();
     assert!(format!("{err:#}").contains("FOREIGN KEY constraint failed"));
     assert_eq!(count(db.conn(),"api_usage"),before);
     assert_eq!(count(&ledger(&sb),"responses"),before+1);
     db.transaction(|db| {
-        db.insert_usage(S1,"",&[row("before-commit")])?;
-        db.refresh_session_usage(S1)
+        db.insert_usage(&SessionId::claude(S1),"",&[row("before-commit")])?;
+        db.refresh_session_usage(&SessionId::claude(S1))
     }).unwrap();
     assert_eq!(count(&ledger(&sb),"responses"),before+1);
     assert_eq!(count(db.conn(),"api_usage"),before+1);
@@ -321,13 +321,13 @@ fn a_failed_recovery_cannot_silently_disable_future_ledger_writes() {
     let moved=sb.tmp.path().join("moved-store");
     std::fs::rename(&dir,&moved).unwrap();
     std::fs::write(&dir,"blocks reopening the ledger").unwrap();
-    let first=db.transaction(|db|db.insert_usage(S1,"",&[row("recovery-fails")]));
+    let first=db.transaction(|db|db.insert_usage(&SessionId::claude(S1),"",&[row("recovery-fails")]));
     assert!(format!("{:#}",first.unwrap_err()).contains("recreate ledger"));
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&moved,&dir).unwrap();
-    let second=db.transaction(|db|db.insert_usage(S1,"",&[row("must-not-skip")]));
+    let second=db.transaction(|db|db.insert_usage(&SessionId::claude(S1),"",&[row("must-not-skip")]));
     assert!(format!("{:#}",second.unwrap_err()).contains("ledger"));
-    assert!(!db.usage(S1).unwrap().iter().any(|r|r.msg_id=="must-not-skip"));
+    assert!(!db.usage(&SessionId::claude(S1)).unwrap().iter().any(|r|r.msg_id=="must-not-skip"));
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn shared_ledger_busy_remains_classifiable() {
     let db = Db::open(&sb.db_path()).unwrap();
     let lock = ledger(&sb);
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let error = db.transaction(|db| db.insert_usage("review", "", &[row("busy")])).unwrap_err();
+    let error = db.transaction(|db| db.insert_usage(&SessionId::claude("review"), "", &[row("busy")])).unwrap_err();
     assert!(agent_session_core::index::is_busy(&error), "{error:#}");
     assert_eq!(count(db.conn(), "api_usage"), 0);
 }
@@ -363,17 +363,17 @@ fn a_failed_standalone_usage_write_rolls_back_and_can_be_retried_after_reopen() 
     let sb = sandbox();
     let mut db = Db::open(&sb.db_path()).unwrap();
     scan(&sb, &mut db);
-    let before = db.usage(S1).unwrap();
+    let before = db.usage(&SessionId::claude(S1)).unwrap();
     ledger(&sb).execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON responses BEGIN SELECT RAISE(ABORT,'standalone failure'); END;").unwrap();
-    let error = db.insert_usage(S1, "", &[row("standalone-failed")]).unwrap_err();
+    let error = db.insert_usage(&SessionId::claude(S1), "", &[row("standalone-failed")]).unwrap_err();
     assert!(format!("{error:#}").contains("standalone failure"));
-    assert_eq!(db.usage(S1).unwrap(), before, "failed writes must not leave committed index rows");
+    assert_eq!(db.usage(&SessionId::claude(S1)).unwrap(), before, "failed writes must not leave committed index rows");
     ledger(&sb).execute_batch("DROP TRIGGER fail_write;").unwrap();
     drop(db);
     let db = Db::open(&sb.db_path()).unwrap();
-    assert_eq!(db.usage(S1).unwrap(), before);
-    db.insert_usage(S1, "", &[row("standalone-failed")]).unwrap();
-    assert_eq!(db.usage(S1).unwrap().len(), before.len() + 1);
+    assert_eq!(db.usage(&SessionId::claude(S1)).unwrap(), before);
+    db.insert_usage(&SessionId::claude(S1), "", &[row("standalone-failed")]).unwrap();
+    assert_eq!(db.usage(&SessionId::claude(S1)).unwrap().len(), before.len() + 1);
     assert_eq!(ledger(&sb).query_row("SELECT count(*) FROM responses WHERE msg_id='standalone-failed'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
 }
 
@@ -382,16 +382,16 @@ fn standalone_project_and_usage_refresh_roll_back_when_the_ledger_fails() {
     let sb = sandbox();
     let mut db = Db::open(&sb.db_path()).unwrap();
     scan(&sb, &mut db);
-    let before = db.session(S1).unwrap().unwrap();
+    let before = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     ledger(&sb).execute_batch("CREATE TRIGGER fail_project BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT,'project failure'); END;").unwrap();
-    let error = db.upsert_project(ALPHA, Some("/must-not-stick")).unwrap_err();
+    let error = db.upsert_project(Some(ALPHA), Some("/must-not-stick")).unwrap_err();
     assert!(format!("{error:#}").contains("project failure"));
-    assert_eq!(db.session(S1).unwrap().unwrap().project_path, before.project_path);
+    assert_eq!(db.session(&SessionId::claude(S1)).unwrap().unwrap().project_path, before.project_path);
     ledger(&sb).execute_batch("DROP TRIGGER fail_project; CREATE TRIGGER fail_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'session failure'); END;").unwrap();
     db.conn().execute("UPDATE api_usage SET input=input+100 WHERE session_id=?1", [S1]).unwrap();
-    let error = db.refresh_session_usage(S1).unwrap_err();
+    let error = db.refresh_session_usage(&SessionId::claude(S1)).unwrap_err();
     assert!(format!("{error:#}").contains("session failure"));
-    let after = db.session(S1).unwrap().unwrap();
+    let after = db.session(&SessionId::claude(S1)).unwrap().unwrap();
     assert_eq!(after.tokens_in, before.tokens_in);
     assert_eq!(after.model_usage, before.model_usage);
 }
@@ -482,15 +482,15 @@ fn a_version_rebuild_corrects_iterations_in_the_ledger_but_keeps_deleted_session
     std::fs::write(sb.transcript(ALPHA, "iterations"), &fixture).unwrap();
     let mut db = Db::open(&sb.db_path()).unwrap();
     scan(&sb, &mut db);
-    let deleted = db.ledger_usage(Some(&[S1.into()])).unwrap().unwrap();
+    let deleted = db.ledger_usage(Some(&[SessionId::claude(S1)])).unwrap().unwrap();
     // Seed the exact v6 result: outer zeros, but the 5m/1h detail was already counted.
     let old = UsageRow { msg_id: "iteration-0".into(), model: "claude-sonnet-5".into(),
         ts: 1794823200000, input: 0, output: 0, cache_read: 0,
         cache_write_5m: 20, cache_write_1h: 80, web_search: 0, fast: false,
         cost_usd: Some(0.000370) };
     db.transaction(|db| {
-        db.insert_usage("iterations", "", &[old])?;
-        db.refresh_session_usage("iterations")
+        db.insert_usage(&SessionId::claude("iterations"), "", &[old])?;
+        db.refresh_session_usage(&SessionId::claude("iterations"))
     }).unwrap();
     assert_eq!(ledger(&sb).query_row("SELECT cache_read FROM responses WHERE session_id='iterations' AND msg_id='iteration-0'", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
     db.set_user_version_for_test(6);
@@ -498,15 +498,86 @@ fn a_version_rebuild_corrects_iterations_in_the_ledger_but_keeps_deleted_session
     remove_s1(&sb);
     let mut db = Db::open(&sb.db_path()).unwrap();
     assert_eq!(count(db.conn(), "sessions"), 0, "v6 must trigger a schema rebuild");
-    assert_eq!(db.ledger_usage(Some(&[S1.into()])).unwrap().unwrap(), deleted);
+    assert_eq!(db.ledger_usage(Some(&[SessionId::claude(S1)])).unwrap().unwrap(), deleted);
     scan(&sb, &mut db);
     let corrected = ledger(&sb).query_row("SELECT input,output,cache_read,cache_write_5m,cache_write_1h FROM responses WHERE session_id='iterations' AND msg_id='iteration-0'", [],
         |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).unwrap();
     assert_eq!(corrected, (2,223,364422,20,80));
-    let usage = db.ledger_usage(Some(&["iterations".into()])).unwrap().unwrap();
+    let usage = db.ledger_usage(Some(&[SessionId::claude("iterations")])).unwrap().unwrap();
     let mut tokens = agent_session_core::model::Tokens::default();
     for h in &usage[0].hours { tokens.add(&h.tokens); }
     assert_eq!((tokens.input,tokens.output,tokens.cache_read,tokens.cache_write_5m,tokens.cache_write_1h,tokens.web_search), (203002,4723,376422,1220,380,2));
     assert_eq!(usage[0].hours.iter().map(|h| h.responses).sum::<u64>(), 2);
-    assert_eq!(db.ledger_usage(Some(&[S1.into()])).unwrap().unwrap(), deleted);
+    assert_eq!(db.ledger_usage(Some(&[SessionId::claude(S1)])).unwrap().unwrap(), deleted);
+}
+
+/// What `read_responses` and `read_sessions` touch of an index the installed 1.0 built (schema
+/// version 9): sessions keyed by bare id, projects keyed by the encoded directory name.
+const SCHEMA_9_SUBSET: &str = "
+    CREATE TABLE projects (id INTEGER PRIMARY KEY, encoded_dir TEXT NOT NULL UNIQUE, path TEXT, agent TEXT NOT NULL DEFAULT 'claude-code');
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, id_known INTEGER NOT NULL DEFAULT 1, project_id INTEGER NOT NULL REFERENCES projects(id),
+        file_path TEXT, source TEXT NOT NULL DEFAULT 'transcript', transcript_missing INTEGER NOT NULL DEFAULT 0, title TEXT,
+        first_prompt TEXT NOT NULL DEFAULT '', entrypoint TEXT, is_background INTEGER NOT NULL DEFAULT 0, started_at INTEGER,
+        updated_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE api_usage (session_id TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '', msg_id TEXT NOT NULL, model TEXT NOT NULL,
+        ts INTEGER NOT NULL, input INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL, cache_write_1h INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL, output INTEGER NOT NULL, web_search INTEGER NOT NULL, fast INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL, PRIMARY KEY (session_id, agent, msg_id)) WITHOUT ROWID;
+    PRAGMA user_version = 9;";
+
+fn add_old_response(old: &std::path::Path, msg_id: &str) {
+    Connection::open(old).unwrap().execute(
+        "INSERT INTO api_usage VALUES (?1, '', ?2, 'claude-sonnet-5', 3600000, 100, 20, 30, 40, 50, 1, 0, NULL)", [S1, msg_id]).unwrap();
+}
+
+/// The new default index starts empty next to the one the installed app keeps using. Before it
+/// is built the first time, the usage only the old index holds goes into the shared ledger: each
+/// response once, the old file read and left as it was.
+#[test]
+fn a_new_default_index_salvages_the_old_index_beside_it_once() {
+    let sb = sandbox();
+    let dir = sb.tmp.path().join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("index.sqlite");
+    let c = Connection::open(&old).unwrap();
+    c.execute_batch(SCHEMA_9_SUBSET).unwrap();
+    c.execute("INSERT INTO projects (id, encoded_dir, path) VALUES (1, ?1, '/Users/me/Code/alpha')", [ALPHA]).unwrap();
+    c.execute("INSERT INTO sessions (id, project_id, title, updated_at) VALUES (?1, 1, 'Parser refactor', 5)", [S1]).unwrap();
+    drop(c);
+    add_old_response(&old, "m1");
+    add_old_response(&old, "m2");
+    // the installed app already put m1 into the ledger they share
+    let mut batch = LedgerBatch::default();
+    batch.responses.push((S1.into(), "".into(), row("m1")));
+    Ledger::open(&ledger_path(&old)).unwrap().write(&batch, &Connection::open_in_memory().unwrap()).unwrap();
+    let ledger_of = || Connection::open(ledger_path(&old)).unwrap();
+    let responses = || ledger_of().query_row("SELECT count(*) FROM responses WHERE session_id = ?1", [S1], |r| r.get::<_, i64>(0)).unwrap();
+
+    let db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
+    assert_eq!(responses(), 2, "m2 came over, m1 is there once");
+    let project: String = ledger_of().query_row("SELECT project_key FROM sessions WHERE id = ?1", [S1], |r| r.get(0)).unwrap();
+    assert_eq!(project, ALPHA, "the ledger keeps the encoded directory name as the project");
+    assert_eq!(count(db.conn(), "sessions"), 0, "nothing of the old index goes into the new one");
+    let look = Connection::open(&old).unwrap();
+    assert_eq!(look.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), 9, "the old index is not rebuilt");
+    assert_eq!(count(&look, "api_usage"), 2);
+    drop(look);
+
+    add_old_response(&old, "m3");
+    drop(db);
+    let _db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
+    assert_eq!(responses(), 2, "an index that is built already does not salvage again");
+    assert!(old.exists());
+}
+
+#[test]
+fn the_new_default_indexes_have_names_of_their_own_and_know_the_old_ones() {
+    use agent_session_core::claude::paths::{CLI_INDEX_FILE, INDEX_FILE, legacy_index};
+    use std::path::{Path, PathBuf};
+    assert_eq!((INDEX_FILE, CLI_INDEX_FILE), ("index-multi.sqlite", "index-cli-multi.sqlite"));
+    assert_eq!(legacy_index(Path::new("/d/index-multi.sqlite")), Some(PathBuf::from("/d/index.sqlite")));
+    assert_eq!(legacy_index(Path::new("/d/index-cli-multi.sqlite")), Some(PathBuf::from("/d/index-cli.sqlite")));
+    assert_eq!(legacy_index(Path::new("/d/index.sqlite")), None);
+    assert_eq!(legacy_index(Path::new("/tmp/x.sqlite")), None, "an index named on purpose has no old one");
+    assert_eq!(ledger_path(Path::new("/d/index-multi.sqlite")), PathBuf::from("/d/usage-ledger.sqlite"), "the same ledger");
 }

@@ -1,7 +1,7 @@
 //! Durable session snapshots. The main JSONL is the commit marker for discovery.
 use std::{fs::{self, File}, path::{Path, PathBuf}, io::{Read, Seek, SeekFrom}};
 use anyhow::{Result, Context, ensure};
-use crate::{claude::{paths::ClaudeDir, discover::discover_transcripts}, config::canonical_root};
+use crate::{claude::{paths::ClaudeDir, discover::discover_transcripts}, config::canonical_root, model::{Provider, SessionId}};
 
 #[derive(Clone, Debug)]
 pub enum Trash { System, Dir(PathBuf) }
@@ -21,10 +21,18 @@ fn transcript(root: &Path, project: &str, id: &str) -> Result<PathBuf> {
     validate_component(project)?; validate_component(id)?;
     Ok(root.join("claude/projects").join(project).join(format!("{id}.jsonl")))
 }
-pub fn original_exists(claude: &ClaudeDir, project: &str, id: &str) -> bool {
-    claude.projects_dir().join(project).join(format!("{id}.jsonl")).is_file()
+/// Favorites hold Claude sessions only so far: their snapshots mirror Claude's directory layout.
+fn claude_native(id: &SessionId) -> Result<&str> {
+    ensure!(id.provider() == Provider::Claude, "favorites of {} sessions are not supported", id.provider().as_str());
+    Ok(id.native())
 }
-pub fn save(root: &Path, source: &Path, project: &str, id: &str) -> Result<()> {
+/// Claude still has the record file of session `id` in the encoded project directory `project`.
+pub fn original_exists(claude: &ClaudeDir, project: &str, id: &SessionId) -> bool {
+    id.provider() == Provider::Claude && claude.projects_dir().join(project).join(format!("{}.jsonl", id.native())).is_file()
+}
+/// Snapshot the record file `source` of session `id`, from the encoded project directory `project`.
+pub fn save(root: &Path, source: &Path, project: &str, id: &SessionId) -> Result<()> {
+    let id = claude_native(id)?;
     let target = transcript(root, project, id)?;
     ensure!(!discover_transcripts(&ClaudeDir::new(root.join("claude")))?.iter().any(|f| f.session_id == id), "already a favorite");
     ensure!(!target.with_extension("").try_exists()?, "orphan favorite directory exists; recover it before saving this session");
@@ -86,7 +94,8 @@ fn truncate_partial_line(file: &mut File) -> Result<()> {
     }
     file.set_len(0)?; Ok(())
 }
-pub fn remove(root: &Path, project: &str, id: &str, trash: &Trash) -> Result<()> {
+pub fn remove(root: &Path, project: &str, id: &SessionId, trash: &Trash) -> Result<()> {
+    let id = claude_native(id)?;
     let path = transcript(root, project, id)?;
     ensure!(path.try_exists()?, "not a favorite");
     let dir = path.with_extension("");
@@ -131,7 +140,7 @@ pub fn migrate_with_commit(old: &Path, new: &Path, claude: &ClaudeDir, commit: i
     let mut report = Migration::default(); let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for f in files {
         if existing.contains(&f.session_id) { report.skipped += 1; continue; }
-        let target = transcript(new, &f.project_key, &f.session_id)?;
+        let target = transcript(new, &f.encoded_dir, &f.session_id)?;
         if let Err(error) = move_session(&f.path, &target) {
             for (from, to) in moved.iter().rev() {
                 move_session(to, from).context(format!("migration failed: {error}; rollback failed"))?;

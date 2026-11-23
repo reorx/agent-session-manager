@@ -148,11 +148,12 @@ pub fn model_slot(model: &str) -> usize {
     match pricing::normalize(model) { "claude-opus-5-5"=>0,"claude-sonnet-5-5"=>1,"claude-fable-5-2"=>2,"claude-haiku-5-5"=>3,_=>4 }
 }
 #[derive(Clone, Debug)]
+/// `project` is a project key (`project_key`); a ledger session also matches by its encoded directory.
 pub struct UsageFilter { pub project: Option<String>, pub cli: bool, pub sdk: bool, pub bg: bool, pub model: Option<String> }
 impl Default for UsageFilter { fn default()->Self {Self{project:None,cli:true,sdk:true,bg:true,model:None}} }
 impl UsageFilter {
     fn accepts(&self,s: &LedgerSession)->bool {
-        self.project.as_ref().is_none_or(|p|p==&s.project_key) && match SessionKind::from_metadata(s.is_background,s.entrypoint.as_deref()) {SessionKind::Cli=>self.cli,SessionKind::Sdk=>self.sdk,SessionKind::Background=>self.bg,SessionKind::History=>false}
+        self.project.as_deref().is_none_or(|p|p==project_key(s)||p==s.project_key) && match SessionKind::from_metadata(s.is_background,s.entrypoint.as_deref()) {SessionKind::Cli=>self.cli,SessionKind::Sdk=>self.sdk,SessionKind::Background=>self.bg,SessionKind::History=>false}
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -167,6 +168,11 @@ pub struct SlotTotals {pub totals:Totals,pub by_model:[Totals;5]}
 pub struct ProjectEntry {pub key:String,pub name:String,pub sessions:usize}
 impl Totals {
     pub fn add(&mut self,other:&Self) {self.responses+=other.responses;self.tokens.add(&other.tokens);self.cost.add(&other.cost);self.unpriced_responses+=other.unpriced_responses;}
+}
+/// The project a ledger session counts under: the index's project key, its real path when the ledger
+/// knows it, else the encoded directory name the ledger keys it by.
+pub fn project_key(s:&LedgerSession)->&str {
+    s.project_path.as_deref().filter(|p|!p.is_empty()).unwrap_or(&s.project_key)
 }
 fn project_name(s:&LedgerSession)->String {
     s.project_path.as_deref().and_then(|p|std::path::Path::new(p).file_name()).and_then(|p|p.to_str()).unwrap_or(&s.project_key).to_string()
@@ -189,7 +195,7 @@ impl UsageData {
             result.totals.add(&t); models.entry(pricing::normalize(&h.model).into()).or_default().add(&t);
             let fresh=!sessions.contains_key(&s.id);
             sessions.entry(s.id.clone()).or_insert_with(||SessionTotal{id:s.id.clone(),title:s.title.clone(),project_name:project_name(s),totals:Totals::default()}).totals.add(&t);
-            let p=projects.entry(s.project_key.clone()).or_insert_with(||ProjectUsage{key:s.project_key.clone(),name:project_name(s),totals:Totals::default(),sessions:0}); p.totals.add(&t); p.sessions+=usize::from(fresh);
+            let p=projects.entry(project_key(s).to_string()).or_insert_with(||ProjectUsage{key:project_key(s).to_string(),name:project_name(s),totals:Totals::default(),sessions:0}); p.totals.add(&t); p.sessions+=usize::from(fresh);
         });
         result.by_model=models.into_iter().collect();result.by_project=projects.into_values().collect();result.by_session=sessions.into_values().collect();
         result.by_model.sort_by(|a,b|b.1.cost.total().total_cmp(&a.1.cost.total()));
@@ -228,7 +234,7 @@ impl UsageData {
     }
     pub fn project_entries(&self)->Vec<ProjectEntry> {
         let mut entries=BTreeMap::<String,ProjectEntry>::new();
-        for s in self.sessions.values().filter(|s|s.hours.iter().any(|h|h.responses>0)) {entries.entry(s.session.project_key.clone()).or_insert_with(||ProjectEntry{key:s.session.project_key.clone(),name:project_name(&s.session),sessions:0}).sessions+=1;}
+        for s in self.sessions.values().filter(|s|s.hours.iter().any(|h|h.responses>0)) {entries.entry(project_key(&s.session).to_string()).or_insert_with(||ProjectEntry{key:project_key(&s.session).to_string(),name:project_name(&s.session),sessions:0}).sessions+=1;}
         entries.into_values().collect()
     }
     /// Sessions with at least one call inside `span`, their subagents' calls included, of `model`

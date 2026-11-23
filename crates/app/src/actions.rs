@@ -57,7 +57,7 @@ pub fn available(row: &SessionRow, original_exists: bool, dir_exists: bool) -> S
     let copy_id = if row.id_known { Ok(()) } else { Err(NO_ID) };
     let original = if original_exists { Ok(()) } else { Err(FAVORITE_ONLY) };
     let resumable = transcript.and(copy_id).and(original);
-    let resume = resumable.ok().and_then(|_| resume_command(&row.id, &row.project_path, dir_exists));
+    let resume = resumable.ok().and_then(|_| resume_command(&row.session_id, &row.project_path, dir_exists));
     SessionActions {
         favorite: transcript,
         // an id unfit for a command line has no command either
@@ -74,7 +74,7 @@ pub fn available(row: &SessionRow, original_exists: bool, dir_exists: bool) -> S
 pub fn check(row: &SessionRow, claude: &ClaudeDir) -> SessionActions {
     let dir = Path::new(row.project_path.as_ref());
     let dir_exists = dir.is_absolute() && dir.is_dir();
-    let original_exists = !row.favorite || favorites::original_exists(claude, &row.project_key, &row.id);
+    let original_exists = !row.favorite || favorites::original_exists(claude, row.encoded_dir.as_deref().unwrap_or_default(), &row.session_id);
     available(row, original_exists, dir_exists)
 }
 
@@ -154,7 +154,8 @@ impl AppRoot {
 
     pub(crate) fn copy_session_id(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.run_action(id, |a| a.copy_id, window, cx, |_, row, _, window, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(row.id.to_string()));
+            // the id the client knows the session by
+            cx.write_to_clipboard(ClipboardItem::new_string(row.session_id.native().to_string()));
             window.push_notification("已复制 session ID", cx);
         });
     }
@@ -235,7 +236,7 @@ mod tests {
     // `gpui_kit::*` exports gpui's own `test` attribute; name the standard one explicitly.
     use core::prelude::v1::test;
 
-    use agent_session_core::model::SessionSummary;
+    use agent_session_core::model::{SessionId, SessionSummary};
 
     use super::*;
 
@@ -264,28 +265,28 @@ mod tests {
 
     #[test]
     fn the_resume_command_changes_into_the_project_folder() {
-        assert_eq!(resume_command(ID, "/Users/me/Code/alpha", true).as_deref(), Some("cd '/Users/me/Code/alpha' && claude --resume 11111111-aaaa-4bbb-8ccc-000000000001"));
+        assert_eq!(resume_command(&SessionId::claude(ID), "/Users/me/Code/alpha", true).as_deref(), Some("cd '/Users/me/Code/alpha' && claude --resume 11111111-aaaa-4bbb-8ccc-000000000001"));
         let a = available(&transcript_row(), true, true);
         assert_eq!(enabled(&a), [true; 6]);
-        assert_eq!(a.resume, resume_command(ID, "/Users/me/Code/alpha", true));
+        assert_eq!(a.resume, resume_command(&SessionId::claude(ID), "/Users/me/Code/alpha", true));
     }
 
     #[test]
     fn the_resume_command_quotes_a_path_with_spaces() {
-        assert_eq!(resume_command(ID, "/Users/me/My Code/中文 项目", true).as_deref(), Some(format!("cd '/Users/me/My Code/中文 项目' && claude --resume {ID}").as_str()));
+        assert_eq!(resume_command(&SessionId::claude(ID), "/Users/me/My Code/中文 项目", true).as_deref(), Some(format!("cd '/Users/me/My Code/中文 项目' && claude --resume {ID}").as_str()));
         assert_eq!(
-            resume_command(ID, "/Users/me/O'Brien $HOME `x`", true).as_deref(),
+            resume_command(&SessionId::claude(ID), "/Users/me/O'Brien $HOME `x`", true).as_deref(),
             Some(format!(r"cd '/Users/me/O'\''Brien $HOME `x`' && claude --resume {ID}").as_str()),
             "a quote inside the path closes, escapes and reopens; $ and backticks stay literal"
         );
-        assert_eq!(resume_command("1111; rm -rf x", "/p", true), None, "an id that is not a plain session id is never put on a command line");
+        assert_eq!(resume_command(&SessionId::claude("1111; rm -rf x"), "/p", true), None, "an id that is not a plain session id is never put on a command line");
     }
 
     #[test]
     fn the_resume_command_without_a_project_folder_follows_step_0() {
         // Claude Code (2.1.223+) finds a session id in any project, so it resumes from wherever
         // the terminal is (kb/sessions/2026-10-27-asm-m4b-resume.md)
-        assert_eq!(resume_command(ID, "/missing/project", false), Some(format!("claude --resume {ID}")));
+        assert_eq!(resume_command(&SessionId::claude(ID), "/missing/project", false), Some(format!("claude --resume {ID}")));
     }
 
     #[test]
@@ -340,13 +341,13 @@ mod tests {
         let project = dir.path().join("alpha");
         std::fs::create_dir_all(&project).unwrap();
         let mut s = summary(ID, project.to_str().unwrap(), 5000);
-        let original = claude.projects_dir().join(&s.project_key).join(format!("{ID}.jsonl"));
+        let original = claude.projects_dir().join(s.encoded_dir.as_deref().unwrap()).join(format!("{ID}.jsonl"));
         std::fs::create_dir_all(original.parent().unwrap()).unwrap();
         std::fs::write(&original, "{}\n").unwrap();
 
         let a = check(&builtin_row(&s), &claude);
         assert_eq!(enabled(&a), [true; 6]);
-        assert_eq!(a.resume, resume_command(ID, project.to_str().unwrap(), true));
+        assert_eq!(a.resume, resume_command(&SessionId::claude(ID), project.to_str().unwrap(), true));
 
         s.favorite = true;
         std::fs::remove_file(&original).unwrap();

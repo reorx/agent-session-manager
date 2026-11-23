@@ -15,7 +15,7 @@ use super::query::{Query, TermMask, has_non_ascii_case, indexes};
 use crate::claude::clean::clean_prompt;
 use crate::cost::primary_model;
 use crate::index::Db;
-use crate::model::{SessionSummary, TextKind};
+use crate::model::{SessionId, SessionSummary, TextKind};
 use crate::pricing::normalize;
 
 pub use super::scan::{READ_BUDGET, ScanStats};
@@ -313,7 +313,7 @@ pub struct SessionFilter {
     pub model: Option<String>,
     pub favorites: bool,
     /// The current session, left out.
-    pub exclude: Option<String>,
+    pub exclude: Option<SessionId>,
 }
 
 impl SessionFilter {
@@ -341,10 +341,10 @@ pub fn select_sessions(db: &Db, filter: &SessionFilter) -> Result<Vec<SessionSum
     let mut resolve = |p: &str| real.entry(p.to_string()).or_insert_with(|| resolve_symlinks(Path::new(p))).clone();
     sessions.retain(|s| {
         filter.in_range(s)
-            && filter.exclude.as_deref() != Some(s.id.as_str())
+            && filter.exclude.as_ref() != Some(&s.id)
             && model.as_deref().is_none_or(|m| primary_model(&s.model_usage).is_some_and(|p| normalize(p) == m))
             && (filter.projects.is_empty()
-                || filter.projects.iter().any(|p| p.matches(s.project_path.as_deref(), &s.project_key, &mut resolve)))
+                || filter.projects.iter().any(|p| p.matches(s.project_path.as_deref(), s.encoded_dir.as_deref().unwrap_or(&s.project_key), &mut resolve)))
     });
     Ok(sessions)
 }
@@ -387,7 +387,7 @@ pub struct SearchOutcome {
 /// One session found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionHits {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub updated_at: i64,
     /// Items with at least one TERM, per kind searched (zeros included).
     pub counts: BTreeMap<Kind, u32>,
@@ -445,17 +445,17 @@ fn shown(limit: usize, total: usize) -> usize {
 }
 
 /// A session's number of turns (its `prompt` rows in the index).
-pub fn turn_count(db: &Db, session_id: &str) -> Result<u32> {
+pub fn turn_count(db: &Db, session_id: &SessionId) -> Result<u32> {
     let mut stmt = db.conn().prepare_cached("SELECT count(*) FROM messages WHERE session_id = ?1 AND kind = 'prompt'")?;
-    Ok(stmt.query_row([session_id], |r| r.get(0))?)
+    Ok(stmt.query_row([session_id.row_key()], |r| r.get(0))?)
 }
 
 /// The session's last prompt with text, cleaned of injected tags: the last `prompt` row, so never
 /// a task notification or a compact summary (the parser's `SessionSummary::last_prompt` counts
 /// those, the reference script's way). `None` without one, as for a history-only session.
-pub fn last_prompt(db: &Db, session_id: &str) -> Result<Option<String>> {
+pub fn last_prompt(db: &Db, session_id: &SessionId) -> Result<Option<String>> {
     let mut stmt = db.conn().prepare_cached("SELECT text FROM messages WHERE session_id = ?1 AND kind = 'prompt' AND text <> '' ORDER BY byte_offset DESC")?;
-    let mut rows = stmt.query([session_id])?;
+    let mut rows = stmt.query([session_id.row_key()])?;
     while let Some(row) = rows.next()? {
         let text = clean_prompt(&row.get::<_, String>(0)?);
         if !text.is_empty() {
@@ -599,7 +599,7 @@ impl Row {
 /// The sessions shown, with their snippets and turns (looked up for those only), and how many
 /// were found.
 fn search_index(db: &Db, sessions: &[SessionSummary], query: &Query, kinds: &KindSet, opts: &SearchOptions) -> Result<(Vec<SessionHits>, usize)> {
-    let wanted: HashMap<&str, usize> = sessions.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+    let wanted: HashMap<&str, usize> = sessions.iter().enumerate().map(|(i, s)| (s.id.row_key(), i)).collect();
     let text_kinds: Vec<TextKind> = kinds.kinds().into_iter().filter_map(Kind::text_kind).collect();
     let mut rows: HashMap<i64, Row> = HashMap::new();
     for (t, term) in query.terms().iter().enumerate() {
@@ -631,7 +631,7 @@ fn search_index(db: &Db, sessions: &[SessionSummary], query: &Query, kinds: &Kin
         db.conn().prepare_cached("SELECT byte_offset FROM messages WHERE session_id = ?1 AND kind = 'prompt' ORDER BY byte_offset")?;
     let mut out = Vec::with_capacity(results.len());
     for (mut hits, found) in results {
-        let prompts: Vec<i64> = prompts_of.query_map([&hits.session_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let prompts: Vec<i64> = prompts_of.query_map([hits.session_id.row_key()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         hits.turns = prompts.len() as u32;
         let items: Vec<ItemRef> = found.iter().map(Row::item).collect();
         for i in pick(&items, opts.snippets) {

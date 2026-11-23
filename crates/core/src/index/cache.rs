@@ -6,33 +6,34 @@ use crate::model::*;
 use super::Db;
 
 impl Db {
-    pub fn delete_cache_facts(&self, session: &str) -> Result<()> {
+    pub fn delete_cache_facts(&self, session: &SessionId) -> Result<()> {
         for table in ["cache_calls", "cache_breaks"] {
-            self.conn.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [session])?;
+            self.conn.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [session.row_key()])?;
         }
         Ok(())
     }
 
-    pub fn cache_calls(&self, session: &str) -> Result<Vec<IndexedCacheCall>> {
+    pub fn cache_calls(&self, session: &SessionId) -> Result<Vec<IndexedCacheCall>> {
         self.cache_rows("cache_calls", session)
     }
 
-    pub fn cache_breaks(&self, session: &str) -> Result<Vec<IndexedCacheBreak>> {
+    pub fn cache_breaks(&self, session: &SessionId) -> Result<Vec<IndexedCacheBreak>> {
         self.cache_rows("cache_breaks", session)
     }
 
-    fn cache_rows<T: DeserializeOwned>(&self, table: &str, session: &str) -> Result<Vec<T>> {
+    fn cache_rows<T: DeserializeOwned>(&self, table: &str, session: &SessionId) -> Result<Vec<T>> {
         let mut stmt = self.conn.prepare_cached(&format!("SELECT data FROM {table} WHERE session_id = ?1 ORDER BY byte_offset"))?;
-        let rows = stmt.query_map([session], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([session.row_key()], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
     /// Atomically replace both result tables. Scanner calls share its index/ledger transaction;
     /// standalone callers get that same transaction boundary. No transcript I/O or replay here.
-    pub fn replace_cache_results(&self, session: &str, calls: &[IndexedCacheCall], breaks: &[IndexedCacheBreak]) -> Result<()> {
+    pub fn replace_cache_results(&self, id: &SessionId, calls: &[IndexedCacheCall], breaks: &[IndexedCacheBreak]) -> Result<()> {
         if self.conn.is_autocommit() {
-            return self.transaction(|db| db.replace_cache_results(session, calls, breaks));
+            return self.transaction(|db| db.replace_cache_results(id, calls, breaks));
         }
+        let session = id.row_key();
         self.conn.execute("DELETE FROM cache_calls WHERE session_id = ?1", [session])?;
         self.conn.execute("DELETE FROM cache_breaks WHERE session_id = ?1", [session])?;
         let mut call_stmt = self.conn.prepare_cached("INSERT INTO cache_calls

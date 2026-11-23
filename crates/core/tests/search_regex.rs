@@ -23,7 +23,7 @@ fn transcripts_are_listed_newest_first_with_day_and_project_filters() {
     let files = list_transcripts(&sb.claude, None, None, None).unwrap();
     let ids: Vec<&str> = files.iter().map(|f| f.session_id.as_str()).collect();
     assert_eq!(ids, vec![S3, S2, S5, S1], "mtime desc; subagent files are never scanned");
-    assert_eq!(files[0].project_key, BETA);
+    assert_eq!(files[0].encoded_dir, BETA);
 
     let beta = list_transcripts(&sb.claude, None, None, Some("BETA")).unwrap();
     assert_eq!(beta.len(), 1, "project substring is case-insensitive");
@@ -42,7 +42,7 @@ fn a_match_is_counted_once_per_message_piece_in_conversation_order() {
     assert_eq!(out.total, 3);
     assert_eq!(out.files.len(), 1);
     let f = &out.files[0];
-    assert_eq!(f.session_id, S1);
+    assert_eq!(f.session_id.row_key(), S1);
     assert_eq!(f.mtime_ms, MTIME_S1);
     let roles: Vec<_> = f.matches.iter().map(|m| m.role).collect();
     use agent_session_core::search::regex::MatchRole::*;
@@ -164,7 +164,7 @@ fn limit_stops_after_the_file_that_reaches_it() {
     let out = run(&sb, "e", RegexOptions { limit: 1, ..opts() });
     assert!(out.total >= 1);
     assert_eq!(out.shown, 1);
-    assert_eq!(out.files[0].session_id, S3, "newest file first");
+    assert_eq!(out.files[0].session_id.row_key(), S3, "newest file first");
     assert_eq!(out.files[0].matches.len(), 1);
     assert!(out.files[0].match_count > 1, "the header still reports every match of the file");
     assert!(out.files.len() <= 1, "later files are not scanned once the limit is reached");
@@ -183,7 +183,7 @@ fn a_session_scan_reports_every_session_with_its_match_count_and_first_match() {
     let (seen, summary) = scan(&sb, "parser", 200, &|| false);
     assert_eq!(summary, SessionScan { sessions: 1, matches: 3, scanned: 4, truncated: false, cancelled: false });
     assert_eq!(seen.len(), 1);
-    assert_eq!((seen[0].session_id.as_str(), seen[0].match_count), (S1, 3));
+    assert_eq!((seen[0].session_id.row_key(), seen[0].match_count), (S1, 3));
     assert_eq!(seen[0].matches.len(), 1, "only the first match is kept for the preview");
     match &seen[0].matches[0].snippet {
         Snippet::Text(h) => assert_eq!(h.text, "Here is the plan: refactor the parser."),
@@ -198,7 +198,7 @@ fn a_session_scan_stops_at_the_session_cap_and_says_so() {
     assert!(all.len() > 1 && !full.truncated);
     let (seen, summary) = scan(&sb, "e", 1, &|| false);
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].session_id, S3, "files are scanned in the order given (newest first)");
+    assert_eq!(seen[0].session_id.row_key(), S3, "files are scanned in the order given (newest first)");
     assert!(summary.truncated);
     assert_eq!(summary.sessions, 1);
 }

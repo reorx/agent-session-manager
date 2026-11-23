@@ -112,8 +112,8 @@ impl App {
             ("models", models_text(s)),
             ("subagents", s.subagent_count.to_string()),
         ];
-        let transcript = match (&s.file_path, s.history_only()) {
-            (Some(path), false) => {
+        let transcript = match s.locator().record_file() {
+            Some(path) => {
                 let size = s.file_size.map(|b| format!(" ({})", byte_size(b))).unwrap_or_default();
                 let copy = if card.favorite_copy { " (favorite copy)" } else { "" };
                 format!("{}{size}{copy}", path.display())
@@ -165,7 +165,7 @@ impl App {
             "main_model": primary_model(&s.model_usage),
             "models": models(s),
             "subagents": s.subagent_count,
-            "transcript": s.file_path.as_ref().filter(|_| !history).map(|p| p.display().to_string()),
+            "transcript": s.locator().record_file().map(|p| p.display().to_string()),
             "transcript_bytes": s.file_size.filter(|_| !history),
             "favorite_copy": card.favorite_copy,
             "resume": resume(s, &self.claude).ok(),

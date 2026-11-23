@@ -135,7 +135,7 @@ impl App {
 
     /// Encoded project names matching `arg`: a directory, or a substring of a name.
     pub(crate) fn resolve_project_keys(&self, arg: &str, db: &Db) -> Result<Vec<String>> {
-        let mut known = db.project_keys()?;
+        let mut known = db.encoded_dirs()?;
         // The reference also lists project directories containing only memory or metadata.
         let projects = self.claude.projects_dir();
         if projects.is_dir() {
@@ -181,7 +181,7 @@ impl App {
         let since_ms = args.days.filter(|d| *d > 0.0).map(|d| chrono::Utc::now().timestamp_millis() - (d * 86_400_000.0) as i64);
         let mut shown = 0;
         for key in keys {
-            let infos = db.list_sessions(&ListFilter { favorites_only: args.favorites, project_keys: Some(vec![key.clone()]), since_ms, ..Default::default() })?;
+            let infos = db.list_sessions(&ListFilter { favorites_only: args.favorites, encoded_dirs: Some(vec![key.clone()]), since_ms, ..Default::default() })?;
             let n_hist = infos.iter().filter(|s| s.history_only()).count();
             let (bold, dim, reset) = (self.pal.bold, self.pal.dim, self.pal.reset);
             writeln!(self.out, "{bold}{key}{reset} {dim}({} sessions, {} with transcript){reset}", infos.len(), infos.len() - n_hist)?;
@@ -200,7 +200,7 @@ impl App {
 
     fn print_session(&mut self, info: &SessionSummary, full: bool) -> Result<()> {
         let p = &self.pal;
-        let sid = if info.id_known { info.id.as_str() } else { "(unknown session id)" };
+        let sid = if info.id_known { info.id.row_key() } else { "(unknown session id)" };
         let meta = match info.file_size.filter(|_| !info.history_only()) {
             Some(size) => format!("{} prompts, {}, updated {}", info.user_msg_count, human_size(size), fmt_datetime(Some(info.updated_at))),
             None => format!("{} prompts, updated {}", info.user_msg_count, fmt_datetime(Some(info.updated_at))),
@@ -230,7 +230,7 @@ impl App {
         }
         for info in found.iter().take(limit) {
             if info.favorite { writeln!(self.out, "favorite: {}", info.file_path.as_ref().unwrap().display())?; }
-            writeln!(self.out, "{}{}{}", self.pal.bold, info.project_key, self.pal.reset)?;
+            writeln!(self.out, "{}{}{}", self.pal.bold, info.encoded_dir.as_deref().unwrap_or(&info.project_key), self.pal.reset)?;
             self.print_session(info, true)?;
             writeln!(self.out)?;
         }
@@ -260,7 +260,7 @@ impl App {
         for fm in &outcome.files {
             let p = &self.pal;
             let name = fm.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            writeln!(self.out, "\n{}{}{} {}{name}  (updated {}, {} matches){}", p.bold, fm.project_key, p.reset, p.dim, fmt_datetime(Some(fm.mtime_ms)), fm.match_count, p.reset)?;
+            writeln!(self.out, "\n{}{}{} {}{name}  (updated {}, {} matches){}", p.bold, fm.encoded_dir, p.reset, p.dim, fmt_datetime(Some(fm.mtime_ms)), fm.match_count, p.reset)?;
             for m in &fm.matches {
                 let role = m.role.as_str();
                 let tag = if m.detail.is_empty() { role.to_string() } else { format!("{role}/{}", m.detail) };
@@ -314,7 +314,7 @@ impl App {
             total += hit.count as usize;
             let p = &self.pal;
             let updated = db.session(&hit.session_id)?.map(|s| s.updated_at).unwrap_or(hit.updated_at);
-            writeln!(self.out, "\n{}{}{} {}{}  (updated {}, {} matches){}", p.bold, hit.project_key, p.reset, p.dim, hit.session_id, fmt_datetime(Some(updated)), hit.count, p.reset)?;
+            writeln!(self.out, "\n{}{}{} {}{}  (updated {}, {} matches){}", p.bold, hit.encoded_dir.as_deref().unwrap_or_default(), p.reset, p.dim, hit.session_id, fmt_datetime(Some(updated)), hit.count, p.reset)?;
             let role = match hit.first_role {
                 Role::User => "user",
                 Role::Assistant => "assistant",

@@ -1,14 +1,14 @@
 //! View-model types for the UI. Everything the table renders is pre-formatted into
 //! `SharedString`s so `render_td` never allocates.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_session_core::format::{fmt_datetime, fmt_time, fmt_tokens, fmt_usd};
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::cost::primary_model;
-use agent_session_core::model::{ModelUsage, SessionSummary};
+use agent_session_core::model::{ModelUsage, SessionId, SessionSummary};
 use agent_session_core::pricing::{context_window, display_name, normalize};
 use agent_session_core::session::SessionKind;
 use agent_session_core::usage::{day_start_ms, usage_day};
@@ -58,11 +58,19 @@ const NONE: &str = "—";
 pub struct SessionRow {
     pub favorite: bool,
     pub favorite_path: SharedString,
+    /// The session's row key (`SessionId::row_key`): what the table, the selection and the saved
+    /// state go by. Claude's is its session id.
     pub id: SharedString,
+    /// Which session this is; readers, favorites and resume go by it, not by `id`.
+    pub session_id: SessionId,
     /// False for a history session from before Claude Code recorded session ids: `id` is made up.
     pub id_known: bool,
     pub short_id: SharedString,
+    /// The project: its real path, else Claude's encoded directory name (`SessionSummary::project_key`).
     pub project_key: SharedString,
+    /// Claude's encoded project directory: where its files and its `history.jsonl` group are, and
+    /// what the saved state names projects by. `None` for other providers.
+    pub encoded_dir: Option<SharedString>,
     /// Last segment of the project path.
     pub project: SharedString,
     pub project_path: SharedString,
@@ -268,19 +276,21 @@ impl Kind {
 
 impl SessionRow {
     pub fn from_summary(s: &SessionSummary, catalog: &ModelCatalog) -> SessionRow {
-        let short_id = if s.id_known { s.id.chars().take(8).collect() } else { "(unknown)".to_string() };
+        let short_id = if s.id_known { s.id.native().chars().take(8).collect() } else { "(unknown)".to_string() };
         let context_pct = s.context_ratio(catalog).map(|r| r as f32);
         let files = files_touched(s);
         SessionRow {
             favorite: s.favorite,
             favorite_path: if s.favorite { s.file_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into() } else { NONE.into() },
-            id: s.id.clone().into(),
+            id: s.id.row_key().to_string().into(),
+            session_id: s.id.clone(),
             id_known: s.id_known,
             short_id: short_id.into(),
             project_key: s.project_key.clone().into(),
+            encoded_dir: s.encoded_dir.clone().map(Into::into),
             project: project_name(s).into(),
             project_path: or_none(s.project_path.as_deref().or(s.cwd.as_deref())),
-            transcript_path: s.file_path.clone().filter(|_| !s.history_only()),
+            transcript_path: s.locator().record_file().map(Path::to_path_buf),
             title: single_line(s.display_title()),
             first_prompt: single_line(&s.first_prompt),
             last_prompt: single_line(s.last_prompt.as_deref().unwrap_or("")),
@@ -735,6 +745,46 @@ impl Filter {
     pub fn show_project(&mut self, key: &str) {
         self.hidden_projects.remove(key);
     }
+
+    /// The saved state names projects by Claude's encoded directory (`saved_project_name`), the
+    /// filter by project key: turn each name no row has as its key into the keys of the rows in
+    /// that directory, once such rows are listed. The picked project becomes the most recently
+    /// active of them (a name stands for several paths only when they differ in characters the
+    /// encoding drops); a hidden name hides all of them. Returns whether anything changed.
+    pub fn resolve_saved_projects<'a>(&mut self, rows: impl Iterator<Item = &'a Arc<SessionRow>> + Clone) -> bool {
+        let keys: HashSet<&str> = rows.clone().map(|r| r.project_key.as_ref()).collect();
+        let named = |name: &SharedString| -> Vec<&'a Arc<SessionRow>> {
+            rows.clone().filter(|r| r.encoded_dir.as_ref() == Some(name)).collect()
+        };
+        let mut changed = false;
+        if let Some(name) = self.project.clone().filter(|p| !keys.contains(p.as_ref()))
+            && let Some(row) = named(&name).into_iter().max_by_key(|r| r.updated_at)
+        {
+            self.project = Some(row.project_key.clone());
+            changed = true;
+        }
+        let names: Vec<SharedString> = self.hidden_projects.iter().filter(|h| !keys.contains(h.as_ref())).cloned().collect();
+        for name in names {
+            let resolved: BTreeSet<SharedString> = named(&name).into_iter().map(|r| r.project_key.clone()).collect();
+            if !resolved.is_empty() {
+                self.hidden_projects.remove(&name);
+                self.hidden_projects.extend(resolved);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// How the saved state names project `key`: by Claude's encoded directory, as it always has (an
+/// older version reading the same `state.json` finds it), from a row of the project, else
+/// encoded from the path. A key that is a directory name already stays as it is.
+pub fn saved_project_name<'a>(key: &str, mut rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> String {
+    match rows.find(|r| r.project_key.as_ref() == key).and_then(|r| r.encoded_dir.clone()) {
+        Some(name) => name.to_string(),
+        None if key.starts_with('/') => agent_session_core::claude::paths::encode_project_path(key),
+        None => key.to_string(),
+    }
 }
 
 /// One entry of the Project dropdown.
@@ -817,6 +867,8 @@ pub mod tests {
         let key = agent_session_core::claude::paths::encode_project_path(project_path);
         let mut s = SessionSummary::transcript(id, &key, Path::new("/tmp/x.jsonl"));
         s.project_path = Some(project_path.to_string());
+        // as the index reads it back: the project is the path
+        s.project_key = project_path.to_string();
         s.first_prompt = format!("prompt of {id}");
         s.user_msg_count = 1;
         s.started_at = Some(updated_at - 1000);
@@ -833,14 +885,17 @@ pub mod tests {
         let r = builtin_row(&summary("11111111-aaaa-4bbb-8ccc-000000000001", "/Users/me/Code/alpha", 5000));
         assert_eq!(r.project, "alpha");
         assert_eq!(r.project_path, "/Users/me/Code/alpha");
-        assert_eq!(r.project_key, "-Users-me-Code-alpha");
+        assert_eq!(r.project_key, "/Users/me/Code/alpha", "the project is its path");
+        assert_eq!(r.encoded_dir.as_deref(), Some("-Users-me-Code-alpha"));
         assert_eq!(r.short_id, "11111111");
     }
 
     #[test]
     fn a_row_without_any_path_falls_back_to_the_encoded_key() {
         let mut s = summary("s", "/Users/me/Code/alpha", 5000);
+        // no session of the project told its path: the index keys it by the directory name
         s.project_path = None;
+        s.project_key = "-Users-me-Code-alpha".into();
         assert_eq!(builtin_row(&s).project, "-Users-me-Code-alpha");
         s.cwd = Some("/Users/me/Code/alpha/".into());
         assert_eq!(builtin_row(&s).project, "alpha", "cwd is as good as the project path");
@@ -922,7 +977,7 @@ pub mod tests {
         assert!(!all.matches(&empty), "sessions without a prompt are hidden by default");
         assert!(Filter { show_empty: true, ..Default::default() }.matches(&empty));
 
-        let alpha = Filter { project: Some("-p-alpha".into()), ..Default::default() };
+        let alpha = Filter { project: Some("/p/alpha".into()), ..Default::default() };
         assert!(alpha.matches(&a) && !alpha.matches(&b));
         let recent = Filter { since_ms: Some(15_000), ..Default::default() };
         assert!(!recent.matches(&a) && recent.matches(&b));
@@ -965,7 +1020,7 @@ pub mod tests {
     fn the_kind_filter_stacks_with_project_time_and_empty_sessions() {
         let mut kinds = no_kinds();
         kinds.toggle(Kind::Cli);
-        let cli_alpha = Filter { kinds, project: Some("-p-alpha".into()), since_ms: Some(5_000), ..Default::default() };
+        let cli_alpha = Filter { kinds, project: Some("/p/alpha".into()), since_ms: Some(5_000), ..Default::default() };
         assert!(cli_alpha.matches(&kind_row("a", Kind::Cli)));
         assert!(!cli_alpha.matches(&kind_row("s", Kind::Sdk)), "wrong kind");
         assert!(!cli_alpha.matches(&row("b", "/p/beta", 10_000)), "right kind, wrong project");
@@ -1000,19 +1055,19 @@ pub mod tests {
     fn rows_of_a_hidden_project_are_filtered_out_whatever_else_matches() {
         let (a, b) = (row("a", "/p/alpha", 10_000), row("b", "/p/beta", 20_000));
         let mut filter = Filter::default();
-        filter.hide_project("-p-beta".into());
+        filter.hide_project("/p/beta".into());
         assert!(filter.matches(&a) && !filter.matches(&b));
         assert!(!Filter { show_empty: true, since_ms: Some(1), ..filter.clone() }.matches(&b), "still hidden");
-        filter.show_project("-p-beta");
+        filter.show_project("/p/beta");
         assert_eq!(filter, Filter::default(), "showing it again leaves no trace");
     }
 
     #[test]
     fn hiding_the_picked_project_goes_back_to_all_projects() {
-        let mut filter = Filter { project: Some("-p-beta".into()), ..Default::default() };
-        filter.hide_project("-p-alpha".into());
-        assert_eq!(filter.project.as_deref(), Some("-p-beta"), "another project stays picked");
-        filter.hide_project("-p-beta".into());
+        let mut filter = Filter { project: Some("/p/beta".into()), ..Default::default() };
+        filter.hide_project("/p/alpha".into());
+        assert_eq!(filter.project.as_deref(), Some("/p/beta"), "another project stays picked");
+        filter.hide_project("/p/beta".into());
         assert_eq!(filter.project, None, "otherwise the table would be stuck on an empty project");
         assert!(filter.matches(&row("g", "/p/gamma", 1)));
     }
@@ -1020,13 +1075,13 @@ pub mod tests {
     #[test]
     fn hidden_projects_leave_the_project_list_and_are_listed_apart() {
         let rows = vec![row("a", "/p/alpha", 10_000), row("b", "/p/beta", 20_000), row("c", "/p/alpha", 30_000)];
-        let hidden: BTreeSet<SharedString> = ["-p-alpha".into(), "-p-gone".into()].into();
+        let hidden: BTreeSet<SharedString> = ["/p/alpha".into(), "/p/gone".into()].into();
         let (listed, hidden) = split_hidden(project_entries(rows.iter()), &hidden);
         let names = |entries: &[ProjectEntry]| -> Vec<(String, usize)> { entries.iter().map(|e| (e.name.to_string(), e.count)).collect() };
         assert_eq!(names(&listed), [("beta".to_string(), 1)]);
         assert_eq!(
             names(&hidden),
-            [("alpha".to_string(), 2), ("-p-gone".to_string(), 0)],
+            [("alpha".to_string(), 2), ("/p/gone".to_string(), 0)],
             "a hidden project without any session left is still listed, so it can be shown again"
         );
     }
@@ -1037,7 +1092,7 @@ pub mod tests {
         let entries = project_entries(rows.iter());
         let got: Vec<(&str, usize, i64)> = entries.iter().map(|e| (e.name.as_ref(), e.count, e.last_updated)).collect();
         assert_eq!(got, [("alpha", 2, 30_000), ("beta", 1, 20_000)]);
-        assert_eq!(entries[0].key, "-p-alpha");
+        assert_eq!(entries[0].key, "/p/alpha");
     }
 
     #[test]
@@ -1323,11 +1378,11 @@ pub mod tests {
         let mut kinds = KindSet::default();
         kinds.toggle(Kind::History);
         let base = Filter {
-            project: Some("-p-alpha".into()),
+            project: Some("/p/alpha".into()),
             since_ms: Some(5_000),
             until_ms: Some(20_000),
             kinds,
-            hidden_projects: ["-p-probe".into()].into(),
+            hidden_projects: ["/p/probe".into()].into(),
             active: Some(nov(12)),
             ..Default::default()
         };
@@ -1341,7 +1396,7 @@ pub mod tests {
         let cases: Vec<(Filter, &SessionRow, CallsInRange, &str, Filter)> = vec![
             (Filter { since_ms: Some(15_000), ..base.clone() }, &r, Picked, "Updated", Filter { since_ms: None, until_ms: None, ..base.clone() }),
             (Filter { until_ms: Some(9_000), ..base.clone() }, &r, Picked, "Updated", Filter { since_ms: None, until_ms: None, ..base.clone() }),
-            (Filter { project: Some("-p-beta".into()), ..base.clone() }, &r, Picked, "Project", Filter { project: None, ..base.clone() }),
+            (Filter { project: Some("/p/beta".into()), ..base.clone() }, &r, Picked, "Project", Filter { project: None, ..base.clone() }),
             (Filter { kinds: no_cli, ..base.clone() }, &r, Picked, "Kind", base.clone()),
             // without Active the main model decides, under it the calls in its days
             (Filter { model: opus(), ..no_active.clone() }, &r, Picked, "Model", no_active.clone()),
@@ -1394,12 +1449,12 @@ pub mod tests {
     #[test]
     fn a_row_that_already_shows_relaxes_nothing() {
         let r = row("r", "/p/alpha", 10_000);
-        for filter in [Filter::default(), Filter { project: Some("-p-alpha".into()), since_ms: Some(1), active: Some(nov(1)), ..Default::default() }] {
+        for filter in [Filter::default(), Filter { project: Some("/p/alpha".into()), since_ms: Some(1), active: Some(nov(1)), ..Default::default() }] {
             assert_eq!(filter.relaxed_for(&r, CallsInRange::Picked), (filter.clone(), Vec::new()));
         }
         // a hidden project is not relaxed here: the caller says so and stops
         let mut hidden = Filter::default();
-        hidden.hide_project("-p-alpha".into());
+        hidden.hide_project("/p/alpha".into());
         assert_eq!(hidden.relaxed_for(&r, CallsInRange::Picked), (hidden.clone(), Vec::new()));
     }
 

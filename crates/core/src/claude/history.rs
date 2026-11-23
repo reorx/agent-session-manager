@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use super::clean::clean_prompt;
 use super::paths::{ClaudeDir, encode_project_path};
 pub use crate::model::HistoryPrompt;
-use crate::model::SessionSummary;
+use crate::model::{Provider, SessionId, SessionSummary};
 
 /// Rows without a session id (pre 2025-11) are split into sessions on this gap.
 pub const HISTORY_GAP_MS: i64 = 2 * 3600 * 1000;
@@ -78,7 +78,7 @@ pub struct HistoryGroup<'a> {
 }
 
 /// Use the same grouping for table summaries and detail prompts.
-pub fn group_history<'a>(project_key: &str, rows: &'a [HistoryRow]) -> Vec<HistoryGroup<'a>> {
+pub fn group_history<'a>(encoded_dir: &str, rows: &'a [HistoryRow]) -> Vec<HistoryGroup<'a>> {
     let mut groups: Vec<HistoryGroup<'a>> = Vec::new();
     let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
     let mut anon: Option<usize> = None;
@@ -97,7 +97,7 @@ pub fn group_history<'a>(project_key: &str, rows: &'a [HistoryRow]) -> Vec<Histo
                     None => true,
                 };
                 if start_new {
-                    groups.push(HistoryGroup { id: format!("history:{project_key}:{}", row.timestamp), id_known: false, rows: Vec::new() });
+                    groups.push(HistoryGroup { id: format!("history:{encoded_dir}:{}", row.timestamp), id_known: false, rows: Vec::new() });
                     anon = Some(groups.len() - 1);
                 }
                 groups[anon.unwrap()].rows.push(row);
@@ -107,28 +107,32 @@ pub fn group_history<'a>(project_key: &str, rows: &'a [HistoryRow]) -> Vec<Histo
     groups
 }
 
-/// Read one group's prompts in file order, restoring pastes before cleaning text.
-/// Missing history, projects or session IDs return an empty list, as does load_history.
-pub fn history_prompts(claude: &ClaudeDir, project_key: &str, session_id: &str) -> Result<Vec<HistoryPrompt>> {
+/// Read one group's prompts in file order, restoring pastes before cleaning text. `encoded_dir`
+/// is the session's group (`SessionSummary::encoded_dir`). Missing history, projects or session
+/// IDs return an empty list, as does load_history; so does a session of another provider.
+pub fn history_prompts(claude: &ClaudeDir, encoded_dir: &str, id: &SessionId) -> Result<Vec<HistoryPrompt>> {
+    if id.provider() != Provider::Claude { return Ok(Vec::new()); }
     let projects = load_history(&claude.history_file())?;
-    let Some(rows) = projects.get(project_key) else { return Ok(Vec::new()); };
+    let Some(rows) = projects.get(encoded_dir) else { return Ok(Vec::new()); };
     let cache = claude.paste_cache_dir();
-    Ok(group_history(project_key, rows).into_iter()
-        .find(|g| g.id == session_id)
+    Ok(group_history(encoded_dir, rows).into_iter()
+        .find(|g| g.id == id.native())
         .map(|g| g.rows.into_iter().map(|r| HistoryPrompt {
             ts: r.timestamp,
             text: clean_prompt(&expand_pasted(&r.display, &r.pasted, &cache)),
         }).collect()).unwrap_or_default())
 }
 
-/// Group one project's rows (chronological) into sessions, like the Python reference.
-pub fn history_sessions(project_key: &str, rows: &[HistoryRow], cache_dir: &Path) -> Vec<SessionSummary> {
-    group_history(project_key, rows)
+/// Group one encoded project directory's rows (chronological) into sessions, like the Python
+/// reference. A session id that reads as another provider's row key is left out.
+pub fn history_sessions(encoded_dir: &str, rows: &[HistoryRow], cache_dir: &Path) -> Vec<SessionSummary> {
+    group_history(encoded_dir, rows)
         .into_iter()
+        .filter(|g| SessionId::is_claude_native(&g.id))
         .map(|HistoryGroup { id, id_known: known, rows: grp }| {
             let first = grp.iter().find(|r| !r.display.starts_with('/')).unwrap_or(&grp[0]);
             let last = grp.last().unwrap();
-            let mut s = SessionSummary::history(&id, known, project_key, &grp[0].project);
+            let mut s = SessionSummary::history(&id, known, encoded_dir, &grp[0].project);
             s.first_prompt = clean_prompt(&expand_pasted(&first.display, &first.pasted, cache_dir));
             s.last_prompt = Some(clean_prompt(&expand_pasted(&last.display, &last.pasted, cache_dir)));
             s.user_msg_count = grp.len() as u32;

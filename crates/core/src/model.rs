@@ -5,23 +5,203 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Where a session row comes from: a transcript file, or only `history.jsonl`.
+/// The client that recorded a session. Claude Code is the only one indexed so far; Codex has no
+/// producer yet (plan `2026-11-23-codex-integration`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Provider> {
+        match s {
+            "claude" => Some(Provider::Claude),
+            "codex" => Some(Provider::Codex),
+            _ => None,
+        }
+    }
+}
+
+/// Which session: its provider and the id that provider gave it. Two providers may use the same
+/// native id; they are still two sessions.
+///
+/// The index, the usage ledger and the app's saved state key a session by its row key: Claude's
+/// is the bare native id (so nothing stored before providers existed changes), another
+/// provider's is `<provider>:<native id>`. Only commands for the client itself (resume) take
+/// the native id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId {
+    provider: Provider,
+    /// The row key; the native id is its tail after the provider's prefix.
+    key: String,
+}
+
+impl SessionId {
+    /// Row keys of Codex threads start with this; no Claude session id does.
+    pub const CODEX_PREFIX: &'static str = "codex:";
+
+    pub fn new(provider: Provider, native: impl Into<String>) -> SessionId {
+        let native = native.into();
+        let key = match provider {
+            Provider::Claude => native,
+            Provider::Codex => format!("{}{native}", Self::CODEX_PREFIX),
+        };
+        SessionId { provider, key }
+    }
+
+    pub fn claude(native: impl Into<String>) -> SessionId {
+        Self::new(Provider::Claude, native)
+    }
+
+    pub fn codex(native: impl Into<String>) -> SessionId {
+        Self::new(Provider::Codex, native)
+    }
+
+    /// The identity a row key stands for.
+    pub fn from_row_key(key: &str) -> SessionId {
+        let provider = if key.starts_with(Self::CODEX_PREFIX) { Provider::Codex } else { Provider::Claude };
+        SessionId { provider, key: key.to_string() }
+    }
+
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+
+    /// The id the provider gave the session, for its own commands.
+    pub fn native(&self) -> &str {
+        match self.provider {
+            Provider::Claude => &self.key,
+            Provider::Codex => &self.key[Self::CODEX_PREFIX.len()..],
+        }
+    }
+
+    /// What the index, the ledger and the saved state key the session by.
+    pub fn row_key(&self) -> &str {
+        &self.key
+    }
+
+    /// True for a native id Claude may use: one that does not read as another provider's row key.
+    pub fn is_claude_native(native: &str) -> bool {
+        !native.starts_with(Self::CODEX_PREFIX)
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.key)
+    }
+}
+
+impl Serialize for SessionId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.key)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<SessionId, D::Error> {
+        Ok(SessionId::from_row_key(&String::deserialize(deserializer)?))
+    }
+}
+
+/// Where a session row came from: a transcript file (it may be gone since, see
+/// `SessionSummary::transcript_missing`), or only `history.jsonl`. Not the provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Source {
+pub enum Origin {
     Transcript,
     History,
 }
 
-impl Source {
+impl Origin {
     pub fn as_str(self) -> &'static str {
         match self {
-            Source::Transcript => "transcript",
-            Source::History => "history",
+            Origin::Transcript => "transcript",
+            Origin::History => "history",
         }
     }
 
-    pub fn parse(s: &str) -> Source {
-        if s == "history" { Source::History } else { Source::Transcript }
+    pub fn parse(s: &str) -> Origin {
+        if s == "history" { Origin::History } else { Origin::Transcript }
+    }
+}
+
+/// What a session's content can be read from now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Carrier {
+    /// The record file the client keeps.
+    Transcript,
+    /// The record file is the copy kept by favoriting (the original may or may not be there).
+    Favorite,
+    /// No record file: only the prompts in the input history (`history.jsonl`).
+    History,
+}
+
+impl Carrier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Carrier::Transcript => "transcript",
+            Carrier::Favorite => "favorite",
+            Carrier::History => "history",
+        }
+    }
+}
+
+/// Whether a session can be resumed in its client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resumable {
+    Yes,
+    /// Only while the original record file is there: the favorite copy alone is not enough.
+    IfOriginalExists,
+    No,
+}
+
+/// What a session's content can be reached through, apart from which session it is. Readers,
+/// exports, the Finder action and resume ask it instead of guessing from the row's fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Locator<'a> {
+    pub carrier: Carrier,
+    file: Option<&'a Path>,
+}
+
+impl<'a> Locator<'a> {
+    /// The record file the conversation, an export and the Finder action read; `None` when only
+    /// the input history is left.
+    pub fn record_file(&self) -> Option<&'a Path> {
+        match self.carrier {
+            Carrier::Transcript | Carrier::Favorite => self.file,
+            Carrier::History => None,
+        }
+    }
+
+    /// The conversation is the input history's prompts, not a record file.
+    pub fn reads_history(&self) -> bool {
+        self.record_file().is_none()
+    }
+
+    pub fn can_export(&self) -> bool {
+        self.record_file().is_some()
+    }
+
+    pub fn can_reveal(&self) -> bool {
+        self.record_file().is_some()
+    }
+
+    pub fn resumable(&self) -> Resumable {
+        match (self.carrier, self.file) {
+            (Carrier::Transcript, Some(_)) => Resumable::Yes,
+            (Carrier::Favorite, Some(_)) => Resumable::IfOriginalExists,
+            _ => Resumable::No,
+        }
     }
 }
 
@@ -93,15 +273,19 @@ pub const TITLE_RANK_CUSTOM: u8 = 4;
 /// Everything the table shows for one session. Mirrors the `sessions` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
-    /// Session uuid, or a synthetic `history:<project>:<ts>` id when `id_known` is false.
-    pub id: String,
+    /// Claude's session uuid, or a synthetic `history:<project>:<ts>` id when `id_known` is false.
+    pub id: SessionId,
     pub id_known: bool,
-    /// Encoded project directory name, e.g. `-Users-me-Code-alpha`.
+    /// The project: its real path, else (no session of it ever told the path) the encoded
+    /// directory name. Projects of any provider with one path are one project.
     pub project_key: String,
+    /// Claude's encoded project directory name, e.g. `-Users-me-Code-alpha`: where its files and
+    /// its `history.jsonl` group are, and an alias of the project. `None` for other providers.
+    pub encoded_dir: Option<String>,
     /// Real project path (from `cwd` or history `project`).
     pub project_path: Option<String>,
     pub file_path: Option<PathBuf>,
-    pub source: Source,
+    pub origin: Origin,
     pub transcript_missing: bool,
     pub favorite: bool,
     pub title: Option<String>,
@@ -154,14 +338,15 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
-    fn empty(id: &str, project_key: &str) -> Self {
+    fn empty(id: &str, encoded_dir: &str) -> Self {
         SessionSummary {
-            id: id.to_string(),
+            id: SessionId::claude(id),
             id_known: true,
-            project_key: project_key.to_string(),
+            project_key: encoded_dir.to_string(),
+            encoded_dir: Some(encoded_dir.to_string()),
             project_path: None,
             file_path: None,
-            source: Source::Transcript,
+            origin: Origin::Transcript,
             transcript_missing: false,
             favorite: false,
             title: None,
@@ -203,20 +388,37 @@ impl SessionSummary {
         }
     }
 
-    /// A fresh row for a transcript file, before any record is applied.
-    pub fn transcript(id: &str, project_key: &str, path: &Path) -> Self {
-        let mut s = Self::empty(id, project_key);
+    /// A fresh row for a Claude transcript file in the encoded project directory `encoded_dir`,
+    /// before any record is applied. Its project is the directory until the index knows its path.
+    pub fn transcript(id: &str, encoded_dir: &str, path: &Path) -> Self {
+        let mut s = Self::empty(id, encoded_dir);
         s.file_path = Some(path.to_path_buf());
         s
     }
 
-    /// A fresh row recovered from `history.jsonl`.
-    pub fn history(id: &str, id_known: bool, project_key: &str, project_path: &str) -> Self {
-        let mut s = Self::empty(id, project_key);
+    /// A fresh row recovered from Claude's `history.jsonl`, in the group of `encoded_dir`, typed
+    /// in `project_path`.
+    pub fn history(id: &str, id_known: bool, encoded_dir: &str, project_path: &str) -> Self {
+        let mut s = Self::empty(id, encoded_dir);
         s.id_known = id_known;
-        s.source = Source::History;
+        s.origin = Origin::History;
+        if !project_path.is_empty() {
+            s.project_key = project_path.to_string();
+        }
         s.project_path = Some(project_path.to_string());
         s
+    }
+
+    /// What the session's content can be read from now.
+    pub fn locator(&self) -> Locator<'_> {
+        let carrier = if self.history_only() {
+            Carrier::History
+        } else if self.favorite {
+            Carrier::Favorite
+        } else {
+            Carrier::Transcript
+        };
+        Locator { carrier, file: self.file_path.as_deref() }
     }
 
     /// Title to display: explicit title, else the first line of the first prompt.
@@ -229,7 +431,7 @@ impl SessionSummary {
 
     /// True when the row should be shown as "history only" (no transcript on disk).
     pub fn history_only(&self) -> bool {
-        self.source == Source::History || self.transcript_missing
+        self.origin == Origin::History || self.transcript_missing
     }
 
     /// How full the context window was at the end: last main-thread prompt / the model's window.

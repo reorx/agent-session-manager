@@ -8,7 +8,7 @@ use rusqlite::types::Value as SqlValue;
 
 use super::{Highlighted, Matcher};
 use crate::index::Db;
-use crate::model::{Role, TextKind};
+use crate::model::{Provider, Role, SessionId, TextKind};
 
 /// The app's two scopes: User is every user-side text (`prompt` and `other`), Assistant the
 /// replies. Thinking is in the index for the CLI, not for these.
@@ -39,12 +39,12 @@ impl FtsRoles {
 pub struct FtsQuery {
     pub text: String,
     pub roles: FtsRoles,
-    /// Case-insensitive substring of the encoded project directory name.
+    /// Case-insensitive substring of the Claude project directory name (`SessionSummary::encoded_dir`).
     pub project: Option<String>,
     /// Only messages with `ts >= since_ms`.
     pub since_ms: Option<i64>,
     /// Only these sessions (`None` = all of them).
-    pub sessions: Option<HashSet<String>>,
+    pub sessions: Option<HashSet<SessionId>>,
     /// Maximum number of sessions returned.
     pub limit: usize,
 }
@@ -52,8 +52,9 @@ pub struct FtsQuery {
 /// One session with matches, in the order they appear in the transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionHit {
-    pub session_id: String,
-    pub project_key: String,
+    pub session_id: SessionId,
+    /// The Claude project directory the session is in (`None` for other providers).
+    pub encoded_dir: Option<String>,
     pub count: u32,
     pub first: Highlighted,
     pub first_role: Role,
@@ -126,10 +127,10 @@ fn count_per_session(db: &Db, q: &FtsQuery) -> Result<Vec<(SessionHit, i64)>> {
     }
     let like = needs_like(&q.text);
     // min() makes the bare columns (id, role, ts) come from the first message in conversation order
-    let mut sql = String::from("SELECT m.session_id, p.encoded_dir, s.updated_at, count(*), min(m.byte_offset), m.id, m.role, m.ts FROM ");
+    let mut sql = String::from("SELECT s.provider, s.native_id, s.encoded_dir, s.updated_at, count(*), min(m.byte_offset), m.id, m.role, m.ts FROM ");
     let mut args: Vec<SqlValue> = Vec::new();
     sql.push_str(if like { "messages m" } else { "messages_fts JOIN messages m ON m.id = messages_fts.rowid" });
-    sql.push_str(" JOIN sessions s ON s.id = m.session_id JOIN projects p ON p.id = s.project_id WHERE ");
+    sql.push_str(" JOIN sessions s ON s.id = m.session_id WHERE ");
     if like {
         sql.push_str("m.is_meta = 0");
         for w in &words {
@@ -148,22 +149,23 @@ fn count_per_session(db: &Db, q: &FtsQuery) -> Result<Vec<(SessionHit, i64)>> {
     }
     if let Some(project) = q.project.as_deref().filter(|p| !p.is_empty()) {
         args.push(project.to_lowercase().into());
-        sql.push_str(&format!(" AND instr(lower(p.encoded_dir), ?{}) > 0", args.len()));
+        sql.push_str(&format!(" AND instr(lower(s.encoded_dir), ?{}) > 0", args.len()));
     }
     sql.push_str(" GROUP BY m.session_id");
 
     let mut stmt = db.conn().prepare_cached(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        let provider = Provider::parse(&r.get::<_, String>(0)?).unwrap_or(Provider::Claude);
         let hit = SessionHit {
-            session_id: r.get(0)?,
-            project_key: r.get(1)?,
-            updated_at: r.get(2)?,
-            count: r.get(3)?,
+            session_id: SessionId::new(provider, r.get::<_, String>(1)?),
+            encoded_dir: r.get(2)?,
+            updated_at: r.get(3)?,
+            count: r.get(4)?,
             first: Highlighted::default(),
-            first_role: Role::parse(&r.get::<_, String>(6)?).unwrap_or(Role::User),
-            first_ts: r.get(7)?,
+            first_role: Role::parse(&r.get::<_, String>(7)?).unwrap_or(Role::User),
+            first_ts: r.get(8)?,
         };
-        Ok((hit, r.get::<_, i64>(5)?))
+        Ok((hit, r.get::<_, i64>(6)?))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

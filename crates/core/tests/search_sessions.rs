@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::index::{Db, Indexer};
-use agent_session_core::model::SessionSummary;
+use agent_session_core::model::{SessionId, SessionSummary};
 use agent_session_core::search::query::{Query, QueryError};
 use agent_session_core::search::sessions::{
     Engine, Kind, KindError, KindSet, ProjectMatcher, READ_BUDGET, SearchOptions, SessionFilter, SessionHits, SortBy, search,
@@ -188,7 +188,7 @@ fn run_on(w: &World, sessions: &[SessionSummary], q: &Query, k: &KindSet, snippe
 }
 
 fn ids(hits: &[SessionHits]) -> Vec<&str> {
-    hits.iter().map(|h| h.session_id.as_str()).collect()
+    hits.iter().map(|h| h.session_id.row_key()).collect()
 }
 
 fn count(h: &SessionHits, kind: Kind) -> Option<u32> {
@@ -317,12 +317,12 @@ fn every_concept_must_occur_but_they_may_sit_in_different_items() {
 fn hits_count_items_per_kind_and_per_term() {
     let w = concepts_world();
     let hits = run(&w, &query(&["连不上|offline", "healthz"]), &kinds(None, &[]), 3);
-    let a = hits.iter().find(|h| h.session_id == SA).unwrap();
+    let a = hits.iter().find(|h| h.session_id.row_key() == SA).unwrap();
     assert_eq!((count(a, Kind::Prompt), count(a, Kind::Reply), count(a, Kind::Thinking)), (Some(1), Some(1), Some(0)));
     assert_eq!(count(a, Kind::Other), None, "kinds not searched have no count");
     assert_eq!(a.total(), 2);
     assert_eq!(a.term_hits, vec![1, 1]);
-    let b = hits.iter().find(|h| h.session_id == SB).unwrap();
+    let b = hits.iter().find(|h| h.session_id.row_key() == SB).unwrap();
     assert_eq!((b.total(), b.term_hits.clone()), (1, vec![1, 1]), "one item with both TERMs is one hit");
 }
 
@@ -330,7 +330,7 @@ fn hits_count_items_per_kind_and_per_term() {
 fn snippets_show_kind_turn_time_offset_and_marked_text_best_items_first() {
     let w = concepts_world();
     let hits = run(&w, &query(&["连不上|offline", "healthz"]), &kinds(None, &[]), 3);
-    let a = hits.iter().find(|h| h.session_id == SA).unwrap();
+    let a = hits.iter().find(|h| h.session_id.row_key() == SA).unwrap();
     let shown: Vec<(Kind, Option<u32>, Vec<usize>, String)> =
         a.snippets.iter().map(|s| (s.kind, s.turn, s.terms.clone(), s.text.render("«", "»"))).collect();
     assert_eq!(shown, vec![
@@ -511,7 +511,7 @@ fn both_ways_number_turns_alike_on_the_turn_rule_fixtures() {
         seen += hits.iter().map(|h| h.snippets.len()).sum::<usize>();
     }
     assert!(seen > 40, "covered {seen} items");
-    let rules = sessions.iter().find(|s| s.id.starts_with("00000000")).unwrap();
+    let rules = sessions.iter().find(|s| s.id.row_key().starts_with("00000000")).unwrap();
     let hits = run_on(&w, std::slice::from_ref(rules), &query(&["提问"]), &k, 100);
     let turns: Vec<(Kind, Option<u32>, String)> = hits[0].snippets.iter().map(|s| (s.kind, s.turn, s.text.text.clone())).collect();
     // a record whose uuid a sidechain record, an earlier copy or an isMeta image took is other text
@@ -557,7 +557,7 @@ fn text_before_the_first_prompt_has_no_turn() {
     let hits = run(&w, &query(&["quokka"]), &kinds(Some("all"), &[]), 5);
     let turns: Vec<(Kind, Option<u32>)> = hits[0].snippets.iter().map(|s| (s.kind, s.turn)).collect();
     assert_eq!(turns, vec![(Kind::Prompt, Some(1)), (Kind::Reply, Some(1)), (Kind::Other, None)]);
-    assert_eq!(turn_count(&w.db, SA).unwrap(), 1);
+    assert_eq!(turn_count(&w.db, &SessionId::claude(SA)).unwrap(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -576,7 +576,7 @@ fn filter_world() -> (World, PathBuf) {
 }
 
 fn selected(w: &World, f: &SessionFilter) -> Vec<String> {
-    select_sessions(&w.db, f).unwrap().into_iter().map(|s| s.id).collect()
+    select_sessions(&w.db, f).unwrap().into_iter().map(|s| s.id.row_key().to_string()).collect()
 }
 
 #[test]
@@ -663,7 +663,7 @@ fn home_and_current_session_and_favorites_and_model_filters() {
     let tilde = ProjectMatcher::parse("~/Code", Path::new("/"), Path::new("/Users/me"));
     assert_eq!(selected(&w, &SessionFilter { projects: vec![tilde], ..Default::default() }), vec![SC, SB, SA]);
     let _ = home;
-    assert_eq!(selected(&w, &SessionFilter { exclude: Some(SB.into()), ..Default::default() }), vec![SC, SA]);
+    assert_eq!(selected(&w, &SessionFilter { exclude: Some(SessionId::claude(SB)), ..Default::default() }), vec![SC, SA]);
     w.db.conn().execute("UPDATE sessions SET favorite = 1 WHERE id = ?1", [SA]).unwrap();
     assert_eq!(selected(&w, &SessionFilter { favorites: true, ..Default::default() }), vec![SA]);
     assert_eq!(selected(&w, &SessionFilter { model: Some("opus-5-5".into()), ..Default::default() }).len(), 3);
@@ -674,7 +674,7 @@ fn home_and_current_session_and_favorites_and_model_filters() {
 #[test]
 fn only_the_selected_sessions_are_searched_by_either_way() {
     let w = concepts_world();
-    let sessions: Vec<SessionSummary> = all_sessions(&w).into_iter().filter(|s| s.id != SB).collect();
+    let sessions: Vec<SessionSummary> = all_sessions(&w).into_iter().filter(|s| s.id.row_key() != SB).collect();
     let hits = run_on(&w, &sessions, &query(&["healthz"]), &kinds(None, &[]), 3);
     assert_eq!(ids(&hits), vec![SA]);
 }
@@ -830,13 +830,13 @@ fn real_index_and_scan_agree() {
             let q = Query::parse(&t, false, same).unwrap();
             let index = search(&db, &unchanged, &q, &k, &opts(Some(Engine::Index), 5)).unwrap().sessions;
             let scan = search(&db, &unchanged, &q, &k, &opts(Some(Engine::Scan), 5)).unwrap().sessions;
-            let by_id: HashMap<&str, &SessionHits> = scan.iter().map(|h| (h.session_id.as_str(), h)).collect();
+            let by_id: HashMap<&str, &SessionHits> = scan.iter().map(|h| (h.session_id.row_key(), h)).collect();
             let mut bad = 0;
             for h in &index {
-                if by_id.get(h.session_id.as_str()) != Some(&h) {
+                if by_id.get(h.session_id.row_key()) != Some(&h) {
                     bad += 1;
                     if bad <= 3 {
-                        println!("  differ {}:\n    index {h:?}\n    scan  {:?}", h.session_id, by_id.get(h.session_id.as_str()));
+                        println!("  differ {}:\n    index {h:?}\n    scan  {:?}", h.session_id, by_id.get(h.session_id.row_key()));
                     }
                 }
             }
@@ -890,8 +890,8 @@ fn real_prefilter_keeps_tool_results() {
         };
         let ((on, on_ms), (off, off_ms)) = (run(true), run(false));
         let st = on.scan.as_ref().unwrap();
-        let by_id: HashMap<&str, &SessionHits> = off.sessions.iter().map(|h| (h.session_id.as_str(), h)).collect();
-        let mut bad = on.sessions.iter().filter(|h| by_id.get(h.session_id.as_str()) != Some(h)).count();
+        let by_id: HashMap<&str, &SessionHits> = off.sessions.iter().map(|h| (h.session_id.row_key(), h)).collect();
+        let mut bad = on.sessions.iter().filter(|h| by_id.get(h.session_id.row_key()) != Some(h)).count();
         bad += off.sessions.len().saturating_sub(on.sessions.len());
         let items: u32 = off.sessions.iter().map(SessionHits::total).sum();
         println!(

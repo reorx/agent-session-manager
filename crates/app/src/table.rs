@@ -287,8 +287,8 @@ impl SessionTableDelegate {
         rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         rows.iter()
             .map(|r| SearchTarget {
-                session_id: r.id.to_string(),
-                project_key: r.project_key.to_string(),
+                session_id: r.session_id.clone(),
+                encoded_dir: r.encoded_dir.as_deref().unwrap_or_default().to_string(),
                 path: r.transcript_path.clone(),
                 updated_at: r.updated_at,
             })
@@ -646,7 +646,7 @@ mod tests {
     fn the_filter_and_the_sort_survive_new_data() {
         let mut d = delegate();
         d.set_rows(vec![with_prompts("a", "/p/x", 100, 5), with_prompts("b", "/p/y", 200, 9), with_prompts("c", "/p/x", 300, 1)]);
-        d.set_filter(Filter { project: Some("-p-x".into()), ..Default::default() });
+        d.set_filter(Filter { project: Some("/p/x".into()), ..Default::default() });
         d.set_sort("prompts", ColumnSort::Descending);
         assert_eq!(ids(&d), ["a", "c"]);
         d.upsert(vec![with_prompts("d", "/p/x", 50, 7), with_prompts("e", "/p/y", 500, 99)]);
@@ -695,7 +695,7 @@ mod tests {
         d.add_hits(vec![("a".into(), hit(2)), ("b".into(), hit(7))]);
         d.add_hits(vec![("c".into(), hit(1))]);
         assert_eq!(ids(&d), ["c", "b", "a"], "batches add up; newest first as always");
-        d.set_filter(Filter { project: Some("-p-x".into()), ..Default::default() });
+        d.set_filter(Filter { project: Some("/p/x".into()), ..Default::default() });
         assert_eq!(ids(&d), ["c", "a"], "the project filter still applies");
         d.set_search(false);
         d.set_filter(Filter::default());
@@ -729,10 +729,10 @@ mod tests {
     fn search_targets_are_the_filtered_sessions_newest_first() {
         let mut d = delegate();
         d.set_rows(vec![row("a", "/p/x", 100), row("b", "/p/y", 200), row("c", "/p/x", 300), history("h", "/p/x", 400)]);
-        d.set_filter(Filter { project: Some("-p-x".into()), ..Default::default() });
+        d.set_filter(Filter { project: Some("/p/x".into()), ..Default::default() });
         d.set_search(true);
         let targets = d.search_targets();
-        let got: Vec<(&str, bool)> = targets.iter().map(|t| (t.session_id.as_str(), t.path.is_some())).collect();
+        let got: Vec<(&str, bool)> = targets.iter().map(|t| (t.session_id.row_key(), t.path.is_some())).collect();
         assert_eq!(got, [("h", false), ("c", true), ("a", true)], "hits do not narrow the targets; history has no transcript");
     }
 
@@ -741,7 +741,7 @@ mod tests {
         let mut d = delegate();
         d.set_rows(vec![row("a", "/p/x", 100), row("p1", "/p/probe", 200)]);
         let mut filter = Filter::default();
-        filter.hide_project("-p-probe".into());
+        filter.hide_project("/p/probe".into());
         assert!(d.set_filter(filter));
         assert_eq!(ids(&d), ["a"]);
         d.upsert(vec![row("p2", "/p/probe", 900), row("b", "/p/y", 300)]);
@@ -906,7 +906,7 @@ mod tests {
         d.set_compare_model(Some("claude-fable-5-2".into()));
         let p = d.projection().unwrap();
         assert_eq!((p.target.as_ref(), p.actual, p.predicted), ("claude-fable-5-2", 60.0, 120.0), "an unpriced main model is left out of both");
-        d.set_filter(Filter { project: Some("-p-x".into()), ..Default::default() });
+        d.set_filter(Filter { project: Some("/p/x".into()), ..Default::default() });
         assert_eq!(d.projection().map(|p| (p.actual, p.predicted)), Some((20.0, 40.0)), "the filter narrows it");
         d.set_compare_model(None);
         assert_eq!(d.projection(), None);
@@ -934,7 +934,7 @@ mod tests {
         let mut d = delegate();
         d.set_rows(vec![priced("a", "/p/x", 100, Some(1.0), None), priced("b", "/p/y", 200, Some(2.5), None), priced("c", "/p/x", 300, None, None)]);
         assert_eq!(d.shown_cost, 3.5);
-        d.set_filter(Filter { project: Some("-p-x".into()), ..Default::default() });
+        d.set_filter(Filter { project: Some("/p/x".into()), ..Default::default() });
         assert_eq!(d.shown_cost, 1.0, "the filter narrows it");
         d.set_search(true);
         d.add_hits(vec![("c".into(), hit(1))]);
@@ -963,7 +963,7 @@ mod tests {
         assert_eq!(ids(&d), ["c", "b", "a", "old"], "a set without the filter changes nothing");
         assert!(d.set_filter(active_on("2026-11-12", "2026-11-12")));
         assert_eq!(ids(&d), ["b", "a", "old"]);
-        assert!(d.set_filter(Filter { project: Some("-p-x".into()), since_ms: Some(50), ..active_on("2026-11-12", "2026-11-12") }));
+        assert!(d.set_filter(Filter { project: Some("/p/x".into()), since_ms: Some(50), ..active_on("2026-11-12", "2026-11-12") }));
         assert_eq!(ids(&d), ["a"], "with the project, the Updated range and the hidden empty session");
         assert!(d.row_by_id("c").is_some(), "every row is still there, shown or not");
         assert!(d.row_by_id("nope").is_none());
@@ -977,7 +977,7 @@ mod tests {
         d.set_active_ids(set(&["a", "c", "d"]));
         assert_eq!(ids(&d), ["d", "c", "a"]);
 
-        assert!(d.set_filter(Filter { project: Some("-p-x".into()), since_ms: Some(50), ..Default::default() }));
+        assert!(d.set_filter(Filter { project: Some("/p/x".into()), since_ms: Some(50), ..Default::default() }));
         assert_eq!(ids(&d), ["d", "c", "a"], "cleared: the other filters stay");
         assert!(d.is_active("b"), "without the filter every session counts as active");
     }
@@ -1013,9 +1013,9 @@ mod tests {
         let mut d = delegate();
         d.set_rows(vec![row("a", "/p/x", 100), row("b", "/p/x", 200), row("c", "/p/y", 300)]);
         d.set_active_ids(set(&["a", "c"]));
-        d.set_filter(Filter { project: Some("-p-x".into()), ..active_on("2026-11-12", "2026-11-12") });
+        d.set_filter(Filter { project: Some("/p/x".into()), ..active_on("2026-11-12", "2026-11-12") });
         d.set_search(true);
-        let targets: Vec<String> = d.search_targets().into_iter().map(|t| t.session_id).collect();
+        let targets: Vec<String> = d.search_targets().into_iter().map(|t| t.session_id.row_key().to_string()).collect();
         assert_eq!(targets, ["a"], "a search looks only into the sessions the filters, Active included, let through");
         d.add_hits(vec![("a".into(), hit(1)), ("b".into(), hit(1))]);
         assert_eq!(ids(&d), ["a"]);

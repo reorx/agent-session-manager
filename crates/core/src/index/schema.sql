@@ -1,19 +1,33 @@
 -- Agent Session Manager index. Bump SCHEMA_VERSION in db.rs whenever this file changes:
 -- the whole index is rebuilt from disk, nothing here is the source of truth.
 
+-- One per real path, whatever provider's sessions it has. A project no session told the path of
+-- is keyed by Claude's encoded directory name until one does (Db::upsert_project).
 CREATE TABLE projects (
   id INTEGER PRIMARY KEY,
-  encoded_dir TEXT NOT NULL UNIQUE,     -- '-Users-reorx-Code-scripts'
-  path TEXT,                            -- '/Users/reorx/Code/scripts' from cwd / history.project
-  agent TEXT NOT NULL DEFAULT 'claude-code'
+  key TEXT NOT NULL UNIQUE,             -- '/Users/reorx/Code/scripts', else '-Users-reorx-Code-scripts'
+  path TEXT                             -- the real path (from cwd / history.project); NULL when key is a name
 );
 
+-- Claude's encoded directory names ('-Users-reorx-Code-scripts') and the projects they stand for:
+-- how names saved before projects had paths (state.json, the ledger) find them. A name encodes
+-- several paths when they differ only in characters the encoding drops ('/a/b_c', '/a/b.c').
+CREATE TABLE project_aliases (
+  alias TEXT NOT NULL,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  PRIMARY KEY (alias, project_id)
+) WITHOUT ROWID;
+
 CREATE TABLE sessions (
-  id TEXT PRIMARY KEY,                  -- session uuid, or 'history:<project>:<ts>' when id_known = 0
+  id TEXT PRIMARY KEY,                  -- row key: Claude's native id, 'codex:<thread id>' for Codex
+  provider TEXT NOT NULL DEFAULT 'claude' CHECK (provider IN ('claude', 'codex')),
+  native_id TEXT NOT NULL,              -- session uuid, or 'history:<project>:<ts>' when id_known = 0
   id_known INTEGER NOT NULL DEFAULT 1,
   project_id INTEGER NOT NULL REFERENCES projects(id),
+  encoded_dir TEXT,                     -- Claude's project directory / history group; NULL for others
   file_path TEXT,
-  source TEXT NOT NULL DEFAULT 'transcript',   -- 'transcript' | 'history'
+  source TEXT NOT NULL DEFAULT 'transcript',   -- origin, not provider: 'transcript' | 'history'
+  carrier TEXT NOT NULL DEFAULT 'transcript' CHECK (carrier IN ('transcript', 'favorite', 'history')),
   transcript_missing INTEGER NOT NULL DEFAULT 0,
   title TEXT,
   title_rank INTEGER NOT NULL DEFAULT 0,
@@ -50,10 +64,13 @@ CREATE TABLE sessions (
   context_tokens INTEGER,
   context_peak INTEGER,
   context_model TEXT,
-  favorite INTEGER NOT NULL DEFAULT 0
+  favorite INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (provider, native_id)
 );
 CREATE INDEX sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX sessions_project ON sessions(project_id, updated_at DESC);
+-- find_by_prefix: a range on native_id
+CREATE INDEX sessions_native ON sessions(native_id);
 
 CREATE TABLE session_tool_counts (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

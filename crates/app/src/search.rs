@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use agent_session_core::claude::discover::TranscriptFile;
 use agent_session_core::index::Db;
+use agent_session_core::model::{Provider, SessionId};
 use agent_session_core::search::fts::{self, FtsQuery, FtsRoles};
 use agent_session_core::search::regex::{FileMatches, Match, RegexOptions, RoleSet, Snippet, ToolLineKind, scan_sessions};
 use agent_session_core::search::{Highlighted, Matcher};
@@ -108,8 +109,9 @@ impl SearchOptions {
 /// One session a search may look into.
 #[derive(Clone, Debug)]
 pub struct SearchTarget {
-    pub session_id: String,
-    pub project_key: String,
+    pub session_id: SessionId,
+    /// Claude's encoded project directory of the transcript (empty for other providers).
+    pub encoded_dir: String,
     /// `None` for history-only sessions: nothing to scan in regex mode.
     pub path: Option<PathBuf>,
     pub updated_at: i64,
@@ -253,7 +255,7 @@ impl Worker {
         let hits: Vec<(SharedString, Arc<RowHit>)> = outcome
             .hits
             .iter()
-            .map(|hit| (hit.session_id.clone().into(), Arc::new(row_hit(hit.count, hit.first_role.as_str(), &hit.first))))
+            .map(|hit| (hit.session_id.row_key().to_string().into(), Arc::new(row_hit(hit.count, hit.first_role.as_str(), &hit.first))))
             .collect();
         let found = Found {
             sessions: hits.len(),
@@ -278,7 +280,7 @@ impl Worker {
             MAX_RESULT_SESSIONS,
             &|| latest.load(Ordering::SeqCst) != seq,
             &mut |batch| {
-                let hits = batch.iter().map(|file| (file.session_id.clone().into(), Arc::new(file_hit(file)))).collect();
+                let hits = batch.iter().map(|file| (file.session_id.row_key().to_string().into(), Arc::new(file_hit(file)))).collect();
                 events.send_blocking(SearchEvent::Hits { seq, hits }).ok();
             },
         );
@@ -286,12 +288,16 @@ impl Worker {
     }
 }
 
-/// Only the path is read by the scan; the file's stat fields are the indexer's business.
+/// Only the path is read by the scan; the file's stat fields are the indexer's business. The scan
+/// reads Claude transcripts only so far.
 fn transcript_of(target: &SearchTarget) -> Option<TranscriptFile> {
+    if target.session_id.provider() != Provider::Claude {
+        return None;
+    }
     Some(TranscriptFile {
         favorite: false,
-        project_key: target.project_key.clone(),
-        session_id: target.session_id.clone(),
+        encoded_dir: target.encoded_dir.clone(),
+        session_id: target.session_id.native().to_string(),
         agent: String::new(),
         path: target.path.clone()?,
         size: 0,
@@ -398,8 +404,8 @@ mod tests {
             .iter()
             .map(|s| SearchTarget {
                 session_id: s.id.clone(),
-                project_key: s.project_key.clone(),
-                path: s.file_path.clone().filter(|_| !s.history_only()),
+                encoded_dir: s.encoded_dir.clone().unwrap_or_default(),
+                path: s.locator().record_file().map(std::path::Path::to_path_buf),
                 updated_at: s.updated_at,
             })
             .collect();
@@ -479,7 +485,7 @@ mod tests {
     #[test]
     fn only_the_given_targets_are_searched() {
         let f = fixture();
-        let others: Vec<SearchTarget> = f.targets.iter().filter(|t| t.session_id != S1).cloned().collect();
+        let others: Vec<SearchTarget> = f.targets.iter().filter(|t| t.session_id.row_key() != S1).cloned().collect();
         let (hits, summary) = run(&f, "parser", SearchOptions::default(), others.clone());
         assert!(hits.is_empty() && summary.total_sessions == Some(0), "text mode");
         let (hits, summary) = run(&f, "parser", regex(everything()), others);
@@ -553,8 +559,8 @@ mod tests {
             .iter()
             .map(|s| SearchTarget {
                 session_id: s.id.clone(),
-                project_key: s.project_key.clone(),
-                path: s.file_path.clone().filter(|_| !s.history_only()),
+                encoded_dir: s.encoded_dir.clone().unwrap_or_default(),
+                path: s.locator().record_file().map(std::path::Path::to_path_buf),
                 updated_at: s.updated_at,
             })
             .collect();

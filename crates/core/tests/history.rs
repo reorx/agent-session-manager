@@ -5,7 +5,7 @@ mod common;
 
 use agent_session_core::claude::history::{expand_pasted, history_prompts, history_sessions, load_history};
 use agent_session_core::claude::paths::encode_project_path;
-use agent_session_core::model::Source;
+use agent_session_core::model::{Origin, SessionId};
 use common::*;
 
 fn ms(iso: &str) -> i64 {
@@ -37,10 +37,11 @@ fn rows_with_session_id_form_one_session_with_pasted_text_expanded() {
     let sb = sandbox();
     let by_project = load_history(&sb.claude.history_file()).unwrap();
     let sessions = history_sessions(ALPHA, &by_project[ALPHA], &sb.claude.paste_cache_dir());
-    let s4 = sessions.iter().find(|s| s.id == S4).expect("deleted transcript recovered from history");
-    assert_eq!(s4.source, Source::History);
+    let s4 = sessions.iter().find(|s| s.id.row_key() == S4).expect("deleted transcript recovered from history");
+    assert_eq!(s4.origin, Origin::History);
     assert!(s4.id_known);
-    assert_eq!(s4.project_key, ALPHA);
+    assert_eq!(s4.project_key, "/Users/me/Code/alpha", "the project is the path the prompts were typed in");
+    assert_eq!(s4.encoded_dir.as_deref(), Some(ALPHA));
     assert_eq!(s4.project_path.as_deref(), Some("/Users/me/Code/alpha"));
     assert_eq!(s4.user_msg_count, 4, "every history row counts as a prompt, slash commands included");
     assert_eq!(s4.started_at, Some(ms("2026-08-20T01:00:00Z")), "started at the first row even if it is a command");
@@ -50,7 +51,7 @@ fn rows_with_session_id_form_one_session_with_pasted_text_expanded() {
     assert_eq!(s4.file_size, None);
     assert_eq!(s4.file_path, None);
 
-    let s1 = sessions.iter().find(|s| s.id == S1).unwrap();
+    let s1 = sessions.iter().find(|s| s.id.row_key() == S1).unwrap();
     assert_eq!(s1.user_msg_count, 3);
     assert_eq!(s1.first_prompt, "Please refactor the parser to handle nested arrays");
 }
@@ -101,22 +102,22 @@ fn a_session_made_only_of_commands_uses_the_first_row() {
 #[test]
 fn history_prompts_of_a_session_are_its_rows_with_pasted_text_restored() {
     let sb = sandbox();
-    let prompts = history_prompts(&sb.claude, ALPHA, S4).unwrap();
+    let prompts = history_prompts(&sb.claude, ALPHA, &SessionId::claude(S4)).unwrap();
     assert_eq!(prompts.len(), 4);
     assert_eq!(prompts[0].text, "/model opus");
     assert_eq!(prompts[0].ts, ms("2026-08-20T01:00:00Z"));
     assert_eq!(prompts[1].text, "Fix the flaky test\n\nline1\nline2\nline3");
     assert!(prompts[2].text.contains("cached paste"));
     assert_eq!(prompts[3].text, "[Pasted text #3 +9 lines]");
-    assert!(history_prompts(&sb.claude, BETA, S4).unwrap().is_empty());
-    assert!(history_prompts(&sb.claude, "missing-project", S4).unwrap().is_empty());
+    assert!(history_prompts(&sb.claude, BETA, &SessionId::claude(S4)).unwrap().is_empty());
+    assert!(history_prompts(&sb.claude, "missing-project", &SessionId::claude(S4)).unwrap().is_empty());
 }
 
 #[test]
 fn an_anonymous_history_session_gets_the_prompts_of_its_time_group() {
     let sb = sandbox();
     let id = format!("history:{BETA}:{}", ms("2025-06-01T05:30:00Z"));
-    let prompts = history_prompts(&sb.claude, BETA, &id).unwrap();
+    let prompts = history_prompts(&sb.claude, BETA, &SessionId::claude(id.as_str())).unwrap();
     assert_eq!(prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["/clear", "now add a CLI"]);
     assert_eq!(prompts[0].ts, ms("2025-06-01T05:30:00Z"));
 }

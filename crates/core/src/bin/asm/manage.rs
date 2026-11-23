@@ -17,12 +17,14 @@ impl App {
         let found = db.find_by_prefix(id)?;
         let [s] = found.as_slice() else { bail!("session ID must match exactly one session"); };
         let root = config::favorites_dir(&self.db_path)?;
+        // favorites mirror Claude's directories; `favorites` refuses other providers' sessions
+        let dir = s.encoded_dir.as_deref().unwrap_or_default();
         if remove {
-            if !yes && !favorites::original_exists(&self.claude, &s.project_key, &s.id) { bail!("original is gone; use --yes to trash the last copy"); }
-            favorites::remove(&root, &s.project_key, &s.id, &favorites::Trash::from_env())?;
+            if !yes && !favorites::original_exists(&self.claude, dir, &s.id) { bail!("original is gone; use --yes to trash the last copy"); }
+            favorites::remove(&root, dir, &s.id, &favorites::Trash::from_env())?;
         } else {
-            if s.history_only() { bail!("cannot favorite a history-only session"); }
-            favorites::save(&root, s.file_path.as_ref().ok_or_else(|| anyhow!("no transcript"))?, &s.project_key, &s.id)?;
+            if s.locator().reads_history() { bail!("cannot favorite a history-only session"); }
+            favorites::save(&root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
         }
         self.refresh_with(&Indexer::new(self.claude.clone(), Some(ClaudeDir::new(root.join("claude")))), &mut db)?;
         writeln!(self.out, "{} {}", if remove { "Unfavorited" } else { "Favorited" }, s.id)?; Ok(())

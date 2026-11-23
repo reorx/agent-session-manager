@@ -23,7 +23,7 @@ asm cache --help >/dev/null && echo ready
   `make install-cli` again.
 - Do not check with `asm --version` (always `asm 0.1.0`) or `asm search --help` (older builds
   have a `search` with other options).
-- The first command on a machine builds the CLI's index (`index-cli.sqlite`, next to the app's
+- The first command on a machine builds the CLI's index (`index-cli-multi.sqlite`, next to the app's
   data): about half a minute for 8 GB of records, up to a minute when the files are not in the
   OS cache, then each command refreshes it in well under a second. Wait for that first one; do
   not run `asm index` yourself.

@@ -38,7 +38,7 @@ asm cache                               # last 7 days: cache hit rate, cache reb
 asm cache 3c7e91a2 --calls              # one session: each rebuild with its turn, cause and cost, then every call
 ```
 
-- The first command builds the CLI's own index (`index-cli.sqlite` in the app's data directory,
+- The first command builds the CLI's own index (`index-cli-multi.sqlite` in the app's data directory,
   under a minute); after that each command catches up in well under a second. It keeps its own
   index while the app's is on an older layout, and shares the app's favorites.
 - `search`, `session`, `projects` and `cache` take `--json`. Output is colored only in a terminal.

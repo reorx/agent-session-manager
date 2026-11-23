@@ -26,7 +26,7 @@ use super::sessions::{
 };
 use crate::claude::parse::{Content, LineKind, RawRecord, classify, may_be_user_row, parse_content};
 use crate::format::parse_ts;
-use crate::model::SessionSummary;
+use crate::model::{Provider, SessionSummary};
 use crate::transcript::{RecordFilter, has_own_input, opens_turn};
 
 /// What a scan read.
@@ -107,8 +107,12 @@ pub(crate) fn search_scan(sessions: &[SessionSummary], query: &Query, kinds: &Ki
         assistant_side: has(Kind::Reply) || has(Kind::Thinking) || has(Kind::ToolInput),
         tools: has(Kind::ToolInput) || has(Kind::ToolOutput),
     };
-    let mut files: Vec<(&SessionSummary, &Path)> =
-        sessions.iter().filter(|s| !s.history_only()).filter_map(|s| Some((s, s.file_path.as_deref()?))).collect();
+    // the scan reads Claude transcripts; a session with only its input history has nothing to read
+    let mut files: Vec<(&SessionSummary, &Path)> = sessions
+        .iter()
+        .filter(|s| s.id.provider() == Provider::Claude)
+        .filter_map(|s| Some((s, s.locator().record_file()?)))
+        .collect();
     // big files first, so that one of them does not start last and keep the scan waiting
     files.sort_by_key(|(s, _)| std::cmp::Reverse(s.file_size.unwrap_or(0)));
     let outcomes: Vec<FileOutcome> = files.par_iter().map(|(s, path)| scan_file(s, path, &ctx)).collect();

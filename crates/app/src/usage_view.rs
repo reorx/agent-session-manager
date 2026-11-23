@@ -1882,7 +1882,7 @@ pub(crate) mod tests {
         assert_eq!(none.chart.slots.len(), 31, "empty axes: every day of October");
 
         q.range = UsageRange::Today;
-        q.filter.project = Some("-p-nowhere".into());
+        q.filter.project = Some("/p/nowhere".into());
         assert_eq!(build(&two_days(), &q).empty, Empty::NoCalls, "the filters let nothing through");
 
         let gone = UsageSnapshot::build(&UsageData::default(), Some(false), &query(UsageRange::Today), now(), day("2026-11-16"), &tz());
@@ -1924,7 +1924,7 @@ pub(crate) mod tests {
         assert!(snap.projects.iter().all(|p| !p.selected));
 
         let mut q = query(UsageRange::Today);
-        q.filter.project = Some("-p-c".into());
+        q.filter.project = Some("/p/c".into());
         let picked = build(&data, &q);
         assert_eq!(picked.projects.len(), 1, "the filter leaves only its project");
         assert!(picked.projects[0].selected);

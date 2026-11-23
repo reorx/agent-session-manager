@@ -10,7 +10,7 @@ use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::favorites::original_exists;
 use agent_session_core::format::fmt_datetime;
-use agent_session_core::model::SessionSummary;
+use agent_session_core::model::{Resumable, SessionId, SessionSummary};
 use agent_session_core::search::Highlighted;
 use agent_session_core::session::resume_command;
 use anyhow::Result;
@@ -157,9 +157,9 @@ pub fn rfc3339(ms: i64) -> Option<String> {
 
 /// The session to leave out: the one `asm` runs inside (`CLAUDE_CODE_SESSION_ID`), unless
 /// `--include-self`.
-pub fn excluded_session(include_self: bool) -> Option<String> {
+pub fn excluded_session(include_self: bool) -> Option<SessionId> {
     let id = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|id| !id.trim().is_empty())?;
-    (!include_self).then_some(id)
+    (!include_self).then(|| SessionId::claude(id))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -191,12 +191,12 @@ pub fn project_name(s: &SessionSummary) -> String {
 
 /// Only the copy kept by favoriting is left of the transcript.
 pub fn favorite_copy_only(s: &SessionSummary, claude: &ClaudeDir) -> bool {
-    s.favorite && !s.history_only() && !original_exists(claude, &s.project_key, &s.id)
+    s.locator().resumable() == Resumable::IfOriginalExists && !original_exists(claude, s.encoded_dir.as_deref().unwrap_or_default(), &s.id)
 }
 
 /// The command that resumes the session in Claude Code, or why there is none.
 pub fn resume(s: &SessionSummary, claude: &ClaudeDir) -> Result<String, &'static str> {
-    if s.history_only() {
+    if s.locator().resumable() == Resumable::No {
         return Err("history only");
     }
     if favorite_copy_only(s, claude) {

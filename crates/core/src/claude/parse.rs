@@ -517,16 +517,17 @@ fn sampling_tokens(input: Option<i64>, output: Option<i64>, write: Option<u64>,
     }
 }
 
-/// Parse a whole transcript file. The session id is the file stem, the project key its directory.
+/// Parse a whole transcript file. The session id is the file stem, the encoded project directory its
+/// directory (also the project key: without an index the path is not known).
 pub fn parse_transcript(path: &Path) -> Result<ParsedTranscript> {
     let session_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-    let project_key = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let encoded_dir = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("").to_string();
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let meta = file.metadata()?;
     let bytes = map_file(&file, meta.len())?;
     let mut parser = TranscriptParser::new(&session_id);
     let feed = parser.feed(&bytes, 0);
-    let mut summary = SessionSummary::transcript(&session_id, &project_key, path);
+    let mut summary = SessionSummary::transcript(&session_id, &encoded_dir, path);
     parser.delta().apply(&mut summary);
     summary.set_usage(&feed.usage);
     summary.updated_at = mtime_ms(&meta);

@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use agent_session_core::model::SessionId;
 use gpui_kit::component::ResizableState;
 use gpui_kit::*;
 
@@ -48,7 +49,7 @@ impl UsageDrawer {
         UsageDrawer { session: None, detail: DetailState::default(), seq: 0, open: false, resizable }
     }
 
-    /// The session on screen is `id`.
+    /// The session on screen is the one of row key `id`.
     fn shows(&self, id: &str) -> bool {
         self.session.as_ref().is_some_and(|row| row.id == id)
     }
@@ -79,16 +80,16 @@ impl AppRoot {
     /// Ask the reader thread for the drawer session's conversation, with nothing marked (Usage
     /// has no search): its transcript, or once Claude Code cleaned that up, its history prompts.
     fn read_for_drawer(&mut self, row: &SessionRow) {
-        let id = row.id.to_string();
+        let id = row.session_id.clone();
         self.usage_drawer.seq = match row.transcript_path.clone() {
             Some(path) => self.store.read_conversation(ReadLane::Usage, id, path, row.project_path.to_string(), None),
-            None => self.store.read_history(ReadLane::Usage, id, row.project_key.to_string(), None),
+            None => self.store.read_history(ReadLane::Usage, id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), None),
         };
     }
 
     /// The drawer's conversation arrived (`StoreEvent::Conversation` of its lane).
-    pub(crate) fn show_in_drawer(&mut self, session_id: &str, seq: u64, conversation: Result<Arc<ConversationView>, String>) -> bool {
-        if seq != self.usage_drawer.seq || !self.usage_drawer.shows(session_id) {
+    pub(crate) fn show_in_drawer(&mut self, session_id: &SessionId, seq: u64, conversation: Result<Arc<ConversationView>, String>) -> bool {
+        if seq != self.usage_drawer.seq || !self.usage_drawer.session.as_ref().is_some_and(|row| row.session_id == *session_id) {
             return false;
         }
         match conversation {

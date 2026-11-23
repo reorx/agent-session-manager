@@ -67,7 +67,9 @@ impl App {
         let filter = SessionFilter { since_ms: range.since_ms, until_ms: range.until_ms, exclude: excluded.clone(), ..SessionFilter::default() };
         let mut by_key: BTreeMap<String, Project> = BTreeMap::new();
         for s in select_sessions(&db, &filter)? {
-            let p = by_key.entry(s.project_key.clone()).or_insert_with(|| Project { key: s.project_key.clone(), path: None, sessions: 0, updated_at: i64::MIN });
+            // grouped and keyed by Claude's directory name, as `project_key` is documented (cli.md)
+            let key = s.encoded_dir.clone().unwrap_or_else(|| s.project_key.clone());
+            let p = by_key.entry(key.clone()).or_insert_with(|| Project { key, path: None, sessions: 0, updated_at: i64::MIN });
             p.sessions += 1;
             p.updated_at = p.updated_at.max(s.updated_at);
             if p.path.is_none() {

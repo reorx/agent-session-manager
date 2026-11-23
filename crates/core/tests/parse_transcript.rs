@@ -4,7 +4,7 @@
 mod common;
 
 use agent_session_core::claude::parse::{TranscriptParser, parse_transcript};
-use agent_session_core::model::{Role, Source, TextKind, UsageRow};
+use agent_session_core::model::{Origin, Role, TextKind, UsageRow};
 use common::*;
 
 fn ts(iso: &str) -> i64 {
@@ -18,8 +18,8 @@ fn rich_session_summary_matches_reference_semantics() {
     let parsed = parse_transcript(&path).unwrap();
     let s = &parsed.summary;
 
-    assert_eq!(s.id, S1);
-    assert_eq!(s.source, Source::Transcript);
+    assert_eq!(s.id.row_key(), S1);
+    assert_eq!(s.origin, Origin::Transcript);
     assert_eq!(s.project_key, ALPHA);
     assert_eq!(s.cwd.as_deref(), Some("/Users/me/Code/alpha"));
     assert_eq!(s.file_path.as_deref(), Some(path.as_path()));

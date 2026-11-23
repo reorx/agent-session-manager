@@ -20,6 +20,7 @@ use crate::claude::discover::{TranscriptFile, discover_all};
 use crate::claude::parse::{Content, LineKind, RawRecord, classify, map_file, parse_content};
 use crate::claude::paths::ClaudeDir;
 use crate::format::parse_ts;
+use crate::model::SessionId;
 
 /// Files scanned per rayon batch; the limit is checked between batches, so scanning stops
 /// early like the sequential script does.
@@ -117,8 +118,9 @@ pub struct Match {
 
 #[derive(Clone, Debug)]
 pub struct FileMatches {
-    pub project_key: String,
-    pub session_id: String,
+    /// The Claude project directory the transcript is in.
+    pub encoded_dir: String,
+    pub session_id: SessionId,
     pub path: PathBuf,
     pub mtime_ms: i64,
     /// Matches found in the file (`matches` may hold fewer once the limit is reached).
@@ -148,7 +150,7 @@ pub fn list_transcripts(claude: &ClaudeDir, favorites: Option<&ClaudeDir>, days:
     let mut files: Vec<TranscriptFile> = discover_all(claude, favorites)?.sessions
         .into_iter()
         .filter(|f| f.mtime_ms >= cutoff)
-        .filter(|f| needle.as_ref().is_none_or(|n| f.project_key.to_lowercase().contains(n)))
+        .filter(|f| needle.as_ref().is_none_or(|n| f.encoded_dir.to_lowercase().contains(n)))
         .collect();
     files.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms).then_with(|| a.path.cmp(&b.path)));
     Ok(files)
@@ -178,8 +180,8 @@ pub fn search(query: &str, files: &[TranscriptFile], opts: &RegexOptions) -> Sea
             matches.truncate(opts.limit.saturating_sub(out.shown));
             out.shown += matches.len();
             out.files.push(FileMatches {
-                project_key: f.project_key.clone(),
-                session_id: f.session_id.clone(),
+                encoded_dir: f.encoded_dir.clone(),
+                session_id: f.id(),
                 path: f.path.clone(),
                 mtime_ms: f.mtime_ms,
                 match_count,
@@ -232,8 +234,8 @@ pub fn scan_sessions(
             .zip(results.into_iter().flatten())
             .filter(|(_, found)| found.count > 0)
             .map(|(f, found)| FileMatches {
-                project_key: f.project_key.clone(),
-                session_id: f.session_id.clone(),
+                encoded_dir: f.encoded_dir.clone(),
+                session_id: f.id(),
                 path: f.path.clone(),
                 mtime_ms: f.mtime_ms,
                 match_count: found.count,

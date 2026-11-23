@@ -189,7 +189,7 @@ fn absent_transcripts_history_and_no_scan_cold_start_still_have_defined_results(
     assert_eq!(missing["totals"], initial["totals"]);
     assert_eq!(missing["rebuilds"], initial["rebuilds"]);
     let db = rusqlite::Connection::open(d.tmp.path().join("index.sqlite")).unwrap();
-    db.execute("INSERT INTO sessions(id, project_id, source) SELECT 'history-test', project_id, 'history' FROM sessions LIMIT 1", []).unwrap();
+    db.execute("INSERT INTO sessions(id, native_id, project_id, source) SELECT 'history-test', 'history-test', project_id, 'history' FROM sessions LIMIT 1", []).unwrap();
     let h = d.json(&["cache", "history-test", "--calls", "--no-scan"]);
     assert_eq!(h["totals"]["calls"], 0);
     assert!(h["calls"].as_array().unwrap().is_empty());

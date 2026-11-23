@@ -9,7 +9,7 @@ use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::paths::home_dir;
 use agent_session_core::cost::primary_model;
 use agent_session_core::format::{fmt_datetime, fmt_time, fmt_usd};
-use agent_session_core::model::SessionSummary;
+use agent_session_core::model::{SessionId, SessionSummary};
 use agent_session_core::search::query::Query;
 use agent_session_core::search::sessions::{
     Engine, Hit, Kind, KindSet, ProjectMatcher, SearchOptions, SearchOutcome, SessionFilter, SessionHits, SortBy, search, select_sessions,
@@ -93,7 +93,7 @@ struct Found<'a> {
     query: &'a Query,
     kinds: &'a KindSet,
     range: Range,
-    excluded: Option<String>,
+    excluded: Option<SessionId>,
     /// `--project` was given and selects no session at all, at any time.
     no_such_project: bool,
     refresh: Refresh,
@@ -139,7 +139,7 @@ impl App {
         let no_such_project = outcome.total == 0
             && !filter.projects.is_empty()
             && select_sessions(&db, &SessionFilter { projects: filter.projects.clone(), ..SessionFilter::default() })?.is_empty();
-        let sessions = selected.iter().map(|s| (s.id.as_str(), s)).collect();
+        let sessions = selected.iter().map(|s| (s.id.row_key(), s)).collect();
         let found = Found {
             args,
             query: &query,
@@ -193,7 +193,7 @@ impl App {
             return Ok(());
         }
         for hits in &f.outcome.sessions {
-            let s = f.sessions[hits.session_id.as_str()];
+            let s = f.sessions[hits.session_id.row_key()];
             writeln!(self.out)?;
             self.session_text(s, hits)?;
         }
@@ -259,7 +259,7 @@ impl App {
             "truncated": shown < total,
             "hints": if total == 0 { hints(f) } else { Vec::new() },
         });
-        let results: Vec<Value> = f.outcome.sessions.iter().map(|h| self.result_json(f.sessions[h.session_id.as_str()], h)).collect();
+        let results: Vec<Value> = f.outcome.sessions.iter().map(|h| self.result_json(f.sessions[h.session_id.row_key()], h)).collect();
         self.write_json(&json!({ "meta": meta, "results": results }))
     }
 
@@ -295,7 +295,7 @@ impl App {
             "main_model": primary_model(&s.model_usage),
             "kind": SessionKind::of(s).as_str(),
             "favorite": s.favorite,
-            "transcript": s.file_path.as_ref().filter(|_| !s.history_only()).map(|p| p.display().to_string()),
+            "transcript": s.locator().record_file().map(|p| p.display().to_string()),
             "resume": resume(s, &self.claude).ok(),
             "hits": {
                 "total": hits.total(),

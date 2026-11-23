@@ -43,6 +43,7 @@ mod usage_chart;
 mod usage_drawer;
 mod usage_view;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,7 +67,7 @@ use gpui_kit::*;
 use crate::actions::{CopyResume, CopySessionId, ExportTranscript, HideProject, OpenProjectFolder, RevealTranscript};
 use crate::conversation::{Card, ConversationView};
 use crate::detail::{DETAIL_W, DetailState, DetailTab, Load};
-use crate::model::{DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, SessionRow, kind_counts, model_entries, project_entries, split_hidden, today_at};
+use crate::model::{DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, SessionRow, kind_counts, model_entries, project_entries, saved_project_name, split_hidden, today_at};
 use crate::resident::{Resident, ResidentCommand, ResidentView, ScanRecord};
 use crate::search::{RowHit, SearchMode, SearchOptions, SearchSummary, Searcher};
 use crate::settings::{SortDir, ViewState, default_state_path};
@@ -585,7 +586,7 @@ impl AppRoot {
                 }
                 StoreEvent::Conversation { seq, session_id, conversation, read, build } => {
                     // the session table's panel and the Usage drawer each have their own reads
-                    if seq == self.conversation_seq && self.selected.as_ref().is_some_and(|row| row.id == session_id) {
+                    if seq == self.conversation_seq && self.selected.as_ref().is_some_and(|row| row.session_id == session_id) {
                         self.show_conversation(conversation, read, build);
                     } else {
                         self.show_in_drawer(&session_id, seq, conversation);
@@ -621,6 +622,7 @@ impl AppRoot {
             data_changed = true;
         }
         if data_changed {
+            self.resolve_saved_projects(cx);
             // the user did not ask for this refresh: the selected session keeps its place in view
             // or out of it, the table is not scrolled back to it
             self.relocate_selection(false, cx);
@@ -644,6 +646,22 @@ impl AppRoot {
         }
         self.sync_resident(cx);
         cx.notify();
+    }
+
+    /// Projects the saved state names by directory become the keys of the rows' projects as soon as
+    /// those rows are listed (`Filter::resolve_saved_projects`).
+    fn resolve_saved_projects(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, _| {
+            let delegate = table.delegate_mut();
+            let filter = delegate.filter();
+            if filter.project.is_none() && filter.hidden_projects.is_empty() {
+                return;
+            }
+            let mut filter = filter.clone();
+            if filter.resolve_saved_projects(delegate.rows.iter()) {
+                delegate.set_filter(filter);
+            }
+        });
     }
 
     /// Rows or the filter changed: refresh the dropdown counts and keep the selection on its session.
@@ -732,10 +750,10 @@ impl AppRoot {
     /// transcript, or once Claude Code cleaned that up, its prompts in `history.jsonl`.
     pub(crate) fn read_conversation(&mut self, row: &SessionRow) {
         self.conversation_pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
-        let (id, matcher) = (row.id.to_string(), self.matcher.clone());
+        let (id, matcher) = (row.session_id.clone(), self.matcher.clone());
         self.conversation_seq = match row.transcript_path.clone() {
             Some(path) => self.store.read_conversation(ReadLane::Table, id, path, row.project_path.to_string(), matcher),
-            None => self.store.read_history(ReadLane::Table, id, row.project_key.to_string(), matcher),
+            None => self.store.read_history(ReadLane::Table, id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), matcher),
         };
     }
 
@@ -773,7 +791,8 @@ impl AppRoot {
             mode: delegate.mode,
             // the Matches column is gone after a restart, and so is a sort by it
             sort: delegate.sort_state().filter(|(key, _)| key != "matches").and_then(|(key, sort)| Some((key.to_string(), SortDir::from_column(sort)?))),
-            project_key: delegate.filter().project.as_ref().map(|p| p.to_string()),
+            // projects by directory name, as older versions read them
+            project_key: delegate.filter().project.as_ref().map(|p| saved_project_name(p, delegate.rows.iter())),
             range: self.range,
             custom_range: self.custom_range,
             show_empty: delegate.filter().show_empty,
@@ -781,7 +800,7 @@ impl AppRoot {
             model: delegate.filter().model.as_ref().map(|m| m.to_string()),
             compare_model: Some(self.compare_model.to_string()),
             favorites_only: delegate.filter().favorites_only,
-            hidden_projects: delegate.filter().hidden_projects.iter().map(|p| p.to_string()).collect(),
+            hidden_projects: delegate.filter().hidden_projects.iter().map(|p| saved_project_name(p, delegate.rows.iter())).collect::<BTreeSet<_>>().into_iter().collect(),
             hidden_columns: delegate.hidden_columns(),
             detail_visible: self.detail_visible,
             selected_id: self.selected.as_ref().map(|r| r.id.to_string()).or_else(|| self.wanted_id.as_ref().map(|id| id.to_string())),

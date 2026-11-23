@@ -1,6 +1,6 @@
 ---
 created: 2026-09-08
-updated: 2026-11-16
+updated: 2026-11-23
 tags:
   - data-layer
   - sqlite
@@ -23,6 +23,8 @@ tags:
 > **用量分析**：统计按调用所在的小时分配到本地 4:00 开始的用量日，支持范围比较、按小时或天的序列，以及项目、类型和调用模型过滤。会话和项目名称来自账本，因此原记录被删除后仍可参与统计；未知价格的调用保留 token 和计数。聚合从内存数据按当前价格计算，不查询索引。接口与性能证据见 [Usage core 交接](../sessions/2026-11-16-usage-p3-core.md)，行为测试见 [usage.rs](../../crates/core/tests/usage.rs)。
 >
 > **手动补入历史用量**：先用 SQLite backup 制作来源索引和已有账本的快照，再对快照演练、核对调用并集与分日费用，最后才写目标账本。`Ledger::salvage_into_ledger` 可直接读取只读来源连接，不需要打开或重建来源索引；同一主键重复导入不会增加调用数。显式运行的忽略测试 `import_usage_from_an_index_backup` 接受 `ASM_LEDGER_IMPORT_SOURCES`（系统路径列表格式，macOS 用冒号分隔）和 `ASM_LEDGER_IMPORT_TARGET`，打印各来源导入前后数量及本地 4:00 分日费用。一次真实导入的过程与核对证据见 [导入记录](../sessions/2026-11-16-usage-p1-import.md)。
+>
+> **来源身份与项目键（schema 10，2026-11-23，Codex 接入 P0）**：会话的身份是 core `model::SessionId`（来源 + 原始 ID）。`sessions.id` 存它的行键：Claude 是原始 ID 本身（与旧索引、账本、`state.json` 的值相同），Codex 是 `codex:<原始 ID>`；另有 `provider`、`native_id` 两列，`UNIQUE (provider, native_id)`。查询入口（`Db` 的会话方法、全文搜索、缓存表、收藏、恢复命令、读对话）都收 `&SessionId`，不收裸字符串；`find_by_prefix` 按 `native_id` 找。`projects` 一个真实路径一行（`key` 是路径，没有路径时是 `~/.claude/projects/` 下的目录名），`project_aliases(alias, project_id)` 记目录名属于哪个项目：同一路径的几个目录名合成一个项目，一个目录名先按名字建项目、等路径出现再并入路径项目。目录名本身存在会话行上（`sessions.encoded_dir`），Claude 的历史 prompt 分组、收藏目录、`asm projects` / `list` 等文字输出仍按目录名。记录在哪里由 `SessionSummary::locator()` 给出（`carrier`：`transcript` / `favorite` / `history`）。默认索引文件改名为 `index-multi.sqlite`（app）和 `index-cli-multi.sqlite`（CLI），旧的 `index.sqlite` / `index-cli.sqlite` 原样留着；新索引第一次建时（`Mismatch::New`）以 `query_only` 连接把同类旧索引里账本还没有的用量补进账本，失败只打印不阻断。账本的表结构和版本没变，写入按来源分批（`ProviderBatches`），这一期只写 Claude 的一批。方案见 `../plans/2026-11-23-codex-integration/provider-identity.md`，实现与取舍见 `../sessions/2026-11-23-cdx-p0-dev.md`，行为测试见 `crates/core/tests/provider_identity.rs`。
 >
 > **本文是开工前的设计稿，以下两处不要照着写**：§7.2 的 Rust 记录类型用了 `#[serde(tag)]`，实际实现是"大结构体 + `Option` 字段 + 按 `type` 匹配"，因为 `&RawValue` 不能放在 tag 之下；§2.1 提到的 closure 通道与 `Arc<Mutex<Connection>>` 都没有采用，线程划分、事件顺序和搜索连接的现状在 [运行时架构](app-architecture.md)。§2 的选型论证（为什么不用 tantivy、redb）仍然有效。
 

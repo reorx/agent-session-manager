@@ -1,6 +1,6 @@
 ---
 created: 2026-09-08
-updated: 2026-11-12
+updated: 2026-11-23
 tags:
   - claude-code
   - data-format
@@ -142,7 +142,8 @@ compact 标记保留到之后第一次真正重建才消耗。compact 后已经�
 |---|---|---|
 | `session_id` | 文件名 stem / `sessionId` | |
 | `project_path` | 第一条记录的 `cwd`；history 的 `project` | 目录名不可逆解码 |
-| `project_key` | 目录名 | |
+| `project_key` | `project_path`，没有时取目录名 | 项目按它归并：同一路径的几个目录名是同一个项目（schema 10） |
+| `encoded_dir` | 目录名 | history 分组、收藏副本的目录、CLI 的文字输出仍按它 |
 | `git_branch` | 首条/末条记录的 `gitBranch` | 可能中途切换，存首末两个 |
 | `title` | 见 2.2 优先级 | |
 | `first_prompt` | 第一条人类消息（clean 后） | |
@@ -191,7 +192,7 @@ compact 标记保留到之后第一次真正重建才消耗。compact 后已经�
 
 收藏保存的是操作当时的快照，包含主 transcript、subagents、meta 和 tool-results。原会话继续写入时，收藏内容不自动刷新；原会话被 Claude Code 清理后，收藏仍可显示、搜索和导出。取消收藏后恢复读取原会话；原会话也不存在时，只保留索引中的历史信息和费用。
 
-默认目录是索引旁的 `favorites/`，布局为 `claude/projects/<project_key>/<id>.jsonl` 和同名目录。`ASM_FAVORITES_DIR` 优先于索引旁 `config.json` 的 `favorites_dir`，两者都没有时使用默认路径。CLI 和桌面应用共用配置。
+默认目录是索引旁的 `favorites/`，布局为 `claude/projects/<目录名>/<id>.jsonl` 和同名目录（目录名即会话的 `encoded_dir`）。`ASM_FAVORITES_DIR` 优先于索引旁 `config.json` 的 `favorites_dir`，两者都没有时使用默认路径。CLI 和桌面应用共用配置。
 
 发现文件时按 session id 选择收藏副本，主文件及 subagent 都来自同一侧。只有主 JSONL 已落位的收藏才有效，孤立子目录和 `.staging/` 不参与覆盖。复制保留文件修改时间，并截去 JSONL 未完成的末行。
 

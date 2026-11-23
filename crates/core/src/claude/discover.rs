@@ -7,14 +7,16 @@ use anyhow::Result;
 
 use super::paths::ClaudeDir;
 use crate::claude::parse::mtime_ms;
+use crate::model::SessionId;
 
 /// One `~/.claude/projects/<project>/<session>.jsonl` (or one of its subagents' transcripts)
 /// with its stat data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptFile {
     pub favorite: bool,
-    pub project_key: String,
-    /// For a subagent transcript: the session it belongs to.
+    /// The encoded project directory the file is in (`-Users-me-Code-alpha`).
+    pub encoded_dir: String,
+    /// Claude's session id (the file stem); for a subagent transcript, the session it belongs to.
     pub session_id: String,
     /// Empty for a session's own transcript, else the subagent file stem (`agent-a1b2c3`).
     pub agent: String,
@@ -25,6 +27,13 @@ pub struct TranscriptFile {
     pub inode: u64,
 }
 
+impl TranscriptFile {
+    /// The Claude session the file belongs to.
+    pub fn id(&self) -> SessionId {
+        SessionId::claude(self.session_id.clone())
+    }
+}
+
 /// Every top-level transcript, projects in name order. Subagent transcripts
 /// (`<session>/subagents/*.jsonl`) are not sessions of their own and are left out
 /// (`discover_subagent_transcripts` lists them).
@@ -32,7 +41,7 @@ pub struct TranscriptFile {
 pub fn discover_transcripts(claude: &ClaudeDir) -> Result<Vec<TranscriptFile>> {
     let mut out = Vec::new();
     for dir in read_dirs(&claude.projects_dir())? {
-        let project_key = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let encoded_dir = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let entries = read_entries(&dir)?;
         for entry in entries {
             let path = entry.path();
@@ -44,7 +53,10 @@ pub fn discover_transcripts(claude: &ClaudeDir) -> Result<Vec<TranscriptFile>> {
                 continue;
             }
             let session_id = stem(&path);
-            out.push(stat_file(&project_key, session_id, String::new(), path, &meta));
+            if !SessionId::is_claude_native(&session_id) {
+                continue;
+            }
+            out.push(stat_file(&encoded_dir, session_id, String::new(), path, &meta));
         }
     }
     Ok(out)
@@ -56,9 +68,12 @@ pub fn discover_subagent_transcripts(claude: &ClaudeDir) -> Result<Vec<Transcrip
     let projects = claude.projects_dir();
     let mut out = Vec::new();
     for project in read_dirs(&projects)? {
-        let project_key = project.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let encoded_dir = project.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         for session in read_dirs(&project)? {
             let session_id = session.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            if !SessionId::is_claude_native(&session_id) {
+                continue;
+            }
             let entries = read_entries(&session.join("subagents"))?;
             for entry in entries {
                 let path = entry.path();
@@ -67,7 +82,7 @@ pub fn discover_subagent_transcripts(claude: &ClaudeDir) -> Result<Vec<Transcrip
                 }
                 let meta = match entry.metadata() { Ok(m) => m, Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, Err(e) => return Err(e.into()) };
                 if meta.is_file() {
-                    out.push(stat_file(&project_key, session_id.clone(), stem(&path), path, &meta));
+                    out.push(stat_file(&encoded_dir, session_id.clone(), stem(&path), path, &meta));
                 }
             }
         }
@@ -115,10 +130,10 @@ fn stem(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string()
 }
 
-fn stat_file(project_key: &str, session_id: String, agent: String, path: PathBuf, meta: &std::fs::Metadata) -> TranscriptFile {
+fn stat_file(encoded_dir: &str, session_id: String, agent: String, path: PathBuf, meta: &std::fs::Metadata) -> TranscriptFile {
     TranscriptFile {
         favorite: false,
-        project_key: project_key.to_string(),
+        encoded_dir: encoded_dir.to_string(),
         session_id,
         agent,
         size: meta.len(),

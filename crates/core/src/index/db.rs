@@ -8,16 +8,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::ledger::{self, Ledger, LedgerBatch, LedgerFailure, NewerVersion};
-use crate::claude::paths::ledger_path;
-use crate::model::{SessionUsage, MessageRow, ModelUsage, Role, SessionSummary, Source, TextKind, Tokens, UsageRow};
+use crate::ledger::{self, Ledger, LedgerBatch, LedgerFailure, NewerVersion, ProviderBatches};
+use crate::claude::paths::{ledger_path, legacy_index};
+use crate::model::{MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary, SessionUsage, TextKind, Tokens, UsageRow};
 
 /// Also bump this when a price in `pricing.rs` changes: stored costs are computed at index time.
 /// Likewise when the parser derives something else from the same records (6: which user records
 /// are prompts, brief decisions 24 and 25; 7: bill usage.iterations, including compaction).
 /// 8: persist ordered cache facts, first response snapshots and replayed rebuilds.
 // 9: drop persisted cache events; recompute results from changed main-file prefixes.
-pub const SCHEMA_VERSION: i32 = 9;
+// 10: sessions keyed by provider and native id, projects by real path with name aliases.
+pub const SCHEMA_VERSION: i32 = 10;
 /// rusqlite's own default, kept for `Db::open`.
 const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SCHEMA: &str = include_str!("schema.sql");
@@ -27,7 +28,7 @@ pub struct Db {
     path: Option<PathBuf>,
     ledger: RefCell<Option<Ledger>>,
     ledger_required: bool,
-    pending: RefCell<LedgerBatch>,
+    pending: RefCell<ProviderBatches>,
 }
 
 /// True when `error` comes from SQLite finding the database locked by another connection
@@ -55,7 +56,7 @@ fn has_sqlite_code(error: &anyhow::Error, matches: impl Fn(ErrorCode) -> bool) -
 /// Per-file bookkeeping for incremental scans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexState {
-    pub session_id: String,
+    pub session_id: SessionId,
     /// Empty for a session transcript, else the subagent file stem (`session_id` is its parent).
     pub agent: String,
     pub size: u64,
@@ -67,6 +68,7 @@ pub struct IndexState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectInfo {
+    /// The real path, else the encoded directory name (see `SessionSummary::project_key`).
     pub key: String,
     pub path: Option<String>,
     pub session_count: usize,
@@ -97,7 +99,8 @@ pub enum Order {
 #[derive(Clone, Debug, Default)]
 pub struct ListFilter {
     pub favorites_only: bool,
-    pub project_keys: Option<Vec<String>>,
+    /// Only sessions in these Claude project directories (the reference script's projects).
+    pub encoded_dirs: Option<Vec<String>>,
     /// Keep sessions with `updated_at >= since_ms`.
     pub since_ms: Option<i64>,
     /// Keep sessions with `updated_at < until_ms`.
@@ -114,8 +117,9 @@ pub struct ListFilter {
 const COUNT_MESSAGES: &str =
     "SELECT count(*) FROM messages WHERE (kind <> 'thinking' AND NOT (role = 'user' AND text = '')) = 1";
 
-const SESSION_COLUMNS: &str = "s.id, s.id_known, p.encoded_dir, p.path, s.file_path, s.source, s.transcript_missing, \
-     s.title, s.title_rank, s.first_prompt, s.last_prompt, s.last_message, s.started_at, s.updated_at, \
+/// The columns `row_to_session` reads, in its order.
+const SESSION_COLUMNS: &str = "s.provider, s.native_id, s.id_known, p.key, s.encoded_dir, p.path, s.file_path, s.source, \
+     s.transcript_missing, s.title, s.title_rank, s.first_prompt, s.last_prompt, s.last_message, s.started_at, s.updated_at, \
      s.git_branch, s.cwd, s.cc_version, s.entrypoint, s.permission_mode, s.is_background, \
      s.user_msg_count, s.assistant_msg_count, s.tool_use_count, s.subagent_count, s.file_size, \
      s.total_cost_usd, s.duration_ms, s.lines_added, s.lines_removed, s.pr_url, s.models, \
@@ -232,6 +236,7 @@ impl Db {
     /// others find its build instead of dropping it halfway.
     fn ensure_schema(&mut self) -> Result<()> {
         let Some(why) = schema_mismatch(&self.conn)? else { return Ok(()) };
+        let why = why.to_string();
         let path = self.path.as_deref().map_or_else(|| ":memory:".into(), |p| p.display().to_string());
         // dropping tables with foreign keys on deletes their rows one by one; the pragma is a
         // no-op inside a transaction
@@ -248,7 +253,10 @@ impl Db {
     /// one waited for the lock.
     fn build_schema(&mut self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if schema_mismatch(&tx)?.is_some() {
+        if let Some(why) = schema_mismatch(&tx)? {
+            if why == Mismatch::New {
+                self.salvage_legacy_index();
+            }
             self.salvage_into_ledger(&tx)?;
             reset_schema(&tx)?;
         }
@@ -256,11 +264,24 @@ impl Db {
         Ok(())
     }
 
+    /// A new default index starts empty beside the one an older version keeps using
+    /// (`paths::legacy_index`): copy the usage only that one may still hold (its transcripts can be
+    /// gone) into the ledger they share. The old file is read, never changed or removed. A failure
+    /// only costs that copy, so it is reported and the new index is built anyway.
+    fn salvage_legacy_index(&self) {
+        let Some(legacy) = self.path.as_deref().and_then(legacy_index).filter(|p| p.is_file()) else { return };
+        let salvaged = open_query_only(&legacy).and_then(|old| self.salvage_into_ledger(&old));
+        if let Err(e) = salvaged {
+            eprintln!("salvage usage from {}: {e:#}", legacy.display());
+        }
+    }
+
     /// Delete every row but keep the schema (rebuild).
     pub fn clear_all(&mut self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM messages; DELETE FROM session_files; DELETE FROM session_tool_counts;
-             DELETE FROM sessions; DELETE FROM projects; DELETE FROM index_state; DELETE FROM api_usage; DELETE FROM meta;
+             DELETE FROM sessions; DELETE FROM project_aliases; DELETE FROM projects; DELETE FROM index_state;
+             DELETE FROM api_usage; DELETE FROM meta;
              DELETE FROM session_model_usage;
              INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');",
         )?;
@@ -309,37 +330,48 @@ impl Db {
     }
 
     /// Durable usage, independent of the current index and transcript availability.
-    pub fn ledger_usage(&self, ids: Option<&[String]>) -> Result<Option<Vec<SessionUsage>>> {
-        self.read_ledger(|ledger| ledger.usage(ids))
+    /// The ledger's usage of sessions `ids` (`None`: of every session); `None` without a ledger.
+    /// Only Claude's sessions have a ledger so far; other ids find nothing.
+    pub fn ledger_usage(&self, ids: Option<&[SessionId]>) -> Result<Option<Vec<SessionUsage>>> {
+        let native: Option<Vec<String>> =
+            ids.map(|ids| ids.iter().filter(|id| id.provider() == Provider::Claude).map(|id| id.native().to_owned()).collect());
+        self.read_ledger(|ledger| ledger.usage(native.as_deref()))
     }
 
-    /// Preserve readable usage before resetting an old index; also accepts a backup connection.
+    /// Preserve readable usage before resetting an old index; also accepts a backup connection
+    /// or an older version's index (any schema with `api_usage`). Only Claude's usage is kept so
+    /// far: the Codex ledger comes with Codex usage (plan `2026-11-23-codex-integration`, P3).
     pub fn salvage_into_ledger(&self, source: &Connection) -> Result<()> {
         self.check_ledger_available()?;
         if self.ledger.borrow().is_none() { return Ok(()); }
-        let batch = ledger::read_responses(source, None)?;
-        self.write_ledger(&batch, source)
+        let batches = ledger::read_responses(source, None)?;
+        self.write_ledger(&batches.claude, source)
     }
 
+    /// Copy what the ledger lacks of the index's Claude sessions (it was deleted, or another
+    /// index wrote it).
     fn reconcile_ledger(&self) -> Result<()> {
         let Some(counts) = self.read_ledger(Ledger::response_counts)? else { return Ok(()); };
         let mut stmt = self.conn.prepare("SELECT session_id,sum(responses) FROM session_model_usage GROUP BY session_id")?;
         let mut missing = BTreeSet::new();
         for row in stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)? as u64)))? {
-            let (sid, count) = row?;
-            if counts.get(&sid).copied().unwrap_or(0) < count { missing.insert(sid); }
+            let (key, count) = row?;
+            let id = SessionId::from_row_key(&key);
+            if id.provider() == Provider::Claude && counts.get(id.native()).copied().unwrap_or(0) < count { missing.insert(key); }
         }
         if !missing.is_empty() {
-            let batch = ledger::read_responses(&self.conn, Some(&missing))?;
-            self.write_ledger(&batch, &self.conn)?;
+            let batches = ledger::read_responses(&self.conn, Some(&missing))?;
+            self.write_ledger(&batches.claude, &self.conn)?;
         }
         Ok(())
     }
 
+    /// Write what this transaction recorded to the Claude ledger. Codex's batch is dropped until
+    /// its ledger exists (P3); nothing produces one before then.
     fn flush_ledger(&self) -> Result<()> {
-        let batch = self.pending.take();
-        if batch.is_empty() { return Ok(()); }
-        self.write_ledger(&batch, &self.conn)
+        let ProviderBatches { claude, codex: _ } = self.pending.take();
+        if claude.is_empty() { return Ok(()); }
+        self.write_ledger(&claude, &self.conn)
     }
 
     fn write_ledger(&self, batch: &LedgerBatch, source: &Connection) -> Result<()> {
@@ -368,8 +400,8 @@ impl Db {
         let ledger = Ledger::open(&path).map_err(|e| e.context(LedgerFailure).context("recreate ledger"))?;
         // Read in full: uncommitted rows are visible, and old indexes need not have
         // session_model_usage. A second failure is returned, never an unbounded retry.
-        let batch = ledger::read_responses(source, None)?;
-        ledger.write(&batch, source).map_err(ledger_write_error)?;
+        let batches = ledger::read_responses(source, None)?;
+        ledger.write(&batches.claude, source).map_err(ledger_write_error)?;
         self.ledger.replace(Some(ledger));
         Ok(())
     }
@@ -398,30 +430,96 @@ impl Db {
 
     // ---- projects -------------------------------------------------------------------------
 
-    /// Insert or update a project; a known real path is never overwritten by `None`.
-    pub fn upsert_project(&self, key: &str, path: Option<&str>) -> Result<i64> {
+    /// The project of a session at `path`, from Claude's encoded directory `alias` (`None` for
+    /// other providers); returns its id. Projects are one per path. Without a path the session
+    /// joins a project its directory name already stands for, preferring one with a path,
+    /// else one keyed by that name. When a path turns up for a name, the project keyed by the
+    /// name merges into the one of the path (its sessions shared the path all along).
+    pub fn upsert_project(&self, alias: Option<&str>, path: Option<&str>) -> Result<i64> {
         if self.conn.is_autocommit() {
-            return self.transaction(|db| db.upsert_project(key, path));
+            return self.transaction(|db| db.upsert_project(alias, path));
         }
-        self.conn.execute(
-            "INSERT INTO projects (encoded_dir, path) VALUES (?1, ?2)
-             ON CONFLICT(encoded_dir) DO UPDATE SET path = COALESCE(excluded.path, projects.path)",
-            params![key, path],
-        )?;
-        self.pending.borrow_mut().projects.push((key.to_owned(), path.map(str::to_owned)));
-        Ok(self.conn.query_row("SELECT id FROM projects WHERE encoded_dir = ?1", [key], |r| r.get(0))?)
+        let path = path.filter(|p| !p.is_empty());
+        if let Some(alias) = alias {
+            self.pending.borrow_mut().claude.projects.push((alias.to_owned(), path.map(str::to_owned)));
+        }
+        let id = match (path, alias) {
+            (Some(path), _) => self.project_of_path(path)?,
+            (None, Some(alias)) => match self.project_of_alias(alias)? {
+                Some(id) => id,
+                None => self.insert_project(alias, None)?,
+            },
+            (None, None) => anyhow::bail!("a project needs a path or a directory name"),
+        };
+        if let Some(alias) = alias {
+            self.conn.prepare_cached("INSERT OR IGNORE INTO project_aliases (alias, project_id) VALUES (?1, ?2)")?.execute(params![alias, id])?;
+            if path.is_some() {
+                self.merge_named_project(alias, id)?;
+            }
+        }
+        Ok(id)
     }
 
-    pub fn project_keys(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached("SELECT encoded_dir FROM projects ORDER BY encoded_dir")?;
+    fn project_of_path(&self, path: &str) -> Result<i64> {
+        let found = self.conn.prepare_cached("SELECT id FROM projects WHERE key = ?1")?.query_row([path], |r| r.get(0)).optional()?;
+        match found {
+            Some(id) => Ok(id),
+            None => self.insert_project(path, Some(path)),
+        }
+    }
+
+    fn insert_project(&self, key: &str, path: Option<&str>) -> Result<i64> {
+        self.conn.prepare_cached("INSERT INTO projects (key, path) VALUES (?1, ?2)")?.execute(params![key, path])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The project a directory name stands for: the first one with a path, else the one keyed
+    /// by the name.
+    fn project_of_alias(&self, alias: &str) -> Result<Option<i64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.id FROM project_aliases a JOIN projects p ON p.id = a.project_id WHERE a.alias = ?1
+             ORDER BY p.path IS NULL, p.id LIMIT 1",
+        )?;
+        Ok(stmt.query_row([alias], |r| r.get(0)).optional()?)
+    }
+
+    /// Move the sessions of the project keyed by the name `alias` (no path known for it) into
+    /// project `into`, and drop it.
+    fn merge_named_project(&self, alias: &str, into: i64) -> Result<()> {
+        let named: Option<i64> =
+            self.conn.prepare_cached("SELECT id FROM projects WHERE key = ?1 AND path IS NULL")?.query_row([alias], |r| r.get(0)).optional()?;
+        let Some(named) = named.filter(|id| *id != into) else { return Ok(()) };
+        self.conn.prepare_cached("UPDATE sessions SET project_id = ?2 WHERE project_id = ?1")?.execute(params![named, into])?;
+        self.conn
+            .prepare_cached("INSERT OR IGNORE INTO project_aliases (alias, project_id) SELECT alias, ?2 FROM project_aliases WHERE project_id = ?1")?
+            .execute(params![named, into])?;
+        self.conn.prepare_cached("DELETE FROM project_aliases WHERE project_id = ?1")?.execute([named])?;
+        self.conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?.execute([named])?;
+        Ok(())
+    }
+
+    /// Every Claude project directory name the index has seen, sorted (the reference script's
+    /// projects, which `asm list -L` matches against).
+    pub fn encoded_dirs(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT DISTINCT alias FROM project_aliases ORDER BY alias")?;
         let keys = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(keys)
+    }
+
+    /// Keys of the projects a Claude directory name stands for, sorted; how a name saved before
+    /// projects had paths finds them.
+    pub fn project_keys_for_alias(&self, alias: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.key FROM project_aliases a JOIN projects p ON p.id = a.project_id WHERE a.alias = ?1 ORDER BY p.key",
+        )?;
+        let keys = stmt.query_map([alias], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
         Ok(keys)
     }
 
     /// Projects with their session count, most recently active first.
     pub fn projects(&self) -> Result<Vec<ProjectInfo>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT p.encoded_dir, p.path, count(s.id), coalesce(max(s.updated_at), 0)
+            "SELECT p.key, p.path, count(s.id), coalesce(max(s.updated_at), 0)
              FROM projects p LEFT JOIN sessions s ON s.project_id = p.id
              GROUP BY p.id ORDER BY 4 DESC, 1",
         )?;
@@ -440,19 +538,24 @@ impl Db {
 
     // ---- sessions -------------------------------------------------------------------------
 
+    /// Write a session row with its tool counts and files, in project `project_id` (from
+    /// `upsert_project`). The usage totals are `refresh_session_usage`'s.
     pub fn upsert_session(&self, s: &SessionSummary, project_id: i64) -> Result<()> {
         let models = serde_json::to_string(&s.models)?;
+        let id = s.id.row_key();
         self.conn.execute(
-            "INSERT INTO sessions (id, id_known, project_id, file_path, source, transcript_missing, title, title_rank,
+            "INSERT INTO sessions (id, provider, native_id, id_known, project_id, encoded_dir, file_path, source, carrier,
+                transcript_missing, title, title_rank,
                 first_prompt, last_prompt, last_message, started_at, updated_at, git_branch, cwd, cc_version,
                 entrypoint, permission_mode, is_background, user_msg_count, assistant_msg_count, tool_use_count,
                 subagent_count, file_size, total_cost_usd, duration_ms, lines_added, lines_removed, pr_url, models,
                 context_tokens, context_peak, context_model, favorite)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)
+                ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38)
              ON CONFLICT(id) DO UPDATE SET
-                id_known = excluded.id_known, project_id = excluded.project_id, file_path = excluded.file_path,
-                source = excluded.source, transcript_missing = excluded.transcript_missing, title = excluded.title,
+                id_known = excluded.id_known, project_id = excluded.project_id, encoded_dir = excluded.encoded_dir,
+                file_path = excluded.file_path, source = excluded.source, carrier = excluded.carrier,
+                transcript_missing = excluded.transcript_missing, title = excluded.title,
                 title_rank = excluded.title_rank, first_prompt = excluded.first_prompt, last_prompt = excluded.last_prompt,
                 last_message = excluded.last_message, started_at = excluded.started_at, updated_at = excluded.updated_at,
                 git_branch = excluded.git_branch, cwd = excluded.cwd, cc_version = excluded.cc_version,
@@ -465,11 +568,15 @@ impl Db {
                 models = excluded.models, context_tokens = excluded.context_tokens,
                 context_peak = excluded.context_peak, context_model = excluded.context_model, favorite = excluded.favorite",
             params![
-                s.id,
+                id,
+                s.id.provider().as_str(),
+                s.id.native(),
                 s.id_known,
                 project_id,
+                s.encoded_dir,
                 s.file_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                s.source.as_str(),
+                s.origin.as_str(),
+                s.locator().carrier.as_str(),
                 s.transcript_missing,
                 s.title,
                 s.title_rank,
@@ -501,20 +608,21 @@ impl Db {
                 s.favorite,
             ],
         )?;
-        self.conn.execute("DELETE FROM session_tool_counts WHERE session_id = ?1", [&s.id])?;
+        self.conn.execute("DELETE FROM session_tool_counts WHERE session_id = ?1", [id])?;
         let mut ins = self.conn.prepare_cached("INSERT INTO session_tool_counts (session_id, tool_name, count) VALUES (?1, ?2, ?3)")?;
         for (name, n) in &s.tool_counts {
-            ins.execute(params![s.id, name, n])?;
+            ins.execute(params![id, name, n])?;
         }
-        self.conn.execute("DELETE FROM session_files WHERE session_id = ?1", [&s.id])?;
+        self.conn.execute("DELETE FROM session_files WHERE session_id = ?1", [id])?;
         let mut ins = self.conn.prepare_cached("INSERT INTO session_files (session_id, path) VALUES (?1, ?2)")?;
         for path in &s.files_touched {
-            ins.execute(params![s.id, path])?;
+            ins.execute(params![id, path])?;
         }
         Ok(())
     }
 
-    pub fn session(&self, id: &str) -> Result<Option<SessionSummary>> {
+    pub fn session(&self, id: &SessionId) -> Result<Option<SessionSummary>> {
+        let id = id.row_key();
         let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id = ?1");
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let Some(mut s) = stmt.query_row([id], row_to_session).optional()? else { return Ok(None) };
@@ -534,13 +642,13 @@ impl Db {
         Ok(Some(s))
     }
 
-    /// `id -> source` for every session (cheap; used to decide what history may overwrite).
-    pub fn session_sources(&self) -> Result<HashMap<String, Source>> {
-        let mut stmt = self.conn.prepare_cached("SELECT id, source FROM sessions")?;
+    /// Every session's origin (cheap; used to decide what history may overwrite).
+    pub fn session_sources(&self) -> Result<HashMap<SessionId, Origin>> {
+        let mut stmt = self.conn.prepare_cached("SELECT provider, native_id, source FROM sessions")?;
         let mut out = HashMap::new();
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, source) = row?;
-            out.insert(id, Source::parse(&source));
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+            let (provider, native, origin) = row?;
+            out.insert(session_id(&provider, native), Origin::parse(&origin));
         }
         Ok(out)
     }
@@ -549,10 +657,10 @@ impl Db {
         let mut sql = format!("SELECT {SESSION_COLUMNS} FROM sessions s JOIN projects p ON p.id = s.project_id WHERE 1 = 1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if filter.favorites_only { sql.push_str(" AND s.favorite = 1"); }
-        if let Some(keys) = &filter.project_keys {
-            let marks: Vec<String> = keys.iter().enumerate().map(|(i, _)| format!("?{}", args.len() + i + 1)).collect();
-            sql.push_str(&format!(" AND p.encoded_dir IN ({})", marks.join(",")));
-            args.extend(keys.iter().map(|k| k.clone().into()));
+        if let Some(dirs) = &filter.encoded_dirs {
+            let marks: Vec<String> = dirs.iter().enumerate().map(|(i, _)| format!("?{}", args.len() + i + 1)).collect();
+            sql.push_str(&format!(" AND s.encoded_dir IN ({})", marks.join(",")));
+            args.extend(dirs.iter().map(|k| k.clone().into()));
         }
         if let Some(since) = filter.since_ms {
             args.push(since.into());
@@ -573,12 +681,14 @@ impl Db {
         Ok(sessions)
     }
 
-    /// Sessions whose id starts with `prefix`, newest started first. Anonymous history sessions
-    /// only match the empty prefix (they have no id), like the reference script.
+    /// Sessions of any provider whose native id starts with `prefix`, newest started first; each
+    /// carries its identity. Anonymous history sessions only match the empty prefix (they have no
+    /// id), like the reference script.
     pub fn find_by_prefix(&self, prefix: &str) -> Result<Vec<SessionSummary>> {
+        // `native_id >= ?1` lets the lookup start in `sessions_native`
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM sessions s JOIN projects p ON p.id = s.project_id
-             WHERE (s.id_known = 1 AND substr(s.id, 1, ?2) = ?1) OR (s.id_known = 0 AND ?1 = '')
+             WHERE s.native_id >= ?1 AND substr(s.native_id, 1, ?2) = ?1 AND (s.id_known = 1 OR ?1 = '')
              ORDER BY s.started_at IS NULL, s.started_at DESC, s.updated_at DESC, s.id"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -589,15 +699,16 @@ impl Db {
         Ok(sessions)
     }
 
-    pub fn delete_session(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+    pub fn delete_session(&self, id: &SessionId) -> Result<()> {
+        self.conn.execute("DELETE FROM sessions WHERE id = ?1", [id.row_key()])?;
         self.delete_usage(id, None)?;
-        self.conn.execute("DELETE FROM session_model_usage WHERE session_id = ?1", [id])?;
+        self.conn.execute("DELETE FROM session_model_usage WHERE session_id = ?1", [id.row_key()])?;
         Ok(())
     }
 
-    pub fn mark_transcript_missing(&self, id: &str) -> Result<()> {
-        self.conn.execute("UPDATE sessions SET favorite = 0, transcript_missing = 1 WHERE id = ?1", [id])?;
+    /// The record file is gone: only the input history can be read now.
+    pub fn mark_transcript_missing(&self, id: &SessionId) -> Result<()> {
+        self.conn.execute("UPDATE sessions SET favorite = 0, transcript_missing = 1, carrier = 'history' WHERE id = ?1", [id.row_key()])?;
         Ok(())
     }
 
@@ -606,7 +717,7 @@ impl Db {
         if sessions.is_empty() {
             return Ok(());
         }
-        let mut by_id: HashMap<&str, usize> = sessions.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+        let mut by_id: HashMap<&str, usize> = sessions.iter().enumerate().map(|(i, s)| (s.id.row_key(), i)).collect();
         let mut tools: HashMap<usize, BTreeMap<String, u32>> = HashMap::new();
         let mut files: HashMap<usize, BTreeSet<String>> = HashMap::new();
         let mut stmt = self.conn.prepare_cached("SELECT session_id, tool_name, count FROM session_tool_counts")?;
@@ -642,7 +753,8 @@ impl Db {
 
     // ---- messages -------------------------------------------------------------------------
 
-    pub fn insert_messages(&self, session_id: &str, messages: &[MessageRow]) -> Result<()> {
+    pub fn insert_messages(&self, session_id: &SessionId, messages: &[MessageRow]) -> Result<()> {
+        let session_id = session_id.row_key();
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO messages (session_id, uuid, parent_uuid, role, kind, ts, text, is_meta, byte_offset, byte_len, model, input_tokens, output_tokens)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
@@ -668,25 +780,25 @@ impl Db {
     }
 
     /// uuids of a session's indexed user rows, for a parser that appends to its transcript.
-    pub fn user_uuids(&self, session_id: &str) -> Result<HashSet<String>> {
+    pub fn user_uuids(&self, session_id: &SessionId) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT uuid FROM messages WHERE session_id = ?1 AND role = 'user' AND uuid <> ''")?;
-        let uuids = stmt.query_map([session_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        let uuids = stmt.query_map([session_id.row_key()], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
         Ok(uuids)
     }
 
-    pub fn delete_messages(&self, session_id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM messages WHERE session_id = ?1", [session_id])?;
+    pub fn delete_messages(&self, session_id: &SessionId) -> Result<()> {
+        self.conn.execute("DELETE FROM messages WHERE session_id = ?1", [session_id.row_key()])?;
         Ok(())
     }
 
     /// Messages of one session in file order (the rows of one line in the order they were written).
-    pub fn messages(&self, session_id: &str) -> Result<Vec<MessageRow>> {
+    pub fn messages(&self, session_id: &SessionId) -> Result<Vec<MessageRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT uuid, parent_uuid, role, kind, ts, text, is_meta, byte_offset, byte_len, model, input_tokens, output_tokens
              FROM messages WHERE session_id = ?1 ORDER BY byte_offset, id",
         )?;
         let rows = stmt
-            .query_map([session_id], |r| {
+            .query_map([session_id.row_key()], |r| {
                 Ok(MessageRow {
                     uuid: r.get(0)?,
                     parent_uuid: r.get(1)?,
@@ -710,10 +822,11 @@ impl Db {
 
     /// Add API responses of a session's transcript (`agent` = "") or of one of its subagents.
     /// A response already stored under the same id is replaced, keeping its earliest timestamp.
-    pub fn insert_usage(&self, session_id: &str, agent: &str, rows: &[UsageRow]) -> Result<()> {
+    pub fn insert_usage(&self, id: &SessionId, agent: &str, rows: &[UsageRow]) -> Result<()> {
         if self.conn.is_autocommit() {
-            return self.transaction(|db| db.insert_usage(session_id, agent, rows));
+            return self.transaction(|db| db.insert_usage(id, agent, rows));
         }
+        let session_id = id.row_key();
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO api_usage (session_id, agent, msg_id, model, ts, input, cache_write_5m, cache_write_1h,
                 cache_read, output, web_search, fast, cost_usd)
@@ -741,12 +854,15 @@ impl Db {
                 u.cost_usd,
             ])?;
         }
-        self.pending.borrow_mut().responses.extend(rows.iter().cloned().map(|u| (session_id.to_owned(), agent.to_owned(), u)));
+        // the ledger of the session's provider keys it by its native id
+        let mut pending = self.pending.borrow_mut();
+        pending.of(id.provider()).responses.extend(rows.iter().cloned().map(|u| (id.native().to_owned(), agent.to_owned(), u)));
         Ok(())
     }
 
     /// Drop a session's usage: all of it, or only what one file (`agent`) contributed.
-    pub fn delete_usage(&self, session_id: &str, agent: Option<&str>) -> Result<()> {
+    pub fn delete_usage(&self, id: &SessionId, agent: Option<&str>) -> Result<()> {
+        let session_id = id.row_key();
         match agent {
             Some(agent) => self.conn.execute("DELETE FROM api_usage WHERE session_id = ?1 AND agent = ?2", params![session_id, agent])?,
             None => self.conn.execute("DELETE FROM api_usage WHERE session_id = ?1", [session_id])?,
@@ -756,10 +872,11 @@ impl Db {
 
     /// Recompute a session's cost and token totals, and its usage by model, from its stored API
     /// responses. The groups match `SessionSummary::set_usage`.
-    pub fn refresh_session_usage(&self, session_id: &str) -> Result<()> {
+    pub fn refresh_session_usage(&self, id: &SessionId) -> Result<()> {
         if self.conn.is_autocommit() {
-            return self.transaction(|db| db.refresh_session_usage(session_id));
+            return self.transaction(|db| db.refresh_session_usage(id));
         }
+        let session_id = id.row_key();
         self.conn.prepare_cached("DELETE FROM session_model_usage WHERE session_id = ?1")?.execute([session_id])?;
         let groups = format!(
             "INSERT INTO session_model_usage
@@ -779,18 +896,18 @@ impl Db {
              WHERE id = ?1",
         )?;
         stmt.execute([session_id])?;
-        self.pending.borrow_mut().sessions.insert(session_id.to_owned());
+        self.pending.borrow_mut().of(id.provider()).sessions.insert(id.native().to_owned());
         Ok(())
     }
 
     /// Every stored API response of a session, in time order.
-    pub fn usage(&self, session_id: &str) -> Result<Vec<UsageRow>> {
+    pub fn usage(&self, id: &SessionId) -> Result<Vec<UsageRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT msg_id, model, ts, input, cache_write_5m, cache_write_1h, cache_read, output, web_search, fast, cost_usd
              FROM api_usage WHERE session_id = ?1 ORDER BY ts, agent, msg_id",
         )?;
         let rows = stmt
-            .query_map([session_id], |r| {
+            .query_map([id.row_key()], |r| {
                 Ok(UsageRow {
                     msg_id: r.get(0)?,
                     model: r.get(1)?,
@@ -837,7 +954,7 @@ impl Db {
                 indexed_at = excluded.indexed_at",
             params![
                 path.to_string_lossy(),
-                state.session_id,
+                state.session_id.row_key(),
                 state.agent,
                 state.size as i64,
                 state.mtime_ns,
@@ -859,7 +976,7 @@ impl Db {
         let db_bytes = self.path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
         Ok(IndexStats {
             sessions: count("SELECT count(*) FROM sessions")?,
-            history_only: count("SELECT count(*) FROM sessions WHERE source = 'history' OR transcript_missing = 1")?,
+            history_only: count("SELECT count(*) FROM sessions WHERE carrier = 'history'")?,
             messages: count(COUNT_MESSAGES)?,
             projects: count("SELECT count(*) FROM projects")?,
             files: count("SELECT count(*) FROM index_state")?,
@@ -879,19 +996,53 @@ fn ledger_write_error(error: anyhow::Error) -> anyhow::Error {
 
 type SchemaEntry = (String, String, Option<String>);
 
+/// Why the index has to be built or rebuilt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mismatch {
+    /// An empty file: nothing was ever built in it.
+    New,
+    Version(i32),
+    Schema,
+}
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Mismatch::New => write!(f, "is a new index and needs building"),
+            Mismatch::Version(v) => write!(f, "was built with schema version {v} (this build uses {SCHEMA_VERSION}) and needs rebuilding"),
+            Mismatch::Schema => write!(f, "has another schema than this build and needs rebuilding"),
+        }
+    }
+}
+
 /// Why the index has to be built or rebuilt, or `None` when it is this build's.
-fn schema_mismatch(conn: &Connection) -> Result<Option<String>> {
+fn schema_mismatch(conn: &Connection) -> Result<Option<Mismatch>> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let schema = schema_of(conn)?;
     Ok(if version == SCHEMA_VERSION && schema == expected_schema()? {
         None
     } else if version == 0 && schema.is_empty() {
-        Some("is a new index and needs building".into())
+        Some(Mismatch::New)
     } else if version != SCHEMA_VERSION {
-        Some(format!("was built with schema version {version} (this build uses {SCHEMA_VERSION}) and needs rebuilding"))
+        Some(Mismatch::Version(version))
     } else {
-        Some("has another schema than this build and needs rebuilding".into())
+        Some(Mismatch::Schema)
     })
+}
+
+/// A connection that only reads an index of any version, never creating the file or changing
+/// its schema. Read-write underneath for the reason `Db::open_read_only` gives.
+fn open_query_only(path: &Path) -> Result<Connection> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).with_context(|| format!("open {}", path.display()))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+/// The identity of a row from its `provider` and `native_id` columns.
+fn session_id(provider: &str, native: String) -> SessionId {
+    SessionId::new(Provider::parse(provider).unwrap_or(Provider::Claude), native)
 }
 
 /// Drop every table and create this build's schema, stamped with its version. Run inside a
@@ -940,7 +1091,7 @@ fn row_to_state(r: &Row) -> rusqlite::Result<IndexState> {
 /// `session_id, agent, size, mtime_ns, inode, indexed_offset` starting at column `at`.
 fn row_to_state_at(r: &Row, at: usize) -> rusqlite::Result<IndexState> {
     Ok(IndexState {
-        session_id: r.get(at)?,
+        session_id: SessionId::from_row_key(&r.get::<_, String>(at)?),
         agent: r.get(at + 1)?,
         size: r.get::<_, i64>(at + 2)? as u64,
         mtime_ns: r.get(at + 3)?,
@@ -949,55 +1100,57 @@ fn row_to_state_at(r: &Row, at: usize) -> rusqlite::Result<IndexState> {
     })
 }
 
+/// A row of `SESSION_COLUMNS`.
 fn row_to_session(r: &Row) -> rusqlite::Result<SessionSummary> {
-    let models: Vec<String> = serde_json::from_str(&r.get::<_, String>(30)?).unwrap_or_default();
-    let unpriced: Vec<String> = serde_json::from_str(&r.get::<_, String>(36)?).unwrap_or_default();
+    let models: Vec<String> = serde_json::from_str(&r.get::<_, String>(32)?).unwrap_or_default();
+    let unpriced: Vec<String> = serde_json::from_str(&r.get::<_, String>(38)?).unwrap_or_default();
     let count = |ix: usize| -> rusqlite::Result<u64> { Ok(r.get::<_, i64>(ix)? as u64) };
     let tokens = |ix: usize| -> rusqlite::Result<Option<u64>> { Ok(r.get::<_, Option<i64>>(ix)?.map(|n| n as u64)) };
     Ok(SessionSummary {
-        id: r.get(0)?,
-        id_known: r.get(1)?,
-        project_key: r.get(2)?,
-        project_path: r.get(3)?,
-        file_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
-        source: Source::parse(&r.get::<_, String>(5)?),
-        transcript_missing: r.get(6)?,
-        title: r.get(7)?,
-        title_rank: r.get(8)?,
-        first_prompt: r.get(9)?,
-        last_prompt: r.get(10)?,
-        last_message: r.get(11)?,
-        started_at: r.get(12)?,
-        updated_at: r.get(13)?,
-        git_branch: r.get(14)?,
-        cwd: r.get(15)?,
-        cc_version: r.get(16)?,
-        entrypoint: r.get(17)?,
-        permission_mode: r.get(18)?,
-        is_background: r.get(19)?,
-        user_msg_count: r.get(20)?,
-        assistant_msg_count: r.get(21)?,
-        tool_use_count: r.get(22)?,
-        subagent_count: r.get(23)?,
-        file_size: r.get::<_, Option<i64>>(24)?.map(|n| n as u64),
-        total_cost_usd: r.get(25)?,
-        duration_ms: r.get(26)?,
-        lines_added: r.get(27)?,
-        lines_removed: r.get(28)?,
-        pr_url: r.get(29)?,
+        id: session_id(&r.get::<_, String>(0)?, r.get(1)?),
+        id_known: r.get(2)?,
+        project_key: r.get(3)?,
+        encoded_dir: r.get(4)?,
+        project_path: r.get(5)?,
+        file_path: r.get::<_, Option<String>>(6)?.map(PathBuf::from),
+        origin: Origin::parse(&r.get::<_, String>(7)?),
+        transcript_missing: r.get(8)?,
+        title: r.get(9)?,
+        title_rank: r.get(10)?,
+        first_prompt: r.get(11)?,
+        last_prompt: r.get(12)?,
+        last_message: r.get(13)?,
+        started_at: r.get(14)?,
+        updated_at: r.get(15)?,
+        git_branch: r.get(16)?,
+        cwd: r.get(17)?,
+        cc_version: r.get(18)?,
+        entrypoint: r.get(19)?,
+        permission_mode: r.get(20)?,
+        is_background: r.get(21)?,
+        user_msg_count: r.get(22)?,
+        assistant_msg_count: r.get(23)?,
+        tool_use_count: r.get(24)?,
+        subagent_count: r.get(25)?,
+        file_size: r.get::<_, Option<i64>>(26)?.map(|n| n as u64),
+        total_cost_usd: r.get(27)?,
+        duration_ms: r.get(28)?,
+        lines_added: r.get(29)?,
+        lines_removed: r.get(30)?,
+        pr_url: r.get(31)?,
         tool_counts: BTreeMap::new(),
         files_touched: BTreeSet::new(),
         models: models.into_iter().collect(),
-        cost_usd: r.get(31)?,
-        tokens_in: count(32)?,
-        tokens_out: count(33)?,
-        tokens_cache_read: count(34)?,
-        tokens_cache_write: count(35)?,
+        cost_usd: r.get(33)?,
+        tokens_in: count(34)?,
+        tokens_out: count(35)?,
+        tokens_cache_read: count(36)?,
+        tokens_cache_write: count(37)?,
         unpriced_models: unpriced.into_iter().collect(),
-        context_tokens: tokens(37)?,
-        context_peak: tokens(38)?,
-        context_model: r.get(39)?,
-        favorite: r.get(40)?,
+        context_tokens: tokens(39)?,
+        context_peak: tokens(40)?,
+        context_model: r.get(41)?,
+        favorite: r.get(42)?,
         model_usage: Vec::new(),
     })
 }

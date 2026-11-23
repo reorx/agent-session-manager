@@ -2,7 +2,7 @@
 //! compared externally. Frozen call facts independently exercise Reader's input extraction.
 #![allow(dead_code)]
 use std::{collections::HashMap, fs::File, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, BufReader, Read, Write}, path::PathBuf};
-use agent_session_core::{claude::{cache::{CacheTracker, CallInput, RequestFacts}, conversation::read_conversation}, model::{CacheBreak, CacheBreakCause, ConvItem, Tokens}};
+use agent_session_core::{claude::{cache::{CacheTracker, CallInput, RequestFacts}, conversation::read_conversation}, model::{CacheBreak, CacheBreakCause, ConvItem, SessionId, Tokens}};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -183,13 +183,13 @@ pub fn ledger_correction() {
 fn audit_index(bytes: &[u8], conv: &agent_session_core::model::Conversation, frozen: &[Call]) -> Vec<agent_session_core::model::IndexedCacheBreak> {
     use agent_session_core::{index::Db, claude::parse::TranscriptParser, model::SessionSummary};
     let db = Db::open_in_memory().unwrap();
-    let project = db.upsert_project("audit", None).unwrap();
+    let project = db.upsert_project(Some("audit"), None).unwrap();
     db.upsert_session(&SessionSummary::transcript("audit", "audit", std::path::Path::new("frozen.jsonl")), project).unwrap();
     let feed = TranscriptParser::new("audit").feed(bytes, 0);
     let (calls, breaks) = feed.cache_results();
-    db.replace_cache_results("audit", &calls, &breaks).unwrap();
-    let expected_calls = db.cache_calls("audit").unwrap();
-    let expected = db.cache_breaks("audit").unwrap();
+    db.replace_cache_results(&SessionId::claude("audit"), &calls, &breaks).unwrap();
+    let expected_calls = db.cache_calls(&SessionId::claude("audit")).unwrap();
+    let expected = db.cache_breaks(&SessionId::claude("audit")).unwrap();
     assert_eq!(expected_calls.len(), frozen.len(), "all frozen calls were persisted");
     for (stored, reference) in expected_calls.iter().zip(frozen) {
         let c = &stored.facts;
@@ -204,7 +204,7 @@ fn audit_index(bytes: &[u8], conv: &agent_session_core::model::Conversation, fro
         ConvItem::Turn(t) => t.cache_breaks.iter().map(|b| (t.number, b.clone())).collect(), _ => vec![]
     }).collect();
     assert_eq!(expected.iter().map(|b| (b.turn, b.rebuilt.clone())).collect::<Vec<_>>(), reader, "persisted replay vs Reader");
-    db.delete_cache_facts("audit").unwrap();
+    db.delete_cache_facts(&SessionId::claude("audit")).unwrap();
     // Several arbitrary byte cuts, including partial records; reconstruct the parser on each.
     let mut consumed = 0;
     for end in [bytes.len()/3, bytes.len()*2/3, bytes.len()] {
@@ -212,9 +212,9 @@ fn audit_index(bytes: &[u8], conv: &agent_session_core::model::Conversation, fro
         part.prepend_cache_prefix(&bytes[..consumed]);
         consumed += part.consumed as usize;
         let (calls, breaks) = part.cache_results();
-        db.replace_cache_results("audit", &calls, &breaks).unwrap();
+        db.replace_cache_results(&SessionId::claude("audit"), &calls, &breaks).unwrap();
     }
-    assert_eq!(db.cache_calls("audit").unwrap(), expected_calls, "frozen incremental calls");
-    assert_eq!(db.cache_breaks("audit").unwrap(), expected, "frozen incremental breaks");
+    assert_eq!(db.cache_calls(&SessionId::claude("audit")).unwrap(), expected_calls, "frozen incremental calls");
+    assert_eq!(db.cache_breaks(&SessionId::claude("audit")).unwrap(), expected, "frozen incremental breaks");
     expected
 }

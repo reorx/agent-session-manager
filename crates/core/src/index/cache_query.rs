@@ -10,7 +10,7 @@ impl Db {
     /// Query only index facts. `sessions` supplies the selected IDs and project labels;
     /// its metadata time and main model never filter the calls.
     pub fn query_cache(&self, query: &CacheQuery, sessions: &[SessionSummary]) -> Result<CacheReport> {
-        let selected: HashMap<&str, &SessionSummary> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+        let selected: HashMap<&str, &SessionSummary> = sessions.iter().map(|s| (s.id.row_key(), s)).collect();
         let mut out = CacheReport::default();
         let mut usage = self.conn.prepare_cached("SELECT session_id, model, NULLIF(ts,0), input, cache_write_5m,
             cache_write_1h, cache_read, output, web_search FROM api_usage
@@ -58,7 +58,7 @@ fn matches_model(q: &CacheQuery, model: &str) -> bool {
 
 fn visit(out: &mut CacheReport, q: &CacheQuery, s: &SessionSummary, model: &str, ts: Option<i64>, mut add: impl FnMut(&mut CacheStats)) {
     add(&mut out.totals);
-    add(out.sessions.entry(s.id.clone()).or_default());
+    add(out.sessions.entry(s.id.row_key().to_string()).or_default());
     if let Some(by) = q.group {
         let key = match by {
             CacheGroup::Day => ts.and_then(|ts| Local.timestamp_millis_opt(ts).single()).map(|t| t.format("%Y-%m-%d").to_string()),

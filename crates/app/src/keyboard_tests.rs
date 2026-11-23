@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use agent_session_core::claude::paths::ClaudeDir;
+use agent_session_core::model::SessionId;
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext, Window};
@@ -264,7 +265,7 @@ fn filtering_after_a_selection_and_clearing_the_table_discard_old_events(cx: &mu
     h.app.update(cx, |app, cx| {
         app.selection_event_count = Some(0);
         app.select_row(1, cx);
-        app.set_project(Some("-Users-me-Code-beta".into()), cx);
+        app.set_project(Some("/Users/me/Code/beta".into()), cx);
         app.select_row(0, cx);
     });
     assert_selection_settled(cx, &h, 0);
@@ -525,7 +526,7 @@ fn command_c_copies_the_session_id_and_shift_command_c_the_resume_command(cx: &m
     press(cx, &h, "cmd-shift-c");
     // without a cd when the fixture's project folder is not on this machine
     let project = "/Users/me/Code/alpha";
-    assert_eq!(clipboard(cx), crate::actions::resume_command(S1, project, std::path::Path::new(project).is_dir()));
+    assert_eq!(clipboard(cx), crate::actions::resume_command(&SessionId::claude(S1), project, std::path::Path::new(project).is_dir()));
     assert!(clipboard(cx).unwrap().ends_with(&format!("claude --resume {S1}")));
 }
 
@@ -1533,17 +1534,17 @@ fn a_filter_set_in_usage_is_still_set_in_sessions(cx: &mut TestAppContext) {
     assert!(all.responses > 0, "the fixture's calls are in September");
 
     // hidden projects still cost money: Usage counts them
-    h.app.update(cx, |app, cx| app.hide_project("-Users-me-Code-beta".into(), cx));
+    h.app.update(cx, |app, cx| app.hide_project("/Users/me/Code/beta".into(), cx));
     assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.totals), all);
 
     h.app.update(cx, |app, cx| {
-        app.show_project("-Users-me-Code-beta", cx);
-        app.set_project(Some("-Users-me-Code-alpha".into()), cx);
+        app.show_project("/Users/me/Code/beta", cx);
+        app.set_project(Some("/Users/me/Code/alpha".into()), cx);
         app.toggle_kind(Kind::Sdk, cx);
     });
     let alpha = h.app.read_with(cx, |app, _| {
         let snap = &app.usage_view.snapshot;
-        assert!(snap.projects.iter().all(|p| p.key.as_deref() == Some("-Users-me-Code-alpha")));
+        assert!(snap.projects.iter().all(|p| p.key.as_deref() == Some("/Users/me/Code/alpha")));
         assert!(snap.projects[0].selected);
         assert_eq!(snap.cards[0].value, snap.projects[0].cost, "Cost is the picked project's cost");
         snap.totals
@@ -1555,10 +1556,10 @@ fn a_filter_set_in_usage_is_still_set_in_sessions(cx: &mut TestAppContext) {
     assert_eq!(view(cx, &h), MainView::Sessions);
     h.app.read_with(cx, |app, cx| {
         let filter = app.current_filter(cx);
-        assert_eq!(filter.project.as_deref(), Some("-Users-me-Code-alpha"));
+        assert_eq!(filter.project.as_deref(), Some("/Users/me/Code/alpha"));
         assert!(!filter.kinds.sdk);
         let delegate = app.table.read(cx).delegate();
-        assert!((0..delegate.ix.len()).all(|i| delegate.row(i).project_key == "-Users-me-Code-alpha"), "the table shows the project picked in Usage");
+        assert!((0..delegate.ix.len()).all(|i| delegate.row(i).project_key == "/Users/me/Code/alpha"), "the table shows the project picked in Usage");
     });
 }
 
@@ -1797,7 +1798,7 @@ fn the_usage_toolbar_wraps_in_a_narrow_window_instead_of_running_off_it(cx: &mut
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
     press(cx, &h, "ctrl-2");
-    h.app.update(cx, |app, cx| app.set_project(Some("-Users-me-Code-alpha".into()), cx));
+    h.app.update(cx, |app, cx| app.set_project(Some("/Users/me/Code/alpha".into()), cx));
     let mut window = VisualTestContext::from_window(h.window, cx);
     let check = |window: &mut VisualTestContext, what: &str, width: f32| {
         window.simulate_resize(size(px(width), px(800.)));
@@ -2074,7 +2075,7 @@ fn revealing_a_filtered_out_session_relaxes_only_what_hides_it(cx: &mut TestAppC
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
     h.app.update(cx, |app, cx| {
-        app.set_project(Some(ALPHA.into()), cx);
+        app.set_project(Some(ALPHA_PATH.into()), cx);
         let day = chrono::NaiveDate::from_ymd_opt(2000, 1, 3).unwrap();
         app.set_custom_range(day, day, cx);
     });
@@ -2087,7 +2088,7 @@ fn revealing_a_filtered_out_session_relaxes_only_what_hides_it(cx: &mut TestAppC
         assert_eq!(app.selected.as_ref().unwrap().id, S2);
         let filter = app.current_filter(cx);
         assert_eq!((filter.since_ms, filter.until_ms, app.range), (None, None, RangePreset::Any), "Updated is any time");
-        assert_eq!(filter.project.as_deref(), Some(ALPHA), "the project was S2's: it stays");
+        assert_eq!(filter.project.as_deref(), Some(ALPHA_PATH), "the project was S2's: it stays");
     });
     assert_eq!(notices(cx, &h), ["已清除过滤：Updated"]);
     assert_eq!(saved_state(&h).range, RangePreset::Any, "saved like a pick in the Updated menu");
@@ -2393,12 +2394,12 @@ fn a_session_of_a_hidden_project_is_not_revealed(cx: &mut TestAppContext) {
     use crate::model::MainView;
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
-    h.app.update(cx, |app, cx| app.hide_project(BETA.into(), cx));
+    h.app.update(cx, |app, cx| app.hide_project(BETA_PATH.into(), cx));
     usage_on(cx, &h, september());
     reveal(cx, &h, S3);
     assert_eq!(view(cx, &h), MainView::Usage);
     assert_eq!(notices(cx, &h), [crate::drilldown::HIDDEN_NOTICE]);
-    assert!(h.app.read_with(cx, |app, cx| app.current_filter(cx).hidden_projects.contains(BETA)), "still hidden: that is the user's to undo");
+    assert!(h.app.read_with(cx, |app, cx| app.current_filter(cx).hidden_projects.contains(BETA_PATH)), "still hidden: that is the user's to undo");
 }
 
 #[gpui_kit::test]
@@ -2410,16 +2411,16 @@ fn jumping_from_a_project_sets_project_any_time_and_active(cx: &mut TestAppConte
     let (first, last) = september();
     usage_on(cx, &h, (first, last));
 
-    jump(cx, &h, Some(ALPHA));
+    jump(cx, &h, Some(ALPHA_PATH));
     assert_eq!(view(cx, &h), MainView::Sessions);
     assert_eq!(view_focus(cx, &h), (false, true));
     h.app.read_with(cx, |app, cx| {
         let filter = app.current_filter(cx);
-        assert_eq!(filter.project.as_deref(), Some(ALPHA));
+        assert_eq!(filter.project.as_deref(), Some(ALPHA_PATH));
         assert_eq!((filter.since_ms, filter.until_ms, app.range), (None, None, RangePreset::Any));
         assert_eq!(filter.active, Some(ActiveRange { first, last }), "the days Usage showed");
         assert_eq!(listed(app, cx), [S1, S2], "alpha's sessions with calls in September");
-        assert!(app.table.read(cx).delegate().search_targets().iter().all(|t| t.project_key == ALPHA));
+        assert!(app.table.read(cx).delegate().search_targets().iter().all(|t| t.encoded_dir == ALPHA));
     });
     assert!(notices(cx, &h).is_empty(), "every session Usage counts is listed");
 }
@@ -2430,7 +2431,7 @@ fn jumping_from_the_sessions_card_keeps_project_kind_and_model(cx: &mut TestAppC
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
     h.app.update(cx, |app, cx| {
-        app.set_project(Some(BETA.into()), cx);
+        app.set_project(Some(BETA_PATH.into()), cx);
         app.toggle_kind(Kind::Sdk, cx);
         app.set_model_filter(Some("claude-opus-5".into()), cx);
     });
@@ -2454,18 +2455,18 @@ fn the_notice_counts_the_sessions_the_table_cannot_list(cx: &mut TestAppContext)
     ledger_only(cx, &h, GONE, "alpha", "2026-09-03T08:00:00Z");
     ledger_only(cx, &h, "88888888-aaaa-4bbb-8ccc-000000000008", "beta", "2026-09-03T08:00:00Z");
     let alpha_sessions = h.app.update(cx, |app, cx| {
-        app.set_project(Some(ALPHA.into()), cx);
+        app.set_project(Some(ALPHA_PATH.into()), cx);
         app.usage_view.snapshot.cards[4].value.to_string()
     });
     assert_eq!(alpha_sessions, "3", "Usage counts S1, S2 and the one without a transcript");
 
-    jump(cx, &h, Some(ALPHA));
+    jump(cx, &h, Some(ALPHA_PATH));
     assert_eq!(h.app.read_with(cx, shown_rows), 2);
     assert_eq!(notices(cx, &h), ["这段时间还有 1 个 session 的记录已被清理，未列出"], "3 in Usage − 2 listed; the beta one is another project");
 
     // without such a session nothing is said
     usage_on(cx, &h, (s1_day(), s1_day()));
-    jump(cx, &h, Some(ALPHA));
+    jump(cx, &h, Some(ALPHA_PATH));
     assert_eq!(h.app.read_with(cx, listed), [S1]);
     assert_eq!(notices(cx, &h).len(), 1);
 }
@@ -2554,7 +2555,7 @@ fn clearing_the_active_tag_keeps_the_other_filters_and_the_focus(cx: &mut TestAp
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
     usage_on(cx, &h, (s1_day(), s1_day()));
-    jump(cx, &h, Some(ALPHA));
+    jump(cx, &h, Some(ALPHA_PATH));
     assert_eq!(h.app.read_with(cx, listed), [S1], "S2's call was on another day");
     let with_active = h.app.read_with(cx, |app, cx| app.current_filter(cx));
     // the focus somewhere else first (set directly: after `press("cmd-f")` the test window now
@@ -2603,7 +2604,7 @@ fn the_active_filter_is_not_restored_after_a_restart(cx: &mut TestAppContext) {
     wait_until(cx, &h, "the ledger", usage_loaded);
     h.app.update(cx, |app, cx| app.set_range(RangePreset::Today, cx));
     usage_on(cx, &h, september());
-    jump(cx, &h, Some(ALPHA));
+    jump(cx, &h, Some(ALPHA_PATH));
     let state = saved_state(&h);
     assert_eq!((state.range, state.project_key.as_deref()), (RangePreset::Any, Some(ALPHA)), "what the jump set is saved like any pick");
 
@@ -2611,7 +2612,7 @@ fn the_active_filter_is_not_restored_after_a_restart(cx: &mut TestAppContext) {
     again.app.read_with(cx, |app, cx| {
         let filter = app.current_filter(cx);
         assert_eq!(filter.active, None, "the Active filter is not");
-        assert_eq!((app.range, filter.since_ms, filter.project.as_deref()), (RangePreset::Any, None, Some(ALPHA)));
+        assert_eq!((app.range, filter.since_ms, filter.project.as_deref()), (RangePreset::Any, None, Some(ALPHA_PATH)));
         assert!(listed(app, cx).contains(&S2.to_string()));
     });
 }
@@ -2621,7 +2622,7 @@ fn a_scan_that_adds_calls_in_range_adds_the_session_to_the_list(cx: &mut TestApp
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
     usage_on(cx, &h, (s2_day(), s2_day()));
-    jump(cx, &h, Some(ALPHA));
+    jump(cx, &h, Some(ALPHA_PATH));
     assert_eq!(h.app.read_with(cx, listed), [S2]);
 
     let at = chrono::DateTime::parse_from_rfc3339("2026-09-05T12:00:30Z").unwrap().timestamp_millis();
@@ -2947,4 +2948,51 @@ fn the_sessions_card_s_arrow_and_the_tag_s_cross_work_with_the_mouse(cx: &mut Te
     click_on(cx, &h, crate::toolbar::ACTIVE_TAG_SELECTOR);
     assert!(h.app.read_with(cx, |app, cx| app.current_filter(cx).active.is_none()), "the tag's ✕ cleared it");
     assert_eq!(focus(cx, &h), (false, true));
+}
+
+// ---- view state saved before projects were keyed by their path (Codex P0, I2) -----------------
+
+const ALPHA_PATH: &str = "/Users/me/Code/alpha";
+const BETA_PATH: &str = "/Users/me/Code/beta";
+
+/// `state.json` names projects by Claude's directory names, as the installed 1.0 writes them.
+fn launch_with_old_state(cx: &mut TestAppContext, state: crate::settings::ViewState) -> Harness {
+    let h = launch_with(cx, |dir| state.save(&dir.join("state.json")).unwrap());
+    wait_until(cx, &h, "the saved selection", |app, _| app.selected.is_some());
+    h
+}
+
+#[gpui_kit::test]
+fn a_hidden_project_and_the_selection_saved_by_directory_name_come_back(cx: &mut TestAppContext) {
+    let h = launch_with_old_state(cx, crate::settings::ViewState { hidden_projects: vec![BETA.into()], selected_id: Some(S2.into()), ..Default::default() });
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(S2));
+    h.app.read_with(cx, |app, cx| {
+        let filter = app.current_filter(cx);
+        assert!(filter.hidden_projects.contains(BETA_PATH), "{:?}", filter.hidden_projects);
+        let delegate = app.table.read(cx).delegate();
+        let shown: Vec<&str> = delegate.ix.iter().map(|&i| delegate.rows[i].project_key.as_ref()).collect();
+        assert!(!shown.is_empty() && shown.iter().all(|key| *key != BETA_PATH), "beta's sessions stay hidden: {shown:?}");
+        assert_eq!(app.hidden_projects.iter().map(|p| p.name.as_ref()).collect::<Vec<_>>(), ["beta"], "the dropdown lists it among the hidden ones");
+        let state = app.view_state(cx);
+        assert_eq!((state.hidden_projects, state.selected_id.as_deref()), (vec![BETA.to_string()], Some(S2)), "written back as it was read");
+    });
+}
+
+#[gpui_kit::test]
+fn a_project_filter_saved_by_directory_name_comes_back(cx: &mut TestAppContext) {
+    let h = launch_with_old_state(cx, crate::settings::ViewState { project_key: Some(ALPHA.into()), selected_id: Some(S1.into()), ..Default::default() });
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(S1));
+    h.app.read_with(cx, |app, cx| {
+        let filter = app.current_filter(cx);
+        assert_eq!(filter.project.as_deref(), Some(ALPHA_PATH));
+        let delegate = app.table.read(cx).delegate();
+        assert!(delegate.ix.iter().all(|&i| delegate.rows[i].project_key.as_ref() == ALPHA_PATH));
+        assert_eq!(app.projects.iter().find(|p| Some(&p.key) == filter.project.as_ref()).map(|p| p.name.as_ref()), Some("alpha"), "the toolbar names it");
+        assert_eq!(app.view_state(cx).project_key.as_deref(), Some(ALPHA), "written back as it was read");
+    });
+    // picking it again in the dropdown keeps the old format on disk
+    h.app.update(cx, |app, cx| app.set_project(Some(ALPHA_PATH.into()), cx));
+    h.app.update(cx, |app, cx| app.hide_project(BETA_PATH.into(), cx));
+    let saved = saved_state(&h);
+    assert_eq!((saved.project_key.as_deref(), saved.hidden_projects), (Some(ALPHA), vec![BETA.to_string()]));
 }

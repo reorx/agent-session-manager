@@ -65,18 +65,36 @@ pub fn encode_project_path(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect()
 }
 
-/// Where the app's SQLite index lives by default: `$ASM_DB`, else `index.sqlite` in the data
-/// directory.
+/// File name of the app's index, holding the sessions of every provider. The released 1.0 keeps
+/// its own `index.sqlite` beside it: two versions sharing one file would rebuild it each time the
+/// other opens it (plan `2026-11-23-codex-integration`).
+pub const INDEX_FILE: &str = "index-multi.sqlite";
+/// File name of the `asm` CLI's index (see `default_cli_db_path`).
+pub const CLI_INDEX_FILE: &str = "index-cli-multi.sqlite";
+/// What the indexes were called before providers: `(new name, old name)`.
+const LEGACY_INDEX_FILES: [(&str, &str); 2] = [(INDEX_FILE, "index.sqlite"), (CLI_INDEX_FILE, "index-cli.sqlite")];
+
+/// Where the app's SQLite index lives by default: `$ASM_DB`, else `index-multi.sqlite` in the
+/// data directory.
 pub fn default_db_path() -> PathBuf {
-    asm_db().unwrap_or_else(|| data_dir().join("index.sqlite"))
+    asm_db().unwrap_or_else(|| data_dir().join(INDEX_FILE))
 }
 
-/// Where the `asm` CLI's index lives by default: `$ASM_DB`, else `index-cli.sqlite` next to the
-/// app's index. While the CLI's index is a newer schema than the released app's, sharing one
+/// Where the `asm` CLI's index lives by default: `$ASM_DB`, else `index-cli-multi.sqlite` next to
+/// the app's index. While the CLI's index is a newer schema than the released app's, sharing one
 /// file would rebuild it from scratch each time the other opens it; the two are merged again
 /// when the app ships with the CLI (plan `2026-11-15-asm-skill-and-cli`, P4).
 pub fn default_cli_db_path() -> PathBuf {
-    asm_db().unwrap_or_else(|| data_dir().join("index-cli.sqlite"))
+    asm_db().unwrap_or_else(|| data_dir().join(CLI_INDEX_FILE))
+}
+
+/// The index an older version keeps where `index` is now: `index.sqlite` for
+/// `index-multi.sqlite`, `index-cli.sqlite` for `index-cli-multi.sqlite`. A new index salvages its
+/// usage into the shared ledger before it is first built (`Db::open`). `None` for any other name.
+pub fn legacy_index(index: &Path) -> Option<PathBuf> {
+    let name = index.file_name()?.to_str()?;
+    let (_, old) = LEGACY_INDEX_FILES.iter().find(|(new, _)| *new == name)?;
+    Some(index.with_file_name(old))
 }
 
 fn asm_db() -> Option<PathBuf> {
