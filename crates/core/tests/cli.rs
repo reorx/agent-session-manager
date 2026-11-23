@@ -1369,6 +1369,19 @@ fn without_asm_db_the_cli_keeps_an_index_of_its_own_next_to_the_apps() {
     assert!(other.is_file());
 }
 
+/// The help names the files the defaults are, not the ones the installed 1.0 keeps: given one of
+/// those with `--db`, this version would rebuild it.
+#[test]
+fn the_help_names_the_default_index_files() {
+    let sb = sandbox();
+    let (code, stdout, stderr) = run(asm(&sb).arg("--help"));
+    assert_eq!(code, Some(0), "{stderr}");
+    let db = stdout.split("--db <DB>").nth(1).and_then(|rest| rest.split("--color").next()).unwrap_or_else(|| panic!("{stdout}"));
+    let db = db.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(db.contains("index-cli-multi.sqlite") && db.contains("index-multi.sqlite"), "{db}");
+    assert!(!db.contains("index-cli.sqlite") && !db.contains(" index.sqlite"), "{db}");
+}
+
 #[test]
 fn output_cut_short_by_its_reader_is_not_an_error() {
     let sb = sandbox();

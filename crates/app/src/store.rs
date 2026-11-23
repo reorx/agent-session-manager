@@ -31,7 +31,7 @@ use agent_session_core::claude::history::history_prompts;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
-use agent_session_core::model::{Conversation, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::model::{Conversation, Provider, Reader, SessionId, SessionSummary, SessionUsage};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
 use anyhow::{Result, anyhow, ensure};
@@ -39,7 +39,9 @@ use agent_session_core::{config, favorites::{self, FavoritesDir}};
 use async_channel::{Receiver, Sender};
 use chrono::Local;
 
+use crate::actions::UNSUPPORTED;
 use crate::conversation::{self, ConversationView};
+use crate::model::SessionRow;
 
 pub enum StoreRequest {
     Favorite(SessionId),
@@ -139,7 +141,9 @@ enum ReadRequest {
     Conversation { lane: ReadLane, seq: u64, session_id: SessionId, path: PathBuf, project_path: String, matcher: Option<Matcher> },
     /// A session only `history.jsonl` has: its prompts, in its group `encoded_dir`.
     History { lane: ReadLane, seq: u64, session_id: SessionId, encoded_dir: String, matcher: Option<Matcher> },
-    Export { src: PathBuf, dest: PathBuf },
+    /// A session no reader here can read (`Reader::Unsupported`): answered with a refusal.
+    Refused { lane: ReadLane, seq: u64, session_id: SessionId },
+    Export { session_id: SessionId, src: PathBuf, dest: PathBuf },
 }
 
 impl ReadRequest {
@@ -147,7 +151,9 @@ impl ReadRequest {
     /// them. Exports have none.
     fn lane_and_seq(&self) -> Option<(ReadLane, u64)> {
         match self {
-            ReadRequest::Conversation { lane, seq, .. } | ReadRequest::History { lane, seq, .. } => Some((*lane, *seq)),
+            ReadRequest::Conversation { lane, seq, .. } | ReadRequest::History { lane, seq, .. } | ReadRequest::Refused { lane, seq, .. } => {
+                Some((*lane, *seq))
+            }
             ReadRequest::Export { .. } => None,
         }
     }
@@ -194,10 +200,26 @@ impl Store {
         seq
     }
 
-    /// Write the TXT export of the transcript at `src` to `dest` on the reader thread; answered
-    /// by `Exported`. Never superseded.
-    pub fn export(&self, src: PathBuf, dest: PathBuf) {
-        self.reads.send(ReadRequest::Export { src, dest }).ok();
+    /// The conversation of `row`, read the way its source and carrier allow (`SessionRow::reader`):
+    /// its transcript, its prompts in `history.jsonl`, or a refusal for a source no reader here
+    /// can read. Answered like `read_conversation`.
+    pub fn read_row(&self, lane: ReadLane, row: &SessionRow, matcher: Option<Matcher>) -> u64 {
+        let session_id = row.session_id.clone();
+        match (row.reader, &row.transcript_path) {
+            (Reader::Transcript, Some(path)) => self.read_conversation(lane, session_id, path.clone(), row.project_path.to_string(), matcher),
+            (Reader::Unsupported, _) => {
+                let seq = self.newest.issue(lane);
+                self.reads.send(ReadRequest::Refused { lane, seq, session_id }).ok();
+                seq
+            }
+            _ => self.read_history(lane, session_id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), matcher),
+        }
+    }
+
+    /// Write the TXT export of session `session_id`'s transcript at `src` to `dest` on the reader
+    /// thread; answered by `Exported`. Never superseded. Only Claude's transcripts are exported.
+    pub fn export(&self, session_id: SessionId, src: PathBuf, dest: PathBuf) {
+        self.reads.send(ReadRequest::Export { session_id, src, dest }).ok();
     }
 }
 
@@ -212,7 +234,7 @@ fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, event
         for (ix, request) in queued.into_iter().enumerate() {
             let event = match request.lane_and_seq() {
                 None => match request {
-                    ReadRequest::Export { src, dest } => export(src, dest),
+                    ReadRequest::Export { session_id, src, dest } => export(&session_id, src, dest),
                     _ => continue,
                 },
                 Some((lane, seq)) if last_of[lane.ix()] != Some(ix) || newest.is_stale(lane, seq) => continue,
@@ -232,6 +254,15 @@ fn event_is_stale(event: &StoreEvent, newest: &Newest) -> bool {
 fn read(request: ReadRequest, claude: &ClaudeDir) -> StoreEvent {
     let started = Instant::now();
     let (seq, session_id, project_path, matcher, conversation) = match request {
+        // the Claude readers below never read another source's session, whatever path it names
+        ReadRequest::Refused { seq, session_id, .. }
+        | ReadRequest::Conversation { seq, session_id, .. }
+        | ReadRequest::History { seq, session_id, .. }
+            if session_id.provider() != Provider::Claude =>
+        {
+            (seq, session_id, String::new(), None, Err(anyhow!(UNSUPPORTED)))
+        }
+        ReadRequest::Refused { seq, session_id, .. } => (seq, session_id, String::new(), None, Err(anyhow!(UNSUPPORTED))),
         ReadRequest::Conversation { seq, session_id, path, project_path, matcher, .. } => {
             let conversation = read_conversation(&path, matcher.as_ref());
             (seq, session_id, project_path, matcher, conversation)
@@ -253,7 +284,10 @@ fn view_of(conv: &Conversation, project_path: &str, matcher: Option<&Matcher>) -
     view
 }
 
-fn export(src: PathBuf, dest: PathBuf) -> StoreEvent {
+fn export(session_id: &SessionId, src: PathBuf, dest: PathBuf) -> StoreEvent {
+    if session_id.provider() != Provider::Claude {
+        return StoreEvent::Exported { dest, result: Err(UNSUPPORTED.to_string()) };
+    }
     let result = read_transcript(&src).and_then(|export| {
         std::fs::write(&dest, export.text).map_err(|e| anyhow!("write {}: {e}", dest.display()))?;
         Ok(export.skipped_lines)
@@ -755,15 +789,41 @@ mod tests {
 
         let dest = dir.path().join("out").join("alpha-11111111.txt");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        store.export(src.clone(), dest.clone());
+        store.export(SessionId::claude(S1), src.clone(), dest.clone());
         let expected = agent_session_core::transcript::read_transcript(&src).unwrap();
         assert!(expected.skipped_lines >= 1);
         assert_eq!(until_exported(&events), (dest.clone(), Ok(expected.skipped_lines)));
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected.text, "what asm transcript writes");
 
-        store.export(dir.path().join("gone.jsonl"), dir.path().join("gone.txt"));
+        store.export(SessionId::claude(S1), dir.path().join("gone.jsonl"), dir.path().join("gone.txt"));
         let (_, result) = until_exported(&events);
         assert!(result.is_err_and(|e| e.contains("gone.jsonl")));
+    }
+
+    /// R5: the reader thread reads Claude's records only. A request for another source's session
+    /// is answered with a refusal, even when its path leads to a Claude transcript; an export of
+    /// one writes nothing.
+    #[test]
+    fn a_session_of_another_source_is_refused_not_read_as_claude_s() {
+        const S4: &str = "44444444-aaaa-4bbb-8ccc-000000000004";
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
+        let codex = SessionId::codex(S1);
+
+        let seq = store.read_conversation(ReadLane::Table, codex.clone(), transcript(S1), ALPHA.into(), None);
+        let seen = until_conversation(&events, seq);
+        let (_, id, view) = conversation_of(seen.last().unwrap());
+        assert_eq!(id, codex.row_key());
+        assert_eq!(view.as_ref().err().map(String::as_str), Some(crate::actions::UNSUPPORTED));
+
+        let seq = store.read_history(ReadLane::Usage, SessionId::codex(S4), "-Users-me-Code-alpha".into(), None);
+        let seen = until_conversation(&events, seq);
+        assert_eq!(conversation_of(seen.last().unwrap()).2.as_ref().err().map(String::as_str), Some(crate::actions::UNSUPPORTED));
+
+        let dest = dir.path().join("codex.txt");
+        store.export(codex, transcript(S1), dest.clone());
+        assert_eq!(until_exported(&events), (dest.clone(), Err(crate::actions::UNSUPPORTED.to_string())));
+        assert!(!dest.exists());
     }
 
     #[test]
@@ -774,7 +834,7 @@ mod tests {
         let (event_tx, events) = async_channel::unbounded();
         let conversation = |seq, id| ReadRequest::Conversation { lane: ReadLane::Table, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None };
         requests.send(conversation(1, S1)).unwrap();
-        requests.send(ReadRequest::Export { src: transcript(S1), dest: dest.clone() }).unwrap();
+        requests.send(ReadRequest::Export { session_id: SessionId::claude(S1), src: transcript(S1), dest: dest.clone() }).unwrap();
         requests.send(conversation(2, S2)).unwrap();
         requests.send(conversation(3, S1)).unwrap();
         drop(requests);

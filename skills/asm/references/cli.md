@@ -50,8 +50,8 @@ the CLI's index has a newer layout than the released app's, and one file shared 
 rebuilt from scratch whenever the other opened it. The two are merged again when the app ships
 with these commands (plan P4). The released app keeps `index.sqlite` in the same directory (and
 older `asm` builds `index-cli.sqlite`); a new index copies the usage only the old one of its kind
-still holds into the shared ledger the first time it is built, and leaves the old file as it
-was. `--db` / `ASM_DB` still pick any file, the app's included.
+still holds into the shared ledger (adding what the ledger lacks, never overwriting it), trying
+again on each run until the copy succeeds, and leaves the old file as it was. `--db` / `ASM_DB` still pick any file, the app's included.
 Favorites and their settings live in the same directory and stay shared: a session favorited in
 the app is a favorite here too.
 

@@ -8,7 +8,7 @@ use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::cost::primary_model;
 use agent_session_core::format::{fmt_datetime, fmt_tokens, fmt_usd};
-use agent_session_core::model::SessionSummary;
+use agent_session_core::model::{Reader, SessionSummary};
 use agent_session_core::pricing::context_window;
 use agent_session_core::search::sessions::{last_prompt, turn_count};
 use agent_session_core::session::{SessionKind, files_touched};
@@ -113,6 +113,7 @@ impl App {
             ("subagents", s.subagent_count.to_string()),
         ];
         let transcript = match s.locator().record_file() {
+            None if s.locator().reader() == Reader::Unsupported => "none (this source cannot be read here yet)".into(),
             Some(path) => {
                 let size = s.file_size.map(|b| format!(" ({})", byte_size(b))).unwrap_or_default();
                 let copy = if card.favorite_copy { " (favorite copy)" } else { "" };

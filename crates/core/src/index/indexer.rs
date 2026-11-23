@@ -118,7 +118,7 @@ impl Indexer {
         let on_disk: HashSet<PathBuf> = files.iter().chain(&subagents).map(|f| f.path.clone()).collect();
         report.files_seen = files.len();
         report.subagents_seen = subagents.len();
-        let states = db.all_index_states()?;
+        let states = db.index_states(Provider::Claude)?;
         let gone = Gone::find(&states, &on_disk);
         let superseded: HashSet<_> = gone.sessions.iter().filter(|(_, s)| live_ids.contains(&s.session_id)).map(|(_, s)| s.session_id.clone()).collect();
         let planned: Vec<(TranscriptFile, Plan)> = files

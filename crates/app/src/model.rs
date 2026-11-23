@@ -1,16 +1,16 @@
 //! View-model types for the UI. Everything the table renders is pre-formatted into
 //! `SharedString`s so `render_td` never allocates.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_session_core::format::{fmt_datetime, fmt_time, fmt_tokens, fmt_usd};
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::cost::primary_model;
-use agent_session_core::model::{ModelUsage, SessionId, SessionSummary};
+use agent_session_core::model::{ModelUsage, Reader, SessionId, SessionSummary};
 use agent_session_core::pricing::{context_window, display_name, normalize};
-use agent_session_core::session::SessionKind;
+use agent_session_core::session::{SessionKind, project_name};
 use agent_session_core::usage::{day_start_ms, usage_day};
 use chrono::{Datelike, Days, Local, Months, NaiveDate};
 use gpui_kit::*;
@@ -74,8 +74,12 @@ pub struct SessionRow {
     /// Last segment of the project path.
     pub project: SharedString,
     pub project_path: SharedString,
-    /// The transcript a regex search scans; `None` once Claude Code cleaned it up.
+    /// The transcript a regex search scans; `None` once Claude Code cleaned it up, and for a
+    /// session of another source (`reader`).
     pub transcript_path: Option<PathBuf>,
+    /// What reads the conversation (`Locator::reader`): the transcript, `history.jsonl`, or
+    /// nothing yet for another source.
+    pub reader: Reader,
     pub title: SharedString,
     pub first_prompt: SharedString,
     pub last_prompt: SharedString,
@@ -235,14 +239,6 @@ fn tokens_summary(s: &SessionSummary) -> SharedString {
     text.into()
 }
 
-fn project_name(s: &SessionSummary) -> String {
-    let path = s.project_path.as_deref().or(s.cwd.as_deref());
-    match path.and_then(|p| Path::new(p).file_name()) {
-        Some(name) => name.to_string_lossy().into_owned(),
-        None => s.project_key.clone(),
-    }
-}
-
 /// `files_touched` with the project's files relative to it, listed first.
 fn files_touched(s: &SessionSummary) -> Vec<SharedString> {
     agent_session_core::session::files_touched(s).into_iter().map(SharedString::from).collect()
@@ -275,6 +271,13 @@ impl Kind {
 }
 
 impl SessionRow {
+    /// The row belongs to `project` as a filter names it: by project key, or by Claude's
+    /// directory name, as a saved state from before projects were keyed by path names it. A
+    /// directory name behind two paths covers both.
+    pub fn in_project(&self, project: &str) -> bool {
+        self.project_key.as_ref() == project || self.encoded_dir.as_deref() == Some(project)
+    }
+
     pub fn from_summary(s: &SessionSummary, catalog: &ModelCatalog) -> SessionRow {
         let short_id = if s.id_known { s.id.native().chars().take(8).collect() } else { "(unknown)".to_string() };
         let context_pct = s.context_ratio(catalog).map(|r| r as f32);
@@ -291,6 +294,7 @@ impl SessionRow {
             project: project_name(s).into(),
             project_path: or_none(s.project_path.as_deref().or(s.cwd.as_deref())),
             transcript_path: s.locator().record_file().map(Path::to_path_buf),
+            reader: s.locator().reader(),
             title: single_line(s.display_title()),
             first_prompt: single_line(&s.first_prompt),
             last_prompt: single_line(s.last_prompt.as_deref().unwrap_or("")),
@@ -657,7 +661,7 @@ impl Filter {
             && self.project_ok(row)
             && self.updated_ok(row)
             && self.prompts_ok(row)
-            && !self.hidden_projects.contains(&row.project_key)
+            && !self.hides(row)
             && self.model_ok(row)
             && self.kinds.contains(row.kind)
     }
@@ -667,7 +671,13 @@ impl Filter {
     }
 
     fn project_ok(&self, row: &SessionRow) -> bool {
-        self.project.as_ref().is_none_or(|p| row.project_key == *p)
+        self.project.as_ref().is_none_or(|p| row.in_project(p))
+    }
+
+    /// `row`'s project is hidden: by its key, or by its Claude directory name when a saved state
+    /// from before projects were keyed by path hid that.
+    pub fn hides(&self, row: &SessionRow) -> bool {
+        self.hidden_projects.contains(&row.project_key) || row.encoded_dir.as_ref().is_some_and(|dir| self.hidden_projects.contains(dir))
     }
 
     fn updated_ok(&self, row: &SessionRow) -> bool {
@@ -734,45 +744,34 @@ impl Filter {
         (out, names)
     }
 
-    /// Hide a project; when it is the picked one the filter goes back to all projects.
-    pub fn hide_project(&mut self, key: SharedString) {
-        if self.project.as_ref() == Some(&key) {
+    /// Hide a project; when that hides the picked one (it, or the last listed project of the
+    /// directory name an older saved state picked) the filter goes back to all projects.
+    pub fn hide_project<'a>(&mut self, key: SharedString, rows: impl Iterator<Item = &'a Arc<SessionRow>>) {
+        self.hidden_projects.insert(key.clone());
+        let Some(picked) = self.project.clone() else { return };
+        let mut of_picked = rows.filter(|r| r.in_project(&picked)).peekable();
+        if picked == key || (of_picked.peek().is_some() && of_picked.all(|r| self.hides(r))) {
             self.project = None;
         }
-        self.hidden_projects.insert(key);
     }
 
-    pub fn show_project(&mut self, key: &str) {
+    /// Show project `key` again. A directory name hidden by an older saved state that covers it
+    /// (`SessionRow::in_project`) stops hiding; the other projects of that directory stay hidden,
+    /// now by their own keys.
+    pub fn show_project<'a>(&mut self, key: &str, rows: impl Iterator<Item = &'a Arc<SessionRow>> + Clone) {
         self.hidden_projects.remove(key);
-    }
-
-    /// The saved state names projects by Claude's encoded directory (`saved_project_name`), the
-    /// filter by project key: turn each name no row has as its key into the keys of the rows in
-    /// that directory, once such rows are listed. The picked project becomes the most recently
-    /// active of them (a name stands for several paths only when they differ in characters the
-    /// encoding drops); a hidden name hides all of them. Returns whether anything changed.
-    pub fn resolve_saved_projects<'a>(&mut self, rows: impl Iterator<Item = &'a Arc<SessionRow>> + Clone) -> bool {
-        let keys: HashSet<&str> = rows.clone().map(|r| r.project_key.as_ref()).collect();
-        let named = |name: &SharedString| -> Vec<&'a Arc<SessionRow>> {
-            rows.clone().filter(|r| r.encoded_dir.as_ref() == Some(name)).collect()
-        };
-        let mut changed = false;
-        if let Some(name) = self.project.clone().filter(|p| !keys.contains(p.as_ref()))
-            && let Some(row) = named(&name).into_iter().max_by_key(|r| r.updated_at)
-        {
-            self.project = Some(row.project_key.clone());
-            changed = true;
+        let covering: Vec<SharedString> = self
+            .hidden_projects
+            .iter()
+            .filter(|name| rows.clone().any(|r| r.project_key.as_ref() == key && r.encoded_dir.as_ref() == Some(*name)))
+            .cloned()
+            .collect();
+        for name in covering {
+            self.hidden_projects.remove(&name);
+            let others: Vec<SharedString> =
+                rows.clone().filter(|r| r.encoded_dir.as_ref() == Some(&name) && r.project_key.as_ref() != key).map(|r| r.project_key.clone()).collect();
+            self.hidden_projects.extend(others);
         }
-        let names: Vec<SharedString> = self.hidden_projects.iter().filter(|h| !keys.contains(h.as_ref())).cloned().collect();
-        for name in names {
-            let resolved: BTreeSet<SharedString> = named(&name).into_iter().map(|r| r.project_key.clone()).collect();
-            if !resolved.is_empty() {
-                self.hidden_projects.remove(&name);
-                self.hidden_projects.extend(resolved);
-                changed = true;
-            }
-        }
-        changed
     }
 }
 
@@ -794,6 +793,22 @@ pub struct ProjectEntry {
     pub name: SharedString,
     pub count: usize,
     pub last_updated: i64,
+    /// Claude directory names of the project's sessions: what a saved state from before
+    /// projects were keyed by path names it by.
+    pub aliases: BTreeSet<SharedString>,
+}
+
+impl ProjectEntry {
+    /// The project is (one of) what a filter's `project` names (`SessionRow::in_project`).
+    pub fn covers(&self, project: &str) -> bool {
+        self.key.as_ref() == project || self.aliases.iter().any(|a| a.as_ref() == project)
+    }
+}
+
+/// The entry that names what a filter's `project` picks: the project with that key, else the most
+/// recently active one in the directory of that name.
+pub fn entry_for<'a>(entries: &'a [ProjectEntry], project: &str) -> Option<&'a ProjectEntry> {
+    entries.iter().find(|e| e.key.as_ref() == project).or_else(|| entries.iter().find(|e| e.covers(project)))
 }
 
 /// Distinct projects of `rows`, most recently active first.
@@ -805,13 +820,16 @@ pub fn project_entries<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> V
             name: row.project.clone(),
             count: 0,
             last_updated: i64::MIN,
+            aliases: BTreeSet::new(),
         });
         entry.count += 1;
         entry.last_updated = entry.last_updated.max(row.updated_at);
-        if entry.name == entry.key {
-            // a row without cwd only knows the encoded key; any sibling with a real path names the project
+        if entry.name == entry.key || entry.aliases.contains(&entry.name) {
+            // a row without a path is named by its directory (or its key); any sibling with a real
+            // path names the project
             entry.name = row.project.clone();
         }
+        entry.aliases.extend(row.encoded_dir.clone());
     }
     let mut out: Vec<ProjectEntry> = by_key.into_values().collect();
     out.sort_by(|a, b| b.last_updated.cmp(&a.last_updated).then_with(|| a.name.cmp(&b.name)));
@@ -842,10 +860,10 @@ pub fn model_entries<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> Vec
 /// Split the project list into the projects the dropdown offers and the hidden ones. A hidden
 /// key without any session left is still listed (by its key), so it can be shown again.
 pub fn split_hidden(entries: Vec<ProjectEntry>, hidden: &BTreeSet<SharedString>) -> (Vec<ProjectEntry>, Vec<ProjectEntry>) {
-    let (mut hidden_entries, listed): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| hidden.contains(&e.key));
+    let (mut hidden_entries, listed): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| hidden.iter().any(|h| e.covers(h)));
     for key in hidden {
-        if !hidden_entries.iter().any(|e| e.key == *key) {
-            hidden_entries.push(ProjectEntry { key: key.clone(), name: key.clone(), count: 0, last_updated: i64::MIN });
+        if !hidden_entries.iter().any(|e| e.covers(key)) {
+            hidden_entries.push(ProjectEntry { key: key.clone(), name: key.clone(), count: 0, last_updated: i64::MIN, aliases: BTreeSet::new() });
         }
     }
     (listed, hidden_entries)
@@ -888,6 +906,17 @@ pub mod tests {
         assert_eq!(r.project_key, "/Users/me/Code/alpha", "the project is its path");
         assert_eq!(r.encoded_dir.as_deref(), Some("-Users-me-Code-alpha"));
         assert_eq!(r.short_id, "11111111");
+    }
+
+    /// R7: the root directory has no last component; the row is named by Claude's directory name,
+    /// as before projects were keyed by path. The project key stays the path.
+    #[test]
+    fn a_row_in_the_root_directory_is_named_by_its_directory_name() {
+        let mut s = summary("rooted", "/", 5000);
+        s.cwd = Some("/".into());
+        assert_eq!(s.encoded_dir.as_deref(), Some("-"));
+        let r = builtin_row(&s);
+        assert_eq!((r.project.as_ref(), r.project_key.as_ref()), ("-", "/"));
     }
 
     #[test]
@@ -1055,19 +1084,60 @@ pub mod tests {
     fn rows_of_a_hidden_project_are_filtered_out_whatever_else_matches() {
         let (a, b) = (row("a", "/p/alpha", 10_000), row("b", "/p/beta", 20_000));
         let mut filter = Filter::default();
-        filter.hide_project("/p/beta".into());
+        filter.hide_project("/p/beta".into(), std::iter::empty());
         assert!(filter.matches(&a) && !filter.matches(&b));
         assert!(!Filter { show_empty: true, since_ms: Some(1), ..filter.clone() }.matches(&b), "still hidden");
-        filter.show_project("/p/beta");
+        filter.show_project("/p/beta", std::iter::empty::<&Arc<SessionRow>>());
         assert_eq!(filter, Filter::default(), "showing it again leaves no trace");
+    }
+
+    /// `/a/b_c` and `/a/b.c` are both in Claude's directory `-a-b-c`.
+    fn collided_rows() -> [Arc<SessionRow>; 2] {
+        let one = |id, path| {
+            let mut s = summary(id, path, 10_000);
+            s.encoded_dir = Some("-a-b-c".into());
+            Arc::new(builtin_row(&s))
+        };
+        [one("u", "/a/b_c"), one("d", "/a/b.c")]
+    }
+
+    #[test]
+    fn a_directory_name_saved_by_an_older_version_picks_and_hides_every_path_behind_it() {
+        let [under, dot] = collided_rows();
+        let picked = Filter { project: Some("-a-b-c".into()), ..Default::default() };
+        assert!(picked.matches(&under) && picked.matches(&dot));
+        let mut hidden = Filter::default();
+        hidden.hide_project("-a-b-c".into(), std::iter::empty());
+        assert!(!hidden.matches(&under) && !hidden.matches(&dot));
+        let entries = project_entries([&under, &dot].into_iter());
+        let (listed, hidden_entries) = split_hidden(entries, &hidden.hidden_projects);
+        assert!(listed.is_empty());
+        assert_eq!(hidden_entries.len(), 2, "each path is listed as hidden: {hidden_entries:?}");
+
+        // showing one of them shows only that one
+        let rows = [under.clone(), dot.clone()];
+        hidden.show_project("/a/b.c", rows.iter());
+        assert!(!hidden.matches(&under) && hidden.matches(&dot));
+        assert_eq!(hidden.hidden_projects.iter().map(|h| h.as_ref()).collect::<Vec<_>>(), ["/a/b_c"]);
+    }
+
+    #[test]
+    fn hiding_every_path_of_the_picked_directory_name_goes_back_to_all_projects() {
+        let [under, dot] = collided_rows();
+        let rows = [under.clone(), dot.clone()];
+        let mut filter = Filter { project: Some("-a-b-c".into()), ..Default::default() };
+        filter.hide_project("/a/b_c".into(), rows.iter());
+        assert_eq!(filter.project.as_deref(), Some("-a-b-c"), "/a/b.c is still listed");
+        filter.hide_project("/a/b.c".into(), rows.iter());
+        assert_eq!(filter.project, None, "otherwise the table would be stuck on an empty project");
     }
 
     #[test]
     fn hiding_the_picked_project_goes_back_to_all_projects() {
         let mut filter = Filter { project: Some("/p/beta".into()), ..Default::default() };
-        filter.hide_project("/p/alpha".into());
+        filter.hide_project("/p/alpha".into(), std::iter::empty());
         assert_eq!(filter.project.as_deref(), Some("/p/beta"), "another project stays picked");
-        filter.hide_project("/p/beta".into());
+        filter.hide_project("/p/beta".into(), std::iter::empty());
         assert_eq!(filter.project, None, "otherwise the table would be stuck on an empty project");
         assert!(filter.matches(&row("g", "/p/gamma", 1)));
     }
@@ -1454,7 +1524,7 @@ pub mod tests {
         }
         // a hidden project is not relaxed here: the caller says so and stops
         let mut hidden = Filter::default();
-        hidden.hide_project("/p/alpha".into());
+        hidden.hide_project("/p/alpha".into(), std::iter::empty());
         assert_eq!(hidden.relaxed_for(&r, CallsInRange::Picked), (hidden.clone(), Vec::new()));
     }
 

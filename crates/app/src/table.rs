@@ -741,7 +741,7 @@ mod tests {
         let mut d = delegate();
         d.set_rows(vec![row("a", "/p/x", 100), row("p1", "/p/probe", 200)]);
         let mut filter = Filter::default();
-        filter.hide_project("/p/probe".into());
+        filter.hide_project("/p/probe".into(), std::iter::empty());
         assert!(d.set_filter(filter));
         assert_eq!(ids(&d), ["a"]);
         d.upsert(vec![row("p2", "/p/probe", 900), row("b", "/p/y", 300)]);

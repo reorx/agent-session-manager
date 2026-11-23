@@ -99,7 +99,7 @@ impl AppRoot {
             return;
         };
         let filter = self.current_filter(cx);
-        if filter.hidden_projects.contains(&row.project_key) {
+        if filter.hides(&row) {
             self.say(HIDDEN_NOTICE, window, cx);
             return;
         }

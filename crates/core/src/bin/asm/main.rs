@@ -41,8 +41,8 @@ struct Cli {
     /// Claude data directory (default: $CLAUDE_CONFIG_DIR or ~/.claude)
     #[arg(long, env = "ASM_CLAUDE_DIR", global = true)]
     claude_dir: Option<PathBuf>,
-    /// SQLite index file (default: index-cli.sqlite in ~/Library/Application Support/dev.reorx.AgentSessionManager,
-    /// next to the app's index.sqlite)
+    /// SQLite index file (default: index-cli-multi.sqlite in ~/Library/Application Support/dev.reorx.AgentSessionManager,
+    /// next to the app's index-multi.sqlite)
     #[arg(long, env = "ASM_DB", global = true)]
     db: Option<PathBuf>,
     /// When to print ANSI colors; auto: only when stdout is a terminal and NO_COLOR is unset or empty

@@ -124,35 +124,56 @@ impl Ledger {
         self.write(&batches.claude, source)
     }
 
-    /// Write Claude's `batch`, reading the sessions' metadata from `index`.
+    /// Write Claude's `batch`, reading the sessions' metadata from `index`. What the batch holds
+    /// replaces what the ledger has of the same responses and sessions: it is newer.
     pub fn write(&self, batch: &LedgerBatch, index: &Connection) -> Result<()> {
-        // Read the index before starting a ledger transaction, preserving source error identity.
-        let sessions = read_sessions(index, &batch.sessions)?;
-        self.write_rows(batch, &sessions).context(LedgerFailure)
+        self.write_with(batch, index, Write::Replace)
     }
 
-    fn write_rows(&self, batch: &LedgerBatch, sessions: &[LedgerSession]) -> Result<()> {
+    /// `write`, keeping every response and session the ledger has already: only what it lacks is
+    /// added. For a source that may be older than the ledger (an older version's index beside
+    /// a new one), whose snapshot of a response must not undo a later one.
+    pub fn add_missing(&self, batch: &LedgerBatch, index: &Connection) -> Result<()> {
+        self.write_with(batch, index, Write::AddMissing)
+    }
+
+    fn write_with(&self, batch: &LedgerBatch, index: &Connection, how: Write) -> Result<()> {
+        // Read the index before starting a ledger transaction, preserving source error identity.
+        let sessions = read_sessions(index, &batch.sessions)?;
+        self.write_rows(batch, &sessions, how).context(LedgerFailure)
+    }
+
+    fn write_rows(&self, batch: &LedgerBatch, sessions: &[LedgerSession], how: Write) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO responses VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
-             ON CONFLICT(session_id,agent,msg_id) DO UPDATE SET model=excluded.model,
+        let on_conflict = match how {
+            Write::Replace => "DO UPDATE SET model=excluded.model,
              ts=min(responses.ts,excluded.ts),input=excluded.input,cache_write_5m=excluded.cache_write_5m,
              cache_write_1h=excluded.cache_write_1h,cache_read=excluded.cache_read,output=excluded.output,
-             web_search=excluded.web_search,fast=excluded.fast")?;
-        let mut changed = batch.sessions.clone();
+             web_search=excluded.web_search,fast=excluded.fast",
+            Write::AddMissing => "DO NOTHING",
+        };
+        let mut stmt = tx.prepare_cached(&format!(
+            "INSERT INTO responses VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(session_id,agent,msg_id) {on_conflict}"))?;
+        let mut changed = match how {
+            Write::Replace => batch.sessions.clone(),
+            Write::AddMissing => BTreeSet::new(),
+        };
         for (sid, agent, u) in &batch.responses {
-            stmt.execute(params![sid,agent,u.msg_id,u.model,u.ts,u.input as i64,u.cache_write_5m as i64,u.cache_write_1h as i64,u.cache_read as i64,u.output as i64,u.web_search as i64,u.fast])?;
-            changed.insert(sid.clone());
+            let written = stmt.execute(params![sid,agent,u.msg_id,u.model,u.ts,u.input as i64,u.cache_write_5m as i64,u.cache_write_1h as i64,u.cache_read as i64,u.output as i64,u.web_search as i64,u.fast])?;
+            if written > 0 { changed.insert(sid.clone()); }
         }
         drop(stmt);
-        for (key,path) in &batch.projects { write_project(&tx, key, path.as_deref())?; }
-        for s in sessions {
-            write_project(&tx, &s.project_key, s.project_path.as_deref())?;
-            tx.execute(
-                "INSERT INTO sessions VALUES (?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(id) DO UPDATE SET project_key=excluded.project_key,title=excluded.title,
+        for (key,path) in &batch.projects { write_project(&tx, key, path.as_deref(), how)?; }
+        let on_conflict = match how {
+            Write::Replace => "DO UPDATE SET project_key=excluded.project_key,title=excluded.title,
                  entrypoint=excluded.entrypoint,is_background=excluded.is_background,
                  started_at=excluded.started_at,updated_at=excluded.updated_at",
+            Write::AddMissing => "DO NOTHING",
+        };
+        for s in sessions {
+            write_project(&tx, &s.project_key, s.project_path.as_deref(), how)?;
+            tx.execute(&format!("INSERT INTO sessions VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) {on_conflict}"),
                 params![s.id,s.project_key,s.title,s.entrypoint,s.is_background,s.started_at,s.updated_at])?;
         }
         for sid in changed { self.refresh_hourly(&sid)?; }
@@ -226,9 +247,20 @@ impl Ledger {
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut s=path.as_os_str().to_owned(); s.push(suffix); s.into()
 }
-fn write_project(conn: &Connection, key: &str, path: Option<&str>) -> Result<()> {
-    conn.execute("INSERT INTO projects VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET path=coalesce(excluded.path,projects.path)",params![key,path])?;
+fn write_project(conn: &Connection, key: &str, path: Option<&str>, how: Write) -> Result<()> {
+    let path_now = match how {
+        Write::Replace => "coalesce(excluded.path,projects.path)",
+        Write::AddMissing => "coalesce(projects.path,excluded.path)",
+    };
+    conn.execute(&format!("INSERT INTO projects VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET path={path_now}"),params![key,path])?;
     Ok(())
+}
+
+/// What a write does to what the ledger has of the same keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Replace,
+    AddMissing,
 }
 pub(crate) fn missing_schema(e: &rusqlite::Error) -> bool {
     let msg = match e {

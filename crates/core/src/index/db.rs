@@ -196,6 +196,7 @@ impl Db {
         db.ledger_required = ledger.is_some();
         db.ledger.replace(ledger);
         db.ensure_schema()?;
+        db.salvage_pending_legacy(busy_timeout);
         db.reconcile_ledger()?;
         Ok(db)
     }
@@ -254,26 +255,49 @@ impl Db {
     fn build_schema(&mut self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if let Some(why) = schema_mismatch(&tx)? {
-            if why == Mismatch::New {
-                self.salvage_legacy_index();
-            }
+            // a copy still owed survives a rebuild of the new index
+            let legacy = match why {
+                Mismatch::New => self.path.as_deref().and_then(legacy_index).filter(|p| p.is_file()).map(|p| p.display().to_string()),
+                _ => pending_legacy(&tx)?,
+            };
             self.salvage_into_ledger(&tx)?;
             reset_schema(&tx)?;
+            if let Some(legacy) = legacy {
+                tx.execute("INSERT INTO meta VALUES (?1, ?2)", params![LEGACY_SALVAGE, legacy])?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
     /// A new default index starts empty beside the one an older version keeps using
-    /// (`paths::legacy_index`): copy the usage only that one may still hold (its transcripts can be
-    /// gone) into the ledger they share. The old file is read, never changed or removed. A failure
-    /// only costs that copy, so it is reported and the new index is built anyway.
-    fn salvage_legacy_index(&self) {
-        let Some(legacy) = self.path.as_deref().and_then(legacy_index).filter(|p| p.is_file()) else { return };
-        let salvaged = open_query_only(&legacy).and_then(|old| self.salvage_into_ledger(&old));
-        if let Err(e) = salvaged {
-            eprintln!("salvage usage from {}: {e:#}", legacy.display());
+    /// (`paths::legacy_index`); building it notes that the usage only that one may still hold
+    /// (its transcripts can be gone) is owed to the ledger they share. This copies it: only the
+    /// responses the ledger lacks (`Ledger::add_missing`: the old index can be behind the ledger),
+    /// reading the old file, never changing or removing it. Until a copy succeeds the note stays
+    /// and every open tries again; an old file that is no database (or no longer there) is given
+    /// up. Failures are reported, never fatal: they only cost that copy.
+    fn salvage_pending_legacy(&self, busy_timeout: std::time::Duration) {
+        if let Err(e) = self.try_salvage_pending_legacy(busy_timeout) {
+            eprintln!("salvage usage from the older index: {e:#} (tried again on the next open)");
         }
+    }
+
+    fn try_salvage_pending_legacy(&self, busy_timeout: std::time::Duration) -> Result<()> {
+        let Some(legacy) = self.meta(LEGACY_SALVAGE)?.map(PathBuf::from) else { return Ok(()) };
+        // a ledger of a newer version is that version's business; the note waits for this one's
+        if self.ledger.borrow().is_none() { return Ok(()); }
+        let copied = match legacy.is_file() {
+            true => open_query_only(&legacy, busy_timeout).and_then(|old| self.add_missing_to_ledger(&old)),
+            false => Ok(()),
+        };
+        match copied {
+            Err(e) if is_corrupt(&e) => eprintln!("salvage usage from {}: {e:#} (given up)", legacy.display()),
+            Err(e) => return Err(e.context(format!("{}", legacy.display()))),
+            Ok(()) => {}
+        }
+        self.conn.execute("DELETE FROM meta WHERE key = ?1", [LEGACY_SALVAGE])?;
+        Ok(())
     }
 
     /// Delete every row but keep the schema (rebuild).
@@ -281,7 +305,7 @@ impl Db {
         self.conn.execute_batch(
             "DELETE FROM messages; DELETE FROM session_files; DELETE FROM session_tool_counts;
              DELETE FROM sessions; DELETE FROM project_aliases; DELETE FROM projects; DELETE FROM index_state;
-             DELETE FROM api_usage; DELETE FROM meta;
+             DELETE FROM api_usage; DELETE FROM meta WHERE key <> 'legacy_salvage';
              DELETE FROM session_model_usage;
              INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');",
         )?;
@@ -332,10 +356,32 @@ impl Db {
     /// Durable usage, independent of the current index and transcript availability.
     /// The ledger's usage of sessions `ids` (`None`: of every session); `None` without a ledger.
     /// Only Claude's sessions have a ledger so far; other ids find nothing.
+    ///
+    /// The ledger keeps one path per Claude directory name, so two paths behind one name
+    /// (`/a/b_c` and `/a/b.c` are both `-a-b-c`) share it there. A session the index still has
+    /// is placed by its own project's path instead; one the index no longer has keeps the
+    /// ledger's.
     pub fn ledger_usage(&self, ids: Option<&[SessionId]>) -> Result<Option<Vec<SessionUsage>>> {
         let native: Option<Vec<String>> =
             ids.map(|ids| ids.iter().filter(|id| id.provider() == Provider::Claude).map(|id| id.native().to_owned()).collect());
-        self.read_ledger(|ledger| ledger.usage(native.as_deref()))
+        let Some(mut usage) = self.read_ledger(|ledger| ledger.usage(native.as_deref()))? else { return Ok(None) };
+        let paths = self.claude_project_paths()?;
+        for u in &mut usage {
+            if let Some(path) = paths.get(&u.session.id) {
+                u.session.project_path = Some(path.clone());
+            }
+        }
+        Ok(Some(usage))
+    }
+
+    /// The project path of every Claude session whose project has one, by native id.
+    fn claude_project_paths(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.native_id, p.path FROM sessions s JOIN projects p ON p.id = s.project_id
+             WHERE s.provider = 'claude' AND p.path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Preserve readable usage before resetting an old index; also accepts a backup connection
@@ -346,6 +392,15 @@ impl Db {
         if self.ledger.borrow().is_none() { return Ok(()); }
         let batches = ledger::read_responses(source, None)?;
         self.write_ledger(&batches.claude, source)
+    }
+
+    /// `salvage_into_ledger`, adding only the responses (and sessions) the ledger lacks.
+    fn add_missing_to_ledger(&self, source: &Connection) -> Result<()> {
+        self.check_ledger_available()?;
+        let batches = ledger::read_responses(source, None)?;
+        let ledger = self.ledger.borrow();
+        let Some(ledger) = ledger.as_ref() else { return Ok(()) };
+        ledger.add_missing(&batches.claude, source).map_err(ledger_write_error)
     }
 
     /// Copy what the ledger lacks of the index's Claude sessions (it was deleted, or another
@@ -935,12 +990,17 @@ impl Db {
         Ok(stmt.query_row([path.to_string_lossy()], row_to_state).optional()?)
     }
 
-    pub fn all_index_states(&self) -> Result<HashMap<PathBuf, IndexState>> {
+    /// The scan state of every file of `provider`'s sessions (main and subagent files): each
+    /// source's scanner looks only at its own, so another source's files it did not find are
+    /// never taken for deleted.
+    pub fn index_states(&self, provider: Provider) -> Result<HashMap<PathBuf, IndexState>> {
         let mut stmt = self.conn.prepare_cached("SELECT path, session_id, agent, size, mtime_ns, inode, indexed_offset FROM index_state")?;
         let mut out = HashMap::new();
         for row in stmt.query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), row_to_state_at(r, 1)?)))? {
             let (path, state) = row?;
-            out.insert(path, state);
+            if state.session_id.provider() == provider {
+                out.insert(path, state);
+            }
         }
         Ok(out)
     }
@@ -1032,12 +1092,23 @@ fn schema_mismatch(conn: &Connection) -> Result<Option<Mismatch>> {
 
 /// A connection that only reads an index of any version, never creating the file or changing
 /// its schema. Read-write underneath for the reason `Db::open_read_only` gives.
-fn open_query_only(path: &Path) -> Result<Connection> {
+fn open_query_only(path: &Path, busy_timeout: std::time::Duration) -> Result<Connection> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags).with_context(|| format!("open {}", path.display()))?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
-    conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    conn.busy_timeout(busy_timeout)?;
     Ok(conn)
+}
+
+/// `meta` key of the older index whose usage is still owed to the ledger (`build_schema`).
+const LEGACY_SALVAGE: &str = "legacy_salvage";
+
+/// The older index noted in an index being rebuilt; none in an index from before the note.
+fn pending_legacy(conn: &Connection) -> Result<Option<String>> {
+    match conn.query_row("SELECT value FROM meta WHERE key = ?1", [LEGACY_SALVAGE], |r| r.get(0)).optional() {
+        Err(e) if ledger::missing_schema(&e) => Ok(None),
+        result => Ok(result?),
+    }
 }
 
 /// The identity of a row from its `provider` and `native_id` columns.

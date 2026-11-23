@@ -37,10 +37,21 @@ fn launch_with(cx: &mut TestAppContext, prepare: impl FnOnce(&std::path::Path)) 
 
 /// The app with its window, without waiting for anything; `db` says where the index goes.
 fn start(cx: &mut TestAppContext, prepare: impl FnOnce(&std::path::Path), db: impl FnOnce(&std::path::Path) -> std::path::PathBuf) -> Harness {
+    start_on(cx, prepare, |_| {}, db)
+}
+
+/// `start`, after `more` added its own files to the copy of the fixture Claude directory.
+fn start_on(
+    cx: &mut TestAppContext,
+    prepare: impl FnOnce(&std::path::Path),
+    more: impl FnOnce(&std::path::Path),
+    db: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     prepare(dir.path());
     let claude = dir.path().join("claude");
     copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/claude")), &claude);
+    more(&claude);
     let paths = AppPaths {
         claude: ClaudeDir::new(claude),
         db: db(dir.path()),
@@ -2612,7 +2623,8 @@ fn the_active_filter_is_not_restored_after_a_restart(cx: &mut TestAppContext) {
     again.app.read_with(cx, |app, cx| {
         let filter = app.current_filter(cx);
         assert_eq!(filter.active, None, "the Active filter is not");
-        assert_eq!((app.range, filter.since_ms, filter.project.as_deref()), (RangePreset::Any, None, Some(ALPHA_PATH)));
+        // the directory name it was saved by picks the project's sessions
+        assert_eq!((app.range, filter.since_ms, filter.project.as_deref()), (RangePreset::Any, None, Some(ALPHA)));
         assert!(listed(app, cx).contains(&S2.to_string()));
     });
 }
@@ -2967,8 +2979,6 @@ fn a_hidden_project_and_the_selection_saved_by_directory_name_come_back(cx: &mut
     let h = launch_with_old_state(cx, crate::settings::ViewState { hidden_projects: vec![BETA.into()], selected_id: Some(S2.into()), ..Default::default() });
     assert_eq!(selected_id(cx, &h).as_deref(), Some(S2));
     h.app.read_with(cx, |app, cx| {
-        let filter = app.current_filter(cx);
-        assert!(filter.hidden_projects.contains(BETA_PATH), "{:?}", filter.hidden_projects);
         let delegate = app.table.read(cx).delegate();
         let shown: Vec<&str> = delegate.ix.iter().map(|&i| delegate.rows[i].project_key.as_ref()).collect();
         assert!(!shown.is_empty() && shown.iter().all(|key| *key != BETA_PATH), "beta's sessions stay hidden: {shown:?}");
@@ -2984,10 +2994,10 @@ fn a_project_filter_saved_by_directory_name_comes_back(cx: &mut TestAppContext) 
     assert_eq!(selected_id(cx, &h).as_deref(), Some(S1));
     h.app.read_with(cx, |app, cx| {
         let filter = app.current_filter(cx);
-        assert_eq!(filter.project.as_deref(), Some(ALPHA_PATH));
         let delegate = app.table.read(cx).delegate();
-        assert!(delegate.ix.iter().all(|&i| delegate.rows[i].project_key.as_ref() == ALPHA_PATH));
-        assert_eq!(app.projects.iter().find(|p| Some(&p.key) == filter.project.as_ref()).map(|p| p.name.as_ref()), Some("alpha"), "the toolbar names it");
+        assert!(!delegate.ix.is_empty() && delegate.ix.iter().all(|&i| delegate.rows[i].project_key.as_ref() == ALPHA_PATH));
+        let picked = filter.project.as_deref().and_then(|p| crate::model::entry_for(&app.projects, p));
+        assert_eq!(picked.map(|p| p.name.as_ref()), Some("alpha"), "the toolbar names it");
         assert_eq!(app.view_state(cx).project_key.as_deref(), Some(ALPHA), "written back as it was read");
     });
     // picking it again in the dropdown keeps the old format on disk
@@ -2995,4 +3005,167 @@ fn a_project_filter_saved_by_directory_name_comes_back(cx: &mut TestAppContext) 
     h.app.update(cx, |app, cx| app.hide_project(BETA_PATH.into(), cx));
     let saved = saved_state(&h);
     assert_eq!((saved.project_key.as_deref(), saved.hidden_projects), (Some(ALPHA), vec![BETA.to_string()]));
+}
+
+// ---- Codex P0 rework 1: a directory name behind two paths (R4), a Codex twin (R5, R8) --------
+
+/// Two sessions in one Claude directory, `-a-b-c`, from two working directories that both encode
+/// to it. UNDER is the newer.
+const UNDER: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
+const DOT: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
+const COLLIDED: &str = "-a-b-c";
+const UNDER_AT: i64 = 1_789_100_000_000;
+const DOT_AT: i64 = 1_789_000_000_000;
+
+fn collided(id: &str, path: &str, updated_at: i64) -> agent_session_core::model::SessionSummary {
+    let mut s = agent_session_core::model::SessionSummary::transcript(id, COLLIDED, std::path::Path::new(&format!("/nowhere/{id}.jsonl")));
+    s.project_key = path.into();
+    s.project_path = Some(path.into());
+    s.cwd = Some(path.into());
+    s.first_prompt = format!("prompt of {id}");
+    s.user_msg_count = 1;
+    s.started_at = Some(updated_at - 1000);
+    s.updated_at = updated_at;
+    s
+}
+
+/// The two collided sessions as a scan of the index sends them: in one batch, or a batch each
+/// (each batch handled before the next arrives).
+fn stream_collided(cx: &mut TestAppContext, h: &Harness, apart: bool) {
+    let rows = vec![collided(UNDER, "/a/b_c", UNDER_AT), collided(DOT, "/a/b.c", DOT_AT)];
+    let batches: Vec<Vec<_>> = if apart { rows.into_iter().map(|s| vec![s]).collect() } else { vec![rows] };
+    for batch in batches {
+        let events = batch.into_iter().map(crate::store::StoreEvent::Session).collect();
+        let app = h.app.clone();
+        in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(events, window, cx)));
+        cx.run_until_parked();
+    }
+}
+
+/// The two collided sessions as transcripts Claude Code wrote.
+fn write_collided(claude: &std::path::Path) {
+    for (id, cwd, at) in [(UNDER, "/a/b_c", "2026-09-12T00:00:00.000Z"), (DOT, "/a/b.c", "2026-09-11T00:00:00.000Z")] {
+        let line = format!(
+            r#"{{"parentUuid":null,"isSidechain":false,"type":"user","message":{{"role":"user","content":"prompt of {id}"}},"uuid":"u-{id}","timestamp":"{at}","sessionId":"{id}","cwd":"{cwd}","version":"2.1.261"}}"#
+        );
+        let path = claude.join("projects").join(COLLIDED).join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("{line}\n")).unwrap();
+    }
+}
+
+/// R4: a project filter saved by its directory name (as 1.0 writes `state.json`) still selects
+/// every session of that directory when the name now stands for two projects; the saved
+/// selection on the older one comes back, and the name is written back as it was read.
+#[gpui_kit::test]
+fn a_directory_name_saved_as_the_project_keeps_both_paths_behind_it(cx: &mut TestAppContext) {
+    let state = crate::settings::ViewState { project_key: Some(COLLIDED.into()), selected_id: Some(DOT.into()), ..Default::default() };
+    let h = start_on(cx, |dir| state.save(&dir.join("state.json")).unwrap(), write_collided, |dir| dir.join("index.sqlite"));
+    wait_until(cx, &h, "the start-up scan", |app, cx| matches!(app.index_status, IndexStatus::Idle(_)) && shown_rows(app, cx) > 0 && app.selected.is_some());
+    assert_eq!(h.app.read_with(cx, listed), [UNDER, DOT]);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(DOT));
+    assert_eq!(h.app.read_with(cx, |app, cx| app.view_state(cx).project_key), Some(COLLIDED.to_string()));
+}
+
+/// R4: what a saved directory name hides or picks does not depend on how the sessions of its two
+/// projects arrive: together, or one batch at a time.
+#[gpui_kit::test]
+fn a_saved_directory_name_covers_both_paths_whether_their_sessions_come_together_or_apart(cx: &mut TestAppContext) {
+    for apart in [false, true] {
+        let hidden = crate::settings::ViewState { hidden_projects: vec![COLLIDED.into()], ..Default::default() };
+        let h = launch_with(cx, |dir| hidden.save(&dir.join("state.json")).unwrap());
+        stream_collided(cx, &h, apart);
+        h.app.read_with(cx, |app, cx| {
+            let shown = listed(app, cx);
+            assert!(!shown.is_empty() && !shown.iter().any(|id| id == UNDER || id == DOT), "apart={apart}: {shown:?}");
+            let mut names: Vec<&str> = app.hidden_projects.iter().map(|p| p.name.as_ref()).collect();
+            names.sort();
+            assert_eq!(names, ["b.c", "b_c"], "apart={apart}: both are listed as hidden");
+            assert_eq!(app.view_state(cx).hidden_projects, [COLLIDED], "apart={apart}");
+        });
+
+        let picked = crate::settings::ViewState { project_key: Some(COLLIDED.into()), ..Default::default() };
+        let h = start(cx, |dir| picked.save(&dir.join("state.json")).unwrap(), |dir| dir.join("index.sqlite"));
+        wait_until(cx, &h, "the start-up scan", |app, _| matches!(app.index_status, IndexStatus::Idle(_)));
+        stream_collided(cx, &h, apart);
+        assert_eq!(h.app.read_with(cx, listed), [UNDER, DOT], "apart={apart}");
+        assert_eq!(h.app.read_with(cx, |app, cx| app.view_state(cx).project_key), Some(COLLIDED.to_string()), "apart={apart}");
+    }
+}
+
+/// A Codex thread with S1's native id. Its record file is S2's transcript: a Claude reader that
+/// took it for Claude's would show S2's conversation under it.
+fn codex_twin(h: &Harness) -> agent_session_core::model::SessionSummary {
+    let file = h._dir.path().join("claude/projects").join(ALPHA).join(format!("{S2}.jsonl"));
+    let mut s = agent_session_core::model::SessionSummary::transcript(S1, ALPHA, &file);
+    s.id = SessionId::codex(S1);
+    s.encoded_dir = None;
+    s.project_key = ALPHA_PATH.into();
+    s.project_path = Some(ALPHA_PATH.into());
+    s.cwd = Some(ALPHA_PATH.into());
+    s.title = Some("codex thread".into());
+    s.first_prompt = "codex prompt".into();
+    s.user_msg_count = 1;
+    s.started_at = Some(1_788_274_000_000);
+    s.updated_at = 1_788_274_800_000;
+    s
+}
+
+fn not_loading(load: &crate::detail::Load) -> bool {
+    !matches!(load, crate::detail::Load::Loading)
+}
+
+/// R5, R8: the twin and Claude's S1 stay two sessions in the app: selecting one is not selecting
+/// the other; the twin is neither read (table or drawer), exported, favorited nor resumed, and
+/// says so; the regex scan does not read its file; the Active set (Claude's ledger) leaves it out.
+#[gpui_kit::test]
+fn a_codex_twin_of_a_listed_session_stays_apart_in_the_app(cx: &mut TestAppContext) {
+    use crate::actions::UNSUPPORTED;
+    use crate::detail::Load;
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    let twin = codex_twin(&h);
+    let key = twin.id.row_key().to_string();
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Session(twin)], window, cx)));
+    cx.run_until_parked();
+
+    // the table: two rows, each its own selection
+    select(cx, &h, &key);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(key.as_str()));
+    wait_until(cx, &h, "the twin's detail", |app, _| not_loading(&app.detail.load));
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    h.app.read_with(cx, |app, _| {
+        assert_eq!(app.detail.load, Load::Failed(UNSUPPORTED.into()), "not S2's conversation");
+        let a = &app.detail.actions;
+        assert_eq!([a.favorite, a.copy_resume, a.reveal, a.export], [Err(UNSUPPORTED); 4]);
+        assert_eq!(a.resume, None);
+    });
+    select(cx, &h, S1);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(S1));
+    wait_until(cx, &h, "S1's conversation", table_detail_ready);
+
+    // the regex scan reads Claude's transcripts: S2's words are found under S2 only
+    h.app.update(cx, |app, _| app.search_opts.mode = crate::search::SearchMode::Regex);
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("Hello there friend", window, cx)));
+    wait_until(cx, &h, "the regex search", search_done);
+    assert_eq!(h.app.read_with(cx, listed), [S2]);
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("", window, cx)));
+    cx.run_until_parked();
+
+    // the drawer
+    usage_on(cx, &h, september());
+    open_in_drawer(cx, &h, &key);
+    wait_until(cx, &h, "the twin in the drawer", |app, _| not_loading(&app.usage_drawer.detail.load));
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Failed(UNSUPPORTED.into()));
+    open_in_drawer(cx, &h, S1);
+    wait_until(cx, &h, "S1 in the drawer", drawer_ready);
+
+    // the Active set is Claude's ledger: S1 had calls that day, the twin is not listed with it
+    usage_on(cx, &h, (s1_day(), s1_day()));
+    jump(cx, &h, None);
+    assert_eq!(h.app.read_with(cx, listed), [S1]);
 }

@@ -13,7 +13,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
 
-use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, RangePreset, ScopeSet};
+use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, RangePreset, ScopeSet, entry_for};
 use crate::usage_view::{RANGE_BUTTONS, fmt_day_in};
 use agent_session_core::pricing::{display_name, normalize};
 use agent_session_core::usage::UsageRange;
@@ -168,13 +168,13 @@ impl AppRoot {
     /// Hidden projects never show, whatever else is picked; the Project dropdown lists them apart.
     pub fn hide_project(&mut self, key: SharedString, cx: &mut Context<Self>) {
         let mut filter = self.current_filter(cx);
-        filter.hide_project(key);
+        filter.hide_project(key, self.table.read(cx).delegate().rows.iter());
         self.apply_filter(filter, cx);
     }
 
     pub fn show_project(&mut self, key: &str, cx: &mut Context<Self>) {
         let mut filter = self.current_filter(cx);
-        filter.show_project(key);
+        filter.show_project(key, self.table.read(cx).delegate().rows.iter());
         self.apply_filter(filter, cx);
     }
 
@@ -450,7 +450,7 @@ impl AppRoot {
         let total: usize = self.projects.iter().map(|p| p.count).sum();
         let projects = self.projects.clone();
         let hidden = self.hidden_projects.clone();
-        let picked = current.as_ref().and_then(|key| projects.iter().find(|p| p.key == *key)).cloned();
+        let picked = current.as_ref().and_then(|key| entry_for(&projects, key)).cloned();
         move |menu, _, _| {
             let this_all = this.clone();
             let mut menu = menu.min_w(px(248.)).max_h(px(420.)).scrollable(true).item(menu_item(
@@ -491,7 +491,7 @@ impl AppRoot {
                     project.name.clone(),
                     project.count.to_string().into(),
                     true,
-                    current.as_ref() == Some(&project.key),
+                    current.as_ref().is_some_and(|key| project.covers(key)),
                     move |cx| {
                         let pick = pick.clone();
                         this.update(cx, |app, cx| app.set_project(Some(pick), cx)).ok();
@@ -656,7 +656,7 @@ impl AppRoot {
     fn render_session_controls(&self, bar: Div, cx: &mut Context<Self>) -> Div {
         let filter = self.current_filter(cx);
         let project_label: SharedString = match (&filter.project, filter.hidden_projects.len()) {
-            (Some(key), _) => self.projects.iter().find(|p| p.key == *key).map_or_else(|| key.clone(), |p| p.name.clone()),
+            (Some(key), _) => entry_for(&self.projects, key).map_or_else(|| key.clone(), |p| p.name.clone()),
             (None, 0) => "All".into(),
             (None, hidden) => format!("All · {hidden} hidden").into(),
         };
@@ -816,7 +816,10 @@ impl AppRoot {
         }
         let custom = u.range == UsageRange::Custom;
         let project = match &filter.project {
-            Some(key) => u.projects.iter().find(|p| p.key == key.as_ref()).map_or_else(|| key.clone(), |p| p.name.clone().into()),
+            // a directory name from an older saved state: named as the session table names it
+            Some(key) => u.projects.iter().find(|p| p.key == key.as_ref()).map(|p| p.name.clone().into())
+                .or_else(|| entry_for(&self.projects, key).map(|p| p.name.clone()))
+                .unwrap_or_else(|| key.clone()),
             None => "All".into(),
         };
         let as_of: SharedString = match (self.scan_in_flight, self.scan_record.done_at) {

@@ -10,7 +10,7 @@ use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::favorites::original_exists;
 use agent_session_core::format::fmt_datetime;
-use agent_session_core::model::{Resumable, SessionId, SessionSummary};
+use agent_session_core::model::{Reader, Resumable, SessionId, SessionSummary};
 use agent_session_core::search::Highlighted;
 use agent_session_core::session::resume_command;
 use anyhow::Result;
@@ -183,10 +183,7 @@ pub fn project_dir(s: &SessionSummary) -> Option<&str> {
 
 /// Last component of the project directory, else the encoded directory name.
 pub fn project_name(s: &SessionSummary) -> String {
-    match project_dir(s).and_then(|p| Path::new(p).file_name()) {
-        Some(name) => name.to_string_lossy().into_owned(),
-        None => s.project_key.clone(),
-    }
+    agent_session_core::session::project_name(s)
 }
 
 /// Only the copy kept by favoriting is left of the transcript.
@@ -196,8 +193,10 @@ pub fn favorite_copy_only(s: &SessionSummary, claude: &ClaudeDir) -> bool {
 
 /// The command that resumes the session in Claude Code, or why there is none.
 pub fn resume(s: &SessionSummary, claude: &ClaudeDir) -> Result<String, &'static str> {
-    if s.locator().resumable() == Resumable::No {
-        return Err("history only");
+    match s.locator().reader() {
+        Reader::Unsupported => return Err("not supported for this source yet"),
+        _ if s.locator().resumable() == Resumable::No => return Err("history only"),
+        _ => {}
     }
     if favorite_copy_only(s, claude) {
         return Err("only a favorite copy is left");

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::format::human_size;
 use agent_session_core::index::{Indexer, Progress};
+use agent_session_core::model::Reader;
 use anyhow::{Result, anyhow, bail};
 
 use crate::App;
@@ -23,7 +24,11 @@ impl App {
             if !yes && !favorites::original_exists(&self.claude, dir, &s.id) { bail!("original is gone; use --yes to trash the last copy"); }
             favorites::remove(&root, dir, &s.id, &favorites::Trash::from_env())?;
         } else {
-            if s.locator().reads_history() { bail!("cannot favorite a history-only session"); }
+            match s.locator().reader() {
+                Reader::History => bail!("cannot favorite a history-only session"),
+                Reader::Unsupported => bail!("favorites of {} sessions are not supported", s.id.provider().as_str()),
+                Reader::Transcript => {}
+            }
             favorites::save(&root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
         }
         self.refresh_with(&Indexer::new(self.claude.clone(), Some(ClaudeDir::new(root.join("claude")))), &mut db)?;

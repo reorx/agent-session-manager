@@ -277,7 +277,7 @@ fn a_scan_another_claude_directorys_build_got_ahead_of_does_not_mix_the_two() {
             scan(&other, &mut b);
         }
     });
-    let states = a.all_index_states().unwrap();
+    let states = a.index_states(agent_session_core::model::Provider::Claude).unwrap();
     let mixed: Vec<_> = states.keys().filter(|p| !p.starts_with(other.root())).collect();
     assert!(
         result.as_ref().is_err_and(|e| e.is::<agent_session_core::index::RootsChanged>()) && mixed.is_empty(),

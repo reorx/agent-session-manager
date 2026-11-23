@@ -7,14 +7,17 @@ mod common;
 use std::path::Path;
 
 use agent_session_core::claude::paths::ClaudeDir;
-use agent_session_core::index::{Db, Indexer, ListFilter};
+use agent_session_core::claude::history::history_prompts;
+use agent_session_core::favorites::{self, Trash};
+use agent_session_core::index::{Db, IndexState, Indexer, ListFilter};
 use agent_session_core::model::{
     CacheBreak, CacheBreakCause, CacheCallFacts, CacheQuery, Carrier, IndexedCacheBreak, IndexedCacheCall, MessageRow, Origin,
-    Provider, Role, SessionId, SessionSummary, TextKind, Tokens, UsageRow,
+    Provider, Reader, Resumable, Role, SessionId, SessionSummary, TextKind, Tokens, UsageRow,
 };
+use agent_session_core::session::resume_command;
 use agent_session_core::search::fts::{self, FtsQuery, FtsRoles};
 use agent_session_core::search::query::Query;
-use agent_session_core::search::sessions::{KindSet, SearchOptions};
+use agent_session_core::search::sessions::{Engine, KindSet, SearchOptions};
 use common::*;
 
 fn scan(claude: &ClaudeDir, db: &mut Db) {
@@ -91,6 +94,15 @@ impl Tree {
         let path = self.tmp.path().join("claude/projects").join(dir).join(format!("{sid}.jsonl"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, format!("{line}\n")).unwrap();
+    }
+
+    /// `session`, with one billed reply.
+    fn session_with_call(&self, dir: &str, sid: &str, cwd: &str) {
+        self.session(dir, sid, Some(cwd));
+        let line = format!(
+            r#"{{"parentUuid":"u-{sid}","isSidechain":false,"type":"assistant","cwd":"{cwd}","sessionId":"{sid}","version":"2.1.261","uuid":"a-{sid}","timestamp":"2026-09-06T00:00:05.000Z","requestId":"req-{sid}","message":{{"model":"claude-haiku-4-5-20251001","id":"msg-{sid}","type":"message","role":"assistant","content":[{{"type":"text","text":"hi"}}],"stop_reason":"end_turn","usage":{{"input_tokens":1000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":100}}}}}}"#
+        );
+        append(&self.tmp.path().join("claude/projects").join(dir).join(format!("{sid}.jsonl")), &format!("{line}\n"));
     }
 
     fn history(&self, rows: &[(&str, &str)]) {
@@ -221,8 +233,13 @@ fn codex_usage() -> UsageRow {
 /// A Codex thread with the same native id as S1, written through the same entry points the
 /// Claude indexer uses: its row, a message, a response and cache results.
 fn add_codex_twin(db: &Db) -> SessionId {
+    add_codex_twin_at(db, Path::new("/codex/sessions/rollout-x.jsonl"))
+}
+
+/// `add_codex_twin`, its record file at `rollout`.
+fn add_codex_twin_at(db: &Db, rollout: &Path) -> SessionId {
     let id = SessionId::codex(S1);
-    let mut s = SessionSummary::transcript(S1, ALPHA, Path::new("/codex/sessions/rollout-x.jsonl"));
+    let mut s = SessionSummary::transcript(S1, ALPHA, rollout);
     s.id = id.clone();
     s.encoded_dir = None;
     s.title = Some("codex thread".into());
@@ -355,4 +372,244 @@ fn every_query_entry_keeps_a_codex_row_apart_from_the_claude_session_of_the_same
     scan(&sb.claude, &mut db);
     assert!(db.session(&codex).unwrap().is_some());
     assert_eq!(db.session(&s1).unwrap().unwrap(), before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rework 1: the twin with a record file of its own, reading, scanning, the CLI
+
+/// A word only the twin's record file holds.
+const ROLLOUT_MARKER: &str = "quokkafeather";
+
+/// A record file for the twin that a Claude reader could read: a copy of S1's transcript with one
+/// more prompt holding `ROLLOUT_MARKER`. Any entry that reads it as Claude's shows the marker.
+fn codex_rollout(sb: &Sandbox) -> std::path::PathBuf {
+    let path = sb.tmp.path().join("codex/sessions/rollout-x.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::copy(sb.transcript(ALPHA, S1), &path).unwrap();
+    let line = format!(
+        r#"{{"parentUuid":null,"isSidechain":false,"type":"user","message":{{"role":"user","content":"{ROLLOUT_MARKER} in the rollout"}},"uuid":"u-rollout","timestamp":"2026-09-01T09:00:00.000Z","sessionId":"{S1}","cwd":"/Users/me/Code/alpha","version":"2.1.261"}}"#
+    );
+    append(&path, &format!("{line}\n"));
+    path
+}
+
+/// The twin with `rollout` as its record file, tracked by the scan state the way its own scanner
+/// will (a main file and a subagent file).
+fn add_tracked_twin(db: &Db, rollout: &Path) -> SessionId {
+    let codex = add_codex_twin_at(db, rollout);
+    let sub = rollout.with_file_name("rollout-x-worker.jsonl");
+    std::fs::write(&sub, "{}\n").unwrap();
+    db.transaction(|db| {
+        for (path, agent) in [(rollout, ""), (sub.as_path(), "worker")] {
+            let size = std::fs::metadata(path)?.len();
+            let state = IndexState { session_id: codex.clone(), agent: agent.into(), size, mtime_ns: 1, inode: None, indexed_offset: size };
+            db.set_index_state(path, &state)?;
+        }
+        let mut worker = codex_usage();
+        worker.msg_id = "resp-worker".into();
+        db.insert_usage(&codex, "worker", &[worker])?;
+        db.refresh_session_usage(&codex)?;
+        Ok(())
+    })
+    .unwrap();
+    codex
+}
+
+type TwinState = (Option<SessionSummary>, Vec<MessageRow>, Vec<UsageRow>, Option<IndexState>, Option<IndexState>);
+fn twin_state(db: &Db, codex: &SessionId, rollout: &Path) -> TwinState {
+    (
+        db.session(codex).unwrap(),
+        db.messages(codex).unwrap(),
+        db.usage(codex).unwrap(),
+        db.index_state(rollout).unwrap(),
+        db.index_state(&rollout.with_file_name("rollout-x-worker.jsonl")).unwrap(),
+    )
+}
+
+/// R6: Claude's scan looks for Claude's files; another source's files it did not find are not
+/// gone, and their scan state, messages and usage stay.
+#[test]
+fn a_claude_scan_leaves_the_scan_state_of_another_source_alone() {
+    let sb = sandbox();
+    let mut db = Db::open(&sb.db_path()).unwrap();
+    scan(&sb.claude, &mut db);
+    let rollout = codex_rollout(&sb);
+    let codex = add_tracked_twin(&db, &rollout);
+    let before = twin_state(&db, &codex, &rollout);
+    assert!(before.3.is_some() && before.4.is_some() && !before.1.is_empty() && before.2.len() == 2);
+    scan(&sb.claude, &mut db);
+    assert_eq!(twin_state(&db, &codex, &rollout), before);
+    assert!(!db.session(&codex).unwrap().unwrap().transcript_missing);
+}
+
+/// R5: what a session can be read through is worked out from its source and carrier together.
+/// Claude's reader is not Codex's: the twin is neither read, exported, revealed nor resumed.
+#[test]
+fn a_codex_row_is_not_read_exported_or_resumed_as_claude_s() {
+    let sb = sandbox();
+    let mut db = Db::open(&sb.db_path()).unwrap();
+    scan(&sb.claude, &mut db);
+    let rollout = codex_rollout(&sb);
+    let codex = add_codex_twin_at(&db, &rollout);
+    let twin = db.session(&codex).unwrap().unwrap();
+    let at = twin.locator();
+    assert_eq!(at.reader(), Reader::Unsupported);
+    assert_eq!((at.record_file(), at.reads_history(), at.can_export(), at.can_reveal(), at.resumable()), (None, false, false, false, Resumable::No));
+    let s1 = db.session(&claude(S1)).unwrap().unwrap();
+    assert_eq!((s1.locator().reader(), s1.locator().record_file()), (Reader::Transcript, Some(sb.transcript(ALPHA, S1).as_path())));
+    let s4 = db.session(&claude(S4)).unwrap().unwrap();
+    assert_eq!(s4.locator().reader(), Reader::History);
+}
+
+/// R8: the twin, with a record file of its own and a scan state, through the entries the first
+/// test leaves out: history prompts, favorites, the scan path of the session search, resume.
+#[test]
+fn the_twin_stays_apart_in_history_favorites_scans_and_resume() {
+    let sb = sandbox();
+    let mut db = Db::open(&sb.db_path()).unwrap();
+    scan(&sb.claude, &mut db);
+    let rollout = codex_rollout(&sb);
+    let codex = add_tracked_twin(&db, &rollout);
+
+    // history prompts belong to Claude's sessions
+    assert!(!history_prompts(&sb.claude, ALPHA, &claude(S4)).unwrap().is_empty());
+    assert!(history_prompts(&sb.claude, ALPHA, &SessionId::codex(S4)).unwrap().is_empty());
+
+    // favorites refuse the twin and write nothing; S1's file is not its original
+    let root = sb.fav_root();
+    let trash = Trash::Dir(sb.tmp.path().join("trash"));
+    assert!(favorites::save(&root, &rollout, ALPHA, &codex).is_err());
+    assert!(favorites::remove(&root, ALPHA, &codex, &trash).is_err());
+    assert!(!root.exists(), "nothing was written for it");
+    assert!(!favorites::original_exists(&sb.claude, ALPHA, &codex));
+    assert!(favorites::original_exists(&sb.claude, ALPHA, &claude(S1)));
+
+    // the session search's scan reads Claude's transcripts only
+    let candidates = db.list_sessions(&ListFilter::default()).unwrap();
+    assert!(candidates.iter().any(|s| s.id == codex));
+    let query = Query::parse(&[ROLLOUT_MARKER.into()], false, false).unwrap();
+    let opts = SearchOptions { engine: Some(Engine::Scan), ..Default::default() };
+    let found = agent_session_core::search::sessions::search(&db, &candidates, &query, &KindSet::default(), &opts).unwrap();
+    assert!(found.sessions.is_empty(), "the rollout was read as a Claude transcript");
+
+    // no resume command for it
+    assert_eq!(resume_command(&codex, "/Users/me/Code/alpha", true), None);
+
+    // a rescan changes nothing of it (R6), and it stays unreadable (R5)
+    let before = twin_state(&db, &codex, &rollout);
+    scan(&sb.claude, &mut db);
+    assert_eq!(twin_state(&db, &codex, &rollout), before);
+    assert_eq!(db.session(&codex).unwrap().unwrap().locator().reader(), Reader::Unsupported);
+}
+
+fn asm_on(sb: &Sandbox) -> assert_cmd::Command {
+    let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
+    cmd.env("ASM_CLAUDE_DIR", sb.root())
+        .env("ASM_DB", sb.db_path())
+        .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
+        .env("TZ", "UTC")
+        .env("NO_COLOR", "1")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CLAUDE_CODE_SESSION_ID");
+    cmd
+}
+
+/// R8: the CLI as it is run. A command that names one session does not pick Claude's when the twin
+/// shares its id: it lists both. The old command lists every match, as it always has.
+#[test]
+fn the_cli_never_takes_the_twin_for_claude_s_session() {
+    let sb = sandbox();
+    asm_on(&sb).arg("index").assert().success();
+    let db = Db::open(&sb.db_path()).unwrap();
+    let rollout = codex_rollout(&sb);
+    let codex = add_tracked_twin(&db, &rollout);
+    drop(db);
+    let twin_key = codex.row_key();
+
+    for args in [vec!["session", S1], vec!["session", &S1[..8]], vec!["cache", S1], vec!["session", S1, "--no-scan"]] {
+        let out = asm_on(&sb).args(&args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} picked one");
+        assert!(err.contains("matches 2 sessions") && err.contains(&format!("\n  {S1}  ")) && err.contains(&format!("\n  {twin_key}  ")), "{args:?}: {err}");
+    }
+
+    let out = asm_on(&sb).args(["favorite", S1]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(!sb.fav_root().join("claude").exists(), "nothing was favorited");
+
+    let old = asm_on(&sb).args(["session-old", S1]).output().unwrap();
+    let text = String::from_utf8_lossy(&old.stdout);
+    assert!(old.status.success() && text.contains(&format!("  {S1}  ")) && text.contains(&format!("  {twin_key}  ")), "{text}");
+
+    // what the twin indexed is found as the twin's, without a resume command
+    let out = asm_on(&sb).args(["search", "zebracorn", "--json", "--include-self"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = json["results"].as_array().unwrap_or_else(|| panic!("{json}")).iter().map(|s| s["session_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [&*twin_key], "{json}");
+    assert!(json["results"][0]["resume"].is_null());
+    assert!(json["results"][0]["transcript"].is_null(), "its rollout is no transcript to read");
+
+    // the transcript command reads Claude's files only (its own contract)
+    let out = asm_on(&sb).args(["transcript", S1]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && !text.contains(ROLLOUT_MARKER), "{text}");
+}
+
+/// R3: two paths behind one directory name share the ledger's project row; Usage still counts
+/// each session under its own path, also after the index is opened again.
+#[test]
+fn usage_counts_each_session_under_its_own_path_when_two_paths_share_a_directory_name() {
+    use agent_session_core::usage::{Span, UsageData, UsageFilter};
+    let tree = Tree::new();
+    tree.session_with_call("-a-b-c", "under", "/a/b_c");
+    tree.session_with_call("-a-b-c", "dot", "/a/b.c");
+    let mut db = Db::open(&tree.db_path()).unwrap();
+    scan(&tree.claude(), &mut db);
+    let check = |db: &Db| {
+        let usage = db.ledger_usage(None).unwrap().unwrap();
+        let paths: Vec<(&str, Option<&str>)> = usage.iter().map(|u| (u.session.id.as_str(), u.session.project_path.as_deref())).collect();
+        assert_eq!(paths, [("dot", Some("/a/b.c")), ("under", Some("/a/b_c"))]);
+        let mut data = UsageData::default();
+        data.replace_all(usage);
+        let all = Span { from_ms: 0, until_ms: 4_000_000_000_000 };
+        let filter = |project: Option<&str>| UsageFilter { project: project.map(str::to_string), cli: true, sdk: true, bg: true, model: None };
+        let mut projects: Vec<(String, usize)> = data.summary(all, &filter(None)).by_project.iter().map(|p| (p.key.clone(), p.sessions)).collect();
+        projects.sort();
+        assert_eq!(projects, [("/a/b.c".to_string(), 1), ("/a/b_c".to_string(), 1)]);
+        for (path, id) in [("/a/b.c", "dot"), ("/a/b_c", "under")] {
+            let picked = data.summary(all, &filter(Some(path)));
+            assert_eq!(picked.by_session.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [id], "{path}");
+            assert!(picked.totals.cost.total() > 0.0);
+        }
+    };
+    check(&db);
+    drop(db);
+    check(&Db::open(&tree.db_path()).unwrap());
+}
+
+/// R7: the root directory has no last component; its sessions are named by Claude's directory
+/// name, as before projects were keyed by path. The project key is the path.
+#[test]
+fn a_session_in_the_root_directory_is_named_by_its_directory_name() {
+    let tree = Tree::new();
+    tree.session("-", "rooted", Some("/"));
+    let mut db = Db::open(&tree.db_path()).unwrap();
+    scan(&tree.claude(), &mut db);
+    let s = db.session(&claude("rooted")).unwrap().unwrap();
+    assert_eq!((s.project_key.as_str(), s.encoded_dir.as_deref()), ("/", Some("-")));
+    assert_eq!(agent_session_core::session::project_name(&s), "-");
+    drop(db);
+
+    let asm = || {
+        let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
+        cmd.env("ASM_CLAUDE_DIR", tree.claude().root()).env("ASM_DB", tree.tmp.path().join("cli.sqlite")).env("TZ", "UTC").env("NO_COLOR", "1")
+            .env_remove("CLAUDE_CONFIG_DIR").env_remove("CLAUDE_CODE_SESSION_ID");
+        cmd
+    };
+    let out = asm().args(["session", "rooted", "--json"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["session"]["project"], "-", "{json}");
+    let out = asm().args(["search", "hello", "--json", "--include-self", "--since", "2026-01-01"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["results"][0]["project"], "-", "{json}");
 }

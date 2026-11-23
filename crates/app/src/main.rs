@@ -622,7 +622,6 @@ impl AppRoot {
             data_changed = true;
         }
         if data_changed {
-            self.resolve_saved_projects(cx);
             // the user did not ask for this refresh: the selected session keeps its place in view
             // or out of it, the table is not scrolled back to it
             self.relocate_selection(false, cx);
@@ -648,22 +647,6 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// Projects the saved state names by directory become the keys of the rows' projects as soon as
-    /// those rows are listed (`Filter::resolve_saved_projects`).
-    fn resolve_saved_projects(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, _| {
-            let delegate = table.delegate_mut();
-            let filter = delegate.filter();
-            if filter.project.is_none() && filter.hidden_projects.is_empty() {
-                return;
-            }
-            let mut filter = filter.clone();
-            if filter.resolve_saved_projects(delegate.rows.iter()) {
-                delegate.set_filter(filter);
-            }
-        });
-    }
-
     /// Rows or the filter changed: refresh the dropdown counts and keep the selection on its session.
     pub(crate) fn after_rows_changed(&mut self, cx: &mut Context<Self>) {
         self.relocate_selection(true, cx);
@@ -677,8 +660,9 @@ impl AppRoot {
         let (show_empty, hidden) = (delegate.filter().show_empty, &delegate.filter().hidden_projects);
         let listed = || delegate.rows.iter().filter(|r| show_empty || r.prompts > 0);
         (self.projects, self.hidden_projects) = split_hidden(project_entries(listed()), hidden);
-        self.kind_counts = kind_counts(listed().filter(|r| !hidden.contains(&r.project_key)));
-        self.models = model_entries(listed().filter(|r| !hidden.contains(&r.project_key)));
+        let filter = delegate.filter();
+        self.kind_counts = kind_counts(listed().filter(|r| !filter.hides(r)));
+        self.models = model_entries(listed().filter(|r| !filter.hides(r)));
         let wanted = self.wanted_id.clone().or_else(|| self.selected.as_ref().map(|r| r.id.clone()));
         let position = wanted.as_ref().and_then(|id| delegate.position_of(id));
         let has_rows = !delegate.ix.is_empty();
@@ -747,14 +731,11 @@ impl AppRoot {
     }
 
     /// Ask the reader thread for `row`'s conversation, marked for the current search: its
-    /// transcript, or once Claude Code cleaned that up, its prompts in `history.jsonl`.
+    /// transcript, or once Claude Code cleaned that up, its prompts in `history.jsonl`; a session
+    /// of a source no reader here can read is answered with a refusal (`Store::read_row`).
     pub(crate) fn read_conversation(&mut self, row: &SessionRow) {
         self.conversation_pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
-        let (id, matcher) = (row.session_id.clone(), self.matcher.clone());
-        self.conversation_seq = match row.transcript_path.clone() {
-            Some(path) => self.store.read_conversation(ReadLane::Table, id, path, row.project_path.to_string(), matcher),
-            None => self.store.read_history(ReadLane::Table, id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), matcher),
-        };
+        self.conversation_seq = self.store.read_row(ReadLane::Table, row, self.matcher.clone());
     }
 
     /// The selected session's conversation arrived. Read again for another search, it keeps

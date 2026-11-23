@@ -80,11 +80,7 @@ impl AppRoot {
     /// Ask the reader thread for the drawer session's conversation, with nothing marked (Usage
     /// has no search): its transcript, or once Claude Code cleaned that up, its history prompts.
     fn read_for_drawer(&mut self, row: &SessionRow) {
-        let id = row.session_id.clone();
-        self.usage_drawer.seq = match row.transcript_path.clone() {
-            Some(path) => self.store.read_conversation(ReadLane::Usage, id, path, row.project_path.to_string(), None),
-            None => self.store.read_history(ReadLane::Usage, id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), None),
-        };
+        self.usage_drawer.seq = self.store.read_row(ReadLane::Usage, row, None);
     }
 
     /// The drawer's conversation arrived (`StoreEvent::Conversation` of its lane).

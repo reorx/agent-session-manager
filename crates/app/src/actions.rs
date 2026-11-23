@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use agent_session_core::claude::paths::{ClaudeDir, home_dir};
 use agent_session_core::favorites;
+use agent_session_core::model::Reader;
 pub use agent_session_core::session::resume_command;
 use gpui_kit::component::WindowExt;
 use gpui_kit::*;
@@ -25,6 +26,8 @@ pub const NO_ID: &str = "This session has no ID";
 /// (kb/sessions/2026-10-27-asm-m4b-resume.md §4), so it is not offered yet.
 pub const FAVORITE_ONLY: &str = "Only the favorite copy is left; restoring from a favorite is not supported here yet";
 pub const NO_FOLDER: &str = "The project folder no longer exists";
+/// A session of a source whose records this version cannot read yet (Codex until it has a reader).
+pub const UNSUPPORTED: &str = "Sessions of this source cannot be read or exported here yet";
 const NOTHING_SELECTED: &str = "No session is selected";
 
 /// `Err` carries the reason shown in a tooltip or a notification.
@@ -53,7 +56,11 @@ impl Default for SessionActions {
 /// `original_exists`: the transcript Claude Code keeps is still there (a favorite may be all
 /// that is left of it); `dir_exists`: the project folder is.
 pub fn available(row: &SessionRow, original_exists: bool, dir_exists: bool) -> SessionActions {
-    let transcript = if row.transcript_path.is_some() { Ok(()) } else { Err(TRANSCRIPT_GONE) };
+    let transcript = match (row.reader, &row.transcript_path) {
+        (Reader::Unsupported, _) => Err(UNSUPPORTED),
+        (_, Some(_)) => Ok(()),
+        (_, None) => Err(TRANSCRIPT_GONE),
+    };
     let copy_id = if row.id_known { Ok(()) } else { Err(NO_ID) };
     let original = if original_exists { Ok(()) } else { Err(FAVORITE_ONLY) };
     let resumable = transcript.and(copy_id).and(original);
@@ -187,6 +194,7 @@ impl AppRoot {
     pub(crate) fn export_transcript(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.run_action(id, |a| a.export, window, cx, |this, row, _, window, cx| {
             let Some(src) = row.transcript_path.clone() else { return };
+            let session_id = row.session_id.clone();
             let dir = this.last_export_dir.clone().unwrap_or_else(default_export_dir);
             let answer = cx.prompt_for_new_path(&dir, Some(&export_name(row)));
             cx.spawn_in(window, async move |this, cx| {
@@ -195,7 +203,7 @@ impl AppRoot {
                     match picked {
                         Ok(Ok(Some(dest))) => {
                             this.last_export_dir = dest.parent().map(Path::to_path_buf);
-                            this.store.export(src, dest);
+                            this.store.export(session_id, src, dest);
                         }
                         Ok(Err(error)) => window.push_notification(format!("{error}"), cx),
                         _ => {}
@@ -287,6 +295,23 @@ mod tests {
         // Claude Code (2.1.223+) finds a session id in any project, so it resumes from wherever
         // the terminal is (kb/sessions/2026-10-27-asm-m4b-resume.md)
         assert_eq!(resume_command(&SessionId::claude(ID), "/missing/project", false), Some(format!("claude --resume {ID}")));
+    }
+
+    /// R5: a Codex row has a record file, but no reader here: it offers neither reading nor what
+    /// needs Claude's record file, and says why. Its id and folder are still the user's.
+    #[test]
+    fn a_codex_session_says_it_cannot_be_read_or_exported_yet() {
+        let mut s = summary(ID, "/Users/me/Code/alpha", 5000);
+        s.id = SessionId::codex(ID);
+        s.encoded_dir = None;
+        let row = builtin_row(&s);
+        assert_eq!(row.transcript_path, None, "no transcript to read");
+        let a = available(&row, true, true);
+        assert_eq!(enabled(&a), [false, false, true, false, true, false]);
+        for reason in [a.favorite, a.copy_resume, a.reveal, a.export] {
+            assert_eq!(reason, Err(UNSUPPORTED));
+        }
+        assert_eq!(a.resume, None);
     }
 
     #[test]

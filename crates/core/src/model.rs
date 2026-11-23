@@ -165,27 +165,50 @@ pub enum Resumable {
     No,
 }
 
+/// What reads a session's conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// Claude's record file (`Locator::record_file`).
+    Transcript,
+    /// Claude's input history (`history.jsonl`).
+    History,
+    /// Nothing yet: this source's sessions cannot be read or exported here.
+    Unsupported,
+}
+
 /// What a session's content can be reached through, apart from which session it is. Readers,
 /// exports, the Finder action and resume ask it instead of guessing from the row's fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Locator<'a> {
+    pub provider: Provider,
     pub carrier: Carrier,
     file: Option<&'a Path>,
 }
 
 impl<'a> Locator<'a> {
-    /// The record file the conversation, an export and the Finder action read; `None` when only
-    /// the input history is left.
+    /// What reads the conversation, from the source and the carrier together: Claude's record
+    /// file, else Claude's input history; nothing yet for another source, whatever file its row
+    /// names (a Claude reader would misread it).
+    pub fn reader(&self) -> Reader {
+        match (self.provider, self.carrier, self.file) {
+            (Provider::Claude, Carrier::Transcript | Carrier::Favorite, Some(_)) => Reader::Transcript,
+            (Provider::Claude, _, _) => Reader::History,
+            _ => Reader::Unsupported,
+        }
+    }
+
+    /// The Claude record file the conversation, an export and the Finder action read; `None`
+    /// when only the input history is left, and for another source's session.
     pub fn record_file(&self) -> Option<&'a Path> {
-        match self.carrier {
-            Carrier::Transcript | Carrier::Favorite => self.file,
-            Carrier::History => None,
+        match self.reader() {
+            Reader::Transcript => self.file,
+            Reader::History | Reader::Unsupported => None,
         }
     }
 
     /// The conversation is the input history's prompts, not a record file.
     pub fn reads_history(&self) -> bool {
-        self.record_file().is_none()
+        self.reader() == Reader::History
     }
 
     pub fn can_export(&self) -> bool {
@@ -197,9 +220,9 @@ impl<'a> Locator<'a> {
     }
 
     pub fn resumable(&self) -> Resumable {
-        match (self.carrier, self.file) {
-            (Carrier::Transcript, Some(_)) => Resumable::Yes,
-            (Carrier::Favorite, Some(_)) => Resumable::IfOriginalExists,
+        match (self.reader(), self.carrier) {
+            (Reader::Transcript, Carrier::Transcript) => Resumable::Yes,
+            (Reader::Transcript, Carrier::Favorite) => Resumable::IfOriginalExists,
             _ => Resumable::No,
         }
     }
@@ -418,7 +441,7 @@ impl SessionSummary {
         } else {
             Carrier::Transcript
         };
-        Locator { carrier, file: self.file_path.as_deref() }
+        Locator { provider: self.id.provider(), carrier, file: self.file_path.as_deref() }
     }
 
     /// Title to display: explicit title, else the first line of the first prompt.

@@ -20,6 +20,16 @@ pub fn resume_command(id: &SessionId, project_path: &str, dir_exists: bool) -> O
     })
 }
 
+/// The project's name as the app and the CLI show it: the last component of the project folder,
+/// else (no folder, or the root directory, which has no last component) Claude's directory name,
+/// as before projects were keyed by their path.
+pub fn project_name(s: &SessionSummary) -> String {
+    match s.project_path.as_deref().or(s.cwd.as_deref()).and_then(|p| std::path::Path::new(p).file_name()) {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => s.encoded_dir.clone().unwrap_or_else(|| s.project_key.clone()),
+    }
+}
+
 /// Single quotes keep spaces, `$`, backticks and the like literal; a quote inside closes the
 /// quoting, adds an escaped quote and opens it again.
 pub fn shell_quote(text: &str) -> String {

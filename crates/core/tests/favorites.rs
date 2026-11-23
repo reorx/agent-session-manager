@@ -20,7 +20,7 @@ fn favoriting_moves_the_row_to_the_copy_without_changing_it() {
     assert_eq!(before.cost_usd, after.cost_usd); assert_eq!(after.updated_at, MTIME_S1);
     assert_eq!(db.messages(&SessionId::claude(S1)).unwrap().len(), 12); assert_eq!(after.subagent_count, 1);
     assert_eq!(report.files_missing, 0); assert_eq!(rows.len(), 1);
-    assert!(!db.all_index_states().unwrap().contains_key(&sb.transcript(ALPHA, S1)));
+    assert!(!db.index_states(agent_session_core::model::Provider::Claude).unwrap().contains_key(&sb.transcript(ALPHA, S1)));
 }
 #[test]
 fn a_favorite_outlives_its_deleted_original() {

@@ -570,6 +570,85 @@ fn a_new_default_index_salvages_the_old_index_beside_it_once() {
     assert!(old.exists());
 }
 
+/// An index the installed 1.0 built in `dir` (schema 9, rollback journal): S1 of alpha with
+/// responses `msg_ids`.
+fn old_index(dir: &std::path::Path, msg_ids: &[&str]) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let old = dir.join("index.sqlite");
+    let c = Connection::open(&old).unwrap();
+    c.execute_batch(SCHEMA_9_SUBSET).unwrap();
+    c.execute("INSERT INTO projects (id, encoded_dir, path) VALUES (1, ?1, '/Users/me/Code/alpha')", [ALPHA]).unwrap();
+    c.execute("INSERT INTO sessions (id, project_id, title, updated_at) VALUES (?1, 1, 'Parser refactor', 5)", [S1]).unwrap();
+    drop(c);
+    for id in msg_ids { add_old_response(&old, id); }
+    old
+}
+
+/// (msg_id, model, ts, input, cache_write_5m, cache_write_1h, cache_read, output, web_search, fast)
+type ResponseRow = (String, String, i64, i64, i64, i64, i64, i64, i64, bool);
+fn ledger_responses(ledger: &Connection) -> Vec<ResponseRow> {
+    ledger.prepare("SELECT msg_id,model,ts,input,cache_write_5m,cache_write_1h,cache_read,output,web_search,fast FROM responses ORDER BY msg_id").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))
+        .unwrap().map(Result::unwrap).collect()
+}
+/// (hour, responses, input, cache_write_5m, cache_write_1h, cache_read, output, web_search)
+fn ledger_hours(ledger: &Connection) -> Vec<(i64, i64, i64, i64, i64, i64, i64, i64)> {
+    ledger.prepare("SELECT hour,responses,input,cache_write_5m,cache_write_1h,cache_read,output,web_search FROM usage_hourly ORDER BY hour").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+        .unwrap().map(Result::unwrap).collect()
+}
+
+/// A first open that could not read the old index (another process kept it locked) does not
+/// lose the copy: a later open makes it.
+#[test]
+fn a_salvage_of_the_old_index_that_failed_is_made_on_a_later_open() {
+    let sb = sandbox();
+    let dir = sb.tmp.path().join("data");
+    let old = old_index(&dir, &["m1", "m2"]);
+    let responses = || Connection::open(ledger_path(&old)).unwrap()
+        .query_row("SELECT count(*) FROM responses WHERE session_id = ?1", [S1], |r| r.get::<_, i64>(0)).unwrap();
+    let lock = Connection::open(&old).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE; SELECT count(*) FROM api_usage;").unwrap();
+    let db = Db::open_with(&dir.join("index-multi.sqlite"), std::time::Duration::from_millis(100)).unwrap();
+    assert_eq!(responses(), 0, "the old index was locked");
+    lock.execute_batch("COMMIT").unwrap();
+    drop((lock, db));
+
+    let db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
+    assert_eq!(responses(), 2, "the next open copies what the first could not");
+    add_old_response(&old, "m3");
+    drop(db);
+    let _db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
+    assert_eq!(responses(), 2, "once made, the copy is not made again");
+}
+
+/// The old app's index and the old CLI's are refreshed apart and share the ledger: the one beside
+/// a new index can be behind it. Copying it only adds the responses the ledger lacks; a response
+/// the ledger has keeps its later billing snapshot, and its session keeps what the ledger knows.
+#[test]
+fn salvaging_the_old_index_only_adds_the_responses_the_ledger_lacks() {
+    let sb = sandbox();
+    let dir = sb.tmp.path().join("data");
+    let old = old_index(&dir, &["m1", "m2"]);
+    let mut later = row("m1");
+    (later.output, later.cache_read) = (80, 400);
+    let mut batch = LedgerBatch::default();
+    batch.responses.push((S1.into(), "".into(), later));
+    Ledger::open(&ledger_path(&old)).unwrap().write(&batch, &Connection::open_in_memory().unwrap()).unwrap();
+    let ledger = Connection::open(ledger_path(&old)).unwrap();
+    ledger.execute("INSERT INTO sessions VALUES (?1, ?2, 'Newer title', 'cli', 0, 1, 9)", [S1, ALPHA]).unwrap();
+    ledger.execute("INSERT INTO projects VALUES (?1, '/Users/me/Code/alpha-moved')", [ALPHA]).unwrap();
+
+    let _db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
+    let r = |id: &str, cache_read: i64, output: i64| (id.to_string(), "claude-sonnet-5".to_string(), 3600000, 100, 20, 30, cache_read, output, 1, false);
+    assert_eq!(ledger_responses(&ledger), [r("m1", 400, 80), r("m2", 40, 50)], "m1 keeps its later snapshot, m2 comes over");
+    assert_eq!(ledger_hours(&ledger), [(1, 2, 200, 40, 60, 440, 130, 2)], "the hourly totals are the two responses'");
+    let session: (String, String, i64) = ledger.query_row("SELECT project_key, title, updated_at FROM sessions WHERE id = ?1", [S1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(session, (ALPHA.to_string(), "Newer title".to_string(), 9));
+    let path: String = ledger.query_row("SELECT path FROM projects WHERE key = ?1", [ALPHA], |r| r.get(0)).unwrap();
+    assert_eq!(path, "/Users/me/Code/alpha-moved");
+}
+
 #[test]
 fn the_new_default_indexes_have_names_of_their_own_and_know_the_old_ones() {
     use agent_session_core::claude::paths::{CLI_INDEX_FILE, INDEX_FILE, legacy_index};
