@@ -135,6 +135,7 @@ tags:
 - **Claude Code 的屏幕**（2.1.321 实测）：输入框夹在两条 `─` 横线之间，以 `❯` 开头；空的时候那一行只有 `❯`。横线下面是状态栏，最后一行在 vim 模式下带 `-- INSERT --` / `-- NORMAL --`。
 - **Claude Code 的闲置压缩**：
   - 默认开着，条件是 1 小时 TTL、上下文 ≥ 20 万（`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` 可改）、交互式会话；
+  - 在 settings.json 里设 `"idleCompaction": false` 可以关掉，关掉 feature flag 拉取时也不会运行。关掉后，保温满 3 次的会话就在下一段闲置里照常过期，本设计不受影响；
   - 本机实测 7 次（`~/Code/scripts` 下的会话，10–11 月）：compact_boundary 写在最后一次主线请求后 54.5–55.3 分钟，`durationMs` 31–77 秒，所以压缩**约在第 54.0 分钟开始**；
   - 记录里留下 `system/informational`「Compacted while idle, before the prompt cache expired」和 `trigger: auto` 的 compact_boundary。
 - **回合**：`transcript.rs::opens_turn` 只认用户自己输入的回合。经 herdr 提交的 prompt 在记录里就是普通的用户输入，会被当成一个回合（第 0 步核实）。
