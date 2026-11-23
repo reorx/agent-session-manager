@@ -3,9 +3,8 @@
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
-use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::format::human_size;
-use agent_session_core::index::{Indexer, Progress};
+use agent_session_core::index::Progress;
 use agent_session_core::model::Reader;
 use anyhow::{Result, anyhow, bail};
 
@@ -15,7 +14,7 @@ impl App {
     pub(crate) fn favorite(&mut self, id: &str, remove: bool, yes: bool) -> Result<()> {
         use agent_session_core::{config, favorites};
         let mut db = self.open_db(true)?;
-        let found = db.find_by_prefix(id)?;
+        let found = db.find_by_prefix_in(crate::CLI_PROVIDER, id)?;
         let [s] = found.as_slice() else { bail!("session ID must match exactly one session"); };
         let root = config::favorites_dir(&self.db_path)?;
         // favorites mirror Claude's directories; `favorites` refuses other providers' sessions
@@ -31,7 +30,7 @@ impl App {
             }
             favorites::save(&root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
         }
-        self.refresh_with(&Indexer::new(self.claude.clone(), Some(ClaudeDir::new(root.join("claude")))), &mut db)?;
+        self.refresh_with(&self.indexer_with_favorites(root.join("claude")), &mut db)?;
         writeln!(self.out, "{} {}", if remove { "Unfavorited" } else { "Favorited" }, s.id)?; Ok(())
     }
 
@@ -46,7 +45,7 @@ impl App {
             db.set_meta("favorites_root", &config::canonical_root(&new.join("claude"))?.to_string_lossy())?;
             config::set_favorites_dir(&self.db_path, if reset { None } else { Some(&new) })
         }))?;
-        self.refresh_with(&Indexer::new(self.claude.clone(), Some(ClaudeDir::new(new.join("claude")))), &mut db)?;
+        self.refresh_with(&self.indexer_with_favorites(new.join("claude")), &mut db)?;
         writeln!(self.out, "{} (moved {}, skipped {})", new.display(), report.moved, report.skipped)?; Ok(())
     }
 
@@ -69,7 +68,7 @@ impl App {
             true => indexer.rebuild(&mut db, &mut progress)?,
             false => crate::scan_after_any_build(&indexer, &mut db, &self.db_path, crate::BUILD_TIMEOUT, &mut progress)?,
         };
-        let stats = db.stats()?;
+        let stats = db.stats_for(crate::CLI_PROVIDER)?;
         let stale = match report.files_stale {
             0 => String::new(),
             n => format!(", {n} indexed meanwhile by another process"),
@@ -97,7 +96,7 @@ impl App {
 
     pub(crate) fn stats(&mut self) -> Result<()> {
         let db = self.open_index()?;
-        let s = db.stats()?;
+        let s = db.stats_for(crate::CLI_PROVIDER)?;
         writeln!(self.out, "db: {}", self.db_path.display())?;
         writeln!(self.out, "sessions: {}", s.sessions)?;
         writeln!(self.out, "history only: {}", s.history_only)?;

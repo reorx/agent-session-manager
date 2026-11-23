@@ -28,7 +28,9 @@ regex-syntax = "0.8"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value", "preserve_order"] }
+toml = "1.1"
 trash = "5.2.9"
+zstd = "0.14.4"
 
 [dev-dependencies]
 assert_cmd = "2.2"

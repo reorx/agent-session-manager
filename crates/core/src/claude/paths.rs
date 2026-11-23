@@ -113,3 +113,8 @@ fn data_dir() -> PathBuf {
 pub fn ledger_path(index: &Path) -> PathBuf {
     index.with_file_name("usage-ledger.sqlite")
 }
+
+/// ASM's Codex ledger beside the index (`codex::ledger`), shared like `ledger_path`'s.
+pub fn codex_ledger_path(index: &Path) -> PathBuf {
+    index.with_file_name("usage-ledger-codex.sqlite")
+}

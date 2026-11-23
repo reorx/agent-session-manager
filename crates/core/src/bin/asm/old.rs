@@ -181,7 +181,13 @@ impl App {
         let since_ms = args.days.filter(|d| *d > 0.0).map(|d| chrono::Utc::now().timestamp_millis() - (d * 86_400_000.0) as i64);
         let mut shown = 0;
         for key in keys {
-            let infos = db.list_sessions(&ListFilter { favorites_only: args.favorites, encoded_dirs: Some(vec![key.clone()]), since_ms, ..Default::default() })?;
+            let infos = db.list_sessions(&ListFilter {
+                provider: crate::CLI_PROVIDER,
+                favorites_only: args.favorites,
+                encoded_dirs: Some(vec![key.clone()]),
+                since_ms,
+                ..Default::default()
+            })?;
             let n_hist = infos.iter().filter(|s| s.history_only()).count();
             let (bold, dim, reset) = (self.pal.bold, self.pal.dim, self.pal.reset);
             writeln!(self.out, "{bold}{key}{reset} {dim}({} sessions, {} with transcript){reset}", infos.len(), infos.len() - n_hist)?;
@@ -220,7 +226,7 @@ impl App {
 
     fn session(&mut self, id: &str, limit: usize, no_scan: bool) -> Result<()> {
         let db = self.open_db(!no_scan)?;
-        let found = db.find_by_prefix(id)?;
+        let found = db.find_by_prefix_in(crate::CLI_PROVIDER, id)?;
         if found.is_empty() {
             bail!(
                 "no session matches '{id}' in {} or {} (a session that never received a prompt leaves no record)",

@@ -68,7 +68,7 @@ impl App {
         // One read snapshot, including metadata, all three aggregates and lifetime details.
         let _snapshot = db.conn().unchecked_transaction()?;
         let sessions = if let Some(id) = &a.id {
-            let mut found = db.find_by_prefix(id)?;
+            let mut found = db.find_by_prefix_in(crate::CLI_PROVIDER, id)?;
             match found.len() {
                 0 => return Err(LookupError::NotFound(id.clone()).into()),
                 1 => found,
@@ -80,6 +80,7 @@ impl App {
         } else {
             let cwd = crate::agent::current_dir_for(&a.projects)?;
             select_sessions(&db, &SessionFilter {
+                provider: crate::CLI_PROVIDER,
                 projects: a.projects.iter().map(|p| ProjectMatcher::parse(p, &cwd, &home_dir())).collect(),
                 exclude: excluded.clone(), ..Default::default()
             })?

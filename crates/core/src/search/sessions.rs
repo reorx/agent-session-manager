@@ -303,6 +303,8 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// The sessions a search looks at.
 #[derive(Clone, Debug, Default)]
 pub struct SessionFilter {
+    /// Only this source's sessions (`None`: every source's).
+    pub provider: Option<crate::model::Provider>,
     /// Any of them; empty for every project.
     pub projects: Vec<ProjectMatcher>,
     /// The time range, unix ms: activity (first prompt to last update) overlapping
@@ -328,6 +330,7 @@ impl SessionFilter {
 /// The sessions passing `filter`, most recently active first.
 pub fn select_sessions(db: &Db, filter: &SessionFilter) -> Result<Vec<SessionSummary>> {
     let mut sessions = db.list_sessions(&crate::index::ListFilter {
+        provider: filter.provider,
         favorites_only: filter.favorites,
         since_ms: filter.since_ms,
         order: crate::index::Order::UpdatedDesc,

@@ -100,6 +100,11 @@ An index holds the sessions of one Claude directory and one favorites directory,
 built from. A command run with others fails (exit 1) and suggests `--db` or `asm index --rebuild`,
 also when the other directory's build was written while it waited for the lock.
 
+The same holds for Codex: each refresh also reads the Codex home (`$ASM_CODEX_DIR`, else
+`$CODEX_HOME`, else `~/.codex`, read only), and an index built from one Codex home refuses
+another the same way. While Codex support is being added, every command answers from Claude's
+sessions only: Codex threads are indexed but never listed, counted or matched.
+
 Several `asm` commands may run at once (an agent often starts them in parallel) next to the app:
 each refresh writes a file only if no other one indexed it since it looked, so nothing is indexed
 twice.
@@ -1100,8 +1105,8 @@ asm index [--rebuild]
 Output: one line of scan counts and timings, one line of index totals. Fails (exit 1) when the
 app or another `asm` holds the write lock (on an index no scan has gone through yet, it first waits up to 60
 seconds for the process building it, unless `--rebuild` is given; see "The index and the write
-lock"), or when the Claude directory or favorites directory differs from the one the index was
-built from (run `asm index --rebuild`).
+lock"), or when the Claude directory, favorites directory or Codex home differs from the one the
+index was built from (run `asm index --rebuild`).
 
 ### asm favorite
 

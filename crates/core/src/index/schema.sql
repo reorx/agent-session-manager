@@ -72,6 +72,15 @@ CREATE INDEX sessions_project ON sessions(project_id, updated_at DESC);
 -- find_by_prefix: a range on native_id
 CREATE INDEX sessions_native ON sessions(native_id);
 
+-- A Codex row's facts the session columns have no place for (model::CodexThread as JSON), with
+-- the fingerprint of the row as the scan built it: a scan rewrites only the rows whose
+-- fingerprint changed (index::codex).
+CREATE TABLE codex_threads (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL,
+  data TEXT NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE session_tool_counts (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   tool_name TEXT NOT NULL,

@@ -1433,7 +1433,8 @@ fn usage_kind_counts(data: &UsageData) -> [usize; 3] {
             SessionKind::Cli => counts[0] += 1,
             SessionKind::Sdk => counts[1] += 1,
             SessionKind::Background => counts[2] += 1,
-            SessionKind::History => {}
+            // from_metadata gives none of the others
+            _ => {}
         }
     }
     counts

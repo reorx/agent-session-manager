@@ -34,6 +34,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// (2026-11), and agents' shell tools commonly give up on a command after two minutes.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 const BUSY_NOTICE: &str = "index busy, results may miss the last few minutes";
+/// The sessions `asm` answers about: Claude's only until its spec covers Codex (plan
+/// `2026-11-23-codex-integration`, P4). Its index has the Codex threads all the same.
+pub(crate) const CLI_PROVIDER: Option<agent_session_core::model::Provider> = Some(agent_session_core::model::Provider::Claude);
 
 #[derive(Parser)]
 #[command(name = "asm", version, about = "Index, list and search Claude Code sessions")]
@@ -221,7 +224,13 @@ impl Refresh {
 impl App {
     fn indexer(&self) -> Result<Indexer> {
         let favorites = agent_session_core::config::favorites_dir(&self.db_path)?.join("claude");
-        Ok(Indexer::new(self.claude.clone(), Some(ClaudeDir::new(favorites))))
+        Ok(self.indexer_with_favorites(favorites))
+    }
+
+    /// The indexer of Claude's sessions with their favorites in `favorites`, and of the Codex
+    /// threads of `ASM_CODEX_DIR` / `CODEX_HOME` / `~/.codex`.
+    fn indexer_with_favorites(&self, favorites: PathBuf) -> Indexer {
+        Indexer::new(self.claude.clone(), Some(ClaudeDir::new(favorites))).with_codex(agent_session_core::codex::CodexDir::from_env())
     }
 
     /// The index. Opening fails when the index needs building while another process writes it:

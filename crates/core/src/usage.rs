@@ -153,7 +153,7 @@ pub struct UsageFilter { pub project: Option<String>, pub cli: bool, pub sdk: bo
 impl Default for UsageFilter { fn default()->Self {Self{project:None,cli:true,sdk:true,bg:true,model:None}} }
 impl UsageFilter {
     fn accepts(&self,s: &LedgerSession)->bool {
-        self.project.as_deref().is_none_or(|p|p==project_key(s)||p==s.project_key) && match SessionKind::from_metadata(s.is_background,s.entrypoint.as_deref()) {SessionKind::Cli=>self.cli,SessionKind::Sdk=>self.sdk,SessionKind::Background=>self.bg,SessionKind::History=>false}
+        self.project.as_deref().is_none_or(|p|p==project_key(s)||p==s.project_key) && match SessionKind::from_metadata(s.is_background,s.entrypoint.as_deref()) {SessionKind::Cli=>self.cli,SessionKind::Sdk=>self.sdk,SessionKind::Background=>self.bg,_=>false}
     }
 }
 #[derive(Clone, Debug, Default)]

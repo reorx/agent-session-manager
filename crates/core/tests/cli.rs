@@ -8,6 +8,8 @@ use common::*;
 fn asm(sb: &Sandbox) -> Command {
     let mut cmd = Command::cargo_bin("asm").unwrap();
     cmd.env("ASM_CLAUDE_DIR", sb.root())
+        .env("ASM_CODEX_DIR", NO_CODEX)
+        .env_remove("CODEX_SQLITE_HOME")
         .env("ASM_DB", sb.db_path())
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
@@ -1137,6 +1139,8 @@ const MTIME_DELTA: i64 = 1789_862_400_000; // 2026-09-20T00:00:00Z
 /// `asm()`'s environment on a plain command, for a command that needs its own stdout or shell.
 fn with_asm_env(mut cmd: std::process::Command, sb: &Sandbox) -> std::process::Command {
     cmd.env("ASM_CLAUDE_DIR", sb.root())
+        .env("ASM_CODEX_DIR", NO_CODEX)
+        .env_remove("CODEX_SQLITE_HOME")
         .env("ASM_DB", sb.db_path())
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")

@@ -1,0 +1,8 @@
+{"session_id":"019a0014-c0de-7000-8000-000000000014","ts":1788595200,"text":"a prompt of a deleted thread"}
+{"session_id":"019a0014-c0de-7000-8000-000000000014","ts":1788595800,"text":"its second prompt"}
+{"session_id":"11111111-aaaa-4bbb-8ccc-000000000001","ts":1789027200,"text":"codex twin of a claude session"}
+{"session_id":"019a0010-c0de-7000-8000-000000000010","ts":1789200000,"text":"quoted directory"}
+{"session_id":"019a0002-c0de-7000-8000-000000000002","ts":1789808400,"text":"review the vscode flow"}
+{"session_id":"019a0001-c0de-7000-8000-000000000001","ts":1789898400,"text":"fix the parser in alpha\nand add tests"}
+{"session_id":"019a0001-c0de-7000-8000-000000000001","ts":1789900200,"text":"now run the tests"}
+not json

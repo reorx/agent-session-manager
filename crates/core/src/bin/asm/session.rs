@@ -63,7 +63,7 @@ impl App {
             return Err(usage("ID is empty"));
         }
         let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
-        let mut found = db.find_by_prefix(&args.id)?;
+        let mut found = db.find_by_prefix_in(crate::CLI_PROVIDER, &args.id)?;
         let s = match found.len() {
             0 => return Err(LookupError::NotFound(args.id.clone()).into()),
             1 => found.remove(0),

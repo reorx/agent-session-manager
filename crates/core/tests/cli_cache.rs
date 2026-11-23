@@ -32,6 +32,7 @@ impl Data {
     fn cmd(&self) -> Command {
         let mut c = Command::cargo_bin("asm").unwrap();
         c.env("ASM_CLAUDE_DIR", self.tmp.path().join("claude"))
+            .env("ASM_CODEX_DIR", self.tmp.path().join("no-codex"))
             .env("ASM_DB", self.tmp.path().join("index.sqlite"))
             .env("ASM_STATE", self.tmp.path().join("state.json"))
             .env("ASM_FAVORITES_DIR", self.tmp.path().join("favorites"))

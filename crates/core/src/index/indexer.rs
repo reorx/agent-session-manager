@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rayon::prelude::*;
 
+use super::codex::CodexScanReport;
 use super::db::{Db, IndexState};
+use crate::codex::CodexDir;
 use crate::claude::discover::{TranscriptFile, discover_all, subagent_count};
 use crate::claude::history::{history_sessions, load_history};
 use crate::claude::parse::{SessionDelta, TranscriptParser, map_file};
@@ -22,6 +24,8 @@ use crate::model::{MessageRow, Origin, Provider, SessionId, SessionSummary, Usag
 pub struct Indexer {
     claude: ClaudeDir,
     favorites: Option<ClaudeDir>,
+    /// Codex's home, when this indexer reads Codex threads too (`index::codex`).
+    codex: Option<CodexDir>,
 }
 
 /// Scan progress, reported after every file.
@@ -63,6 +67,8 @@ pub struct ScanReport {
     pub elapsed_parse: Duration,
     pub elapsed_write: Duration,
     pub elapsed_history: Duration,
+    /// The Codex part; `None` for an indexer without Codex.
+    pub codex: Option<CodexScanReport>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +100,14 @@ struct Parsed {
 
 impl Indexer {
     pub fn new(claude: ClaudeDir, favorites: Option<ClaudeDir>) -> Self {
-        Indexer { claude, favorites }
+        Indexer { claude, favorites, codex: None }
+    }
+
+    /// The same indexer, reading the Codex threads of `codex` too. The index records the Codex
+    /// home it was built from like Claude's; a scan without Codex leaves the Codex rows alone.
+    pub fn with_codex(mut self, codex: CodexDir) -> Self {
+        self.codex = Some(codex);
+        self
     }
 
     /// Bring the index up to date with the files on disk.
@@ -152,6 +165,7 @@ impl Indexer {
             .collect::<Result<Vec<_>>>()?;
         report.elapsed_parse = t.elapsed();
         let (sessions, subagents): (Vec<&Parsed>, Vec<&Parsed>) = parsed.iter().partition(|p| p.file.agent.is_empty());
+        let codex = self.codex.as_ref().map(|dir| super::codex::prepare(dir, db)).transpose()?;
 
         let mut done = report.files_unchanged;
         let t = Instant::now();
@@ -209,6 +223,7 @@ impl Indexer {
             let t = Instant::now();
             report.history_sessions = self.import_history(db, emit)?;
             report.elapsed_history = t.elapsed();
+            report.codex = codex.map(|prepared| super::codex::write(db, prepared, emit)).transpose()?;
             Ok(())
         })?;
         emit(ScanEvent::Progress(Progress { done: report.files_seen, total: report.files_seen, phase: "done" }));
@@ -230,11 +245,16 @@ impl Indexer {
     }
 
     /// The directories a scan reads, with the `meta` key each is recorded under: a provider's
-    /// data directory under `<provider>_root`, Claude's favorites under `favorites_root`.
+    /// data directory under `<provider>_root`, Claude's favorites under `favorites_root`. Codex's
+    /// only when this indexer reads it.
     fn roots(&self) -> Result<Vec<(String, String)>> {
         let canonical = |root: &std::path::Path| -> Result<String> { Ok(crate::config::canonical_root(root)?.to_string_lossy().into_owned()) };
         let favorites = self.favorites.as_ref().map(|f| canonical(f.root())).transpose()?.unwrap_or_default();
-        Ok(vec![(root_key(Provider::Claude), canonical(self.claude.root())?), ("favorites_root".into(), favorites)])
+        let mut roots = vec![(root_key(Provider::Claude), canonical(self.claude.root())?), ("favorites_root".into(), favorites)];
+        if let Some(codex) = &self.codex {
+            roots.push((root_key(Provider::Codex), canonical(codex.root())?));
+        }
+        Ok(roots)
     }
 
     /// Sessions that exist only in history.jsonl (transcript gone or never indexed). Rows that
@@ -394,7 +414,7 @@ fn index_state(p: &Parsed) -> IndexState {
     }
 }
 
-fn emit_session(db: &Db, id: &SessionId, emit: &mut dyn FnMut(ScanEvent)) -> Result<()> {
+pub(super) fn emit_session(db: &Db, id: &SessionId, emit: &mut dyn FnMut(ScanEvent)) -> Result<()> {
     if let Some(s) = db.session(id)? {
         emit(ScanEvent::Session(s));
     }

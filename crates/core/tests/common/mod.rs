@@ -67,6 +67,59 @@ pub fn sandbox() -> Sandbox {
     Sandbox { tmp, claude }
 }
 
+/// A Codex home no machine has: what `asm` in a test reads (`ASM_CODEX_DIR`) instead of the real
+/// `~/.codex`, finding no Codex threads.
+pub const NO_CODEX: &str = "/nonexistent/asm-tests/codex";
+
+/// The fake `~/.codex` trees (`gen_fixtures.py`): `codex` and the older layout `codex_minimal`.
+pub fn codex_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+/// The placeholder the fixture's `rollout_path` values start with.
+pub const CODEX_HOME_MARK: &str = "/CODEX_HOME";
+
+/// A copy of the fixture Codex tree `name` at `to`, its rollout paths pointing into the copy and
+/// its databases in WAL mode with no `-wal` / `-shm` file, as Codex leaves them when idle.
+pub fn codex_copy(name: &str, to: &Path) -> agent_session_core::codex::CodexDir {
+    copy_tree(&codex_fixture(name), to);
+    for db in ["state_5.sqlite", "thread_history_1.sqlite"] {
+        let path = to.join(db);
+        if !path.exists() {
+            continue;
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        if db.starts_with("state") {
+            conn.execute("UPDATE threads SET rollout_path = replace(rollout_path, ?1, ?2)", [CODEX_HOME_MARK, &to.to_string_lossy()]).unwrap();
+        }
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+    }
+    agent_session_core::codex::CodexDir::new(to)
+}
+
+/// Every file under `root` (relative path, size, mtime), leaving out SQLite's `-wal` / `-shm`
+/// files, which a read-only connection may create: what a scan must never change.
+pub fn tree_snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if !name.ends_with("-wal") && !name.ends_with("-shm") {
+                let rel = entry.path().strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                out.push((rel, meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

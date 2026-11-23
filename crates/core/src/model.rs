@@ -183,6 +183,32 @@ pub struct Locator<'a> {
     pub provider: Provider,
     pub carrier: Carrier,
     file: Option<&'a Path>,
+    codex: Option<&'a CodexThread>,
+}
+
+/// What a Codex thread's content is kept in, as the last scan found it: the flags the UI shows
+/// and enables actions by. The rollout is looked for again before it is used
+/// (`codex::CodexDir::locate_rollout`): Codex compresses, decompresses and moves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodexHoldings {
+    /// The rollout file and its form, `None` when it is nowhere.
+    pub rollout: Option<RolloutForm>,
+    /// Archived in Codex (`threads.archived`); its rollout, if any, is in `archived_sessions/`.
+    pub archived: bool,
+    /// Codex's thread history database has its turns (what P2 reads the conversation from).
+    pub history_db: bool,
+    /// A favorite's copy (none yet: favorites of Codex threads come with P2).
+    pub favorite: bool,
+    /// Prompts typed into it are in Codex's `history.jsonl`.
+    pub input_history: bool,
+}
+
+impl CodexHoldings {
+    /// Nothing of the conversation is left: the row is only what the index (or ASM's Codex
+    /// ledger) knows about it.
+    pub fn metadata_only(&self) -> bool {
+        self.rollout.is_none() && !self.history_db && !self.favorite && !self.input_history
+    }
 }
 
 impl<'a> Locator<'a> {
@@ -216,17 +242,156 @@ impl<'a> Locator<'a> {
     }
 
     pub fn can_reveal(&self) -> bool {
-        self.record_file().is_some()
+        self.original_file().is_some()
     }
 
+    /// Whether the client can resume it, as far as the record goes. A Codex thread also needs its
+    /// working directory to exist, which is checked when the command is made
+    /// (`session::codex_resume_command`).
     pub fn resumable(&self) -> Resumable {
+        if let Some(thread) = self.codex {
+            return match self.carrier != Carrier::History && thread.resume_blocker.is_none() {
+                true => Resumable::Yes,
+                false => Resumable::No,
+            };
+        }
         match (self.reader(), self.carrier) {
             (Reader::Transcript, Carrier::Transcript) => Resumable::Yes,
             (Reader::Transcript, Carrier::Favorite) => Resumable::IfOriginalExists,
             _ => Resumable::No,
         }
     }
+
+    /// What a Codex thread's content is kept in; `None` for Claude's sessions.
+    pub fn codex_holdings(&self) -> Option<CodexHoldings> {
+        let thread = self.codex?;
+        Some(CodexHoldings {
+            rollout: thread.rollout_form,
+            archived: thread.archived,
+            history_db: thread.in_history_db,
+            favorite: self.carrier == Carrier::Favorite,
+            input_history: thread.input_history,
+        })
+    }
+
+    /// The one file the Finder action shows: Claude's record file, a Codex thread's rollout as
+    /// the scan found it (look for it again before showing it). Never a database several
+    /// sessions share.
+    pub fn original_file(&self) -> Option<&'a Path> {
+        match self.codex {
+            Some(thread) => thread.rollout.as_deref(),
+            None => self.record_file(),
+        }
+    }
 }
+
+/// The form a Codex rollout file is kept in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RolloutForm {
+    /// `rollout-….jsonl`
+    Plain,
+    /// `rollout-….jsonl.zst`: compressed by Codex (or a cleanup job); Codex decompresses it in
+    /// place when the thread is resumed.
+    Compressed,
+}
+
+/// Why a session cannot be resumed. The first three are known from the scan
+/// (`CodexThread::resume_blocker`); the others when the command is made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum ResumeBlocker {
+    /// Codex deleted the thread: only the prompts in its `history.jsonl` are left.
+    Deleted,
+    /// The thread's rollout file is nowhere: Codex has nothing to resume it from.
+    NoRecord,
+    /// A fork, and the rollout of a thread it was forked from (directly or further up) is gone:
+    /// Codex rebuilds a fork's history from its ancestors' rollouts.
+    ForkAncestorMissing { ancestor: String },
+    /// No working directory is recorded.
+    NoDirectory,
+    /// The working directory no longer exists.
+    DirectoryGone,
+    /// The id is not a plain thread id, so it is never put on a command line.
+    NotAThreadId,
+}
+
+impl ResumeBlocker {
+    /// What the UI says instead of a resume command.
+    pub fn reason(&self) -> String {
+        match self {
+            ResumeBlocker::Deleted => "Codex deleted this thread; only its prompts are left".into(),
+            ResumeBlocker::NoRecord => "Codex's record file of this thread is gone".into(),
+            ResumeBlocker::ForkAncestorMissing { ancestor } => {
+                format!("the record of the thread it was forked from ({ancestor}) is gone")
+            }
+            ResumeBlocker::NoDirectory => "no working directory is recorded".into(),
+            ResumeBlocker::DirectoryGone => "its working directory no longer exists".into(),
+            ResumeBlocker::NotAThreadId => "not a plain thread id".into(),
+        }
+    }
+}
+
+/// Where a Codex row's facts came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodexSource {
+    /// Codex's state database (`state_<n>.sqlite`, table `threads`).
+    #[default]
+    State,
+    /// The first line (`session_meta`) of its rollout: the state database could not be read.
+    Rollout,
+    /// What ASM kept in its Codex ledger while the thread existed: Codex deleted it since.
+    Ledger,
+    /// Nothing but its prompts in `history.jsonl`: ASM never saw the thread.
+    History,
+}
+
+/// The facts of a Codex thread the Claude columns of a row have no place for: how it was started
+/// (the three raw fields its Kind comes from, `session::codex_kind`), its relations, where its
+/// content is, and what the Metadata tab shows. Stored with the row (`codex_threads`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexThread {
+    /// `threads.source` as stored: `cli`, `vscode`, `exec`, or JSON such as `{"subagent":…}`.
+    pub source: Option<String>,
+    /// `threads.originator`: the client, `codex-tui`, `codex_exec`, an app-server client's name.
+    pub originator: Option<String>,
+    /// `threads.thread_source`: `user`, `subagent`, or empty.
+    pub thread_source: Option<String>,
+    pub archived: bool,
+    /// The thread that spawned this subagent (`thread_spawn_edges`, else its structured source).
+    pub parent_id: Option<String>,
+    /// The thread this one was forked from (its rollout's `session_meta.forked_from_id`). A
+    /// thread can be a subagent and a fork at once.
+    pub forked_from: Option<String>,
+    /// The rollout file the scan found, `None` when it is nowhere.
+    pub rollout: Option<PathBuf>,
+    pub rollout_form: Option<RolloutForm>,
+    /// Codex's thread history database has its turns.
+    pub in_history_db: bool,
+    /// Its prompts are in `history.jsonl`.
+    pub input_history: bool,
+    /// Why it cannot be resumed, as far as the scan knows; `None` when it can (its working
+    /// directory is checked when the command is made).
+    pub resume_blocker: Option<ResumeBlocker>,
+    pub facts_from: CodexSource,
+    pub model_provider: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub agent_nickname: Option<String>,
+    pub agent_role: Option<String>,
+    pub agent_path: Option<String>,
+    pub git_sha: Option<String>,
+    pub git_origin_url: Option<String>,
+    /// `threads.tokens_used`: one total Codex keeps; not split into input and output, not priced.
+    pub tokens_used: Option<u64>,
+    /// Unix ms of the state database's own `updated_at`, which archiving and resuming move too:
+    /// for the Metadata tab only, the row's `updated_at` is the client's activity time.
+    pub state_updated_at: Option<i64>,
+}
+
+/// The project of a Codex session whose working directory nobody knows (deleted before ASM saw it,
+/// or none was recorded). No real path or Claude directory name looks like it.
+pub const UNKNOWN_PROJECT: &str = "(unknown project)";
 
 /// Role of an indexed message: whose side of the conversation its record is on. Tool inputs and
 /// outputs are never indexed; what kind of text a row holds is its `TextKind`.
@@ -358,6 +523,9 @@ pub struct SessionSummary {
     /// model, then fast, then long prompt. Read along with the row, not a column of it.
     #[serde(default)]
     pub model_usage: Vec<ModelUsage>,
+    /// What a Codex thread has beyond these columns; `None` for Claude's sessions.
+    #[serde(default)]
+    pub codex: Option<CodexThread>,
 }
 
 impl SessionSummary {
@@ -408,7 +576,21 @@ impl SessionSummary {
             context_model: None,
             unpriced_models: BTreeSet::new(),
             model_usage: Vec::new(),
+            codex: None,
         }
+    }
+
+    /// A fresh row for Codex thread `native` in the project at `project_path` (`None`: not
+    /// known), before anything else is set.
+    pub fn codex(native: &str, project_path: Option<&str>, thread: CodexThread) -> Self {
+        let mut s = Self::empty(native, "");
+        s.id = SessionId::codex(native);
+        s.encoded_dir = None;
+        let path = project_path.filter(|p| !p.is_empty());
+        s.project_key = path.unwrap_or(UNKNOWN_PROJECT).to_string();
+        s.project_path = path.map(str::to_string);
+        s.codex = Some(thread);
+        s
     }
 
     /// A fresh row for a Claude transcript file in the encoded project directory `encoded_dir`,
@@ -441,7 +623,7 @@ impl SessionSummary {
         } else {
             Carrier::Transcript
         };
-        Locator { provider: self.id.provider(), carrier, file: self.file_path.as_deref() }
+        Locator { provider: self.id.provider(), carrier, file: self.file_path.as_deref(), codex: self.codex.as_ref() }
     }
 
     /// Title to display: explicit title, else the first line of the first prompt.

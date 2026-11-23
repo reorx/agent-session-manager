@@ -266,6 +266,8 @@ impl Kind {
             SessionKind::Background => Kind::Background,
             SessionKind::Sdk => Kind::Sdk,
             SessionKind::Cli => Kind::Cli,
+            // Codex threads: the app lists none until cdx-p1-app gives them Kinds of their own
+            SessionKind::Subagent | SessionKind::Exec | SessionKind::AppServer | SessionKind::Other => Kind::Cli,
         }
     }
 }

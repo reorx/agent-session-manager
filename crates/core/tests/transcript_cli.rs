@@ -94,7 +94,7 @@ fn cli_exports_identical_text_and_refuses_overwriting_files() {
     let sb = sandbox();
     let cmd = || {
         let mut c = Command::cargo_bin("asm").unwrap();
-        c.env("ASM_CLAUDE_DIR", sb.root()).env("ASM_DB", sb.db_path()).arg("transcript");
+        c.env("ASM_CLAUDE_DIR", sb.root()).env("ASM_CODEX_DIR", NO_CODEX).env("ASM_DB", sb.db_path()).arg("transcript");
         c
     };
     let integrated = cmd().arg(S2).output().unwrap();
@@ -823,7 +823,7 @@ fn every_hit_the_search_reports_is_shown_in_its_turn() {
 
 fn reader_cmd(tmp: &Path) -> Command {
     let mut cmd = Command::cargo_bin("asm").unwrap();
-    cmd.env("ASM_CLAUDE_DIR", tmp.join("claude")).env("ASM_DB", tmp.join("index.sqlite")).env_remove("CLAUDE_CONFIG_DIR");
+    cmd.env("ASM_CLAUDE_DIR", tmp.join("claude")).env("ASM_CODEX_DIR", NO_CODEX).env("ASM_DB", tmp.join("index.sqlite")).env_remove("CLAUDE_CONFIG_DIR");
     cmd.arg("transcript");
     cmd
 }

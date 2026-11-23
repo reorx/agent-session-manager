@@ -9,8 +9,12 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::ledger::{self, Ledger, LedgerBatch, LedgerFailure, NewerVersion, ProviderBatches};
-use crate::claude::paths::{ledger_path, legacy_index};
-use crate::model::{MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary, SessionUsage, TextKind, Tokens, UsageRow};
+use crate::claude::paths::{codex_ledger_path, ledger_path, legacy_index};
+use crate::codex::ledger::{CodexLedger, LedgerThread, NewerCodexLedger};
+use crate::model::{
+    CodexThread, MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary, SessionUsage, TextKind, Tokens,
+    UNKNOWN_PROJECT, UsageRow,
+};
 
 /// Also bump this when a price in `pricing.rs` changes: stored costs are computed at index time.
 /// Likewise when the parser derives something else from the same records (6: which user records
@@ -18,7 +22,8 @@ use crate::model::{MessageRow, ModelUsage, Origin, Provider, Role, SessionId, Se
 /// 8: persist ordered cache facts, first response snapshots and replayed rebuilds.
 // 9: drop persisted cache events; recompute results from changed main-file prefixes.
 // 10: sessions keyed by provider and native id, projects by real path with name aliases.
-pub const SCHEMA_VERSION: i32 = 10;
+// 11: Codex threads (codex_threads).
+pub const SCHEMA_VERSION: i32 = 11;
 /// rusqlite's own default, kept for `Db::open`.
 const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SCHEMA: &str = include_str!("schema.sql");
@@ -29,6 +34,15 @@ pub struct Db {
     ledger: RefCell<Option<Ledger>>,
     ledger_required: bool,
     pending: RefCell<ProviderBatches>,
+    /// ASM's Codex ledger, opened the first time a scan of Codex needs it.
+    codex_ledger: RefCell<CodexLedgerSlot>,
+}
+
+enum CodexLedgerSlot {
+    Unopened,
+    /// A read-only connection, or a ledger of a newer version: not used.
+    Off,
+    Open(CodexLedger),
 }
 
 /// True when `error` comes from SQLite finding the database locked by another connection
@@ -98,6 +112,8 @@ pub enum Order {
 
 #[derive(Clone, Debug, Default)]
 pub struct ListFilter {
+    /// Only this source's sessions (`None`: every source's).
+    pub provider: Option<Provider>,
     pub favorites_only: bool,
     /// Only sessions in these Claude project directories (the reference script's projects).
     pub encoded_dirs: Option<Vec<String>>,
@@ -117,14 +133,16 @@ pub struct ListFilter {
 const COUNT_MESSAGES: &str =
     "SELECT count(*) FROM messages WHERE (kind <> 'thinking' AND NOT (role = 'user' AND text = '')) = 1";
 
-/// The columns `row_to_session` reads, in its order.
+/// The columns `row_to_session` reads, in its order, from `SESSION_FROM`.
 const SESSION_COLUMNS: &str = "s.provider, s.native_id, s.id_known, p.key, s.encoded_dir, p.path, s.file_path, s.source, \
      s.transcript_missing, s.title, s.title_rank, s.first_prompt, s.last_prompt, s.last_message, s.started_at, s.updated_at, \
      s.git_branch, s.cwd, s.cc_version, s.entrypoint, s.permission_mode, s.is_background, \
      s.user_msg_count, s.assistant_msg_count, s.tool_use_count, s.subagent_count, s.file_size, \
      s.total_cost_usd, s.duration_ms, s.lines_added, s.lines_removed, s.pr_url, s.models, \
      s.cost_usd, s.tokens_in, s.tokens_out, s.tokens_cache_read, s.tokens_cache_write, s.unpriced_models, \
-     s.context_tokens, s.context_peak, s.context_model, s.favorite";
+     s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data";
+/// The tables `SESSION_COLUMNS` are read from.
+const SESSION_FROM: &str = "sessions s JOIN projects p ON p.id = s.project_id LEFT JOIN codex_threads ct ON ct.session_id = s.id";
 
 impl Db {
     /// Open (or create) the index at `path`. A file that is not an SQLite database, or a damaged
@@ -167,12 +185,26 @@ impl Db {
              PRAGMA cache_size = -65536;",
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
-        Ok(Db { conn, path: Some(path.to_path_buf()), ledger: RefCell::new(None), ledger_required: false, pending: RefCell::default() })
+        Ok(Db {
+            conn,
+            path: Some(path.to_path_buf()),
+            ledger: RefCell::new(None),
+            ledger_required: false,
+            pending: RefCell::default(),
+            codex_ledger: RefCell::new(CodexLedgerSlot::Off),
+        })
     }
 
     pub fn open_in_memory() -> Result<Db> {
         let conn = Connection::open_in_memory()?;
-        let mut db = Db { conn, path: None, ledger: RefCell::new(Some(Ledger::open_in_memory()?)), ledger_required: true, pending: RefCell::default() };
+        let mut db = Db {
+            conn,
+            path: None,
+            ledger: RefCell::new(Some(Ledger::open_in_memory()?)),
+            ledger_required: true,
+            pending: RefCell::default(),
+            codex_ledger: RefCell::new(CodexLedgerSlot::Unopened),
+        };
         db.configure()?;
         db.ensure_schema()?;
         Ok(db)
@@ -181,7 +213,14 @@ impl Db {
     fn open_checked(path: &Path, busy_timeout: std::time::Duration) -> Result<Db> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(busy_timeout)?;
-        let mut db = Db { conn, path: Some(path.to_path_buf()), ledger: RefCell::new(None), ledger_required: false, pending: RefCell::default() };
+        let mut db = Db {
+            conn,
+            path: Some(path.to_path_buf()),
+            ledger: RefCell::new(None),
+            ledger_required: false,
+            pending: RefCell::default(),
+            codex_ledger: RefCell::new(CodexLedgerSlot::Unopened),
+        };
         db.use_wal(busy_timeout).map_err(|e| match is_busy(&e) {
             true => e.context(format!("{}: another connection kept it locked", path.display())),
             // a read-only file, a full disk, an I/O error: report it as it is
@@ -315,6 +354,7 @@ impl Db {
     pub fn clear_all(&mut self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM messages; DELETE FROM session_files; DELETE FROM session_tool_counts;
+             DELETE FROM codex_threads;
              DELETE FROM sessions; DELETE FROM project_aliases; DELETE FROM projects; DELETE FROM index_state;
              DELETE FROM api_usage; DELETE FROM meta WHERE key <> 'legacy_salvage';
              DELETE FROM session_model_usage;
@@ -689,7 +729,7 @@ impl Db {
 
     pub fn session(&self, id: &SessionId) -> Result<Option<SessionSummary>> {
         let id = id.row_key();
-        let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id = ?1");
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM {SESSION_FROM} WHERE s.id = ?1");
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let Some(mut s) = stmt.query_row([id], row_to_session).optional()? else { return Ok(None) };
         let mut tools = self.conn.prepare_cached("SELECT tool_name, count FROM session_tool_counts WHERE session_id = ?1")?;
@@ -720,8 +760,12 @@ impl Db {
     }
 
     pub fn list_sessions(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>> {
-        let mut sql = format!("SELECT {SESSION_COLUMNS} FROM sessions s JOIN projects p ON p.id = s.project_id WHERE 1 = 1");
+        let mut sql = format!("SELECT {SESSION_COLUMNS} FROM {SESSION_FROM} WHERE 1 = 1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(provider) = filter.provider {
+            args.push(provider.as_str().to_string().into());
+            sql.push_str(&format!(" AND s.provider = ?{}", args.len()));
+        }
         if filter.favorites_only { sql.push_str(" AND s.favorite = 1"); }
         if let Some(dirs) = &filter.encoded_dirs {
             let marks: Vec<String> = dirs.iter().enumerate().map(|(i, _)| format!("?{}", args.len() + i + 1)).collect();
@@ -751,15 +795,21 @@ impl Db {
     /// carries its identity. Anonymous history sessions only match the empty prefix (they have no
     /// id), like the reference script.
     pub fn find_by_prefix(&self, prefix: &str) -> Result<Vec<SessionSummary>> {
+        self.find_by_prefix_in(None, prefix)
+    }
+
+    /// `find_by_prefix` among one source's sessions (`None`: every source's).
+    pub fn find_by_prefix_in(&self, provider: Option<Provider>, prefix: &str) -> Result<Vec<SessionSummary>> {
         // `native_id >= ?1` lets the lookup start in `sessions_native`
         let sql = format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions s JOIN projects p ON p.id = s.project_id
+            "SELECT {SESSION_COLUMNS} FROM {SESSION_FROM}
              WHERE s.native_id >= ?1 AND substr(s.native_id, 1, ?2) = ?1 AND (s.id_known = 1 OR ?1 = '')
+                AND (?3 IS NULL OR s.provider = ?3)
              ORDER BY s.started_at IS NULL, s.started_at DESC, s.updated_at DESC, s.id"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut sessions: Vec<SessionSummary> = stmt
-            .query_map(params![prefix, prefix.len() as i64], row_to_session)?
+            .query_map(params![prefix, prefix.len() as i64, provider.map(Provider::as_str)], row_to_session)?
             .collect::<std::result::Result<_, _>>()?;
         self.attach_details(&mut sessions)?;
         Ok(sessions)
@@ -1043,16 +1093,152 @@ impl Db {
     }
 
     pub fn stats(&self) -> Result<IndexStats> {
-        let count = |sql: &str| -> Result<usize> { Ok(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize) };
+        self.stats_for(None)
+    }
+
+    /// `stats` of one source's sessions and projects (`None`: of all). Claude's projects are the
+    /// ones its directory names stand for; messages and files are Claude's only so far.
+    pub fn stats_for(&self, provider: Option<Provider>) -> Result<IndexStats> {
+        let count = |sql: &str| -> Result<usize> {
+            Ok(self.conn.query_row(sql, [provider.map(Provider::as_str)], |r| r.get::<_, i64>(0))? as usize)
+        };
         let db_bytes = self.path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+        let projects = match provider {
+            None => "SELECT count(*) FROM projects WHERE ?1 IS NULL",
+            Some(Provider::Claude) => "SELECT count(*) FROM projects WHERE ?1 = 'claude' AND id IN (SELECT project_id FROM project_aliases)",
+            Some(_) => "SELECT count(DISTINCT project_id) FROM sessions WHERE provider = ?1",
+        };
         Ok(IndexStats {
-            sessions: count("SELECT count(*) FROM sessions")?,
-            history_only: count("SELECT count(*) FROM sessions WHERE carrier = 'history'")?,
-            messages: count(COUNT_MESSAGES)?,
-            projects: count("SELECT count(*) FROM projects")?,
-            files: count("SELECT count(*) FROM index_state")?,
+            sessions: count("SELECT count(*) FROM sessions WHERE ?1 IS NULL OR provider = ?1")?,
+            history_only: count("SELECT count(*) FROM sessions WHERE carrier = 'history' AND (?1 IS NULL OR provider = ?1)")?,
+            messages: self.conn.query_row(COUNT_MESSAGES, [], |r| r.get::<_, i64>(0))? as usize,
+            projects: count(projects)?,
+            files: self.conn.query_row("SELECT count(*) FROM index_state", [], |r| r.get::<_, i64>(0))? as usize,
             db_bytes,
         })
+    }
+
+    // ---- Codex ------------------------------------------------------------------------------
+
+    /// The stored fingerprint and facts of every Codex row, by thread id.
+    pub fn codex_rows(&self) -> Result<HashMap<String, (String, CodexThread)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT session_id, fingerprint, data FROM codex_threads")?;
+        let mut out = HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+            let (key, fingerprint, data) = row?;
+            let id = SessionId::from_row_key(&key);
+            out.insert(id.native().to_string(), (fingerprint, serde_json::from_str(&data).unwrap_or_default()));
+        }
+        Ok(out)
+    }
+
+    /// Write a Codex row in project `project_id`, with its facts and the fingerprint it was built
+    /// with.
+    pub fn upsert_codex_session(&self, s: &SessionSummary, project_id: i64, fingerprint: &str) -> Result<()> {
+        self.upsert_session(s, project_id)?;
+        let data = serde_json::to_string(&s.codex.clone().unwrap_or_default())?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO codex_threads (session_id, fingerprint, data) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET fingerprint = excluded.fingerprint, data = excluded.data",
+            )?
+            .execute(params![s.id.row_key(), fingerprint, data])?;
+        Ok(())
+    }
+
+    /// The project of a session at `path` with no Claude directory name; `None`: the unknown
+    /// project (`model::UNKNOWN_PROJECT`).
+    pub fn codex_project(&self, path: Option<&str>) -> Result<i64> {
+        match path.filter(|p| !p.is_empty()) {
+            Some(path) => self.project_of_path(path),
+            None => {
+                let found = self.conn.prepare_cached("SELECT id FROM projects WHERE key = ?1")?.query_row([UNKNOWN_PROJECT], |r| r.get(0)).optional()?;
+                match found {
+                    Some(id) => Ok(id),
+                    None => self.insert_project(UNKNOWN_PROJECT, None),
+                }
+            }
+        }
+    }
+
+    /// Whether a project is keyed by `key`.
+    pub fn has_project(&self, key: &str) -> Result<bool> {
+        Ok(self.conn.prepare_cached("SELECT 1 FROM projects WHERE key = ?1")?.query_row([key], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// The key and path of every project with a path.
+    pub fn project_paths(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT key, path FROM projects WHERE path IS NOT NULL ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Drop the projects with neither a session nor a Claude directory name: what is left of a
+    /// project when its last Codex row went.
+    pub fn drop_empty_projects(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions)
+                AND id NOT IN (SELECT project_id FROM project_aliases)",
+            [],
+        )?)
+    }
+
+    /// Every thread ASM's Codex ledger has; none without one.
+    pub fn codex_ledger_threads(&self) -> Result<HashMap<String, LedgerThread>> {
+        Ok(self.with_codex_ledger(CodexLedger::threads)?.unwrap_or_default())
+    }
+
+    /// Record `rows` in ASM's Codex ledger (before the index transaction commits, like the usage
+    /// ledger).
+    pub fn record_codex_threads(&self, rows: &[LedgerThread]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.with_codex_ledger(|ledger| ledger.write(rows))?;
+        Ok(())
+    }
+
+    /// Run `f` on the Codex ledger, opening it first if need be. A ledger found damaged is moved
+    /// aside and made again once. `None` when there is none to use.
+    fn with_codex_ledger<T>(&self, f: impl Fn(&CodexLedger) -> Result<T>) -> Result<Option<T>> {
+        self.open_codex_ledger()?;
+        let result = match &*self.codex_ledger.borrow() {
+            CodexLedgerSlot::Open(ledger) => f(ledger),
+            _ => return Ok(None),
+        };
+        match result {
+            Err(e) if ledger::corrupt(&e) && self.path.is_some() => {
+                let path = codex_ledger_path(self.path.as_deref().unwrap());
+                self.codex_ledger.replace(CodexLedgerSlot::Unopened);
+                CodexLedger::quarantine(&path).map_err(|e| e.context(LedgerFailure).context("preserve corrupt Codex ledger"))?;
+                self.open_codex_ledger()?;
+                match &*self.codex_ledger.borrow() {
+                    CodexLedgerSlot::Open(ledger) => f(ledger).map(Some).map_err(|e| e.context(LedgerFailure).context("Codex ledger")),
+                    _ => Ok(None),
+                }
+            }
+            result => result.map(Some).map_err(|e| e.context(LedgerFailure).context("Codex ledger")),
+        }
+    }
+
+    fn open_codex_ledger(&self) -> Result<()> {
+        if !matches!(*self.codex_ledger.borrow(), CodexLedgerSlot::Unopened) {
+            return Ok(());
+        }
+        let opened = match self.path.as_deref() {
+            Some(index) => CodexLedger::open(&codex_ledger_path(index)),
+            None => CodexLedger::open_in_memory(),
+        };
+        let slot = match opened {
+            Ok(ledger) => CodexLedgerSlot::Open(ledger),
+            Err(e) if e.downcast_ref::<NewerCodexLedger>().is_some() => {
+                eprintln!("{e}");
+                CodexLedgerSlot::Off
+            }
+            Err(e) => return Err(e.context(LedgerFailure).context("open Codex ledger")),
+        };
+        self.codex_ledger.replace(slot);
+        Ok(())
     }
 }
 
@@ -1240,6 +1426,7 @@ fn row_to_session(r: &Row) -> rusqlite::Result<SessionSummary> {
         context_model: r.get(41)?,
         favorite: r.get(42)?,
         model_usage: Vec::new(),
+        codex: r.get::<_, Option<String>>(43)?.map(|data| serde_json::from_str(&data).unwrap_or_default()),
     })
 }
 

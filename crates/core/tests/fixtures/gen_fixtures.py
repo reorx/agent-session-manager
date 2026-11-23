@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Generate the fake ~/.claude tree used by the core crate's behavior tests.
+# /// script
+# requires-python = ">=3.14"
+# ///
+"""Generate the fake ~/.claude and ~/.codex trees used by the core crate's behavior tests.
 
 Run from anywhere:  uv run crates/core/tests/fixtures/gen_fixtures.py
-The output (tests/fixtures/claude/) is committed; regenerate after editing this file.
-Record shapes mirror real Claude Code 2.1.2xx transcripts (see kb/docs/claude-session-data-format.md).
+The output (tests/fixtures/claude/, codex/, codex_minimal/) is committed; regenerate after editing
+this file. Record shapes mirror real Claude Code 2.1.2xx transcripts (see
+kb/docs/claude-session-data-format.md) and Codex CLI 0.171 (kb/docs/codex-session-data-format.md).
+Python 3.14+ for `compression.zstd` (the compressed rollouts).
 """
 
 import json
 import shutil
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -753,7 +759,12 @@ def conversation_rows():
 # detail panel, the TXT export and the indexer's prompt rows must agree on every case here.
 def turn_rule_rows():
     def rec(kind, uuid, minute, content, sec=0, **kw):
-        d = {'type': kind, 'uuid': uuid, 'timestamp': f'2026-11-15T10:{minute:02d}:{sec:02d}.000Z', 'isSidechain': False}
+        d = {
+            'type': kind,
+            'uuid': uuid,
+            'timestamp': f'2026-11-15T10:{minute:02d}:{sec:02d}.000Z',
+            'isSidechain': False,
+        }
         d.update(kw)
         d['message'] = {'role': kind, 'content': content}
         if kind == 'assistant':
@@ -844,37 +855,645 @@ def turn_rule_rows():
 
 # Kept outside discovery fixtures so existing session/count assertions stay independent.
 def iteration_rows():
-    message = {'type': 'message', 'input_tokens': 2, 'output_tokens': 223,
-               'cache_creation_input_tokens': 100, 'cache_read_input_tokens': 364422,
-               'cache_creation': {'ephemeral_5m_input_tokens': 20, 'ephemeral_1h_input_tokens': 80}}
-    zero = {key: 0 for key in ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}
+    message = {
+        'type': 'message',
+        'input_tokens': 2,
+        'output_tokens': 223,
+        'cache_creation_input_tokens': 100,
+        'cache_read_input_tokens': 364422,
+        'cache_creation': {'ephemeral_5m_input_tokens': 20, 'ephemeral_1h_input_tokens': 80},
+    }
+    zero = {
+        key: 0 for key in ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
+    }
     # Real broken responses still have nonzero outer cache_creation detail.
     zero.update(cache_creation=message['cache_creation'], iterations=[message])
-    compaction = {'type': 'compaction', 'input_tokens': 180000, 'output_tokens': 3500,
-                  'cache_creation_input_tokens': 1000, 'cache_read_input_tokens': 10000}
-    last = {'type': 'message', 'input_tokens': 23000, 'output_tokens': 1000,
-            'cache_creation_input_tokens': 500, 'cache_read_input_tokens': 2000,
-            'cache_creation': {'ephemeral_5m_input_tokens': 200, 'ephemeral_1h_input_tokens': 300}}
+    compaction = {
+        'type': 'compaction',
+        'input_tokens': 180000,
+        'output_tokens': 3500,
+        'cache_creation_input_tokens': 1000,
+        'cache_read_input_tokens': 10000,
+    }
+    last = {
+        'type': 'message',
+        'input_tokens': 23000,
+        'output_tokens': 1000,
+        'cache_creation_input_tokens': 500,
+        'cache_read_input_tokens': 2000,
+        'cache_creation': {'ephemeral_5m_input_tokens': 200, 'ephemeral_1h_input_tokens': 300},
+    }
     compact_usage = dict(last, iterations=[compaction, last], server_tool_use={'web_search_requests': 2})
     for i, usage in enumerate([zero, compact_usage]):
-        yield {'type': 'assistant', 'uuid': f'iteration-{i}', 'timestamp': '2026-11-16T10:00:00Z',
-               'message': {'id': f'iteration-{i}', 'model': 'claude-sonnet-5', 'role': 'assistant',
-                           'content': [{'type': 'text', 'text': 'done'}], 'usage': usage}}
+        yield {
+            'type': 'assistant',
+            'uuid': f'iteration-{i}',
+            'timestamp': '2026-11-16T10:00:00Z',
+            'message': {
+                'id': f'iteration-{i}',
+                'model': 'claude-sonnet-5',
+                'role': 'assistant',
+                'content': [{'type': 'text', 'text': 'done'}],
+                'usage': usage,
+            },
+        }
 
 
 def cache_store_rows():
     yield {'type': 'user', 'uuid': 'prompt', 'message': {'content': 'Check cache facts'}}
     for i in range(3):
-        yield {'type': 'api-request', 'id': f'request-{i}', 'querySource': 'repl_main_thread',
-               'shapeHash': 'shape', 'keep': i, 'tail': ['hash'], 'params': {'betas': []}}
-        yield {'type': 'assistant', 'uuid': f'block-{i}', 'parentUuid': 'prompt' if i == 0 else f'block-{i-1}',
-               'requestRef': f'request-{i}', 'timestamp': f'2026-11-17T10:00:0{i}Z',
-               'message': {'id': f'message-{i}', 'model': 'claude-sonnet-5',
-                           'content': [], 'usage': {'cache_creation_input_tokens': 50000, 'output_tokens': 10}}}
+        yield {
+            'type': 'api-request',
+            'id': f'request-{i}',
+            'querySource': 'repl_main_thread',
+            'shapeHash': 'shape',
+            'keep': i,
+            'tail': ['hash'],
+            'params': {'betas': []},
+        }
+        yield {
+            'type': 'assistant',
+            'uuid': f'block-{i}',
+            'parentUuid': 'prompt' if i == 0 else f'block-{i - 1}',
+            'requestRef': f'request-{i}',
+            'timestamp': f'2026-11-17T10:00:0{i}Z',
+            'message': {
+                'id': f'message-{i}',
+                'model': 'claude-sonnet-5',
+                'content': [],
+                'usage': {'cache_creation_input_tokens': 50000, 'output_tokens': 10},
+            },
+        }
+
+
+# ---------------------------------------------------------------------------------------------
+# Codex: a fake ~/.codex (CODEX_HOME) with the state and history databases, plain / compressed /
+# archived rollouts, history.jsonl and session_index.jsonl. Shapes follow Codex CLI 0.171
+# (structure export in tmp/2026-11-23-codex-integration/cdx-p1-probe/structure/).
+#
+# `rollout_path` values start with CODEX_HOME_MARK; the tests replace it with the sandbox root
+# (tests/common/mod.rs, codex_sandbox). C_STALE keeps a path outside it on purpose.
+
+CODEX_OUT = Path(__file__).parent / 'codex'
+CODEX_MIN_OUT = Path(__file__).parent / 'codex_minimal'
+CODEX_HOME_MARK = '/CODEX_HOME'
+
+WORK_ALPHA = '/Users/me/Work/alpha'  # same last component as ALPHA, another project
+DELTA = '/Users/me/Code/delta'  # only Codex sessions
+QUOTED = "/Users/me/My Code/O'Brien"
+
+
+def cid(n: int) -> str:
+    return f'019a{n:04x}-c0de-7000-8000-{n:012x}'
+
+
+C_CLI = cid(1)  # alpha, named, two prompts, parent of two subagents
+C_VSCODE = cid(2)  # alpha, source vscode but codex-tui: a terminal session; compressed; name only in session_index
+C_ARCH = cid(3)  # beta, archived plain
+C_ARCHZ = cid(4)  # /Users/me/Work/alpha, archived compressed: rollout_path ends with .zst
+C_EXEC = cid(5)  # codex exec
+C_SUB = cid(6)  # subagent of C_CLI (structured source, thread_source subagent)
+C_FORK = cid(7)  # fork of C_CLI
+C_ORPHAN = cid(8)  # fork of GONE, whose record is gone: cannot be resumed
+C_SUBFORK = cid(9)  # subagent of C_CLI and fork of C_FORK at once, compressed
+C_APP = cid(10)  # app-server client, thread_source empty
+C_PROBE = cid(11)  # another app-server client
+C_ODD = cid(12)  # source and originator nobody knows; not in the history database
+C_NOFILE = cid(13)  # its rollout is nowhere
+C_STALE = cid(14)  # rollout_path points to another machine's home; the file is found by its uuid
+C_UNZIPPED = cid(15)  # rollout_path ends with .zst, the file was decompressed since
+C_QUOTE = cid(16)  # cwd with a space and a single quote
+C_NOCWD = cid(17)  # no working directory recorded
+C_TWIN = S1  # same native id as Claude's S1
+H_GONE = cid(20)  # only in history.jsonl: never seen in the state database
+GONE = cid(99)  # nowhere at all
+
+
+def unix_s(iso: str) -> int:
+    return ms(iso) // 1000
+
+
+def codex_threads():
+    """One dict per thread of the state database, with what its rollout and the side files hold."""
+    base = dict(
+        source='cli',
+        originator='codex-tui',
+        thread_source='user',
+        model='gpt-5.5',
+        effort='medium',
+        version='0.171.0',
+        branch='main',
+        form='plain',
+        where='sessions',
+        path='exact',
+        name=None,
+        first='',
+        archived=0,
+        fork_of=None,
+        parent=None,
+        nickname=None,
+        role=None,
+        agent_path=None,
+        history_db=True,
+        tokens=1000,
+        cwd=ALPHA,
+    )
+    threads = [
+        dict(
+            id=C_CLI,
+            created='2026-09-20T10:00:00Z',
+            recency='2026-09-20T11:00:00Z',
+            updated='2026-09-20T11:05:00Z',
+            name='Fix the parser',
+            first='fix the parser in alpha\nand add tests',
+            effort='high',
+            tokens=12345,
+        ),
+        dict(
+            id=C_VSCODE,
+            source='vscode',
+            created='2026-09-19T09:00:00Z',
+            recency='2026-09-19T09:30:00Z',
+            updated='2026-09-19T09:30:00Z',
+            first='review the vscode flow',
+            form='zst',
+        ),
+        dict(
+            id=C_ARCH,
+            cwd=BETA,
+            created='2026-09-18T08:00:00Z',
+            recency='2026-09-18T08:20:00Z',
+            updated='2026-09-21T12:00:00Z',
+            first='archived plain work',
+            archived=1,
+            where='archived',
+        ),
+        dict(
+            id=C_ARCHZ,
+            cwd=WORK_ALPHA,
+            created='2026-09-17T08:00:00Z',
+            recency='2026-09-17T08:10:00Z',
+            updated='2026-09-21T12:00:01Z',
+            first='archived compressed work',
+            archived=1,
+            where='archived',
+            form='zst',
+            path='zst',
+        ),
+        dict(
+            id=C_EXEC,
+            source='exec',
+            originator='codex_exec',
+            created='2026-09-20T12:00:00Z',
+            recency='2026-09-20T12:01:00Z',
+            updated='2026-09-20T12:01:00Z',
+            first='summarize the changelog',
+        ),
+        dict(
+            id=C_SUB,
+            thread_source='subagent',
+            parent=C_CLI,
+            nickname='Sagan',
+            agent_path='/root/data',
+            created='2026-09-20T10:10:00Z',
+            recency='2026-09-20T10:20:00Z',
+            updated='2026-09-20T10:20:00Z',
+        ),
+        dict(
+            id=C_FORK,
+            fork_of=C_CLI,
+            created='2026-09-20T13:00:00Z',
+            recency='2026-09-20T13:30:00Z',
+            updated='2026-09-20T13:30:00Z',
+            first='try the other approach',
+        ),
+        dict(
+            id=C_ORPHAN,
+            fork_of=GONE,
+            created='2026-09-20T14:00:00Z',
+            recency='2026-09-20T14:30:00Z',
+            updated='2026-09-20T14:30:00Z',
+            first='fork of a deleted thread',
+        ),
+        dict(
+            id=C_SUBFORK,
+            thread_source='subagent',
+            parent=C_CLI,
+            fork_of=C_FORK,
+            nickname='Jason',
+            agent_path='/root/support',
+            form='zst',
+            created='2026-09-20T13:10:00Z',
+            recency='2026-09-20T13:20:00Z',
+            updated='2026-09-20T13:20:00Z',
+        ),
+        dict(
+            id=C_APP,
+            source='vscode',
+            originator='vibench_dispatcher',
+            thread_source=None,
+            cwd=DELTA,
+            created='2026-09-16T08:00:00Z',
+            recency='2026-09-16T08:30:00Z',
+            updated='2026-09-16T08:30:00Z',
+            first='dispatched task',
+        ),
+        dict(
+            id=C_PROBE,
+            originator='probe',
+            cwd=DELTA,
+            created='2026-09-16T09:00:00Z',
+            recency='2026-09-16T09:05:00Z',
+            updated='2026-09-16T09:05:00Z',
+            first='probe task',
+        ),
+        dict(
+            id=C_ODD,
+            source='mystery',
+            originator=None,
+            thread_source=None,
+            cwd=DELTA,
+            created='2026-09-16T10:00:00Z',
+            recency='2026-09-16T10:05:00Z',
+            updated='2026-09-16T10:05:00Z',
+            first='odd thread',
+            history_db=False,
+        ),
+        dict(
+            id=C_NOFILE,
+            form=None,
+            created='2026-09-15T08:00:00Z',
+            recency='2026-09-15T08:05:00Z',
+            updated='2026-09-15T08:05:00Z',
+            first='thread without a record',
+        ),
+        dict(
+            id=C_STALE,
+            path='stale',
+            created='2026-09-14T08:00:00Z',
+            recency='2026-09-14T08:05:00Z',
+            updated='2026-09-14T08:05:00Z',
+            first='moved from another machine',
+        ),
+        dict(
+            id=C_UNZIPPED,
+            cwd=BETA,
+            path='zst',
+            created='2026-09-13T08:00:00Z',
+            recency='2026-09-13T08:05:00Z',
+            updated='2026-09-22T08:00:00Z',
+            first='decompressed by a resume',
+        ),
+        dict(
+            id=C_QUOTE,
+            cwd=QUOTED,
+            created='2026-09-12T08:00:00Z',
+            recency='2026-09-12T08:05:00Z',
+            updated='2026-09-12T08:05:00Z',
+            first='quoted directory',
+        ),
+        dict(
+            id=C_NOCWD,
+            cwd='',
+            created='2026-09-11T08:00:00Z',
+            recency='2026-09-11T08:05:00Z',
+            updated='2026-09-11T08:05:00Z',
+            first='no working directory',
+        ),
+        dict(
+            id=C_TWIN,
+            created='2026-09-10T08:00:00Z',
+            recency='2026-09-10T08:05:00Z',
+            updated='2026-09-10T08:05:00Z',
+            first='codex twin of a claude session',
+        ),
+    ]
+    return [{**base, **t} for t in threads]
+
+
+def rollout_name(t) -> str:
+    return f'rollout-{t["created"][:19].replace(":", "-")}-{t["id"]}.jsonl'
+
+
+def rollout_rel(t) -> str:
+    """Where the file is, relative to CODEX_HOME (without .zst)."""
+    if t['where'] == 'archived':
+        return f'archived_sessions/{rollout_name(t)}'
+    y, m, d = t['created'][:10].split('-')
+    return f'sessions/{y}/{m}/{d}/{rollout_name(t)}'
+
+
+def rollout_path(t) -> str:
+    rel = rollout_rel(t)
+    if t['path'] == 'stale':
+        return f'/old-home/.codex/{rel}'
+    if t['path'] == 'zst':
+        return f'{CODEX_HOME_MARK}/{rel}.zst'
+    return f'{CODEX_HOME_MARK}/{rel}'
+
+
+def subagent_source(t) -> dict:
+    return {
+        'subagent': {
+            'thread_spawn': {
+                'parent_thread_id': t['parent'],
+                'depth': 1,
+                'agent_path': t['agent_path'],
+                'agent_nickname': t['nickname'],
+                'agent_role': None,
+            }
+        }
+    }
+
+
+def raw_source(t) -> str:
+    return dumps(subagent_source(t)) if t['parent'] else t['source']
+
+
+def rollout_records(t):
+    payload = {
+        'id': t['id'],
+        'session_id': t['parent'] or t['id'],
+        'timestamp': t['created'],
+        'cwd': t['cwd'],
+        'originator': t['originator'] or '',
+        'cli_version': t['version'],
+        'source': subagent_source(t) if t['parent'] else t['source'],
+        'model_provider': 'openai',
+        'base_instructions': {'text': 'You are Codex.'},
+        'git': {'branch': t['branch'], 'commit_hash': 'abc123', 'repository_url': 'git@example.com:me/repo.git'},
+        'history_mode': 'paginated',
+    }
+    if t['thread_source']:
+        payload['thread_source'] = t['thread_source']
+    if t['parent']:
+        payload['parent_thread_id'] = t['parent']
+        payload['agent_nickname'] = t['nickname']
+        payload['agent_path'] = t['agent_path']
+    if t['fork_of']:
+        payload['forked_from_id'] = t['fork_of']
+        payload['forked_from_ordinal_exclusive'] = 4
+        payload['history_base'] = {'thread_id': t['fork_of'], 'end_ordinal_exclusive': 4, 'end_byte_offset': 900}
+    yield {'timestamp': t['created'], 'type': 'session_meta', 'payload': payload, 'ordinal': 0}
+    yield {
+        'timestamp': t['created'],
+        'type': 'turn_context',
+        'payload': {'cwd': t['cwd'], 'model': t['model'], 'effort': t['effort']},
+        'ordinal': 1,
+    }
+    yield {
+        'timestamp': t['created'],
+        'type': 'event_msg',
+        'payload': {'type': 'user_message', 'message': t['first'] or 'subagent task'},
+        'ordinal': 2,
+    }
+    yield {
+        'timestamp': t['recency'],
+        'type': 'response_item',
+        'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'done'}]},
+        'ordinal': 3,
+    }
+
+
+def write_rollout(root: Path, t):
+    if t['form'] is None:
+        return
+    path = root / rollout_rel(t)
+    write_jsonl(path, rollout_records(t))
+    if t['form'] == 'zst':
+        from compression import zstd
+
+        data = path.read_bytes()
+        path.unlink()
+        path.with_name(path.name + '.zst').write_bytes(zstd.compress(data, level=3))
+
+
+# The threads table as Codex 0.171 creates it (columns added by its migrations at the end).
+STATE_THREADS = """CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    rollout_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    model_provider TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    title TEXT NOT NULL,
+    sandbox_policy TEXT NOT NULL,
+    approval_mode TEXT NOT NULL,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    has_user_event INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    archived_at INTEGER,
+    git_sha TEXT,
+    git_branch TEXT,
+    git_origin_url TEXT
+, cli_version TEXT NOT NULL DEFAULT '', first_user_message TEXT NOT NULL DEFAULT '', agent_nickname TEXT, agent_role TEXT, memory_mode TEXT NOT NULL DEFAULT 'enabled', model TEXT, reasoning_effort TEXT, agent_path TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, thread_source TEXT, preview TEXT NOT NULL DEFAULT '', recency_at INTEGER NOT NULL DEFAULT 0, recency_at_ms INTEGER NOT NULL DEFAULT 0, history_mode TEXT NOT NULL DEFAULT 'legacy', name TEXT, is_pinned INTEGER NOT NULL DEFAULT 0, thread_section_id TEXT, section_position INTEGER, section_entered_at_ms INTEGER, project_id TEXT, originator TEXT, daybreak_enabled BOOLEAN, creator_user_id TEXT, creator_account_id TEXT, attached_thread_parent_id TEXT)"""
+
+STATE_EDGES = """CREATE TABLE thread_spawn_edges (
+    parent_thread_id TEXT NOT NULL,
+    child_thread_id TEXT NOT NULL PRIMARY KEY,
+    status TEXT NOT NULL
+)"""
+
+SQLX = """CREATE TABLE _sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    success BOOLEAN NOT NULL,
+    checksum BLOB NOT NULL,
+    execution_time BIGINT NOT NULL
+)"""
+
+HISTORY_TABLES = [
+    """CREATE TABLE thread_history_projection_state (
+    thread_id TEXT PRIMARY KEY,
+    next_rollout_byte_offset INTEGER NOT NULL,
+    next_rollout_ordinal INTEGER NOT NULL
+)""",
+    """CREATE TABLE thread_turns (
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    rollout_ordinal INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error_json TEXT,
+    started_at INTEGER,
+    completed_at INTEGER,
+    duration_ms INTEGER,
+    first_user_item_id TEXT,
+    final_agent_item_id TEXT, rollout_byte_offset INTEGER, rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER, root_turn_id TEXT,
+    PRIMARY KEY (thread_id, turn_id)
+)""",
+    """CREATE TABLE thread_items (
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    rollout_ordinal INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '', updated_at_ordinal INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER, completed_at_ms INTEGER,
+    PRIMARY KEY (thread_id, turn_id, item_id)
+)""",
+]
+
+
+def new_db(path: Path, statements) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    for s in statements:
+        conn.execute(s)
+    return conn
+
+
+def write_state_db(root: Path, threads):
+    conn = new_db(root / 'state_5.sqlite', [SQLX, STATE_THREADS, STATE_EDGES])
+    for t in threads:
+        created, updated, recency = ms(t['created']), ms(t['updated']), ms(t['recency'])
+        title = t['first']
+        conn.execute(
+            """INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title,
+                sandbox_policy, approval_mode, tokens_used, has_user_event, archived, archived_at, git_sha, git_branch,
+                git_origin_url, cli_version, first_user_message, agent_nickname, agent_role, model, reasoning_effort,
+                agent_path, created_at_ms, updated_at_ms, thread_source, preview, recency_at, recency_at_ms,
+                history_mode, name, originator)
+               VALUES (?, ?, ?, ?, ?, 'openai', ?, ?, '<omitted>', '<omitted>', ?, 0, ?, ?, 'abc123', ?,
+                'git@example.com:me/repo.git', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paginated', ?, ?)""",
+            (
+                t['id'],
+                rollout_path(t),
+                created // 1000,
+                updated // 1000,
+                raw_source(t),
+                t['cwd'],
+                title,
+                t['tokens'],
+                t['archived'],
+                updated // 1000 if t['archived'] else None,
+                t['branch'],
+                t['version'],
+                t['first'],
+                t['nickname'],
+                t['role'],
+                t['model'],
+                t['effort'],
+                t['agent_path'],
+                created,
+                updated,
+                t['thread_source'],
+                t['first'],
+                recency // 1000,
+                recency,
+                t['name'],
+                t['originator'],
+            ),
+        )
+        if t['parent']:
+            conn.execute('INSERT INTO thread_spawn_edges VALUES (?, ?, ?)', (t['parent'], t['id'], 'open'))
+    conn.commit()
+    conn.close()
+
+
+def write_history_db(root: Path, threads):
+    conn = new_db(root / 'thread_history_1.sqlite', [SQLX] + HISTORY_TABLES)
+    for t in (t for t in threads if t['history_db']):
+        created = ms(t['created'])
+        conn.execute('INSERT INTO thread_history_projection_state VALUES (?, 900, 4)', (t['id'],))
+        conn.execute(
+            'INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) '
+            "VALUES (?, 'turn-1', 2, 'completed', ?, ?)",
+            (t['id'], created // 1000, ms(t['recency']) // 1000),
+        )
+        item = {'type': 'userMessage', 'id': 'item-1', 'content': [{'type': 'text', 'text': t['first']}]}
+        conn.execute(
+            'INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type) '
+            "VALUES (?, 'turn-1', 'item-1', 2, ?, ?, 'userMessage')",
+            (t['id'], created, dumps(item)),
+        )
+    conn.commit()
+    conn.close()
+
+
+def codex_history_rows():
+    """history.jsonl: what was typed, by thread; `ts` is in seconds."""
+    rows = [
+        (H_GONE, '2026-09-05T08:00:00Z', 'a prompt of a deleted thread'),
+        (H_GONE, '2026-09-05T08:10:00Z', 'its second prompt'),
+        (C_TWIN, '2026-09-10T08:00:00Z', 'codex twin of a claude session'),
+        (C_QUOTE, '2026-09-12T08:00:00Z', 'quoted directory'),
+        (C_VSCODE, '2026-09-19T09:00:00Z', 'review the vscode flow'),
+        (C_CLI, '2026-09-20T10:00:00Z', 'fix the parser in alpha\nand add tests'),
+        (C_CLI, '2026-09-20T10:30:00Z', 'now run the tests'),
+    ]
+    for sid, iso, text in rows:
+        yield {'session_id': sid, 'ts': unix_s(iso), 'text': text}
+    yield 'not json'
+
+
+def codex_session_index_rows():
+    """session_index.jsonl appends a line per rename: the last one counts."""
+    yield {'id': C_CLI, 'thread_name': 'parser work', 'updated_at': '2026-09-20T10:05:00.000000Z'}
+    yield {'id': C_VSCODE, 'thread_name': 'Index only name', 'updated_at': '2026-09-19T09:10:00.000000Z'}
+    yield {'id': C_CLI, 'thread_name': 'Fix the parser', 'updated_at': '2026-09-20T10:40:00.000000Z'}
+
+
+def codex_main():
+    if CODEX_OUT.exists():
+        shutil.rmtree(CODEX_OUT)
+    threads = codex_threads()
+    for t in threads:
+        write_rollout(CODEX_OUT, t)
+    write_state_db(CODEX_OUT, threads)
+    write_history_db(CODEX_OUT, threads)
+    write_jsonl(CODEX_OUT / 'history.jsonl', codex_history_rows())
+    write_jsonl(CODEX_OUT / 'session_index.jsonl', codex_session_index_rows())
+    # the backup directory `codex migrate-nfs-db` leaves (Codex puts a copy of the database in it;
+    # here only its marker): never read, the databases are the top-level files only
+    backup = CODEX_OUT / 'state_5.sqlite_wal_migration_backup'
+    backup.mkdir()
+    (backup / 'migration-v1').write_text('')
+    # an unrelated database beside the real ones
+    new_db(CODEX_OUT / 'logs_2.sqlite', ['CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER)']).close()
+    print(f'wrote {CODEX_OUT}')
+
+    # An older layout: only the columns of the first threads table, no history database, no side files.
+    if CODEX_MIN_OUT.exists():
+        shutil.rmtree(CODEX_MIN_OUT)
+    old = [
+        {
+            **threads[0],
+            'id': cid(31),
+            'created': '2026-09-08T08:00:00Z',
+            'updated': '2026-09-08T09:00:00Z',
+            'recency': '2026-09-08T09:00:00Z',
+            'first': 'old schema thread',
+            'source': 'cli',
+            'name': None,
+        },
+        {
+            **threads[0],
+            'id': cid(32),
+            'created': '2026-09-07T08:00:00Z',
+            'updated': '2026-09-07T09:00:00Z',
+            'recency': '2026-09-07T09:00:00Z',
+            'first': 'old schema exec',
+            'source': 'exec',
+            'name': None,
+        },
+    ]
+    conn = new_db(CODEX_MIN_OUT / 'state_5.sqlite', [STATE_THREADS.split('\n, cli_version')[0] + '\n)'])
+    for t in old:
+        write_rollout(CODEX_MIN_OUT, t)
+        conn.execute(
+            """INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title,
+                sandbox_policy, approval_mode, archived) VALUES (?, ?, ?, ?, ?, 'openai', ?, ?, '<omitted>', '<omitted>', 0)""",
+            (t['id'], rollout_path(t), unix_s(t['created']), unix_s(t['updated']), t['source'], t['cwd'], t['first']),
+        )
+    conn.commit()
+    conn.close()
+    print(f'wrote {CODEX_MIN_OUT}')
 
 
 if __name__ == '__main__':
     main()
+    codex_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

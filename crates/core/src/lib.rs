@@ -4,6 +4,7 @@
 //! Behaviour follows `~/Code/scripts/claude_session_search.py`; see `kb/docs/data-layer-design.md`.
 
 pub mod claude;
+pub mod codex;
 pub mod format;
 pub mod index;
 pub mod model;

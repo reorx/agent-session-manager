@@ -92,6 +92,7 @@ impl App {
             None => None,
         };
         let filter = ListFilter {
+            provider: crate::CLI_PROVIDER,
             encoded_dirs,
             since_ms: args.since.and_then(local_midnight),
             until_ms: args.until.and_then(|d| d.succ_opt()).and_then(local_midnight),

@@ -505,6 +505,8 @@ fn the_twin_stays_apart_in_history_favorites_scans_and_resume() {
 fn asm_on(sb: &Sandbox) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
     cmd.env("ASM_CLAUDE_DIR", sb.root())
+        .env("ASM_CODEX_DIR", NO_CODEX)
+        .env_remove("CODEX_SQLITE_HOME")
         .env("ASM_DB", sb.db_path())
         .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
         .env("TZ", "UTC")
@@ -514,8 +516,9 @@ fn asm_on(sb: &Sandbox) -> assert_cmd::Command {
     cmd
 }
 
-/// R8: the CLI as it is run. A command that names one session does not pick Claude's when the twin
-/// shares its id: it lists both. The old command lists every match, as it always has.
+/// R8: the CLI as it is run. Since Codex P1 `asm` answers about Claude's sessions only (its spec
+/// covers Codex in P4): a command naming the shared id takes Claude's session, never the twin,
+/// and the twin is neither listed nor searched.
 #[test]
 fn the_cli_never_takes_the_twin_for_claude_s_session() {
     let sb = sandbox();
@@ -526,33 +529,36 @@ fn the_cli_never_takes_the_twin_for_claude_s_session() {
     drop(db);
     let twin_key = codex.row_key();
 
+    // `asm` answers about Claude's sessions only until its spec covers Codex (Codex P1): the id
+    // is Claude's session's, never ambiguous with the twin
     for args in [vec!["session", S1], vec!["session", &S1[..8]], vec!["cache", S1], vec!["session", S1, "--no-scan"]] {
         let out = asm_on(&sb).args(&args).output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{args:?} picked one");
-        assert!(err.contains("matches 2 sessions") && err.contains(&format!("\n  {S1}  ")) && err.contains(&format!("\n  {twin_key}  ")), "{args:?}: {err}");
+        let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{args:?}: {err}");
+        assert!(text.contains(S1) && !text.contains(&*twin_key), "{args:?}: {text}");
     }
-
-    let out = asm_on(&sb).args(["favorite", S1]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(!sb.fav_root().join("claude").exists(), "nothing was favorited");
 
     let old = asm_on(&sb).args(["session-old", S1]).output().unwrap();
     let text = String::from_utf8_lossy(&old.stdout);
-    assert!(old.status.success() && text.contains(&format!("  {S1}  ")) && text.contains(&format!("  {twin_key}  ")), "{text}");
+    assert!(old.status.success() && text.contains(&format!("  {S1}  ")) && !text.contains(&*twin_key), "{text}");
 
-    // what the twin indexed is found as the twin's, without a resume command
+    // what the twin indexed is not searched
     let out = asm_on(&sb).args(["search", "zebracorn", "--json", "--include-self"]).output().unwrap();
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let ids: Vec<&str> = json["results"].as_array().unwrap_or_else(|| panic!("{json}")).iter().map(|s| s["session_id"].as_str().unwrap()).collect();
-    assert_eq!(ids, [&*twin_key], "{json}");
-    assert!(json["results"][0]["resume"].is_null());
-    assert!(json["results"][0]["transcript"].is_null(), "its rollout is no transcript to read");
+    assert_eq!(json["results"].as_array().unwrap_or_else(|| panic!("{json}")).len(), 0, "{json}");
 
     // the transcript command reads Claude's files only (its own contract)
     let out = asm_on(&sb).args(["transcript", S1]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && !text.contains(ROLLOUT_MARKER), "{text}");
+
+    // favoriting the id takes Claude's session
+    let out = asm_on(&sb).args(["favorite", S1]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(sb.fav_root().join("claude").exists());
+    let db = Db::open(&sb.db_path()).unwrap();
+    assert!(db.session(&SessionId::claude(S1)).unwrap().unwrap().favorite);
+    assert!(!db.session(&codex).unwrap().unwrap().favorite);
 }
 
 /// R3: two paths behind one directory name share the ledger's project row; Usage still counts
@@ -602,7 +608,8 @@ fn a_session_in_the_root_directory_is_named_by_its_directory_name() {
 
     let asm = || {
         let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
-        cmd.env("ASM_CLAUDE_DIR", tree.claude().root()).env("ASM_DB", tree.tmp.path().join("cli.sqlite")).env("TZ", "UTC").env("NO_COLOR", "1")
+        cmd.env("ASM_CLAUDE_DIR", tree.claude().root()).env("ASM_CODEX_DIR", NO_CODEX).env_remove("CODEX_SQLITE_HOME")
+            .env("ASM_DB", tree.tmp.path().join("cli.sqlite")).env("TZ", "UTC").env("NO_COLOR", "1")
             .env_remove("CLAUDE_CONFIG_DIR").env_remove("CLAUDE_CODE_SESSION_ID");
         cmd
     };

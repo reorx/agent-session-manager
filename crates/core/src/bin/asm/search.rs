@@ -121,6 +121,7 @@ impl App {
         let excluded = excluded_session(args.include_self);
         let (cwd, home) = (current_dir_for(&args.projects)?, home_dir());
         let filter = SessionFilter {
+            provider: crate::CLI_PROVIDER,
             projects: args.projects.iter().map(|p| ProjectMatcher::parse(p, &cwd, &home)).collect(),
             since_ms: range.since_ms,
             until_ms: range.until_ms,
@@ -138,7 +139,8 @@ impl App {
         let outcome = search(&db, &selected, &query, &kinds, &opts)?;
         let no_such_project = outcome.total == 0
             && !filter.projects.is_empty()
-            && select_sessions(&db, &SessionFilter { projects: filter.projects.clone(), ..SessionFilter::default() })?.is_empty();
+            && select_sessions(&db, &SessionFilter { provider: crate::CLI_PROVIDER, projects: filter.projects.clone(), ..SessionFilter::default() })?
+                .is_empty();
         let sessions = selected.iter().map(|s| (s.id.row_key(), s)).collect();
         let found = Found {
             args,

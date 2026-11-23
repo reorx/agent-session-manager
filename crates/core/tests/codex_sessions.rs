@@ -1,0 +1,922 @@
+//! Codex threads in the index (plan `2026-11-23-codex-integration`, P1 `sessions.md`): discovery
+//! from the state database, projects shared with Claude, Kind, where each thread's content is,
+//! resume commands and why a row cannot be resumed, incremental scans, degraded reads, and the
+//! rows of threads Codex deleted (S1–S5, the parts the core can check).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use agent_session_core::codex::CodexDir;
+use agent_session_core::index::{CodexState, Db, Indexer, ListFilter, Order, ScanEvent, ScanReport};
+use agent_session_core::model::{
+    Carrier, CodexHoldings, CodexSource, Provider, Resumable, ResumeBlocker, RolloutForm, SessionId, SessionSummary,
+    UNKNOWN_PROJECT,
+};
+use agent_session_core::session::{SessionKind, codex_kind, codex_resume_command, project_name};
+use common::*;
+
+fn cid(n: u32) -> String {
+    format!("019a{n:04x}-c0de-7000-8000-{n:012x}")
+}
+
+const ALPHA_PATH: &str = "/Users/me/Code/alpha";
+const BETA_PATH: &str = "/Users/me/Code/beta";
+const WORK_ALPHA: &str = "/Users/me/Work/alpha";
+const DELTA: &str = "/Users/me/Code/delta";
+const QUOTED: &str = "/Users/me/My Code/O'Brien";
+
+// the fixture's threads (gen_fixtures.py, codex_threads)
+fn c_cli() -> String { cid(1) }
+fn c_vscode() -> String { cid(2) }
+fn c_arch() -> String { cid(3) }
+fn c_archz() -> String { cid(4) }
+fn c_exec() -> String { cid(5) }
+fn c_sub() -> String { cid(6) }
+fn c_fork() -> String { cid(7) }
+fn c_orphan() -> String { cid(8) }
+fn c_subfork() -> String { cid(9) }
+fn c_app() -> String { cid(10) }
+fn c_probe() -> String { cid(11) }
+fn c_odd() -> String { cid(12) }
+fn c_nofile() -> String { cid(13) }
+fn c_stale() -> String { cid(14) }
+fn c_unzipped() -> String { cid(15) }
+fn c_quote() -> String { cid(16) }
+fn c_nocwd() -> String { cid(17) }
+fn h_gone() -> String { cid(20) }
+fn gone() -> String { cid(99) }
+
+const STATE_THREADS: usize = 18;
+
+fn ms(iso: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(iso).unwrap().timestamp_millis()
+}
+
+struct Both {
+    sb: Sandbox,
+    codex: CodexDir,
+}
+
+impl Both {
+    fn new() -> Both {
+        let sb = sandbox();
+        let codex = codex_copy("codex", &sb.tmp.path().join("codex"));
+        Both { sb, codex }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.codex.root().to_path_buf()
+    }
+
+    fn indexer(&self) -> Indexer {
+        Indexer::new(self.sb.claude.clone(), None).with_codex(self.codex.clone())
+    }
+
+    fn open(&self) -> Db {
+        Db::open(&self.sb.db_path()).unwrap()
+    }
+
+    fn scan(&self, db: &mut Db) -> ScanReport {
+        self.indexer().scan(db, &mut |_| {}).unwrap()
+    }
+
+    /// The scan, with the rows it hands out.
+    fn scan_events(&self, db: &mut Db) -> (ScanReport, Vec<SessionSummary>) {
+        let mut rows = Vec::new();
+        let report = self
+            .indexer()
+            .scan_streaming(db, &mut |ev| {
+                if let ScanEvent::Session(s) = ev {
+                    rows.push(s);
+                }
+            })
+            .unwrap();
+        (report, rows)
+    }
+
+    fn state(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.root().join("state_5.sqlite")).unwrap()
+    }
+
+    fn rollout(&self, native: &str) -> PathBuf {
+        self.state().query_row("SELECT rollout_path FROM threads WHERE id = ?1", [native], |r| r.get::<_, String>(0)).unwrap().into()
+    }
+}
+
+fn row(db: &Db, native: &str) -> SessionSummary {
+    db.session(&SessionId::codex(native)).unwrap().unwrap_or_else(|| panic!("no row for {native}"))
+}
+
+fn rows_of(db: &Db, provider: Provider) -> Vec<SessionSummary> {
+    db.list_sessions(&ListFilter { provider: Some(provider), order: Order::UpdatedDesc, ..Default::default() }).unwrap()
+}
+
+fn natives(rows: &[SessionSummary]) -> Vec<String> {
+    let mut ids: Vec<String> = rows.iter().map(|s| s.id.native().to_string()).collect();
+    ids.sort();
+    ids
+}
+
+fn holdings(s: &SessionSummary) -> CodexHoldings {
+    s.locator().codex_holdings().unwrap()
+}
+
+fn kind(db: &Db, native: &str) -> &'static str {
+    SessionKind::of(&row(db, native)).as_str()
+}
+
+/// The Claude rows of a Claude-only scan of the same sandbox, for comparing.
+fn claude_only(sb: &Sandbox) -> Vec<SessionSummary> {
+    let mut db = Db::open_in_memory().unwrap();
+    Indexer::new(sb.claude.clone(), None).scan(&mut db, &mut |_| {}).unwrap();
+    rows_of(&db, Provider::Claude)
+}
+
+// ---- S1: two sources in one index, one project per path -----------------------------------------
+
+/// Every thread of the state database is a row, and so is each thread only `history.jsonl`
+/// still has. Claude's rows are what a Claude-only scan gives.
+#[test]
+fn every_thread_and_every_history_only_thread_is_one_row_beside_claude_s() {
+    let b = Both::new();
+    let mut db = b.open();
+    let report = b.scan(&mut db);
+    let codex = report.codex.as_ref().unwrap();
+    assert_eq!(codex.state, CodexState::Read);
+    assert_eq!((codex.threads, codex.history_only, codex.written), (STATE_THREADS, 1, STATE_THREADS + 1));
+
+    let rows = rows_of(&db, Provider::Codex);
+    let mut want: Vec<String> = (1..=17).map(cid).chain([S1.to_string(), h_gone()]).collect();
+    want.sort();
+    assert_eq!(natives(&rows), want);
+    assert!(rows.iter().all(|s| s.id.row_key() == format!("codex:{}", s.id.native())));
+
+    let mut claude = rows_of(&db, Provider::Claude);
+    let mut alone = claude_only(&b.sb);
+    for s in claude.iter_mut().chain(alone.iter_mut()) {
+        s.file_size = None; // same files; keeps the comparison about the rows
+    }
+    assert_eq!(claude, alone);
+    // the default list holds both
+    assert_eq!(db.list_sessions(&ListFilter::default()).unwrap().len(), claude.len() + rows.len());
+}
+
+/// A Codex thread in a Claude project's directory is in that project; a directory with the same
+/// last component is another project, though both are named `alpha`.
+#[test]
+fn a_thread_joins_the_project_of_its_path_and_a_namesake_path_stays_apart() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let s1 = db.session(&SessionId::claude(S1)).unwrap().unwrap();
+    let cli = row(&db, &c_cli());
+    assert_eq!((s1.project_key.as_str(), cli.project_key.as_str()), (ALPHA_PATH, ALPHA_PATH));
+    assert_eq!(cli.project_path.as_deref(), Some(ALPHA_PATH));
+    assert_eq!(cli.encoded_dir, None);
+    let archz = row(&db, &c_archz());
+    assert_eq!(archz.project_key, WORK_ALPHA);
+    assert_eq!((project_name(&cli).as_str(), project_name(&archz).as_str()), ("alpha", "alpha"));
+    // one project row per path, whatever sources it has
+    let projects = db.projects().unwrap();
+    let alpha = projects.iter().find(|p| p.key == ALPHA_PATH).unwrap();
+    let codex_in_alpha = rows_of(&db, Provider::Codex).iter().filter(|s| s.project_key == ALPHA_PATH).count();
+    let claude_in_alpha = rows_of(&db, Provider::Claude).iter().filter(|s| s.project_key == ALPHA_PATH).count();
+    assert_eq!(alpha.session_count, codex_in_alpha + claude_in_alpha);
+    assert!(codex_in_alpha >= 8 && claude_in_alpha >= 3, "{codex_in_alpha} {claude_in_alpha}");
+    assert!(projects.iter().any(|p| p.key == DELTA), "a project only Codex has");
+}
+
+/// A working directory reached through a symlink is the project of the real directory.
+#[cfg(unix)]
+#[test]
+fn a_thread_in_a_symlinked_directory_joins_the_project_of_the_real_one() {
+    let b = Both::new();
+    let real = b.sb.tmp.path().join("real-project");
+    std::fs::create_dir_all(&real).unwrap();
+    let real = real.canonicalize().unwrap();
+    let link = b.sb.tmp.path().join("link-project");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let state = b.state();
+    state.execute("UPDATE threads SET cwd = ?1 WHERE id = ?2", [real.to_str().unwrap(), &c_exec()]).unwrap();
+    state.execute("UPDATE threads SET cwd = ?1 WHERE id = ?2", [link.to_str().unwrap(), &c_fork()]).unwrap();
+    drop(state);
+    let mut db = b.open();
+    b.scan(&mut db);
+    let (exec, fork) = (row(&db, &c_exec()), row(&db, &c_fork()));
+    assert_eq!(exec.project_key, real.to_str().unwrap());
+    assert_eq!(fork.project_key, real.to_str().unwrap(), "the link resolves to the real directory's project");
+    assert_eq!(fork.cwd.as_deref(), link.to_str(), "the row keeps the directory as recorded");
+}
+
+/// A Codex thread with the native id of a Claude session is a row of its own.
+#[test]
+fn the_codex_twin_of_a_claude_session_is_a_row_of_its_own() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let claude = db.session(&SessionId::claude(S1)).unwrap().unwrap();
+    let twin = row(&db, S1);
+    assert_eq!((claude.id.provider(), twin.id.provider()), (Provider::Claude, Provider::Codex));
+    assert_eq!(twin.id.row_key(), format!("codex:{S1}"));
+    assert_ne!(claude.title, twin.title);
+    assert_eq!(twin.display_title(), "codex twin of a claude session");
+}
+
+/// The source filter of a session list: each source alone, both by default.
+#[test]
+fn a_list_filtered_by_source_has_that_source_only() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let claude = rows_of(&db, Provider::Claude);
+    let codex = rows_of(&db, Provider::Codex);
+    assert!(claude.iter().all(|s| s.id.provider() == Provider::Claude) && !claude.is_empty());
+    assert!(codex.iter().all(|s| s.id.provider() == Provider::Codex) && !codex.is_empty());
+    let by_prefix = db.find_by_prefix_in(Some(Provider::Claude), &S1[..8]).unwrap();
+    assert_eq!(by_prefix.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [SessionId::claude(S1)]);
+    assert_eq!(db.find_by_prefix_in(None, &S1[..8]).unwrap().len(), 2);
+    assert_eq!(db.find_by_prefix_in(Some(Provider::Codex), &c_cli()).unwrap().len(), 1);
+}
+
+// ---- Kind, titles, times ------------------------------------------------------------------------
+
+/// Kind: subagent first (its thread_source, or a structured source; an empty thread_source does
+/// not count), then exec, then the terminal client, then any other client, else Other. The raw
+/// fields stay on the row.
+#[test]
+fn the_kind_follows_subagent_exec_terminal_and_other_clients_in_that_order() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    for (native, want) in [
+        (c_cli(), "cli"),
+        (c_vscode(), "cli"),
+        (c_arch(), "cli"),
+        (c_exec(), "exec"),
+        (c_sub(), "subagent"),
+        (c_subfork(), "subagent"),
+        (c_fork(), "cli"),
+        (c_app(), "app-server"),
+        (c_probe(), "app-server"),
+        (c_odd(), "other"),
+        (h_gone(), "history"),
+    ] {
+        assert_eq!(kind(&db, &native), want, "{native}");
+    }
+    let app = row(&db, &c_app());
+    let thread = app.codex.as_ref().unwrap();
+    assert_eq!((thread.source.as_deref(), thread.originator.as_deref(), thread.thread_source.as_deref()), (Some("vscode"), Some("vibench_dispatcher"), None));
+    let sub = row(&db, &c_sub());
+    assert!(sub.codex.as_ref().unwrap().source.as_deref().unwrap().starts_with(r#"{"subagent":"#));
+
+    // the rule on its own
+    let structured = r#"{"subagent":{"thread_spawn":{"parent_thread_id":"p"}}}"#;
+    assert_eq!(codex_kind(Some(structured), Some("vibench_dispatcher"), None), SessionKind::Subagent);
+    assert_eq!(codex_kind(Some("cli"), Some("codex_exec"), Some("user")), SessionKind::Exec);
+    assert_eq!(codex_kind(Some("exec"), None, None), SessionKind::Exec);
+    assert_eq!(codex_kind(Some("vscode"), Some("codex-tui"), Some("")), SessionKind::Cli);
+    assert_eq!(codex_kind(Some("cli"), None, None), SessionKind::Other);
+    assert_eq!(codex_kind(Some(r#"{"custom":"atlas"}"#), Some(""), None), SessionKind::Other);
+}
+
+/// Title: the name the user gave (the state database, else `session_index.jsonl`, its last line),
+/// else the client's title, else the first prompt; a subagent without any is named by its
+/// nickname. First and last prompts and the prompt count come from `history.jsonl`.
+#[test]
+fn titles_prefer_the_user_s_name_then_the_client_s_title_then_the_first_prompt() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let cli = row(&db, &c_cli());
+    assert_eq!(cli.display_title(), "Fix the parser");
+    assert_eq!(cli.first_prompt, "fix the parser in alpha\nand add tests");
+    assert_eq!(cli.last_prompt.as_deref(), Some("now run the tests"));
+    assert_eq!(cli.user_msg_count, 2);
+    assert_eq!(row(&db, &c_vscode()).display_title(), "Index only name");
+    assert_eq!(row(&db, &c_exec()).display_title(), "summarize the changelog");
+    assert_eq!(row(&db, &c_exec()).user_msg_count, 0, "exec threads type nothing into history.jsonl");
+    assert_eq!(row(&db, &c_sub()).display_title(), "Sagan");
+    let gone = row(&db, &h_gone());
+    assert_eq!(gone.display_title(), "a prompt of a deleted thread");
+    assert_eq!((gone.user_msg_count, gone.last_prompt.as_deref()), (2, Some("its second prompt")));
+}
+
+/// The row's time is the client's activity (`recency_at`), not the state database's
+/// `updated_at`, which archiving moves; it starts when the thread was created.
+#[test]
+fn a_row_is_dated_by_the_client_s_activity_not_by_archiving() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let arch = row(&db, &c_arch());
+    assert_eq!(arch.started_at, Some(ms("2026-09-18T08:00:00Z")));
+    assert_eq!(arch.updated_at, ms("2026-09-18T08:20:00Z"));
+    assert_eq!(arch.codex.as_ref().unwrap().state_updated_at, Some(ms("2026-09-21T12:00:00Z")));
+    let gone = row(&db, &h_gone());
+    assert_eq!((gone.started_at, gone.updated_at), (Some(ms("2026-09-05T08:00:00Z")), ms("2026-09-05T08:10:00Z")));
+}
+
+/// Metadata the detail panel shows: version, branch, model and the rest the state database has.
+#[test]
+fn a_row_carries_the_thread_s_metadata() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let cli = row(&db, &c_cli());
+    assert_eq!((cli.cwd.as_deref(), cli.git_branch.as_deref(), cli.cc_version.as_deref()), (Some(ALPHA_PATH), Some("main"), Some("0.171.0")));
+    assert_eq!(cli.models.iter().collect::<Vec<_>>(), ["gpt-5.5"]);
+    let t = cli.codex.as_ref().unwrap();
+    assert_eq!((t.reasoning_effort.as_deref(), t.model_provider.as_deref(), t.tokens_used), (Some("high"), Some("openai"), Some(12345)));
+    assert_eq!((t.git_sha.as_deref(), t.facts_from), (Some("abc123"), CodexSource::State));
+    assert_eq!(cli.subagent_count, 2, "C_SUB and C_SUBFORK");
+    let sub = row(&db, &c_sub());
+    let t = sub.codex.as_ref().unwrap();
+    assert_eq!((t.parent_id.as_deref(), t.agent_nickname.as_deref(), t.agent_path.as_deref()), (Some(&*c_cli()), Some("Sagan"), Some("/root/data")));
+    // a subagent and a fork at once
+    let both = row(&db, &c_subfork()).codex.unwrap();
+    assert_eq!((both.parent_id, both.forked_from), (Some(c_cli()), Some(c_fork())));
+    assert_eq!(row(&db, &c_fork()).codex.unwrap().forked_from, Some(c_cli()));
+}
+
+// ---- S2: where each thread's content is ----------------------------------------------------------
+
+/// Plain, compressed, archived (plain and compressed), found by its uuid when the recorded path is
+/// stale, decompressed since its path was recorded, nowhere at all; in the history database or
+/// not; only prompts left.
+#[test]
+fn each_thread_says_what_its_content_is_kept_in() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let root = b.root();
+    let h = |native: &str| holdings(&row(&db, native));
+    let plain = CodexHoldings { rollout: Some(RolloutForm::Plain), history_db: true, ..Default::default() };
+    assert_eq!(h(&c_cli()), CodexHoldings { input_history: true, ..plain });
+    assert_eq!(h(&c_exec()), plain);
+    assert_eq!(h(&c_vscode()), CodexHoldings { rollout: Some(RolloutForm::Compressed), input_history: true, ..plain });
+    assert_eq!(h(&c_arch()), CodexHoldings { archived: true, ..plain });
+    assert_eq!(h(&c_archz()), CodexHoldings { rollout: Some(RolloutForm::Compressed), archived: true, ..plain });
+    assert_eq!(h(&c_stale()), plain);
+    assert_eq!(h(&c_unzipped()), plain);
+    assert_eq!(h(&c_odd()), CodexHoldings { history_db: false, ..plain });
+    assert_eq!(h(&c_nofile()), CodexHoldings { rollout: None, ..plain });
+    let gone = h(&h_gone());
+    assert_eq!(gone, CodexHoldings { input_history: true, ..Default::default() });
+    assert!(!gone.metadata_only() && CodexHoldings::default().metadata_only());
+
+    // the files found, and the one the Finder action shows
+    let file = |native: &str| row(&db, native).locator().original_file().map(Path::to_path_buf);
+    let stale = file(&c_stale()).unwrap();
+    assert!(stale.starts_with(root.join("sessions")) && stale.to_string_lossy().ends_with(&format!("{}.jsonl", c_stale())), "{stale:?}");
+    assert!(file(&c_archz()).unwrap().starts_with(root.join("archived_sessions")));
+    assert!(file(&c_vscode()).unwrap().to_string_lossy().ends_with(".jsonl.zst"));
+    assert!(file(&c_unzipped()).unwrap().to_string_lossy().ends_with(&format!("{}.jsonl", c_unzipped())));
+    assert_eq!((file(&c_nofile()), file(&h_gone())), (None, None));
+    let cli = row(&db, &c_cli());
+    assert_eq!(cli.file_path.as_deref(), cli.locator().original_file());
+    assert!(cli.locator().can_reveal() && !row(&db, &c_nofile()).locator().can_reveal());
+
+    // Codex threads are not read or exported in this phase (P2)
+    for s in rows_of(&db, Provider::Codex) {
+        assert_eq!((s.locator().record_file(), s.locator().can_export()), (None, false), "{}", s.id);
+    }
+}
+
+/// Looking a rollout up again before use: Codex compresses, decompresses and archives it.
+#[test]
+fn a_rollout_is_looked_up_again_in_either_form() {
+    let b = Both::new();
+    let recorded = b.rollout(&c_cli());
+    let found = b.codex.locate_rollout(&c_cli(), Some(&recorded)).unwrap();
+    assert_eq!(found, (recorded.clone(), RolloutForm::Plain));
+    let zst = PathBuf::from(format!("{}.zst", recorded.display()));
+    std::fs::rename(&recorded, &zst).unwrap();
+    assert_eq!(b.codex.locate_rollout(&c_cli(), Some(&recorded)).unwrap(), (zst.clone(), RolloutForm::Compressed));
+    let archived = b.root().join("archived_sessions").join(zst.file_name().unwrap());
+    std::fs::rename(&zst, &archived).unwrap();
+    assert_eq!(b.codex.locate_rollout(&c_cli(), Some(&recorded)).unwrap(), (archived, RolloutForm::Compressed), "by its uuid");
+    assert_eq!(b.codex.locate_rollout(&c_nofile(), Some(&b.rollout(&c_nofile()))), None);
+}
+
+/// A thread compressed, then archived, since the last scan is still one row with the same key:
+/// only its location changes, and only its row is written again.
+#[test]
+fn a_thread_compressed_or_archived_since_the_last_scan_stays_one_row() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex).len();
+
+    let plain = b.rollout(&c_exec());
+    let zst = PathBuf::from(format!("{}.zst", plain.display()));
+    std::fs::write(&zst, zstd_bytes(&std::fs::read(&plain).unwrap())).unwrap();
+    std::fs::remove_file(&plain).unwrap();
+    let (report, written) = b.scan_events(&mut db);
+    assert_eq!(report.codex.unwrap().written, 1);
+    assert_eq!(natives(&written), [c_exec()]);
+    let exec = row(&db, &c_exec());
+    assert_eq!((holdings(&exec).rollout, exec.file_path.as_deref()), (Some(RolloutForm::Compressed), Some(zst.as_path())));
+
+    // archive it the way Codex does: the file moves, the state row says so
+    let archived = b.root().join("archived_sessions").join(zst.file_name().unwrap());
+    std::fs::rename(&zst, &archived).unwrap();
+    b.state()
+        .execute(
+            "UPDATE threads SET archived = 1, archived_at = 1790000000, rollout_path = ?1, updated_at_ms = 1790000000000 WHERE id = ?2",
+            [archived.to_str().unwrap(), &c_exec()],
+        )
+        .unwrap();
+    let (_, written) = b.scan_events(&mut db);
+    assert_eq!(natives(&written), [c_exec()]);
+    let exec = row(&db, &c_exec());
+    assert!(holdings(&exec).archived);
+    assert_eq!(exec.locator().resumable(), Resumable::Yes, "Codex offers to unarchive it");
+    assert_eq!(rows_of(&db, Provider::Codex).len(), before);
+}
+
+// ---- S3: resume -----------------------------------------------------------------------------------
+
+/// `codex resume -C <cwd> <id>`, the directory quoted; the Codex home is named when it is not
+/// the default one, and the database directory when it came from `CODEX_SQLITE_HOME`.
+#[test]
+fn the_resume_command_opens_the_thread_in_its_quoted_directory() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let quote = row(&db, &c_quote());
+    assert_eq!((quote.cwd.as_deref(), quote.project_key.as_str()), (Some(QUOTED), QUOTED));
+    let default = CodexDir::new(Path::new("/Users/me/.codex")).with_home(Path::new("/Users/me"));
+    assert_eq!(
+        codex_resume_command(&quote, true, &default).unwrap(),
+        format!(r"codex resume -C '/Users/me/My Code/O'\''Brien' {}", c_quote())
+    );
+    let custom = CodexDir::new(Path::new("/tmp/My Codex")).with_home(Path::new("/Users/me"));
+    assert_eq!(
+        codex_resume_command(&quote, true, &custom).unwrap(),
+        format!(r"CODEX_HOME='/tmp/My Codex' codex resume -C '/Users/me/My Code/O'\''Brien' {}", c_quote())
+    );
+    let env_db = CodexDir::new(Path::new("/Users/me/.codex")).with_home(Path::new("/Users/me")).with_sqlite_home_env(Some(PathBuf::from("/var/db x")));
+    assert_eq!(
+        codex_resume_command(&quote, true, &env_db).unwrap(),
+        format!(r"CODEX_SQLITE_HOME='/var/db x' codex resume -C '/Users/me/My Code/O'\''Brien' {}", c_quote())
+    );
+    // archived and compressed threads resume too (Codex unarchives or decompresses them)
+    for native in [c_arch(), c_archz(), c_vscode(), c_fork(), c_subfork(), c_stale()] {
+        let s = row(&db, &native);
+        assert!(codex_resume_command(&s, true, &default).is_ok(), "{native}");
+        assert_eq!(s.locator().resumable(), Resumable::Yes, "{native}");
+    }
+    // Claude's command is unchanged
+    assert_eq!(agent_session_core::session::resume_command(&SessionId::claude(S1), ALPHA_PATH, true).unwrap(), format!("cd '{ALPHA_PATH}' && claude --resume {S1}"));
+}
+
+/// The rows that cannot be resumed say why; the others still can.
+#[test]
+fn a_row_that_cannot_be_resumed_says_why() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let dir = CodexDir::new(Path::new("/Users/me/.codex")).with_home(Path::new("/Users/me"));
+    let why = |native: &str, exists: bool| codex_resume_command(&row(&db, native), exists, &dir).unwrap_err();
+    assert_eq!(why(&c_nofile(), true), ResumeBlocker::NoRecord);
+    assert_eq!(why(&c_orphan(), true), ResumeBlocker::ForkAncestorMissing { ancestor: gone() });
+    assert_eq!(why(&h_gone(), true), ResumeBlocker::Deleted);
+    assert_eq!(why(&c_nocwd(), true), ResumeBlocker::NoDirectory);
+    assert_eq!(why(&c_cli(), false), ResumeBlocker::DirectoryGone);
+    for native in [c_nofile(), c_orphan(), h_gone()] {
+        assert_eq!(row(&db, &native).locator().resumable(), Resumable::No, "{native}");
+    }
+    assert!(why(&c_orphan(), true).reason().contains(&gone()));
+    assert!(codex_resume_command(&row(&db, &c_cli()), true, &dir).is_ok());
+}
+
+/// A fork can be resumed only while every thread up its chain still has its rollout.
+#[test]
+fn a_fork_cannot_be_resumed_once_an_ancestor_loses_its_record() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    std::fs::remove_file(b.rollout(&c_cli())).unwrap();
+    b.scan(&mut db);
+    let blocker = |native: &str| row(&db, native).codex.unwrap().resume_blocker;
+    assert_eq!(blocker(&c_cli()), Some(ResumeBlocker::NoRecord));
+    assert_eq!(blocker(&c_fork()), Some(ResumeBlocker::ForkAncestorMissing { ancestor: c_cli() }));
+    assert_eq!(blocker(&c_subfork()), Some(ResumeBlocker::ForkAncestorMissing { ancestor: c_cli() }), "two levels up");
+    assert_eq!(blocker(&c_sub()), None, "a subagent does not need its parent's record");
+}
+
+// ---- S4: scans ------------------------------------------------------------------------------------
+
+/// A scan with nothing new writes nothing, and hands out no row.
+#[test]
+fn a_scan_without_changes_writes_no_codex_row() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex);
+    let (report, written) = b.scan_events(&mut db);
+    assert_eq!(report.codex.unwrap().written, 0);
+    assert!(written.iter().all(|s| s.id.provider() == Provider::Claude), "{:?}", natives(&written));
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+}
+
+/// Only the thread whose state changed is written again (a rename here).
+#[test]
+fn only_the_changed_thread_is_written_again() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    b.state().execute("UPDATE threads SET name = 'Renamed' WHERE id = ?1", [c_probe()]).unwrap();
+    let (report, written) = b.scan_events(&mut db);
+    assert_eq!(report.codex.unwrap().written, 1);
+    assert_eq!(natives(&written.into_iter().filter(|s| s.id.provider() == Provider::Codex).collect::<Vec<_>>()), [c_probe()]);
+    assert_eq!(row(&db, &c_probe()).display_title(), "Renamed");
+}
+
+/// What Codex has written only to the write-ahead log (not checkpointed into the database file)
+/// is seen by the next scan.
+#[test]
+fn a_thread_still_in_the_write_ahead_log_is_seen_by_the_next_scan() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let writer = b.state();
+    writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+    writer
+        .execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy,
+                approval_mode, first_user_message, created_at_ms, recency_at_ms, originator, thread_source)
+             VALUES (?1, '/nowhere/x.jsonl', 1790000000, 1790000000, 'cli', 'openai', ?2, 'new in the wal', '', '', 'new in the wal',
+                1790000000000, 1790000000000, 'codex-tui', 'user')",
+            [cid(40).as_str(), BETA_PATH],
+        )
+        .unwrap();
+    let wal = std::fs::metadata(b.root().join("state_5.sqlite-wal")).unwrap().len();
+    assert!(wal > 0, "the row is in the log only");
+    b.scan(&mut db);
+    let new = row(&db, &cid(40));
+    assert_eq!((new.display_title(), new.project_key.as_str()), ("new in the wal", BETA_PATH));
+    drop(writer);
+}
+
+/// A state database another process holds locked: the scan keeps every Codex row as it was and
+/// says so; the next one catches up. (Codex's `migrate-nfs-db` leaves its databases in rollback
+/// journal mode, where a writer blocks readers; that mode is read as well.)
+#[test]
+fn a_locked_state_database_keeps_the_rows_until_the_next_scan() {
+    let b = Both::new();
+    let locker = b.state();
+    let mode: String = locker.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex);
+
+    locker.execute_batch("BEGIN EXCLUSIVE; DELETE FROM threads WHERE id = '019a0005-c0de-7000-8000-000000000005';").unwrap();
+    let report = b.scan(&mut db);
+    assert_eq!(report.codex.unwrap().state, CodexState::Locked);
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+    assert!(!rows_of(&db, Provider::Claude).is_empty(), "Claude's part of the scan went through");
+
+    locker.execute_batch("COMMIT;").unwrap();
+    let report = b.scan(&mut db);
+    assert_eq!(report.codex.unwrap().state, CodexState::Read);
+    assert!(db.session(&SessionId::codex(c_exec())).unwrap().is_none(), "gone from Codex and from history.jsonl");
+}
+
+/// A state database in a directory nobody may write, with no write-ahead log beside it, is read
+/// as an immutable file, leaving no file behind.
+#[cfg(unix)]
+#[test]
+fn a_state_database_in_a_read_only_directory_is_read_without_leaving_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Both::new();
+    let root = b.root();
+    let set_mode = |mode: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    let mut db = b.open();
+    let report = b.indexer().scan(&mut db, &mut |_| {});
+    let created: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with("-wal") || n.ends_with("-shm")).collect();
+    set_mode(0o755);
+    let report = report.unwrap();
+    assert_eq!(report.codex.unwrap().state, CodexState::Read);
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 1);
+    assert!(created.is_empty(), "{created:?}");
+    assert!(row(&db, &c_cli()).codex.unwrap().in_history_db, "the history database too");
+}
+
+/// A state database that cannot be read: the scan lists what the rollouts' first lines tell, and
+/// leaves the rows an earlier scan wrote as they were.
+#[test]
+fn an_unreadable_state_database_falls_back_to_the_rollouts() {
+    let b = Both::new();
+    std::fs::write(b.root().join("state_5.sqlite"), b"not a database at all, just bytes").unwrap();
+    let mut db = b.open();
+    let report = b.scan(&mut db);
+    assert!(matches!(report.codex.as_ref().unwrap().state, CodexState::Degraded(_)), "{:?}", report.codex);
+    let rows = rows_of(&db, Provider::Codex);
+    // 17 rollouts (C_NOFILE has none) and the one thread only history.jsonl has
+    assert_eq!(rows.len(), 17 + 1, "{:?}", natives(&rows));
+    let cli = row(&db, &c_cli());
+    assert_eq!((cli.project_key.as_str(), cli.display_title(), cli.started_at), (ALPHA_PATH, "Fix the parser", Some(ms("2026-09-20T10:00:00Z"))));
+    assert_eq!(cli.codex.as_ref().unwrap().facts_from, CodexSource::Rollout);
+    assert_eq!(kind(&db, &c_sub()), "subagent");
+    assert_eq!(kind(&db, &c_exec()), "exec");
+    assert_eq!(kind(&db, &c_app()), "app-server");
+    assert!(holdings(&row(&db, &c_archz())).archived, "found in archived_sessions");
+    assert_eq!(row(&db, &c_fork()).codex.unwrap().forked_from, Some(c_cli()));
+}
+
+/// The same, on an index that has the rows already: they stay as the state database told them.
+#[test]
+fn a_degraded_scan_keeps_the_rows_it_has() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex);
+    std::fs::write(b.root().join("state_5.sqlite"), b"garbage").unwrap();
+    let report = b.scan(&mut db);
+    assert!(matches!(report.codex.unwrap().state, CodexState::Degraded(_)));
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+}
+
+/// An older state database without most columns still lists its threads, with what it has; the
+/// raw fields of a column it lacks come from the rollout's first line.
+#[test]
+fn a_state_database_missing_columns_still_lists_its_threads() {
+    let sb = sandbox();
+    let codex = codex_copy("codex_minimal", &sb.tmp.path().join("codex"));
+    let mut db = Db::open_in_memory().unwrap();
+    let report = Indexer::new(sb.claude.clone(), None).with_codex(codex).scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(report.codex.unwrap().state, CodexState::Read);
+    let old = row(&db, &cid(31));
+    assert_eq!((old.display_title(), old.project_key.as_str()), ("old schema thread", ALPHA_PATH));
+    assert_eq!((old.started_at, old.updated_at), (Some(ms("2026-09-08T08:00:00Z")), ms("2026-09-08T09:00:00Z")));
+    assert_eq!(SessionKind::of(&old), SessionKind::Cli, "no originator column: the rollout says codex-tui");
+    assert_eq!(old.codex.as_ref().unwrap().originator.as_deref(), Some("codex-tui"));
+    assert_eq!(kind(&db, &cid(32)), "exec");
+    assert!(!holdings(&old).history_db);
+    // the next scan finds nothing changed, though it reads no rollout again
+    let rows = rows_of(&db, Provider::Codex);
+    let report = Indexer::new(sb.claude.clone(), None).with_codex(CodexDir::new(sb.tmp.path().join("codex"))).scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!((report.codex.unwrap().written, rows_of(&db, Provider::Codex)), (0, rows));
+}
+
+/// Only one of the two clients installed: each works alone.
+#[test]
+fn each_source_works_without_the_other() {
+    // Codex only
+    let tmp = tempfile::tempdir().unwrap();
+    let claude = agent_session_core::claude::paths::ClaudeDir::new(tmp.path().join("no-claude"));
+    let codex = codex_copy("codex", &tmp.path().join("codex"));
+    let mut db = Db::open_in_memory().unwrap();
+    Indexer::new(claude, None).with_codex(codex).scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 1);
+    assert!(rows_of(&db, Provider::Claude).is_empty());
+
+    // Claude only: no Codex directory
+    let sb = sandbox();
+    let mut db = Db::open_in_memory().unwrap();
+    let report = Indexer::new(sb.claude.clone(), None).with_codex(CodexDir::new(sb.tmp.path().join("no-codex"))).scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(report.codex.unwrap().state, CodexState::NoRoot);
+    assert!(rows_of(&db, Provider::Codex).is_empty());
+    assert_eq!(rows_of(&db, Provider::Claude), claude_only(&sb));
+}
+
+/// Scanning reads the Codex directory and writes nothing to it (SQLite's own `-wal` / `-shm`
+/// files aside, which a read-only connection may create).
+#[test]
+fn a_scan_never_writes_the_codex_directory() {
+    let b = Both::new();
+    let before = tree_snapshot(&b.root());
+    let mut db = b.open();
+    b.scan(&mut db);
+    b.scan(&mut db);
+    Indexer::rebuild(&b.indexer(), &mut db, &mut |_| {}).unwrap();
+    assert_eq!(tree_snapshot(&b.root()), before);
+}
+
+/// The start-up list, a rescan and a rebuild give the same rows.
+#[test]
+fn a_rescan_and_a_rebuild_give_the_rows_of_the_first_scan() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let first = rows_of(&db, Provider::Codex);
+    b.scan(&mut db);
+    assert_eq!(rows_of(&db, Provider::Codex), first);
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(rows_of(&db, Provider::Codex), first);
+    drop(db);
+    assert_eq!(rows_of(&b.open(), Provider::Codex), first, "read back by another connection");
+}
+
+/// The index remembers the Codex directory it was built from, like Claude's.
+#[test]
+fn an_index_built_from_one_codex_directory_refuses_another() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let other = codex_copy("codex", &b.sb.tmp.path().join("other-codex"));
+    let err = Indexer::new(b.sb.claude.clone(), None).with_codex(other).scan(&mut db, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("RootsChanged"), "{err}");
+    // a scan without Codex leaves the Codex rows alone
+    let before = rows_of(&db, Provider::Codex);
+    Indexer::new(b.sb.claude.clone(), None).scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+}
+
+// ---- S5: threads Codex deleted ------------------------------------------------------------------
+
+/// Scan, then Codex deletes a thread (state row, history database rows, rollout, session_index
+/// line; history.jsonl keeps its prompts), scan again, rebuild: the row is history only, in the
+/// project and with the title it had. A thread ASM never saw is in the unknown project.
+#[test]
+fn a_thread_codex_deleted_keeps_its_project_and_title_as_a_history_row() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let seen = row(&db, &c_vscode());
+    assert_eq!((seen.project_key.as_str(), seen.display_title()), (ALPHA_PATH, "Index only name"));
+    assert!(agent_session_core::claude::paths::codex_ledger_path(&b.sb.db_path()).is_file(), "the Codex ledger beside the index");
+
+    codex_delete(&b, &c_vscode());
+    let check = |db: &Db, when: &str| {
+        let s = row(db, &c_vscode());
+        assert_eq!((s.project_key.as_str(), s.display_title()), (ALPHA_PATH, "Index only name"), "{when}");
+        assert_eq!(s.locator().carrier, Carrier::History, "{when}");
+        assert_eq!(SessionKind::of(&s), SessionKind::History, "{when}");
+        assert_eq!((s.started_at, s.first_prompt.as_str()), (seen.started_at, "review the vscode flow"), "{when}");
+        let t = s.codex.as_ref().unwrap();
+        assert_eq!((t.facts_from, t.resume_blocker.clone(), t.rollout_form), (CodexSource::Ledger, Some(ResumeBlocker::Deleted), None), "{when}");
+        assert_eq!((t.source.as_deref(), t.originator.as_deref()), (Some("vscode"), Some("codex-tui")), "{when}: the raw fields it had");
+        assert_eq!(holdings(&s), CodexHoldings { input_history: true, ..Default::default() }, "{when}");
+    };
+    b.scan(&mut db);
+    check(&db, "after the scan");
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    check(&db, "after a rebuild");
+    drop(db);
+    let mut fresh = Db::open(&b.sb.tmp.path().join("fresh-index.sqlite")).unwrap();
+    // another index in the same directory shares the Codex ledger
+    b.scan(&mut fresh);
+    check(&fresh, "on another index beside it");
+
+    let never = row(&fresh, &h_gone());
+    assert_eq!((never.project_key.as_str(), never.project_path.as_deref()), (UNKNOWN_PROJECT, None));
+    assert_eq!(never.codex.unwrap().facts_from, CodexSource::History);
+}
+
+/// Codex's `codex delete`, done by hand: everything but history.jsonl.
+fn codex_delete(b: &Both, native: &str) {
+    let rollout = b.rollout(native);
+    for path in [rollout.clone(), PathBuf::from(format!("{}.zst", rollout.display()))] {
+        let _ = std::fs::remove_file(path);
+    }
+    b.state().execute("DELETE FROM threads WHERE id = ?1", [native]).unwrap();
+    let history = rusqlite::Connection::open(b.root().join("thread_history_1.sqlite")).unwrap();
+    for table in ["thread_turns", "thread_items", "thread_history_projection_state"] {
+        history.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [native]).unwrap();
+    }
+    let index = b.root().join("session_index.jsonl");
+    let kept: String = std::fs::read_to_string(&index).unwrap().lines().filter(|l| !l.contains(native)).map(|l| format!("{l}\n")).collect();
+    std::fs::write(index, kept).unwrap();
+}
+
+/// A thread gone from the state database and from history.jsonl leaves no row.
+#[test]
+fn a_thread_gone_from_every_codex_file_leaves_no_row() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    codex_delete(&b, &c_exec());
+    let report = b.scan(&mut db);
+    assert_eq!(report.codex.unwrap().removed, 1);
+    assert!(db.session(&SessionId::codex(c_exec())).unwrap().is_none());
+}
+
+// ---- the CLI answers from Claude's sessions only in this phase -----------------------------------
+
+fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
+    let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
+    cmd.env("ASM_CLAUDE_DIR", sb.root())
+        .env("ASM_CODEX_DIR", codex)
+        .env("ASM_DB", db)
+        .env("TZ", "UTC")
+        .env("NO_COLOR", "1")
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CLAUDE_CODE_SESSION_ID");
+    cmd
+}
+
+/// `asm` indexes Codex threads, and answers every query as without them (P4 changes its spec).
+#[test]
+fn the_cli_answers_from_claude_s_sessions_only() {
+    let b = Both::new();
+    let with = b.sb.tmp.path().join("with/index.sqlite");
+    let without = b.sb.tmp.path().join("without/index.sqlite");
+    let none = b.sb.tmp.path().join("no-codex");
+    for args in [
+        vec!["list"],
+        vec!["list", "alpha"],
+        vec!["session-old", &S1[..8]],
+        vec!["search-old", "parser"],
+        vec!["search", "parser", "--include-self", "--since", "2026-01-01"],
+        vec!["search", "parser", "--json", "--include-self", "--since", "2026-01-01"],
+        vec!["projects", "--json", "--include-self", "--since", "2026-01-01"],
+        vec!["session", S1, "--json"],
+        vec!["cache", "--json", "--since", "2026-01-01"],
+        vec!["cost"],
+        vec!["stats"],
+    ] {
+        let a = asm_with(&b.sb, &b.root(), &with).args(&args).output().unwrap();
+        let z = asm_with(&b.sb, &none, &without).args(&args).output().unwrap();
+        let timing = regex::Regex::new(r#"\d+\.\d+s\b|"(elapsed|took)[a-z_]*": ?[0-9.]+"#).unwrap();
+        let norm = |out: &std::process::Output, db: &Path| {
+            let text = String::from_utf8_lossy(&out.stdout).replace(&db.display().to_string(), "<DB>");
+            let text = timing.replace_all(&text, "<T>");
+            // what may differ: how long it took, how big the index file is
+            text.lines().filter(|l| !l.starts_with("size:")).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!((a.status.code(), norm(&a, &with)), (z.status.code(), norm(&z, &without)), "{args:?}");
+        assert!(!String::from_utf8_lossy(&a.stdout).contains("codex:"), "{args:?}");
+    }
+    let db = Db::open(&with).unwrap();
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 1, "the index has the Codex threads");
+}
+
+/// `zstd -3` of `data`, as Codex's compression leaves it.
+fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    zstd::encode_all(data, 3).unwrap()
+}
+
+/// Reconciliation on real data: an index built from a Codex home (`asm index` with
+/// `ASM_CODEX_DIR`) against that home. A row per thread of the state database, a history row per
+/// thread only `history.jsonl` has; prints the counts by Kind, holdings and why not resumable.
+///
+/// `ASM_RECON_CODEX=<codex home> ASM_RECON_DB=<index> cargo test -p agent-session-core --test codex_sessions real_codex_reconciliation -- --ignored --nocapture`
+#[test]
+#[ignore = "reads an index built from real data; see the doc comment"]
+fn real_codex_reconciliation() {
+    use agent_session_core::codex::{side, store};
+    use agent_session_core::model::Origin;
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    let codex = CodexDir::new(std::env::var("ASM_RECON_CODEX").unwrap());
+    let db = Db::open_read_only(Path::new(&std::env::var("ASM_RECON_DB").unwrap())).unwrap();
+    let (db_dir, _) = codex.db_dir();
+    let conn = store::open(&store::find_db(&db_dir, "state").unwrap()).unwrap();
+    let state = store::read_state(&conn).unwrap().unwrap();
+    let history = side::read_history(&codex.history_file()).unwrap();
+    let in_state: HashSet<&str> = state.threads.iter().map(|t| t.id.as_str()).collect();
+    let history_only: BTreeSet<&str> = history.keys().map(String::as_str).filter(|id| !in_state.contains(id)).collect();
+
+    let rows = rows_of(&db, Provider::Codex);
+    let state_rows: BTreeSet<&str> = rows.iter().filter(|s| s.origin == Origin::Transcript).map(|s| s.id.native()).collect();
+    let history_rows: BTreeSet<&str> = rows.iter().filter(|s| s.origin == Origin::History).map(|s| s.id.native()).collect();
+    println!("state threads {} · history.jsonl threads {} (in state {}) · history only {}", state.threads.len(), history.len(), history.len() - history_only.len(), history_only.len());
+    println!("codex rows {} · from state {} · history only {}", rows.len(), state_rows.len(), history_rows.len());
+    assert_eq!(state_rows, in_state.iter().copied().collect::<BTreeSet<_>>());
+    assert_eq!(history_rows, history_only);
+
+    let count = |label: &str, keys: Vec<String>| {
+        let mut by: BTreeMap<String, usize> = BTreeMap::new();
+        for k in keys {
+            *by.entry(k).or_default() += 1;
+        }
+        println!("{label}: {by:?}");
+    };
+    count("kind", rows.iter().map(|s| SessionKind::of(s).as_str().to_string()).collect());
+    count(
+        "kind of state rows by originator",
+        rows.iter()
+            .filter(|s| s.origin == Origin::Transcript)
+            .map(|s| format!("{} / {}", SessionKind::of(s).as_str(), s.codex.as_ref().unwrap().originator.clone().unwrap_or_default()))
+            .collect(),
+    );
+    count(
+        "rollout",
+        rows.iter().map(|s| format!("{:?} archived={}", holdings(s).rollout, holdings(s).archived)).collect(),
+    );
+    count("history db", rows.iter().map(|s| holdings(s).history_db.to_string()).collect());
+    count("facts from", rows.iter().map(|s| format!("{:?}", s.codex.as_ref().unwrap().facts_from)).collect());
+    count(
+        "not resumable",
+        rows.iter().filter_map(|s| s.codex.as_ref().unwrap().resume_blocker.as_ref()).map(|b| format!("{b:?}").split([' ', '{']).next().unwrap().to_string()).collect(),
+    );
+    count("forks / subagents", rows.iter().map(|s| { let t = s.codex.as_ref().unwrap(); format!("fork={} subagent={}", t.forked_from.is_some(), t.parent_id.is_some()) }).collect());
+    let claude_projects: HashSet<String> = rows_of(&db, Provider::Claude).into_iter().map(|s| s.project_key).collect();
+    count(
+        "project",
+        rows.iter()
+            .map(|s| match () {
+                _ if s.project_key == UNKNOWN_PROJECT => "unknown".to_string(),
+                _ if claude_projects.contains(&s.project_key) => "shared with Claude".to_string(),
+                _ => "Codex only".to_string(),
+            })
+            .collect(),
+    );
+    let projects: BTreeSet<&str> = rows.iter().map(|s| s.project_key.as_str()).collect();
+    println!("codex projects {} (shared with Claude {})", projects.len(), projects.iter().filter(|p| claude_projects.contains(**p)).count());
+}

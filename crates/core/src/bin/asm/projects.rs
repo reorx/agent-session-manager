@@ -64,7 +64,13 @@ impl App {
         let range = args.range.resolve(now_ms(), None)?;
         let excluded = excluded_session(args.include_self);
         let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
-        let filter = SessionFilter { since_ms: range.since_ms, until_ms: range.until_ms, exclude: excluded.clone(), ..SessionFilter::default() };
+        let filter = SessionFilter {
+            provider: crate::CLI_PROVIDER,
+            since_ms: range.since_ms,
+            until_ms: range.until_ms,
+            exclude: excluded.clone(),
+            ..SessionFilter::default()
+        };
         let mut by_key: BTreeMap<String, Project> = BTreeMap::new();
         for s in select_sessions(&db, &filter)? {
             // grouped and keyed by Claude's directory name, as `project_key` is documented (cli.md)

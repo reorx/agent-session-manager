@@ -1,0 +1,4 @@
+{"timestamp":"2026-09-13T08:00:00Z","type":"session_meta","payload":{"id":"019a000f-c0de-7000-8000-00000000000f","session_id":"019a000f-c0de-7000-8000-00000000000f","timestamp":"2026-09-13T08:00:00Z","cwd":"/Users/me/Code/beta","originator":"codex-tui","cli_version":"0.171.0","source":"cli","model_provider":"openai","base_instructions":{"text":"You are Codex."},"git":{"branch":"main","commit_hash":"abc123","repository_url":"git@example.com:me/repo.git"},"history_mode":"paginated","thread_source":"user"},"ordinal":0}
+{"timestamp":"2026-09-13T08:00:00Z","type":"turn_context","payload":{"cwd":"/Users/me/Code/beta","model":"gpt-5.5","effort":"medium"},"ordinal":1}
+{"timestamp":"2026-09-13T08:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"decompressed by a resume"},"ordinal":2}
+{"timestamp":"2026-09-13T08:05:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]},"ordinal":3}

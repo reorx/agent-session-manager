@@ -1,6 +1,6 @@
 ---
 created: 2026-09-08
-updated: 2026-11-23
+updated: 2026-11-24
 tags:
   - claude-code
   - data-format
@@ -186,6 +186,8 @@ compact 标记保留到之后第一次真正重建才消耗。compact 后已经�
 ## 6. 其他 agent 的 session（扩展方向）
 
 本机 `~/.codex/sessions/<year>/...rollout-*.jsonl` 有 144 份 Codex CLI transcript；旧项目 `~/Code/agent-sessions` 已有把 Claude Code 与 Codex 都转成统一中间格式（`SessionMeta{title, description, agent, source}` + `Message{role, content}`）的 Python parser，可作为第二数据源的 adapter 参考。本项目一期只做 Claude Code，但数据模型里预留 `agent` 字段。
+
+Codex 已在接入（2026-11-23 起）：它的存储（状态库、历史库、rollout、`history.jsonl`、`session_index.jsonl`）与 ASM 的读取规则见 [Codex 数据格式](codex-session-data-format.md)。
 
 
 ## 收藏副本

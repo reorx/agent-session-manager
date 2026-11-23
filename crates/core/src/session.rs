@@ -1,7 +1,8 @@
 //! Facts about a session that the app and the `asm` CLI both show: how to resume it, what kind
 //! of session it is, which files it wrote. One copy, so the two never disagree.
 
-use crate::model::{Carrier, Provider, SessionId, SessionSummary};
+use crate::codex::CodexDir;
+use crate::model::{Carrier, Provider, ResumeBlocker, SessionId, SessionSummary};
 
 /// `cd '<project>' && claude --resume <id>`, or without the `cd` once the folder is gone (Claude
 /// Code looks the id up in every project). `None` for an id that is not a plain session id, and
@@ -36,20 +37,63 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// `[CODEX_HOME=<home>] [CODEX_SQLITE_HOME=<dir>] codex resume -C '<cwd>' <id>`: Codex opens the
+/// thread in its working directory (`-C`), wherever the command is run. The Codex home is named
+/// when it is not `~/.codex`, the database directory when `CODEX_SQLITE_HOME` chose it. Archived
+/// and compressed threads resume too: Codex unarchives or decompresses them itself. The error
+/// says why it cannot be resumed (`ResumeBlocker::reason`); `dir_exists` is whether the working
+/// directory still exists.
+pub fn codex_resume_command(s: &SessionSummary, dir_exists: bool, dir: &CodexDir) -> Result<String, ResumeBlocker> {
+    let Some(thread) = s.codex.as_ref() else { return Err(ResumeBlocker::NotAThreadId) };
+    if s.locator().carrier == Carrier::History {
+        return Err(ResumeBlocker::Deleted);
+    }
+    if let Some(blocker) = &thread.resume_blocker {
+        return Err(blocker.clone());
+    }
+    let Some(cwd) = s.cwd.as_deref().filter(|c| !c.is_empty()) else { return Err(ResumeBlocker::NoDirectory) };
+    if !dir_exists {
+        return Err(ResumeBlocker::DirectoryGone);
+    }
+    let id = s.id.native();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(ResumeBlocker::NotAThreadId);
+    }
+    let mut env = String::new();
+    if !dir.is_default() {
+        env.push_str(&format!("CODEX_HOME={} ", shell_quote(&dir.root().to_string_lossy())));
+    }
+    if let Some(db) = dir.sqlite_home_for_commands() {
+        env.push_str(&format!("CODEX_SQLITE_HOME={} ", shell_quote(&db.to_string_lossy())));
+    }
+    Ok(format!("{env}codex resume -C {} {id}", shell_quote(cwd)))
+}
+
 /// The app's Kind column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
     Cli,
     Sdk,
     Background,
-    /// Claude Code kept only the prompts in `history.jsonl`.
+    /// Only the prompts are left in the client's `history.jsonl`.
     History,
+    /// A Codex thread another thread spawned.
+    Subagent,
+    /// `codex exec`.
+    Exec,
+    /// A Codex thread started by another client of Codex's app server (an editor extension, a
+    /// desktop app, a dispatcher): its originator says which.
+    AppServer,
+    /// A Codex thread nothing above fits.
+    Other,
 }
 
 impl SessionKind {
     pub fn of(s: &SessionSummary) -> SessionKind {
         if s.locator().carrier == Carrier::History {
             SessionKind::History
+        } else if let Some(thread) = &s.codex {
+            codex_kind(thread.source.as_deref(), thread.originator.as_deref(), thread.thread_source.as_deref())
         } else {
             Self::from_metadata(s.is_background, s.entrypoint.as_deref())
         }
@@ -71,7 +115,31 @@ impl SessionKind {
             SessionKind::Sdk => "sdk",
             SessionKind::Background => "background",
             SessionKind::History => "history",
+            SessionKind::Subagent => "subagent",
+            SessionKind::Exec => "exec",
+            SessionKind::AppServer => "app-server",
+            SessionKind::Other => "other",
         }
+    }
+}
+
+/// A Codex thread's Kind from the three raw fields it was started with, first rule that holds
+/// (plan `sessions.md`): spawned by another thread (`thread_source` `subagent`, or the structured
+/// subagent source; an empty `thread_source` is not one); `codex exec` (originator `codex_exec`
+/// or source `exec`); the terminal client (originator `codex-tui`); another app-server client
+/// (any other originator); else Other.
+pub fn codex_kind(source: Option<&str>, originator: Option<&str>, thread_source: Option<&str>) -> SessionKind {
+    let originator = originator.filter(|o| !o.is_empty());
+    if thread_source == Some("subagent") || source.is_some_and(crate::codex::rollout::is_subagent_source) {
+        SessionKind::Subagent
+    } else if originator == Some("codex_exec") || source == Some("exec") {
+        SessionKind::Exec
+    } else if originator == Some("codex-tui") {
+        SessionKind::Cli
+    } else if originator.is_some() {
+        SessionKind::AppServer
+    } else {
+        SessionKind::Other
     }
 }
 
