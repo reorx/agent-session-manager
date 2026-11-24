@@ -41,6 +41,7 @@ mod toolbar;
 mod turn_cards;
 mod updater;
 mod usage_chart;
+mod usage_data;
 mod usage_drawer;
 mod usage_view;
 
@@ -57,7 +58,7 @@ use agent_session_core::codex::CodexDir;
 use agent_session_core::index::{CodexState, ScanReport};
 use agent_session_core::model::{ItemAddress, Reader};
 use agent_session_core::search::Matcher;
-use agent_session_core::usage::{Totals, UsageData, UsageRange, day_start_ms};
+use agent_session_core::usage::{CodexUsageData, UsageData, UsageRange};
 
 use chrono::{Local, NaiveDate};
 use gpui_kit::component::date_picker::{DatePickerEvent, DatePickerState};
@@ -79,6 +80,7 @@ use crate::table::{PREVIEW_MIN_W, ROW_H, SessionTableDelegate, ShowAllColumns, T
 use crate::updater::{About, CheckForUpdates};
 use crate::style::FluentBuilder;
 use crate::usage_drawer::UsageDrawer;
+use crate::usage_data::{UsageTotals, today_totals};
 use crate::usage_view::UsageState;
 
 gpui_kit::actions!(
@@ -227,15 +229,18 @@ pub struct AppRoot {
     db_info: SharedString,
     /// Hourly usage from the ledger: every call the app ever read, by session.
     usage: UsageData,
+    codex_usage: CodexUsageData,
     /// `None` until the store says whether this run has a ledger.
     usage_available: Option<bool>,
     /// The usage day (from 4:00 local) the range presets, the date picker and `today` are on;
     /// `roll_day` moves it on.
     usage_day: NaiveDate,
     /// All calls since 4:00 of `usage_day`, whatever the table shows.
-    today: Totals,
+    today: UsageTotals,
     /// `Today $1.23 (2 unpriced)`, `Today —` without a ledger; empty until the ledger is read.
     today_label: SharedString,
+    compare_codex_model: SharedString,
+    codex_cost_seq: u64,
     /// A scan was asked for (or the start-up one runs) and has not ended.
     scan_in_flight: bool,
     /// When the last scan ended (executor clock, so tests can move it).
@@ -523,8 +528,11 @@ impl AppRoot {
             usage: UsageData::default(),
             usage_available: None,
             usage_day,
-            today: Totals::default(),
+            today: UsageTotals::default(),
+            codex_usage: CodexUsageData::default(),
             today_label: "".into(),
+            compare_codex_model: cost_tab::DEFAULT_CODEX_COMPARE_MODEL.into(),
+            codex_cost_seq: 0,
             // the store thread scans right after it opened the index
             scan_in_flight: true,
             last_scan_done: None,
@@ -628,12 +636,21 @@ impl AppRoot {
                     self.scan_record.failed(Local::now().time());
                     self.scan_ended(cx);
                 }
-                StoreEvent::Usage { sessions, full } => {
+                StoreEvent::Usage { sessions, full, codex } => {
                     if full {
                         self.usage.replace_all(sessions);
                         self.usage_available = Some(true);
                     } else {
                         self.usage.apply(sessions);
+                    }
+                    if let Some(codex) = codex {
+                        self.detail.codex_cost = None;
+                        self.usage_drawer.detail.codex_cost = None;
+                        if codex.full {
+                            self.codex_usage.replace_all(codex.sessions);
+                        } else {
+                            self.codex_usage.apply(codex.sessions);
+                        }
                     }
                     usage_changed = true;
                 }
@@ -641,6 +658,7 @@ impl AppRoot {
                     self.usage_available = Some(false);
                     usage_changed = true;
                 }
+                StoreEvent::CodexCost { lane, seq, id, calls } => self.show_codex_cost(lane, seq, id, calls),
                 StoreEvent::Conversation { seq, session_id, conversation, read, build } => {
                     // the session table's panel and the Usage drawer each have their own reads
                     if seq == self.conversation_seq && self.selected.as_ref().is_some_and(|row| row.session_id == session_id) {
@@ -690,6 +708,7 @@ impl AppRoot {
         }
         if usage_changed {
             self.roll_day(now_ms(), cx);
+            self.request_codex_cost();
         }
         // new calls in the Active filter's days: other sessions are listed, as after a scan
         let active_changed = usage_changed && self.sync_active_ids(cx);
@@ -779,6 +798,9 @@ impl AppRoot {
             self.detail.actions = actions::check(&row, &self.claude, &self.codex);
             self.wanted_id = None;
             self.selected = Some(row);
+            if !same_session {
+                self.sync_projection(cx);
+            }
             self.align_codex_hit(cx);
             self.persist(cx);
         }
@@ -975,19 +997,12 @@ impl AppRoot {
     /// Today's totals and the status bar's `Today …`. The upper end is the next whole UTC hour:
     /// the ledger's hours are whole, and `now` would leave out the hour under way.
     fn refresh_today(&mut self, now_ms: i64) {
-        let from = day_start_ms(self.usage_day, &Local);
-        let until = (now_ms.div_euclid(3_600_000) + 1) * 3_600_000;
-        self.today = self.usage.totals(from, until);
-        let label: SharedString = match self.usage_available {
+        self.today = today_totals(&self.usage, &self.codex_usage, self.usage_day, now_ms, &Local);
+        let ready = self.usage_available == Some(true) || self.codex_usage.sessions.values().any(|s| !s.hours.is_empty());
+        let label: SharedString = match self.usage_available.or(ready.then_some(true)) {
             None => "".into(),
-            Some(false) => "Today —".into(),
-            Some(true) => {
-                let unpriced = match self.today.unpriced_responses {
-                    0 => String::new(),
-                    n => format!(" ({n} unpriced)"),
-                };
-                format!("Today {}{unpriced}", fmt_usd(self.today.cost.total())).into()
-            }
+            Some(_) if ready => format!("Today {}", resident::today_cost(&self.today)).into(),
+            Some(_) => "Today —".into(),
         };
         if label != self.today_label {
             println!("today: {label} (since {} 4:00, {} calls)", self.usage_day, self.today.responses);
@@ -998,7 +1013,7 @@ impl AppRoot {
     /// The menu bar item's title and menu from today's totals and the scans, pushed to it when
     /// they changed (tests have no menu bar item: only `resident_view` changes).
     fn sync_resident(&mut self, cx: &mut Context<Self>) {
-        let today = (self.usage_available == Some(true)).then_some(&self.today);
+        let today = (self.usage_available == Some(true) || self.codex_usage.sessions.values().any(|s| !s.hours.is_empty())).then_some(&self.today);
         let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight);
         if self.resident_view.as_ref() == Some(&view) {
             return;
@@ -1690,6 +1705,7 @@ impl AppRoot {
             self.persist(cx);
         }
         self.focus_view(window, cx);
+        self.request_codex_cost();
         cx.notify();
     }
 
@@ -1774,7 +1790,12 @@ impl AppRoot {
         let delegate = self.table.read(cx).delegate();
         let (shown, total, cost) = (delegate.ix.len(), delegate.rows.len(), delegate.shown_cost);
         let projection = delegate.projection().map(|p| format!(" · {} {} ({})", display_name(&p.target), fmt_usd(p.predicted), fmt_change(p.actual, p.predicted))).unwrap_or_default();
-        format!("{shown} / {total} sessions · {}{projection}", fmt_usd(cost))
+        let cost = match (delegate.shown_cost_gaps, delegate.shown_cost_known) {
+            (0, _) => fmt_usd(cost),
+            (_, true) => format!("{}*", fmt_usd(cost)),
+            (_, false) => "—".into(),
+        };
+        format!("{shown} / {total} sessions · {cost}{projection}")
     }
 
     /// What the status bar's left end reads: `42 / 5488 sessions · $123.45 · Today $203.69` on

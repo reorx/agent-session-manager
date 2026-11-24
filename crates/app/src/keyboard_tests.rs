@@ -1799,7 +1799,7 @@ fn a_model_picked_in_usage_keeps_its_sessions_in_sessions(cx: &mut TestAppContex
     let (first, last) = september();
     h.app.update(cx, |app, cx| app.set_usage_custom_range(first, last, cx));
     let haiku = h.app.read_with(cx, |app, _| app.usage_view.snapshot.totals);
-    assert_eq!((haiku.responses, haiku.unpriced_responses), (1, 0), "Usage still has its one call");
+    assert_eq!((haiku.responses, haiku.claude.unpriced_responses), (1, 0), "Usage still has its one call");
 }
 
 /// 900 px is narrower than the Usage toolbar: it wraps onto a second row instead of pushing
@@ -1880,7 +1880,7 @@ fn the_cards_numbers_keep_to_one_line_in_a_narrow_window(cx: &mut TestAppContext
         ..Default::default()
     });
     let app = h.app.clone();
-    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false }], window, cx)));
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None }], window, cx)));
     let day = local_day(at);
     usage_on(cx, &h, (day, day));
     let cost = h.app.read_with(cx, |app, _| app.usage_view.snapshot.cards[0].value.to_string());
@@ -2054,7 +2054,7 @@ fn ledger_only(cx: &mut TestAppContext, h: &Harness, id: &str, project: &str, at
         hours: vec![HourlyUsage { hour, model: "claude-opus-5".into(), responses: 1, tokens: Tokens { input: 10, output: 10, ..Default::default() }, ..Default::default() }],
     };
     let app = h.app.clone();
-    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false }], window, cx)));
+    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None }], window, cx)));
     cx.run_until_parked();
 }
 
@@ -2493,7 +2493,7 @@ fn more_calls(cx: &mut TestAppContext, h: &Harness, id: &str, calls: &[(&str, &s
         session.hours.push(HourlyUsage { hour, model: model.to_string(), responses: 1, tokens: Tokens { input: 10, output: 10, ..Default::default() }, ..Default::default() });
     }
     let app = h.app.clone();
-    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false }], window, cx)));
+    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None }], window, cx)));
     cx.run_until_parked();
 }
 
@@ -3836,25 +3836,102 @@ fn codex_threads_show_no_zeros_for_usage_they_do_not_have(cx: &mut TestAppContex
     });
 }
 
-/// S1 (coordinator's decision: Usage follows the Source pick): Source = Codex empties Usage with a note that Codex's usage is not read yet; the
-/// status bar's Today stays all of Claude's usage.
+/// Choosing Codex with a conversation-only fixture leaves Usage empty and the global Today alone.
 #[gpui_kit::test]
-fn usage_with_only_codex_picked_says_its_usage_is_not_read_yet(cx: &mut TestAppContext) {
+fn usage_with_only_codex_picked_and_no_response_usage_shows_the_empty_ledger(cx: &mut TestAppContext) {
     use crate::model::Source;
     use crate::usage_view::Empty;
     let h = launch_codex(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
     usage_on(cx, &h, september());
-    let (today, cost) = h.app.read_with(cx, |app, _| (app.today_label.clone(), app.usage_view.snapshot.totals.cost.total()));
+    let (today, cost) = h.app.read_with(cx, |app, _| (app.today_label.clone(), app.usage_view.snapshot.totals.known_cost()));
     assert!(cost > 0.0);
     set_source(cx, &h, Source::Codex);
     h.app.read_with(cx, |app, _| {
-        assert_eq!(app.usage_view.snapshot.empty, Empty::CodexUsage);
-        assert_eq!(app.usage_view.snapshot.empty.message(), crate::usage_view::CODEX_USAGE);
+        assert_eq!(app.usage_view.snapshot.empty, Empty::NoUsage);
+        assert_eq!(app.usage_view.snapshot.empty.message(), "No usage recorded yet");
         assert_eq!(app.today_label, today, "Today is everything");
     });
     set_source(cx, &h, Source::All);
-    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.totals.cost.total()), cost);
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.totals.known_cost()), cost);
+}
+
+#[gpui_kit::test]
+fn codex_usage_drawer_reads_cost_and_its_title_relaxes_only_the_source(cx: &mut TestAppContext) {
+    use crate::detail::DetailTab;
+    use crate::model::{MainView, Source};
+    let h = launch_with(cx, |dir| {
+        let root = dir.join("codex");
+        copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/codex_usage")), &root);
+        let conn = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+        conn.execute("UPDATE threads SET rollout_path = replace(rollout_path, '/CODEX_HOME', ?1)", [root.to_string_lossy()]).unwrap();
+    });
+    let native = cid(0x64);
+    let id = codex_key(&native);
+    wait_until(cx, &h, "Codex owner hours", |app, _| app.codex_usage.sessions.get(&native).is_some_and(|s| !s.hours.is_empty()));
+    shows_empty(cx, &h);
+    usage_on(cx, &h, (local_day("2026-10-11T06:00:00Z"), local_day("2026-10-11T22:00:00Z")));
+    set_source(cx, &h, Source::Codex);
+    assert!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.sessions.iter().any(|s| s.id == id)));
+    open_in_drawer(cx, &h, &id);
+    assert_eq!(drawer_session(cx, &h).as_deref(), Some(id.as_str()));
+    h.app.update(cx, |app, cx| app.set_detail_tab(DetailTab::Cost, cx));
+    wait_until(cx, &h, "the Codex Cost request", |app, _| app.codex_cost_settled());
+    h.app.read_with(cx, |app, _| assert!(app.shown_detail().codex_cost.as_ref().is_some_and(|read| read.comparison().is_some())));
+    set_source(cx, &h, Source::Claude);
+    let before = h.app.read_with(cx, |app, cx| app.current_filter(cx));
+    click_on(cx, &h, crate::usage_drawer::DRAWER_TITLE_SELECTOR);
+    assert_eq!(view(cx, &h), MainView::Sessions);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(id.as_str()));
+    assert_eq!(view_focus(cx, &h), (false, true));
+    let mut after = h.app.read_with(cx, |app, cx| app.current_filter(cx));
+    assert_eq!(after.source, Source::All);
+    after.source = before.source;
+    assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn active_keeps_source_keys_and_a_codex_owner_without_a_row_has_a_usage_drawer(cx: &mut TestAppContext) {
+    use agent_session_core::model::{CodexHourly, CodexTotals, CostCoverage};
+    use agent_session_core::usage::{CodexSessionUsage, CodexUsageUpdate};
+    use crate::model::{ActiveRange, MainView, Source};
+    let h = launch(cx);
+    wait_until(cx, &h, "Claude usage", usage_loaded);
+    let hour = h.app.read_with(cx, |app, _| app.usage.sessions[S1].hours[0].hour);
+    let day = agent_session_core::usage::usage_day(hour * 3_600_000, &chrono::Local);
+    let owner = CodexSessionUsage {
+        id: S1.into(), hours: vec![CodexHourly { hour, model: "gpt-6.2-sol".into(),
+            totals: CodexTotals { responses: 1, input: 100, cost: CostCoverage { unknown: 1, ..Default::default() }, ..Default::default() },
+            ..Default::default()
+        }], ..Default::default()
+    };
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![
+        crate::store::StoreEvent::Usage { sessions: Vec::new(), full: false, codex: Some(CodexUsageUpdate { sessions: vec![owner], full: true }) }
+    ], window, cx)));
+    let key = codex_key(S1);
+    h.app.read_with(cx, |app, _| {
+        let range = ActiveRange { first: day, last: day };
+        let all = app.active_ids_in(range, None, Source::All);
+        assert!(all.contains(S1) && all.contains(key.as_str()));
+        assert!(!app.active_ids_in(range, None, Source::Claude).contains(key.as_str()));
+        assert!(!app.active_ids_in(range, None, Source::Codex).contains(S1));
+    });
+    usage_on(cx, &h, (day, day));
+    set_source(cx, &h, Source::Codex);
+    h.app.read_with(cx, |app, _| assert_eq!(app.usage_view.snapshot.cards[0].value, "—"));
+    click_on(cx, &h, crate::usage_view::SESSION_LINE_SELECTOR);
+    h.app.read_with(cx, |app, _| {
+        assert!(app.usage_drawer.open && app.usage_drawer.session.is_none());
+        assert_eq!(app.usage_drawer.row_key(), Some(key.as_str()));
+    });
+    click_on(cx, &h, crate::usage_drawer::DRAWER_TITLE_SELECTOR);
+    assert_eq!(view(cx, &h), MainView::Usage);
+    assert_eq!(notices(cx, &h).last().map(String::as_str), Some(crate::drilldown::GONE_NOTICE));
+    click_on(cx, &h, crate::usage_view::SESSIONS_JUMP_SELECTOR);
+    assert_eq!(view(cx, &h), MainView::Sessions);
+    assert!(h.app.read_with(cx, listed).is_empty());
+    assert!(notices(cx, &h).last().unwrap().contains("1 个"));
 }
 
 /// A state database that cannot be read: the status bar says Codex's records are not all read,
@@ -4169,8 +4246,7 @@ fn a_picked_project_keeps_its_codex_threads_after_a_restart(cx: &mut TestAppCont
 
 /// A2: Codex records each thread's model; with no usage to rank models by, that is its main
 /// model. The Model dropdown counts the Codex threads under it, picking it lists them (and only
-/// them), and Usage, which has no Codex usage yet, says so as before: no calls of it under All,
-/// not read yet under Source = Codex.
+/// them). The fixture has thread metadata alone, so Usage has no calls for that model.
 #[gpui_kit::test]
 fn the_model_filter_finds_codex_threads_by_the_model_codex_recorded(cx: &mut TestAppContext) {
     use crate::model::{MainView, Source};
@@ -4191,5 +4267,5 @@ fn the_model_filter_finds_codex_threads_by_the_model_codex_recorded(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.empty.clone()), Empty::NoCalls);
     set_source(cx, &h, Source::Codex);
-    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.empty.clone()), Empty::CodexUsage);
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.empty.clone()), Empty::NoUsage);
 }

@@ -53,6 +53,8 @@
 #   ASM_CLAUDE_DIR      the transcripts; may be the real ~/.claude (only read) or a copy
 #   ASM_STATE           defaults to a fresh file in <out-dir>, so the tour starts from defaults
 #   ASM_USAGE_VIEW_STEPS  comma-separated steps to run instead of all (their names above)
+#                       Opt-in Codex steps, in order: mixed,codex-drawer,codex-jump,codex-partial,codex-cost
+#   ASM_USAGE_VIEW_CODEX_ID  Native ID for codex-partial (requires a subtotal with pricing gaps)
 #   USAGE_VIEW_FRESH=0  skip the second launch (18-no-usage)
 #
 # Usage: screenshot-usage-view.sh <binary> <out-dir>.
@@ -212,6 +214,16 @@ check() {
       esac
       ;;
     empty) has empty view=usage ; has empty empty=no-calls ; has empty calls=0 ; has empty project=- ; has empty drawer=- ;;
+    mixed) has mixed view=usage ; lacks mixed claude-calls=0 ; lacks mixed codex-calls=0 ;;
+    codex-drawer) has codex-drawer view=usage ; has codex-drawer claude-calls=0 ; lacks codex-drawer codex-calls=0 ; lacks codex-drawer drawer=- ; has codex-drawer tab=Metadata ;;
+    codex-jump | codex-partial | codex-cost)
+      has "$name" view=sessions
+      echo "$LINE" | grep -q " selected-key=codex:" || fail_check "$name: expected a Codex row"
+      case "$name" in
+        codex-partial) echo "$LINE" | grep -q ' selected-cost=[^ ]*\* ' || fail_check "$name: a partial estimate should end in *" ;;
+        codex-cost) has codex-cost tab=Cost ;;
+      esac
+      ;;
   esac
 }
 

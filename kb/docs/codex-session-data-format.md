@@ -381,7 +381,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 `codex/usage.rs` 读 rollout，`codex/ledger.rs` 与 `ledger_usage.sql` 管理账本 v2，`index/codex_usage.rs` 处理增量、归属和会话行汇总。`pricing.rs` 按模型和供应方查价，`cost.rs` 算估价及换模型比较，`codex/model_catalog.rs` 读有效窗口，`usage.rs` 提供按来源的聚合。行为测试在 `crates/core/tests/codex_usage.rs` 和 `codex_pricing.rs`。`scripts/codex-usage/expected_usage.py` 和 `expected_price.py` 分别独立核对调用入账和计价、Ctx，用法见各自的 docstring。
 
-目前 core 提供 Codex 费用、覆盖情况、Ctx 比例和换模型比较。界面的 Codex 用量列仍是 `—`，Usage、Today、菜单栏只算 Claude，`asm` 仍读 Claude。界面接线见 cdx-p3-app，缓存诊断见 cdx-p3-cache。
+会话表和详情显示 Codex 的调用用量、费用估价与覆盖、Ctx 和执行模型。Cost 从索引与账本取计入会话的调用来比较 OpenAI 模型。Usage、Today 和菜单栏从账本的小时桶汇总两种来源。跨来源 CLI 与缓存诊断分属后续任务。
 
 ### 10.1 读哪些记录
 
@@ -413,6 +413,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 归属（owner）：沿关系往上走，上一级是已知线程才继续。已知是指索引里有它的 Codex 行，或 Codex 账本 `threads` 里有它。遇到环就停。关系指向不认识的线程时，用量独立，owner 是自己。
 - owner 存在 `sessions.usage_owner`（行键，自己是 owner 时为空），变了才发给账本的 `owners`。父线程晚到只改归属和受影响的小时汇总，调用行不动。
 - 已有归属的子线程追加或重读调用时，同时重算子行和当前 owner 行。改归属时还会重算原 owner。增量的 `Db::codex_ledger_usage(Some(ids))` 应收新旧 owner。无小时和标量的请求键也返回空条目，`CodexUsageData::apply` 用它移除内存中的旧桶。
+- store 调用 `Db::codex_ledger_usage_update` 时，首次读取或同一本账本的其他连接提交后取全量。其余读取只返回本连接已提交且受影响的 owner（含旧 owner 的空条目），避免扫描一个线程就重算整个账本的估价。费用明细按执行线程的供应方逐调用计价后进入小时桶。
 - 会话行汇总自己和 `usage_owner` 指向自己的子线程，子线程行也保留自己的调用。子行消失后，仍有会话行的 owner 从账本补回该子线程的响应。跨会话按时间合计使用 `CodexLedger::usage`，每次调用只归到一个 owner。计价用执行线程的 `model_provider`。
 
 ### 10.3 增量（`index/codex_usage.rs::plan`）

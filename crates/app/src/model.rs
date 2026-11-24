@@ -271,7 +271,12 @@ fn format_context(pct: Option<f32>) -> SharedString {
 fn context_detail(s: &SessionSummary, catalog: &ModelCatalog) -> SharedString {
     let Some(tokens) = s.context_tokens else { return NONE.into() };
     let mut text = fmt_tokens(tokens);
-    if let Some(window) = s.context_model.as_deref().and_then(|model| context_window(catalog, model)) {
+    let window = if s.id.provider() == Provider::Codex {
+        s.codex_context_window
+    } else {
+        s.context_model.as_deref().and_then(|model| context_window(catalog, model))
+    };
+    if let Some(window) = window {
         text.push_str(&format!(" / {}", fmt_tokens(window)));
     }
     if let Some(peak) = s.context_peak {
@@ -330,7 +335,13 @@ fn top_tools(s: &SessionSummary) -> SharedString {
 
 impl Kind {
     pub fn of(s: &SessionSummary) -> Kind {
-        match SessionKind::of(s) {
+        Self::from(SessionKind::of(s))
+    }
+}
+
+impl From<SessionKind> for Kind {
+    fn from(kind: SessionKind) -> Kind {
+        match kind {
             SessionKind::History => Kind::History,
             SessionKind::Background => Kind::Background,
             SessionKind::Sdk => Kind::Sdk,
@@ -369,7 +380,6 @@ fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
         (Some(path), _) => path.display().to_string().into(),
         (None, _) => NONE.into(),
     };
-    let tokens = t.tokens_used.map_or(NONE.into(), |n| SharedString::from(format!("{} (Codex's own total; not split or priced)", fmt_tokens(n))));
     let mut meta = vec![
         ("Source", "Codex".into()),
         ("Facts from", if s.favorite { "Favorite snapshot" } else { facts_from(t.facts_from) }.into()),
@@ -378,7 +388,7 @@ fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
         ("originator", raw(&t.originator)),
         ("thread_source", raw(&t.thread_source)),
         ("Archived", yes_no(t.archived)),
-        ("Provider", raw(&t.model_provider)),
+        ("Thread provider", raw(&t.model_provider)),
         ("Effort", raw(&t.reasoning_effort)),
         ("Git SHA", raw(&t.git_sha)),
         ("Origin", raw(&t.git_origin_url)),
@@ -390,9 +400,11 @@ fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
         ("Rollout", rollout),
         ("History DB", yes_no(t.in_history_db)),
         ("Input history", yes_no(t.input_history)),
-        ("Codex tokens", tokens),
         ("State updated", t.state_updated_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)).into())),
     ];
+    if s.codex_usage.is_none() && let Some(n) = t.tokens_used {
+        meta.push(("Codex tokens", format!("{} · client total from state database", fmt_tokens(n)).into()));
+    }
     if let Some(snapshot) = s.locator().snapshot() {
         meta.push(("Favorite", snapshot.path.display().to_string().into()));
     }
@@ -428,19 +440,37 @@ impl SessionRow {
         let short_id = if s.id_known { s.id.native().chars().take(8).collect() } else { "(unknown)".to_string() };
         let files = files_touched(s);
         let codex = s.codex.is_some();
-        // core sums a Codex row's usage since P3 (cdx-p3-ingest), but the table shows it only
-        // once it is priced and its window known (cdx-p3-app): until then its cells read as before
-        let unshown;
-        let u = match codex {
-            true => {
-                unshown = without_usage(s);
-                &unshown
-            }
-            false => s,
-        };
+        let u = s;
+        let usage = s.codex_usage.as_deref();
         let context_pct = u.context_ratio(catalog).map(|r| r as f32);
-        // P1 reads neither the usage nor the text of a Codex thread: what they would give is
-        // unknown, not 0 (the In / Hit / Out cells already say so without any input)
+        let unsplit: u64 = usage.into_iter().flat_map(|u| &u.models).map(|m| m.totals.unsplit).sum();
+        let token_fmt = |n| if usage.is_some() { fmt_tokens(n).into() } else { format_tokens(n, u) };
+        let hit_fmt = if unsplit == 0 { format_hit(u) } else { NONE.into() };
+        let read_fmt = match (unsplit, u.tokens_cache_read) {
+            (0, n) => token_fmt(n),
+            (_, 0) => NONE.into(),
+            (_, n) => format!("≥{}", fmt_tokens(n)).into(),
+        };
+        let tokens_fmt = if codex {
+            usage.map_or(NONE.into(), |_| {
+                let hit = if unsplit == 0 && u.input_tokens_total() > 0 { format!(" · hit {hit_fmt}") } else { String::new() };
+                let missing = if unsplit > 0 { format!(" · {unsplit} calls missing input split") } else { String::new() };
+                format!("in {} · out {} · cache read {read_fmt}{hit}{missing}", fmt_tokens(u.input_tokens_total()), fmt_tokens(u.tokens_out)).into()
+            })
+        } else {
+            tokens_summary(u)
+        };
+        let cost_fmt = match usage.map(|usage| usage.cost) {
+            Some(c) if c.estimated_usd.is_some() && c.complete_usd().is_none() => format!("{}*", format_cost(c.estimated_usd)).into(),
+            _ => format_cost(u.cost_usd),
+        };
+        let primary = if codex {
+            usage.and_then(|u| u.display_model()).and_then(|m| m.model.as_deref())
+                .or_else(|| s.models.iter().next().map(String::as_str))
+        } else {
+            primary_model(&s.model_usage).map(normalize)
+        };
+        // Codex's conversation counts are independent of rollout usage.
         let unread = |known: SharedString| if codex { SharedString::from(NONE) } else { known };
         let project = match s.project_key.as_str() {
             UNKNOWN_PROJECT => UNKNOWN_PROJECT_NAME.to_string(),
@@ -485,25 +515,21 @@ impl SessionRow {
             size: s.file_size.unwrap_or(0),
             size_fmt: format_size(s.file_size),
             cost: u.cost_usd,
-            cost_fmt: format_cost(u.cost_usd),
+            cost_fmt,
             cc_cost_fmt: format_cost(s.total_cost_usd),
             context_pct,
             context_fmt: format_context(context_pct),
             context_detail: context_detail(u, catalog),
-            tokens_fmt: unread(tokens_summary(u)),
+            tokens_fmt,
             input_tokens: u.input_tokens_total(),
-            input_fmt: format_tokens(u.input_tokens_total(), u),
+            input_fmt: token_fmt(u.input_tokens_total()),
             output_tokens: u.tokens_out,
-            output_fmt: format_tokens(u.tokens_out, u),
+            output_fmt: token_fmt(u.tokens_out),
             cache_read_tokens: u.tokens_cache_read,
-            cache_read_fmt: format_tokens(u.tokens_cache_read, u),
-            cache_hit: u.cache_hit_ratio().map(|r| r as f32),
-            cache_hit_fmt: format_hit(u),
-            // Codex's usage is not read (P1): no cost to rank by, so the model Codex recorded for
-            // the thread; Claude's stays the costliest one
-            primary_model: primary_model(&s.model_usage)
-                .or_else(|| if codex { s.models.iter().next().map(String::as_str) } else { None })
-                .map(|m| SharedString::from(normalize(m).to_string())),
+            cache_read_fmt: read_fmt,
+            cache_hit: (unsplit == 0).then(|| u.cache_hit_ratio().map(|r| r as f32)).flatten(),
+            cache_hit_fmt: hit_fmt,
+            primary_model: primary.map(|m| SharedString::from(m.to_string())),
             model_usage: u.model_usage.clone(),
             unpriced: u.unpriced_models.iter().cloned().collect::<Vec<_>>().join(", ").into(),
             branch: or_none(s.git_branch.as_deref()),
@@ -529,16 +555,6 @@ impl SessionRow {
             codex_meta: codex_meta(s),
         }
     }
-}
-
-/// `s` with no usage: what a Codex row's usage cells are built from until the table shows it.
-fn without_usage(s: &SessionSummary) -> SessionSummary {
-    let mut u = s.clone();
-    (u.tokens_in, u.tokens_out, u.tokens_cache_read, u.tokens_cache_write) = (0, 0, 0, 0);
-    (u.cost_usd, u.context_tokens, u.context_peak, u.context_model) = (None, None, None, None);
-    u.unpriced_models.clear();
-    u.model_usage.clear();
-    u
 }
 
 /// What fills the window between the toolbar and the status bar.
@@ -1016,7 +1032,7 @@ impl Filter {
 
     fn main_model_ok(&self, row: &SessionRow) -> bool {
         // a pick saved by an older version may still carry a date
-        self.model.as_deref().is_none_or(|m| row.primary_model.as_deref() == Some(normalize(m)))
+        self.model.as_deref().is_none_or(|m| row.primary_model.as_deref() == Some(if row.is_codex() { m } else { normalize(m) }))
     }
 
     /// The filter that lets `row` through with as little changed as possible, and the names of
@@ -1717,15 +1733,34 @@ pub mod tests {
         let cells = [&r.cost_fmt, &r.cc_cost_fmt, &r.context_fmt, &r.input_fmt, &r.cache_read_fmt, &r.cache_hit_fmt, &r.output_fmt, &r.tokens_fmt, &r.tools_fmt, &r.messages_fmt];
         assert!(cells.iter().all(|c| c.as_ref() == "—"), "{cells:?}");
         assert_eq!((r.cost, r.context_pct, r.cache_hit), (None, None, None), "sorted where missing values are");
-        // core sums its calls since P3; the table still shows none of them (cdx-p3-app does)
+        // An observed response without a price still has tokens and a context window.
         (s.tokens_in, s.tokens_out, s.tokens_cache_read, s.tokens_cache_write) = (300, 940, 7_600, 200);
-        (s.context_tokens, s.context_peak, s.context_model) = (Some(100), Some(3_100), Some("claude-opus-5".into()));
+        (s.context_tokens, s.context_peak, s.context_model) = (Some(100), Some(3_100), Some("gpt-6.2-sol".into()));
+        s.codex_context_window = Some(200);
         s.unpriced_models.insert("gpt-6-astra".into());
+        use agent_session_core::model::{CodexModelUsage, CodexSessionCost, CodexTotals, CostCoverage};
+        let mut totals = CodexTotals {
+            responses: 1, input: 300, cache_read: 7_600, cache_write: 200, output: 940,
+            cost: CostCoverage { unknown: 1, ..Default::default() }, ..Default::default()
+        };
+        let usage = |totals: CodexTotals| Box::new(CodexSessionCost {
+            cost: totals.cost,
+            models: vec![CodexModelUsage { model: Some("gpt-6-astra".into()), model_provider: Some("openai".into()), totals, ..Default::default() }],
+        });
+        s.codex_usage = Some(usage(totals));
         let with_usage = builtin_row(&s);
-        let cells = [&with_usage.context_fmt, &with_usage.context_detail, &with_usage.input_fmt, &with_usage.cache_read_fmt, &with_usage.cache_hit_fmt, &with_usage.output_fmt, &with_usage.tokens_fmt];
-        assert!(cells.iter().all(|c| c.as_ref() == "—"), "{cells:?}");
-        assert_eq!((with_usage.input_tokens, with_usage.output_tokens, with_usage.cache_read_tokens, with_usage.unpriced.as_ref()), (0, 0, 0, ""));
-        assert_eq!((with_usage.context_pct, with_usage.cache_hit), (None, None));
+        assert_eq!((with_usage.input_tokens, with_usage.output_tokens, with_usage.cache_read_tokens), (8_100, 940, 7_600));
+        assert_eq!(with_usage.context_fmt, "50%");
+        assert_eq!(with_usage.context_detail, "100 / 200 · peak 3k");
+        assert_eq!(with_usage.cache_hit_fmt, "93%");
+        assert_eq!(with_usage.cost_fmt, "—");
+        assert_eq!(with_usage.primary_model.as_deref(), Some("gpt-6-astra"));
+        totals.cost = CostCoverage { estimated_usd: Some(1.25), partial: 1, ..Default::default() };
+        s.cost_usd = totals.cost.estimated_usd;
+        s.codex_usage = Some(usage(totals));
+        let partial = builtin_row(&s);
+        assert_eq!(partial.cost_fmt, "$1.25*");
+        assert!(partial.codex_meta.iter().all(|(label, _)| *label != "Codex tokens"));
         // Codex's own token total is in Metadata only
         let tokens: Vec<&SharedString> = r.codex_meta.iter().filter(|(label, _)| *label == "Codex tokens").map(|(_, v)| v).collect();
         assert_eq!(tokens.len(), 1);

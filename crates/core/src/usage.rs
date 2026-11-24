@@ -77,7 +77,7 @@ pub enum Metric { #[default] Cost, In, Out, HitRate }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span { pub from_ms: i64, pub until_ms: i64 }
 impl Span {
-    fn contains_hour(self, hour: i64) -> bool {
+    pub fn contains_hour(self, hour: i64) -> bool {
         (self.from_ms.div_euclid(HOUR)..self.until_ms.div_euclid(HOUR)).contains(&hour)
     }
 }
@@ -152,7 +152,7 @@ pub fn model_slot(model: &str) -> usize {
 pub struct UsageFilter { pub project: Option<String>, pub cli: bool, pub sdk: bool, pub bg: bool, pub model: Option<String> }
 impl Default for UsageFilter { fn default()->Self {Self{project:None,cli:true,sdk:true,bg:true,model:None}} }
 impl UsageFilter {
-    fn accepts(&self,s: &LedgerSession)->bool {
+    pub fn accepts(&self,s: &LedgerSession)->bool {
         self.project.as_deref().is_none_or(|p|p==project_key(s)||p==s.project_key) && match SessionKind::from_metadata(s.is_background,s.entrypoint.as_deref()) {SessionKind::Cli=>self.cli,SessionKind::Sdk=>self.sdk,SessionKind::Background=>self.bg,_=>false}
     }
 }
@@ -185,7 +185,7 @@ impl Totals {
 pub fn project_key(s:&LedgerSession)->&str {
     s.project_path.as_deref().filter(|p|!p.is_empty()).unwrap_or(&s.project_key)
 }
-fn project_name(s:&LedgerSession)->String {
+pub fn project_name(s:&LedgerSession)->String {
     s.project_path.as_deref().and_then(|p|std::path::Path::new(p).file_name()).and_then(|p|p.to_str()).unwrap_or(&s.project_key).to_string()
 }
 impl UsageData {
@@ -269,7 +269,7 @@ impl UsageData {
     }
 }
 
-fn hour_totals(h: &crate::model::HourlyUsage, price: &impl Fn(&str) -> Option<ModelPrice>) -> Totals {
+pub fn hour_totals(h: &crate::model::HourlyUsage, price: &impl Fn(&str) -> Option<ModelPrice>) -> Totals {
     let p = price(&h.model);
     Totals {
         responses: h.responses,
@@ -309,6 +309,13 @@ pub struct CodexSessionUsage {
     pub thread: Option<crate::codex::ledger::LedgerThread>,
     pub hours: Vec<crate::model::CodexHourly>,
     pub client_total: Option<ClientTotal>,
+}
+
+/// Replacement hours for the affected owners, or a fresh snapshot after another writer.
+#[derive(Debug)]
+pub struct CodexUsageUpdate {
+    pub full: bool,
+    pub sessions: Vec<CodexSessionUsage>,
 }
 
 #[derive(Clone, Debug, Default)]

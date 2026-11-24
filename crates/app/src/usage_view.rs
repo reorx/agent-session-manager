@@ -7,15 +7,15 @@
 //! strings. The chart (`usage_chart.rs`) draws `UsageSnapshot::chart`.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::path::PathBuf;
 use std::time::{Duration as StdDuration, Instant};
 
 use agent_session_core::format::fmt_tokens;
-use agent_session_core::model::Tokens;
-use agent_session_core::pricing::display_name;
+use agent_session_core::model::{Provider, SessionId};
 use agent_session_core::usage::{
-    Metric, ProjectEntry, SlotTotals, Span, Totals, UsageData, UsageFilter, UsageRange, day_slots, day_start_ms, hour_slots, model_slot,
+    CodexUsageData, Metric, ProjectEntry, Span, UsageData, UsageFilter, UsageRange, day_slots, day_start_ms, hour_slots, model_slot,
     moving_average, previous_span, range_span, usage_day,
 };
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Weekday};
@@ -28,12 +28,13 @@ use gpui_kit::*;
 
 use crate::AppRoot;
 use crate::detail::DETAIL_W;
-use crate::model::{Filter, MainView, Source};
+use crate::model::{Filter, Kind, KindSet, MainView, Source, TableAliases};
 use crate::resident::thousands;
 use crate::settings::ViewState;
 use crate::style::{self, FluentBuilder};
 use crate::toolbar::{segment, segmented};
 use crate::usage_chart::UsageChart;
+use crate::usage_data::{ProjectTotal, SessionTotal, SlotTotals, Summary, UsageModel, UsageScope, UsageTotals, coverage_note};
 use crate::usage_drawer::{CONTENT_MIN_W, DRAWER_MAX_W, DRAWER_MIN_W};
 
 /// The key context of the view: `escape` leaves a day clicked on the chart there.
@@ -66,8 +67,8 @@ pub struct UsageState {
     pub projects: Vec<ProjectEntry>,
     /// The Model dropdown: every model in the ledger and its calls, most calls first.
     pub models: Vec<(String, u64)>,
-    /// Sessions with calls by kind (CLI, SDK, BG), for the Kind dropdown.
-    pub kind_counts: [usize; 3],
+    /// Ledger owners with calls, for the Kind dropdown.
+    pub kind_counts: [usize; Kind::ALL.len()],
     /// The toolbar's line between the ranges and Project / Kind / Model is painted: it sat
     /// between two controls on one row when last laid out (a wrapped toolbar would end a row
     /// with it).
@@ -91,14 +92,54 @@ impl UsageState {
             chart_bounds: Rc::default(),
             projects: Vec::new(),
             models: Vec::new(),
-            kind_counts: [0; 3],
+            kind_counts: [0; Kind::ALL.len()],
             separator_shown: Rc::new(Cell::new(true)),
         }
     }
 }
 
-/// Model colors of the chart, its legend and the model table, by `usage::model_slot`.
-pub const MODEL_SLOT_NAMES: [&str; 5] = ["Opus 5.5", "Sonnet 5.5", "Fable 5.2", "Haiku 5.5", "Earlier models"];
+/// Keep the existing family colors on Claude-only views.
+const CLAUDE_GROUPS: [&str; 5] = ["Opus 5.5", "Sonnet 5.5", "Fable 5.2", "Haiku 5.5", "Earlier models"];
+const TOP_MODELS: usize = 6;
+
+struct ModelGroups {
+    names: Vec<SharedString>,
+    slots: Option<BTreeMap<UsageModel, usize>>,
+}
+
+impl ModelGroups {
+    fn new(models: &[(UsageModel, UsageTotals)], dynamic: bool) -> Self {
+        if !dynamic {
+            return Self { names: CLAUDE_GROUPS.map(SharedString::from).to_vec(), slots: None };
+        }
+        let has_other = models.len() > TOP_MODELS;
+        let mut names = Vec::new();
+        let mut slots = BTreeMap::new();
+        for (ix, (model, _)) in models.iter().enumerate() {
+            let slot = ix.min(TOP_MODELS);
+            slots.insert(model.clone(), slot);
+            if ix < TOP_MODELS {
+                let name = if models.iter().any(|(other, _)| other.0 != model.0 && other.label() == model.label()) {
+                    format!("{} · {}", model.label(), model.0.as_str())
+                } else {
+                    model.label()
+                };
+                names.push(name.into());
+            }
+        }
+        if has_other {
+            names.push("Other models".into());
+        }
+        Self { names, slots: Some(slots) }
+    }
+
+    fn slot(&self, source: Provider, name: &str) -> Option<usize> {
+        match &self.slots {
+            Some(slots) => slots.get(&UsageModel(source, name.into())).copied(),
+            None => Some(model_slot(name)),
+        }
+    }
+}
 /// Projects listed one by one in the project table; the rest share a row.
 pub const TOP_PROJECTS: usize = 7;
 /// Sessions in the most expensive sessions list.
@@ -117,8 +158,10 @@ pub struct UsageQuery {
     pub day: Option<NaiveDate>,
     pub metric: Metric,
     pub filter: UsageFilter,
-    /// The Source filter: the ledger holds Claude's calls only, so Codex shows nothing yet.
+    /// The shared Source, Kind and project aliases also apply to Codex owners.
     pub source: Source,
+    pub kinds: KindSet,
+    pub aliases: TableAliases,
 }
 
 /// Why there is nothing to show, if there is not.
@@ -132,8 +175,6 @@ pub enum Empty {
     NoCalls,
     /// This run has no ledger: the whole view is one sentence.
     Unavailable,
-    /// Source = Codex: Codex's usage is not read yet (P3).
-    CodexUsage,
 }
 
 impl Empty {
@@ -141,7 +182,6 @@ impl Empty {
     pub fn message(self) -> &'static str {
         match self {
             Empty::NoUsage => "No usage recorded yet",
-            Empty::CodexUsage => CODEX_USAGE,
             Empty::Unavailable => UNAVAILABLE,
             Empty::No | Empty::NoCalls => "No calls in this range",
         }
@@ -149,7 +189,6 @@ impl Empty {
 }
 
 pub const UNAVAILABLE: &str = "Usage ledger unavailable: it was written by a newer version of the app";
-pub const CODEX_USAGE: &str = "Codex usage is not read yet; it comes in a later version";
 
 /// How a piece of a card's small text is colored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +271,7 @@ pub struct ProjectRow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionLine {
     pub id: SharedString,
+    pub source: Provider,
     pub short_id: SharedString,
     pub title: SharedString,
     pub project: SharedString,
@@ -239,7 +279,7 @@ pub struct SessionLine {
     /// What the session cost inside the range, not in all.
     pub cost: SharedString,
     /// The session table has a row for it (`AppRoot::refresh_usage` checks); without one its
-    /// transcript and its history are gone, and a click can only say so.
+    /// transcript and its history are gone.
     pub listed: bool,
 }
 
@@ -266,11 +306,11 @@ pub struct ChartSlot {
     pub span: Span,
     /// A Saturday or Sunday (daily).
     pub weekend: bool,
-    pub totals: Totals,
-    /// By `usage::model_slot`: the stacked segments.
-    pub by_model: [Totals; 5],
+    pub totals: UsageTotals,
+    /// The stacked segments, in the order of the chart's model labels.
+    pub by_model: Vec<UsageTotals>,
     /// Hourly: the same hour of the day before (the dashed box behind the bar).
-    pub ghost: Option<Totals>,
+    pub ghost: Option<UsageTotals>,
     /// Daily, any metric but the hit rate: the mean of the day and the six before it.
     pub average: Option<f64>,
     /// Daily: today's bar, still filling (`so far`).
@@ -286,11 +326,11 @@ impl ChartSlot {
     }
 
     /// The stacked segments in `metric`, bottom first (zero for a hit rate: it is a line).
-    pub fn stack(&self, metric: Metric) -> [f64; 5] {
-        match metric {
-            Metric::HitRate => [0.0; 5],
-            _ => self.by_model.map(|t| metric_value(&t, metric).unwrap_or(0.0)),
-        }
+    pub fn stack(&self, metric: Metric) -> impl Iterator<Item = f64> + '_ {
+        self.by_model.iter().map(move |t| match metric {
+            Metric::HitRate => 0.0,
+            _ => metric_value(t, metric).unwrap_or(0.0),
+        })
     }
 }
 
@@ -311,6 +351,7 @@ pub struct ChartData {
     /// Grid lines and their labels, from `y_min` to `y_max`.
     pub ticks: Vec<(f64, SharedString)>,
     pub legend: Vec<Legend>,
+    pub model_names: Vec<SharedString>,
     /// Today by the hour: where now is, in slots from the left edge (`11.88`), and `15:53`.
     pub now: Option<(f64, SharedString)>,
 }
@@ -331,7 +372,7 @@ pub struct UsageSnapshot {
     pub projects: Vec<ProjectRow>,
     pub sessions: Vec<SessionLine>,
     /// The raw totals of the range (tests compare them with the cards).
-    pub totals: Totals,
+    pub totals: UsageTotals,
 }
 
 /// `UsageFilter` from the filters the session table shares: project, CLI / SDK / BG, model.
@@ -347,24 +388,15 @@ pub fn usage_filter(filter: &Filter) -> UsageFilter {
     }
 }
 
-/// The two filters pick the same calls (`UsageFilter` has no `PartialEq`).
-pub fn same_filter(a: &UsageFilter, b: &UsageFilter) -> bool {
-    (&a.project, a.cli, a.sdk, a.bg, &a.model) == (&b.project, b.cli, b.sdk, b.bg, &b.model)
-}
-
 /// `metric` of `t`: dollars, tokens, or the share of In read from the cache (`None` without In).
-pub fn metric_value(t: &Totals, metric: Metric) -> Option<f64> {
+pub fn metric_value(t: &UsageTotals, metric: Metric) -> Option<f64> {
     match metric {
-        Metric::Cost => Some(t.cost.total()),
-        Metric::In => Some(t.tokens.input_total() as f64),
-        Metric::Out => Some(t.tokens.output as f64),
-        Metric::HitRate => hit_rate(&t.tokens),
+        Metric::Cost if t.codex.responses == 0 => Some(t.known_cost()),
+        Metric::Cost => t.visible_cost(),
+        Metric::In => Some(t.input() as f64),
+        Metric::Out => Some(t.output() as f64),
+        Metric::HitRate => t.hit_rate(),
     }
-}
-
-fn hit_rate(t: &Tokens) -> Option<f64> {
-    let input = t.input_total();
-    (input > 0).then(|| t.cache_read as f64 / input as f64)
 }
 
 /// `$1,234.56`
@@ -476,28 +508,31 @@ pub fn fmt_day_in(day: NaiveDate, year: i32) -> String {
 impl UsageSnapshot {
     /// Everything the view shows for `q`, at `now_ms` on the usage day `today` in `tz`.
     /// `available`: `None` until the store said whether this run has a ledger.
+    #[cfg(test)]
     pub fn build<T: TimeZone>(data: &UsageData, available: Option<bool>, q: &UsageQuery, now_ms: i64, today: NaiveDate, tz: &T) -> Self {
+        Self::build_mixed(data, &CodexUsageData::default(), available, q, now_ms, today, tz)
+    }
+
+    pub fn build_mixed<T: TimeZone>(claude: &UsageData, codex: &CodexUsageData, available: Option<bool>, q: &UsageQuery, now_ms: i64, today: NaiveDate, tz: &T) -> Self {
+        let data = UsageScope { claude, codex, query: q };
         let span = range_span(q.range, today, q.custom, q.day, tz);
         let range_label = range_label(q, span, today.year(), tz).into();
-        let chart = chart(data, q, span, now_ms, today, tz);
-        if available == Some(false) {
+        let has_usage = data.has_usage();
+        let ready = available == Some(true) || (q.source.matches(Provider::Codex) && data.has_codex_calls());
+        let summary = if ready { data.summary(span) } else { Summary::default() };
+        let groups = ModelGroups::new(&summary.by_model, data.dynamic_models());
+        let chart = chart(&data, &groups, span, now_ms, today, tz);
+        if available == Some(false) && !has_usage && q.source != Source::Codex {
             return UsageSnapshot { empty: Empty::Unavailable, span: Some(span), range_label, chart, ..Default::default() };
         }
-        let has_usage = available == Some(true) && data.sessions.values().any(|s| s.hours.iter().any(|h| h.responses > 0));
-        let empty = match (q.source, has_usage) {
-            (Source::Codex, _) => Some(Empty::CodexUsage),
-            (_, false) => Some(Empty::NoUsage),
-            _ => None,
-        };
-        if let Some(empty) = empty {
+        if !ready || !has_usage {
             let cards = CARD_LABELS.iter().map(|label| Card { label: (*label).into(), value: "—".into(), sub: Vec::new() }).collect();
-            return UsageSnapshot { empty, span: Some(span), range_label, cards, chart, ..Default::default() };
+            return UsageSnapshot { empty: Empty::NoUsage, span: Some(span), range_label, cards, chart, ..Default::default() };
         }
-        let summary = data.summary(span, &q.filter);
-        let previous = previous_span(q.range, span, now_ms, tz).map(|p| (p, data.series(&[p], &q.filter).remove(0).totals));
+        let previous = previous_span(q.range, span, now_ms, tz).map(|p| (p, data.series(&[p], 0, |_, _| None).remove(0).totals));
         let comparison = previous.map(|(p, totals)| (comparison_label(q, span, p, tz), totals));
         let t = summary.totals;
-        let total = t.cost.total();
+        let total = t.known_cost();
         UsageSnapshot {
             empty: if t.responses == 0 { Empty::NoCalls } else { Empty::No },
             span: Some(span),
@@ -505,7 +540,7 @@ impl UsageSnapshot {
             cards: cards(&summary, comparison.as_ref()),
             chart,
             parts: parts(&t),
-            models: models(&summary.by_model, &t),
+            models: models(&summary.by_model, &t, &groups),
             projects: projects(&summary.by_project, total, q.filter.project.as_deref()),
             sessions: summary.by_session.iter().take(TOP_SESSIONS).map(session_line).collect(),
             totals: t,
@@ -516,10 +551,10 @@ impl UsageSnapshot {
 const CARD_LABELS: [&str; 5] = ["Cost", "In", "Out", "Calls", "Sessions"];
 
 /// The cards for `summary`; `comparison`: what the period before is called and its totals.
-fn cards(summary: &agent_session_core::usage::Summary, comparison: Option<&(String, Totals)>) -> Vec<Card> {
+fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>) -> Vec<Card> {
     let t = &summary.totals;
     let earlier = comparison.filter(|(_, before)| before.responses > 0);
-    let compare = |value: f64, before: &dyn Fn(&Totals) -> f64, fmt: &dyn Fn(f64) -> String| -> Vec<(SharedString, Tone)> {
+    let compare = |value: f64, before: &dyn Fn(&UsageTotals) -> f64, fmt: &dyn Fn(f64) -> String| -> Vec<(SharedString, Tone)> {
         let Some((label, totals)) = earlier else { return vec![("no earlier data".into(), Tone::Plain)] };
         let prev = before(totals);
         let mut sub = vec![(format!("{label} {}", fmt(prev)).into(), Tone::Plain)];
@@ -529,59 +564,84 @@ fn cards(summary: &agent_session_core::usage::Summary, comparison: Option<&(Stri
         }
         sub
     };
-    let cost = t.cost.total();
-    let mut cost_sub = compare(cost, &|b| b.cost.total(), &fmt_money);
-    if t.unpriced_responses > 0 {
-        cost_sub.push((format!(" · {} calls unpriced", thousands(t.unpriced_responses)).into(), Tone::Warn));
+    let coverage = t.coverage();
+    let gap = coverage.partial + coverage.unknown;
+    let mut cost_sub = match earlier {
+        Some((label, before)) if (t.codex.responses + before.codex.responses > 0)
+            && (gap > 0 || before.coverage().complete_usd().is_none()) =>
+        {
+            vec![(format!("{label} {}", before.marked_cost(fmt_money)).into(), Tone::Plain)]
+        }
+        _ => compare(t.known_cost(), &|b| b.known_cost(), &fmt_money),
+    };
+    if gap > 0 {
+        let text = if t.codex.responses == 0 {
+            format!("{} calls unpriced", thousands(gap))
+        } else {
+            coverage_note(coverage)
+        };
+        cost_sub.push((format!(" · {text}").into(), Tone::Warn));
+    } else if t.codex.responses > 0 {
+        cost_sub.push((" · API estimate".into(), Tone::Plain));
     }
-    let tokens = &t.tokens;
-    let input_sub = match hit_rate(tokens) {
+    let input_sub = match t.hit_rate() {
         Some(hit) => format!(
             "cache read {} · cache write {} · uncached {}",
             fmt_pct(hit),
-            fmt_tokens(tokens.cache_write_5m + tokens.cache_write_1h),
-            fmt_tokens(tokens.input)
+            fmt_tokens(t.cache_write()),
+            fmt_tokens(t.uncached())
         ),
+        None if t.codex.unsplit > 0 => format!("{} calls missing input split", thousands(t.codex.unsplit)),
         None => String::new(),
     };
-    let output = tokens.output as f64;
-    let per_call = if t.responses > 0 { format!("{} per call", fmt_money(cost / t.responses as f64)) } else { String::new() };
-    let projects = match summary.projects {
+    let per_call = if t.responses > 0 && (gap == 0 || t.codex.responses == 0) {
+        format!("{} per call", fmt_money(t.known_cost() / t.responses as f64))
+    } else { String::new() };
+    let projects = match summary.by_project.len() {
         1 => "1 project".to_string(),
         n => format!("{n} projects"),
     };
     let plain = |text: String| if text.is_empty() { Vec::new() } else { vec![(text.into(), Tone::Plain)] };
     vec![
-        Card { label: "Cost".into(), value: fmt_money(cost).into(), sub: cost_sub },
-        Card { label: "In".into(), value: fmt_tokens(tokens.input_total()).into(), sub: plain(input_sub) },
-        Card { label: "Out".into(), value: fmt_tokens(tokens.output).into(), sub: compare(output, &|b| b.tokens.output as f64, &|v| fmt_tokens(v as u64)) },
+        Card { label: "Cost".into(), value: range_cost(*t).into(), sub: cost_sub },
+        Card { label: "In".into(), value: fmt_tokens(t.input()).into(), sub: plain(input_sub) },
+        Card { label: "Out".into(), value: fmt_tokens(t.output()).into(), sub: compare(t.output() as f64, &|b| b.output() as f64, &|v| fmt_tokens(v as u64)) },
         Card { label: "Calls".into(), value: thousands(t.responses).into(), sub: plain(per_call) },
-        Card { label: "Sessions".into(), value: thousands(summary.sessions as u64).into(), sub: plain(projects) },
+        Card { label: "Sessions".into(), value: thousands(summary.by_session.len() as u64).into(), sub: plain(projects) },
     ]
 }
 
 /// "Where the money goes": cache read, cache write (both lifetimes), output, uncached input, and
 /// web searches when there were any.
-fn parts(t: &Totals) -> Vec<PartRow> {
-    let (c, k) = (&t.cost, &t.tokens);
-    let total = c.total();
+fn parts(t: &UsageTotals) -> Vec<PartRow> {
+    let (c, d, k) = (t.claude.cost, t.codex_lines, t.claude.tokens);
+    let total = t.known_cost();
+    let amount = |claude, codex: Option<f64>| {
+        (t.codex.responses == 0 || t.claude.responses > t.claude.unpriced_responses || codex.is_some())
+            .then(|| claude + codex.unwrap_or_default())
+    };
+    let split_count = |n: u64| match (t.codex.unsplit, n) {
+        (0, n) => fmt_tokens(n),
+        (_, 0) => "—".into(),
+        (_, n) => format!("≥{}", fmt_tokens(n)),
+    };
     let mut rows = vec![
-        (Part::CacheRead, "Cache read", fmt_tokens(k.cache_read), c.cache_read),
-        (Part::CacheWrite, "Cache write", fmt_tokens(k.cache_write_5m + k.cache_write_1h), c.cache_write_5m + c.cache_write_1h),
-        (Part::Output, "Output", fmt_tokens(k.output), c.output),
-        (Part::Uncached, "Uncached input", fmt_tokens(k.input), c.input),
+        (Part::CacheRead, "Cache read", split_count(t.cache_read()), amount(c.cache_read, d.cache_read)),
+        (Part::CacheWrite, "Cache write", split_count(t.cache_write()), amount(c.cache_write_5m + c.cache_write_1h, d.cache_write)),
+        (Part::Output, "Output", fmt_tokens(t.output()), amount(c.output, d.output)),
+        (Part::Uncached, "Uncached input", if t.codex.unsplit == 0 { fmt_tokens(t.uncached()) } else { "—".into() }, amount(c.input, d.input)),
     ];
     if c.web_search > 0.0 || k.web_search > 0 {
-        rows.push((Part::WebSearch, "Web search", format!("{} searches", thousands(k.web_search)), c.web_search));
+        rows.push((Part::WebSearch, "Web search", format!("{} searches", thousands(k.web_search)), Some(c.web_search)));
     }
     rows.into_iter()
         .map(|(part, name, tokens, cost)| PartRow {
             part,
             name: name.into(),
             tokens: tokens.into(),
-            cost: fmt_money(cost).into(),
-            share: share(cost, total).into(),
-            fraction: if total > 0.0 { (cost / total) as f32 } else { 0.0 },
+            cost: cost.map_or("—".into(), fmt_money).into(),
+            share: cost.map_or("—".into(), |cost| share(cost, total)).into(),
+            fraction: if total > 0.0 { (cost.unwrap_or_default() / total) as f32 } else { 0.0 },
         })
         .collect()
 }
@@ -591,56 +651,58 @@ fn share(part: f64, total: f64) -> String {
 }
 
 /// One row per model by cost (fast and long prompts are in their model's row), then the total.
-fn models(by_model: &[(String, Totals)], total: &Totals) -> Vec<ModelRow> {
+fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &ModelGroups) -> Vec<ModelRow> {
     if by_model.is_empty() {
         return Vec::new();
     }
-    let cost = total.cost.total();
-    let row = |slot: Option<usize>, name: String, t: &Totals| ModelRow {
+    let cost = total.known_cost();
+    let row = |slot: Option<usize>, name: String, t: &UsageTotals| ModelRow {
         slot,
         name: name.into(),
         calls: thousands(t.responses).into(),
-        input: fmt_tokens(t.tokens.input_total()).into(),
-        hit: hit_rate(&t.tokens).map_or("—".into(), fmt_pct).into(),
-        output: fmt_tokens(t.tokens.output).into(),
-        // a model without a price: its calls cost nothing we know of
-        cost: if t.responses > 0 && t.unpriced_responses == t.responses { "—".into() } else { fmt_money(t.cost.total()).into() },
-        share: if slot.is_some() { share(t.cost.total(), cost).into() } else { "".into() },
+        input: fmt_tokens(t.input()).into(),
+        hit: t.hit_rate().map_or("—".into(), fmt_pct).into(),
+        output: fmt_tokens(t.output()).into(),
+        cost: if groups.slots.is_some() { t.marked_cost(fmt_money) } else { t.cost_label(fmt_money) }.into(),
+        share: if slot.is_some() { share(t.known_cost(), cost).into() } else { "".into() },
     };
-    let mut rows: Vec<ModelRow> = by_model.iter().map(|(model, t)| row(Some(model_slot(model)), display_name(model), t)).collect();
+    let mut rows: Vec<ModelRow> = by_model.iter().map(|(model, t)| row(groups.slot(model.0, &model.1), model.label(), t)).collect();
     rows.push(row(None, "Total".into(), total));
     rows
 }
 
 /// The `TOP_PROJECTS` most expensive projects, then `N other projects` for the rest.
-fn projects(by_project: &[agent_session_core::usage::ProjectUsage], total: f64, picked: Option<&str>) -> Vec<ProjectRow> {
-    let top = by_project.first().map_or(0.0, |p| p.totals.cost.total());
+fn projects(by_project: &[ProjectTotal], total: f64, picked: Option<&str>) -> Vec<ProjectRow> {
+    let top = by_project.first().map_or(0.0, |p| p.totals.known_cost());
     let mut rows: Vec<ProjectRow> = by_project
         .iter()
         .take(TOP_PROJECTS)
         .map(|p| {
-            let cost = p.totals.cost.total();
+            let cost = p.totals.known_cost();
             ProjectRow {
-                key: Some(p.key.clone().into()),
-                name: p.name.clone().into(),
+                key: Some(p.entry.key.clone().into()),
+                name: p.entry.name.clone().into(),
                 fraction: if top > 0.0 { (cost / top) as f32 } else { 0.0 },
-                cost: fmt_money(cost).into(),
+                cost: range_cost(p.totals).into(),
                 share: share(cost, total).into(),
-                sessions: thousands(p.sessions as u64).into(),
-                selected: picked.is_some_and(|picked| p.covers(picked)),
+                sessions: thousands(p.entry.sessions as u64).into(),
+                selected: picked.is_some_and(|picked| p.entry.covers(picked)),
             }
         })
         .collect();
     let rest = &by_project[by_project.len().min(TOP_PROJECTS)..];
     if !rest.is_empty() {
-        let cost: f64 = rest.iter().map(|p| p.totals.cost.total()).sum();
-        let sessions: usize = rest.iter().map(|p| p.sessions).sum();
+        let mut totals = UsageTotals::default();
+        for project in rest {
+            totals.add(project.totals);
+        }
+        let sessions: usize = rest.iter().map(|p| p.entry.sessions).sum();
         rows.push(ProjectRow {
             key: None,
             name: format!("{} other projects", rest.len()).into(),
             fraction: 0.0,
-            cost: fmt_money(cost).into(),
-            share: share(cost, total).into(),
+            cost: range_cost(totals).into(),
+            share: share(totals.known_cost(), total).into(),
             sessions: thousands(sessions as u64).into(),
             selected: false,
         });
@@ -648,14 +710,19 @@ fn projects(by_project: &[agent_session_core::usage::ProjectUsage], total: f64, 
     rows
 }
 
-fn session_line(s: &agent_session_core::usage::SessionTotal) -> SessionLine {
+fn range_cost(totals: UsageTotals) -> String {
+    if totals.codex.responses == 0 { fmt_money(totals.known_cost()) } else { totals.marked_cost(fmt_money) }
+}
+
+fn session_line(s: &SessionTotal) -> SessionLine {
     SessionLine {
-        id: s.id.clone().into(),
-        short_id: s.id.chars().take(8).collect::<String>().into(),
+        id: s.id.row_key().to_owned().into(),
+        source: s.id.provider(),
+        short_id: s.id.native().chars().take(8).collect::<String>().into(),
         title: if s.title.trim().is_empty() { "(untitled)".into() } else { s.title.clone().into() },
         project: s.project_name.clone().into(),
-        input: fmt_tokens(s.totals.tokens.input_total()).into(),
-        cost: fmt_money(s.totals.cost.total()).into(),
+        input: fmt_tokens(s.totals.input()).into(),
+        cost: range_cost(s.totals).into(),
         listed: true,
     }
 }
@@ -701,11 +768,12 @@ fn comparison_label<T: TimeZone>(q: &UsageQuery, span: Span, previous: Span, tz:
 }
 
 /// The chart: by the hour for a range of one day, else by the day.
-fn chart<T: TimeZone>(data: &UsageData, q: &UsageQuery, span: Span, now_ms: i64, today: NaiveDate, tz: &T) -> ChartData {
+fn chart<T: TimeZone>(data: &UsageScope, groups: &ModelGroups, span: Span, now_ms: i64, today: NaiveDate, tz: &T) -> ChartData {
+    let q = data.query;
     let first = usage_day(span.from_ms, tz);
     let hourly = first == last_day(span, tz);
     let metric = q.metric;
-    let mut slots = if hourly { hour_chart(data, q, first, now_ms, today, tz) } else { day_chart(data, q, span, today, tz) };
+    let mut slots = if hourly { hour_chart(data, groups, first, now_ms, today, tz) } else { day_chart(data, groups, span, today, tz) };
     if metric == Metric::HitRate {
         for slot in &mut slots {
             slot.average = None;
@@ -718,9 +786,9 @@ fn chart<T: TimeZone>(data: &UsageData, q: &UsageQuery, span: Span, now_ms: i64,
     if metric == Metric::HitRate {
         legend.push(Legend::HitRate);
     } else {
-        for slot in 0..MODEL_SLOT_NAMES.len() {
+        for (slot, name) in groups.names.iter().enumerate() {
             if slots.iter().any(|s| s.by_model[slot].responses > 0) {
-                legend.push(Legend::Model(slot, MODEL_SLOT_NAMES[slot].into()));
+                legend.push(Legend::Model(slot, name.clone()));
             }
         }
         // the dashed box and line only when there is one to see
@@ -757,6 +825,7 @@ fn chart<T: TimeZone>(data: &UsageData, q: &UsageQuery, span: Span, now_ms: i64,
         y_max,
         ticks,
         legend,
+        model_names: groups.names.clone(),
         now,
     }
 }
@@ -777,11 +846,11 @@ fn slot_of(span: Span, label: String, day: NaiveDate, t: SlotTotals) -> ChartSlo
 }
 
 /// The hours of `day`, each with the same clock hour of the day before behind it.
-fn hour_chart<T: TimeZone>(data: &UsageData, q: &UsageQuery, day: NaiveDate, now_ms: i64, today: NaiveDate, tz: &T) -> Vec<ChartSlot> {
+fn hour_chart<T: TimeZone>(data: &UsageScope, groups: &ModelGroups, day: NaiveDate, now_ms: i64, today: NaiveDate, tz: &T) -> Vec<ChartSlot> {
     let spans = hour_slots(day, tz);
     let before_spans = hour_slots(day - Duration::days(1), tz);
-    let before = data.series(&before_spans, &q.filter);
-    let series = data.series(&spans, &q.filter);
+    let before = data.series(&before_spans, 0, |_, _| None);
+    let series = data.series(&spans, groups.names.len(), |source, name| groups.slot(source, name));
     let facing = same_clock_hours(&spans, &before_spans, tz);
     spans
         .iter()
@@ -819,24 +888,30 @@ fn same_clock_hours<T: TimeZone>(hours: &[Span], before: &[Span], tz: &T) -> Vec
 }
 
 /// A bar a day, with the moving average of the day and the six before (outside the range too).
-fn day_chart<T: TimeZone>(data: &UsageData, q: &UsageQuery, span: Span, today: NaiveDate, tz: &T) -> Vec<ChartSlot> {
+fn day_chart<T: TimeZone>(data: &UsageScope, groups: &ModelGroups, span: Span, today: NaiveDate, tz: &T) -> Vec<ChartSlot> {
     let lead = (AVERAGE_DAYS - 1) as i64;
     let first = usage_day(span.from_ms, tz);
     let wider = Span { from_ms: day_start_ms(first - Duration::days(lead), tz), until_ms: span.until_ms };
     let days = day_slots(wider, tz);
-    let series = data.series(&days.iter().map(|(_, s)| *s).collect::<Vec<_>>(), &q.filter);
-    let values: Vec<f64> = series.iter().map(|t| metric_value(&t.totals, q.metric).unwrap_or(0.0)).collect();
+    let series = data.series(&days.iter().map(|(_, s)| *s).collect::<Vec<_>>(), groups.names.len(), |source, name| groups.slot(source, name));
+    let values: Vec<f64> = series.iter().map(|t| metric_value(&t.totals, data.query.metric).unwrap_or(0.0)).collect();
     let average = moving_average(&values, AVERAGE_DAYS);
+    let comparable = series.iter().map(|s| {
+        let c = s.totals.coverage();
+        s.totals.codex.responses == 0 || c.complete_usd().is_some()
+    }).collect::<Vec<_>>();
     days.into_iter()
         .zip(series)
         .zip(average)
+        .enumerate()
         .skip(lead as usize)
-        .map(|(((day, span), t), average)| {
+        .map(|(ix, (((day, span), t), average))| {
             let label = if day == today { "Today".to_string() } else { day.format("%m-%d").to_string() };
             let mut slot = slot_of(span, label, day, t);
             slot.weekend = matches!(day.weekday(), Weekday::Sat | Weekday::Sun);
             slot.partial = day == today;
-            slot.average = Some(average);
+            let covered = data.query.metric != Metric::Cost || comparable[ix.saturating_sub(lead as usize)..=ix].iter().all(|&ok| ok);
+            slot.average = covered.then_some(average);
             slot
         })
         .collect()
@@ -892,7 +967,10 @@ impl AppRoot {
     pub(crate) fn usage_query(&self, cx: &App) -> UsageQuery {
         let u = &self.usage_view;
         let filter = self.current_filter(cx);
-        UsageQuery { range: u.range, custom: u.custom, day: u.day, metric: u.metric, filter: usage_filter(&filter), source: filter.source }
+        UsageQuery {
+            range: u.range, custom: u.custom, day: u.day, metric: u.metric,
+            filter: usage_filter(&filter), source: filter.source, kinds: filter.kinds, aliases: filter.aliases,
+        }
     }
 
     /// Build the view again: after new usage, a filter, range or metric change, a new usage day,
@@ -905,24 +983,22 @@ impl AppRoot {
         }
         let started = Instant::now();
         let query = self.usage_query(cx);
-        let mut snapshot = UsageSnapshot::build(&self.usage, self.usage_available, &query, crate::now_ms(), self.usage_day, &Local);
+        let mut snapshot = UsageSnapshot::build_mixed(&self.usage, &self.codex_usage, self.usage_available, &query, crate::now_ms(), self.usage_day, &Local);
         let delegate = self.table.read(cx).delegate();
         for line in &mut snapshot.sessions {
             line.listed = delegate.row_by_id(&line.id).is_some();
         }
         let u = &mut self.usage_view;
-        u.projects = self.usage.project_entries();
+        (u.projects, u.models, u.kind_counts) = (UsageScope { claude: &self.usage, codex: &self.codex_usage, query: &query }).menus();
         u.projects.sort_by_cached_key(|p| p.name.to_lowercase());
-        u.models = self.usage.model_entries();
         u.models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        u.kind_counts = usage_kind_counts(&self.usage);
         if snapshot != u.snapshot {
             let t = &snapshot.totals;
             println!(
                 "usage view: {} · {} calls · {} · built in {:.1}ms",
                 snapshot.range_label,
                 t.responses,
-                fmt_money(t.cost.total()),
+                t.marked_cost(fmt_money),
                 started.elapsed().as_secs_f64() * 1000.0
             );
             u.snapshot = snapshot;
@@ -1051,7 +1127,7 @@ impl AppRoot {
                     resizable_panel()
                         .size(px(DETAIL_W))
                         .size_range(px(DRAWER_MIN_W)..px(DRAWER_MAX_W))
-                        .child(div().size_full().border_l_1().border_color(style::border()).child(self.render_detail(cx))),
+                        .child(div().size_full().border_l_1().border_color(style::border()).child(self.render_usage_drawer(cx))),
                 ),
         )
     }
@@ -1076,7 +1152,7 @@ impl AppRoot {
         for (ix, (metric, label)) in METRIC_BUTTONS.iter().copied().enumerate() {
             metrics = metrics.child(segment(("usage-metric", ix), label, u.metric == metric).on_click(cx.listener(move |this, _, _, cx| this.set_usage_metric(metric, cx))));
         }
-        let no_usage = matches!(u.snapshot.empty, Empty::NoUsage | Empty::CodexUsage);
+        let no_usage = u.snapshot.empty == Empty::NoUsage;
         let area = div().id(CHART_ID).w_full().h(px(CHART_H)).flex_none();
         let area = if no_usage {
             area.flex().items_center().justify_center().text_size(px(12.5)).text_color(style::muted()).child(u.snapshot.empty.message())
@@ -1135,7 +1211,7 @@ impl AppRoot {
         });
         panel()
             .child(panel_head("Where the money goes", ""))
-            .when(!snap.parts.is_empty() && snap.totals.cost.total() > 0.0, |el| el.child(bar))
+            .when(!snap.parts.is_empty() && snap.totals.known_cost() > 0.0, |el| el.child(bar))
             .child(head)
             .children(rows)
             .when(snap.parts.is_empty() || snap.totals.responses == 0, |el| el.child(empty_note(snap.empty)))
@@ -1144,6 +1220,7 @@ impl AppRoot {
     /// One row a model by cost, then the total.
     fn render_models(&self, cx: &App) -> Div {
         let snap = &self.usage_view.snapshot;
+        let cost_width = if snap.totals.codex.responses > 0 { NUM_W + 16. } else { NUM_W };
         let rows = snap.models.iter().map(|r| {
             let total = r.slot.is_none();
             let name = match r.slot {
@@ -1156,12 +1233,12 @@ impl AppRoot {
                 .child(num_cell(r.input.clone(), cx))
                 .child(num_cell(r.hit.clone(), cx))
                 .child(num_cell(r.output.clone(), cx))
-                .child(num_cell(r.cost.clone(), cx))
+                .child(num_cell(r.cost.clone(), cx).w(px(cost_width)).whitespace_nowrap())
                 .child(num_cell(r.share.clone(), cx))
         });
         panel()
             .child(panel_head("By model", ""))
-            .child(header_row("Model", &["Calls", "In", "Hit", "Out", "Cost", "Share"]))
+            .child(header_row_with_cost("Model", &["Calls", "In", "Hit", "Out", "Cost", "Share"], cost_width))
             .children(rows)
             .when(snap.models.is_empty(), |el| el.child(empty_note(snap.empty)))
     }
@@ -1224,7 +1301,7 @@ impl AppRoot {
     /// that says why.
     fn render_sessions(&self, cx: &mut Context<Self>) -> Div {
         let snap = &self.usage_view.snapshot;
-        let opened = self.usage_drawer.session.as_ref().filter(|_| self.usage_drawer.open).map(|row| row.id.clone());
+        let opened = self.usage_drawer.row_key().filter(|_| self.usage_drawer.open);
         let rows: Vec<Stateful<Div>> = snap.sessions.iter().enumerate().map(|(ix, s)| {
             let short_id = div()
                 .id(("usage-session-id", ix))
@@ -1237,6 +1314,7 @@ impl AppRoot {
             let cell = h_flex()
                 .gap(px(8.))
                 .min_w_0()
+                .when(s.source == Provider::Codex, |el| el.child(style::codex_badge(cx)))
                 .child(short_id)
                 .child(div().min_w_0().truncate().child(s.title.clone()))
                 .child(div().flex_none().max_w(px(140.)).truncate().text_size(px(11.5)).text_color(style::muted()).child(s.project.clone()));
@@ -1246,7 +1324,7 @@ impl AppRoot {
                 .cursor_pointer()
                 .hover(|s| s.bg(style::hover_bg()))
                 .when(ix == 0, |el| el.debug_selector(|| SESSION_LINE_SELECTOR.into()))
-                .child(table_row(false, opened.as_deref() == Some(s.id.as_ref())).child(name_cell(cell)).child(num_cell(s.input.clone(), cx)).child(num_cell(s.cost.clone(), cx)))
+                .child(table_row(false, opened == Some(s.id.as_ref())).child(name_cell(cell)).child(num_cell(s.input.clone(), cx)).child(num_cell(s.cost.clone(), cx)))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_in_drawer(&id, window, cx)))
         }).collect();
         panel()
@@ -1322,7 +1400,7 @@ fn render_cards(cards: &[Card], narrow: bool, mut jump: Option<Stateful<Div>>, c
 }
 
 fn render_legend(legend: &[Legend]) -> Div {
-    let mut row = h_flex().gap(px(12.)).text_size(px(11.5)).text_color(style::text_secondary());
+    let mut row = h_flex().flex_wrap().gap_x(px(12.)).gap_y(px(4.)).text_size(px(11.5)).text_color(style::text_secondary());
     for entry in legend {
         let (mark, name): (Div, SharedString) = match entry {
             Legend::Model(slot, name) => (swatch(style::model_color(*slot)), name.clone()),
@@ -1330,7 +1408,7 @@ fn render_legend(legend: &[Legend]) -> Div {
             Legend::Average => (div().w(px(14.)).h(px(0.)).border_t_2().border_dashed().border_color(style::chart_average()), "7-day average".into()),
             Legend::HitRate => (div().w(px(14.)).h(px(2.)).bg(style::model_color(0)), "hit rate".into()),
         };
-        row = row.child(h_flex().gap(px(5.)).items_center().child(mark).child(name));
+        row = row.child(h_flex().flex_none().gap(px(5.)).items_center().child(mark).child(name));
     }
     row
 }
@@ -1363,6 +1441,10 @@ fn panel_head(title: &'static str, sub: &'static str) -> Div {
 
 /// The header: the first column on the left, the number columns right-aligned.
 fn header_row(first: &'static str, numbers: &[&'static str]) -> Div {
+    header_row_with_cost(first, numbers, NUM_W)
+}
+
+fn header_row_with_cost(first: &'static str, numbers: &[&'static str], cost_width: f32) -> Div {
     let mut row = h_flex()
         .w_full()
         .h(px(24.))
@@ -1374,7 +1456,11 @@ fn header_row(first: &'static str, numbers: &[&'static str]) -> Div {
         .border_color(style::row_border())
         .child(div().flex_1().min_w_0().child(first));
     for name in numbers {
-        let w = if name.is_empty() { 100. } else { NUM_W };
+        let w = match *name {
+            "" => 100.,
+            "Cost" => cost_width,
+            _ => NUM_W,
+        };
         row = row.child(div().w(px(w)).flex_none().text_right().child(*name));
     }
     row
@@ -1436,22 +1522,6 @@ fn part_color(part: Part) -> Hsla {
     }
 }
 
-/// Sessions with calls in the ledger by kind: CLI, SDK, BG.
-fn usage_kind_counts(data: &UsageData) -> [usize; 3] {
-    use agent_session_core::session::SessionKind;
-    let mut counts = [0; 3];
-    for s in data.sessions.values().filter(|s| s.hours.iter().any(|h| h.responses > 0)) {
-        match SessionKind::from_metadata(s.session.is_background, s.session.entrypoint.as_deref()) {
-            SessionKind::Cli => counts[0] += 1,
-            SessionKind::Sdk => counts[1] += 1,
-            SessionKind::Background => counts[2] += 1,
-            // from_metadata gives none of the others
-            _ => {}
-        }
-    }
-    counts
-}
-
 /// The steps of the Usage view's autoplay (`ASM_USAGE_VIEW_AUTOPLAY`), in order.
 pub const AUTOPLAY_STEPS: [&str; 18] = [
     "today",
@@ -1475,6 +1545,7 @@ pub const AUTOPLAY_STEPS: [&str; 18] = [
 ];
 /// The window width of the autoplay's `narrow` step: under `NARROW_W`, so the panels stack.
 const AUTOPLAY_NARROW_W: f32 = 900.;
+const CODEX_AUTOPLAY_STEPS: [&str; 5] = ["mixed", "codex-drawer", "codex-jump", "codex-partial", "codex-cost"];
 /// The window width of `sessions-narrow`: the session table's toolbar takes more than one row.
 const AUTOPLAY_SESSIONS_NARROW_W: f32 = 700.;
 
@@ -1514,13 +1585,17 @@ impl AppRoot {
                 && !this.today_label.is_empty()
                 && matches!(this.index_status, crate::IndexStatus::Idle(_))
                 && this.usage_drawer.detail.load != crate::detail::Load::Loading
+                && this.codex_cost_settled()
         };
         cx.spawn_in(window, async move |this, cx| {
             if !crate::autoplay_wait(&this, cx, 1200, |this, _| settled(this)).await {
                 println!("autoplay-usage-view: never settled");
                 return;
             }
-            for step in AUTOPLAY_STEPS.iter().filter(|s| only.as_ref().is_none_or(|only| only.iter().any(|o| o == *s))) {
+            let requested = |step: &&str| only.as_ref().is_some_and(|only| only.iter().any(|name| name == *step));
+            let steps = AUTOPLAY_STEPS.into_iter().filter(|step| only.is_none() || requested(step))
+                .chain(CODEX_AUTOPLAY_STEPS.into_iter().filter(requested));
+            for step in steps {
                 let Ok(done) = this.update_in(cx, |this, window, cx| this.usage_autoplay_step(step, window, cx)) else { return };
                 let restore = match done {
                     Ok(restore) => restore,
@@ -1578,7 +1653,7 @@ impl AppRoot {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s.totals.responses > 0)
-                    .max_by(|a, b| a.1.totals.cost.total().total_cmp(&b.1.totals.cost.total()))
+                    .max_by(|a, b| a.1.totals.known_cost().total_cmp(&b.1.totals.known_cost()))
                     .map(|(ix, _)| ix);
                 let ix = highest.or_else(|| chart.now.as_ref().map(|(at, _)| *at as usize)).ok_or("no bar with calls")?;
                 self.usage_view.hover = Some(ix);
@@ -1586,7 +1661,7 @@ impl AppRoot {
             }
             "drill" => {
                 let chart = &self.usage_view.snapshot.chart;
-                let day = chart.slots.iter().filter(|s| s.totals.responses > 0).max_by(|a, b| a.totals.cost.total().total_cmp(&b.totals.cost.total())).map(|s| s.day);
+                let day = chart.slots.iter().filter(|s| s.totals.responses > 0).max_by(|a, b| a.totals.known_cost().total_cmp(&b.totals.known_cost())).map(|s| s.day);
                 let day = day.ok_or("no day with calls")?;
                 if !self.drill_into_day(day, cx) {
                     return Err(format!("{day} did not open"));
@@ -1636,6 +1711,48 @@ impl AppRoot {
                 self.usage_view.date_picker.update(cx, |picker, cx| picker.set_date((first, last), window, cx));
                 self.set_usage_custom_range(first, last, cx);
             }
+            "mixed" => {
+                self.set_source(Source::All, cx);
+                self.set_view(MainView::Usage, window, cx);
+                range(self, UsageRange::Days30, cx);
+                let totals = self.usage_view.snapshot.totals;
+                if totals.claude.responses == 0 || totals.codex.responses == 0 {
+                    return Err("the range needs usage from both sources".into());
+                }
+            }
+            "codex-drawer" => {
+                self.set_view(MainView::Usage, window, cx);
+                self.set_source(Source::Codex, cx);
+                range(self, UsageRange::Days30, cx);
+                let id = self.usage_view.snapshot.sessions.iter().find(|s| s.listed && s.source == Provider::Codex)
+                    .map(|s| s.id.clone()).ok_or("no listed Codex owner in this range")?;
+                self.set_detail_tab(crate::detail::DetailTab::Metadata, cx);
+                self.open_in_drawer(&id, window, cx);
+            }
+            "codex-jump" => {
+                let id = self.usage_drawer.row_key().filter(|id| SessionId::from_row_key(id).provider() == Provider::Codex)
+                    .ok_or("Codex drawer is closed")?.to_owned();
+                self.reveal_session(&id, window, cx);
+                if !self.selected.as_ref().is_some_and(|row| row.id == id) {
+                    return Err("the Codex owner was not selected".into());
+                }
+            }
+            "codex-partial" => {
+                let native = std::env::var("ASM_USAGE_VIEW_CODEX_ID").map_err(|_| "set ASM_USAGE_VIEW_CODEX_ID to a partially priced Codex thread")?;
+                let id = SessionId::codex(native);
+                self.reveal_session(id.row_key(), window, cx);
+                let row = self.selected.as_ref().filter(|row| row.session_id == id).ok_or("the partial Codex thread is not listed")?;
+                if !row.cost_fmt.ends_with('*') {
+                    return Err("the thread needs an estimated subtotal with pricing gaps".into());
+                }
+                self.set_detail_tab(crate::detail::DetailTab::Metadata, cx);
+            }
+            "codex-cost" => {
+                if self.view != MainView::Sessions || !self.selected.as_ref().is_some_and(|row| row.is_codex()) {
+                    return Err("select a Codex thread with codex-jump or codex-partial".into());
+                }
+                self.set_detail_tab(crate::detail::DetailTab::Cost, cx);
+            }
             other => return Err(format!("unknown step {other}")),
         }
         Ok(None)
@@ -1659,7 +1776,6 @@ impl AppRoot {
             Empty::NoUsage => "no-usage",
             Empty::NoCalls => "no-calls",
             Empty::Unavailable => "unavailable",
-            Empty::CodexUsage => "codex",
         };
         let metric = match u.metric {
             Metric::Cost => "cost",
@@ -1670,7 +1786,7 @@ impl AppRoot {
         // Today's cost card against the status bar's Today: the same number (acceptance 3)
         let today_matches = match (u.range, self.usage_available) {
             (UsageRange::Today, Some(true)) if u.day.is_none() && self.current_filter(cx).project.is_none() => {
-                if (snap.totals.cost.total() - self.today.cost.total()).abs() < 0.005 { "yes" } else { "no" }
+                if (snap.totals.known_cost() - self.today.known_cost()).abs() < 0.005 { "yes" } else { "no" }
             }
             _ => "-",
         };
@@ -1695,14 +1811,14 @@ impl AppRoot {
         let usage_sessions = snap.cards.iter().find(|c| c.label == "Sessions").map_or(String::from("-"), |c| c.value.replace(',', ""));
         format!(
             "view={} range={} metric={metric} chart={}/{} hover={} empty={empty} calls={} cost={} project={} width={:.0} {} today-matches={today_matches} \
-             active={} updated={} rows={} selected={} detail={} focus={focus} drawer={} drawer-load={drawer_load} usage-sessions={usage_sessions} toolbar={}",
+             active={} updated={} rows={} selected={} detail={} focus={focus} drawer={} drawer-load={drawer_load} usage-sessions={usage_sessions} toolbar={} claude-calls={} codex-calls={} selected-key={} selected-cost={} tab={}",
             if self.view == MainView::Usage { "usage" } else { "sessions" },
             snap.range_label,
             if chart.hourly { "hourly" } else { "daily" },
             chart.slots.len(),
             u.hover.map_or("-".to_string(), |ix| ix.to_string()),
             snap.totals.responses,
-            fmt_money(snap.totals.cost.total()),
+            fmt_money(snap.totals.known_cost()),
             self.current_filter(cx).project.as_deref().unwrap_or("-"),
             window.viewport_size().width.as_f32(),
             self.today_label,
@@ -1716,6 +1832,11 @@ impl AppRoot {
                 (MainView::Usage, _) => "-".to_string(),
                 (MainView::Sessions, (rows, inside)) => format!("{rows}/{}", if inside { "inside" } else { "overflow" }),
             },
+            snap.totals.claude.responses,
+            snap.totals.codex.responses,
+            self.selected.as_ref().map_or("-", |row| row.id.as_ref()),
+            self.selected.as_ref().map_or("-", |row| row.cost_fmt.as_ref()),
+            self.shown_detail().tab.label(),
         )
     }
 }
@@ -1724,7 +1845,7 @@ impl AppRoot {
 pub(crate) mod tests {
     use core::prelude::v1::test;
 
-    use agent_session_core::model::{HourlyUsage, LedgerSession, SessionUsage};
+    use agent_session_core::model::{HourlyUsage, LedgerSession, SessionUsage, Tokens};
     use agent_session_core::pricing::{price, price_tokens};
     use chrono::{FixedOffset, Timelike};
 
@@ -1796,7 +1917,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn query(range: UsageRange) -> UsageQuery {
-        UsageQuery { range, custom: None, day: None, metric: Metric::Cost, filter: UsageFilter::default(), source: Source::All }
+        UsageQuery { range, custom: None, day: None, metric: Metric::Cost, filter: UsageFilter::default(), source: Source::All, kinds: KindSet::default(), aliases: TableAliases::default() }
     }
 
     pub(crate) fn build(data: &UsageData, q: &UsageQuery) -> UsageSnapshot {
@@ -1843,11 +1964,11 @@ pub(crate) mod tests {
     #[test]
     fn the_cost_breakdown_and_the_model_table_add_up_to_the_cost() {
         let snap = build(&two_days(), &query(UsageRange::Today));
-        let total = snap.totals.cost.total();
-        assert_eq!(snap.totals.tokens.input_total(), snap.totals.tokens.input + snap.totals.tokens.cache_write_5m + snap.totals.tokens.cache_write_1h + snap.totals.tokens.cache_read);
+        let total = snap.totals.known_cost();
+        assert_eq!(snap.totals.claude.tokens.input_total(), snap.totals.claude.tokens.input + snap.totals.claude.tokens.cache_write_5m + snap.totals.claude.tokens.cache_write_1h + snap.totals.claude.tokens.cache_read);
         let names: Vec<&str> = snap.parts.iter().map(|p| p.name.as_ref()).collect();
         assert_eq!(names, ["Cache read", "Cache write", "Output", "Uncached input"], "no web search: no row for it");
-        let t = snap.totals.cost;
+        let t = snap.totals.claude.cost;
         let lines = [t.cache_read, t.cache_write_5m + t.cache_write_1h, t.output, t.input];
         for (row, line) in snap.parts.iter().zip(lines) {
             assert_eq!(row.cost.as_ref(), fmt_money(line));
@@ -1880,21 +2001,105 @@ pub(crate) mod tests {
         assert_eq!(snap.cards[0].sub_text(), format!("day before {} · {delta}", fmt_money(cost(OPUS, 4))));
     }
 
-    /// Source = Codex: the ledger holds Claude's calls only (Codex's usage comes in P3), so the
-    /// view is empty with a note that says so, not that no usage was recorded. Claude's source
-    /// shows what All does.
     #[test]
-    fn the_codex_source_shows_no_usage_and_says_it_is_not_read_yet() {
+    fn the_codex_source_without_any_codex_calls_shows_an_empty_ledger() {
         let mut q = query(UsageRange::Today);
         q.source = Source::Codex;
         let codex = build(&two_days(), &q);
-        assert_eq!(codex.empty, Empty::CodexUsage);
+        assert_eq!(codex.empty, Empty::NoUsage);
         assert!(codex.cards.iter().all(|c| c.value == "—"), "{:?}", codex.cards);
-        assert_eq!(codex.empty.message(), CODEX_USAGE);
+        assert_eq!(codex.empty.message(), "No usage recorded yet");
         assert!(codex.sessions.is_empty() && codex.projects.is_empty());
         q.source = Source::Claude;
         let claude = build(&two_days(), &q);
-        assert_eq!((claude.empty, claude.totals.cost.total()), (Empty::No, build(&two_days(), &query(UsageRange::Today)).totals.cost.total()));
+        assert_eq!((claude.empty, claude.totals.known_cost()), (Empty::No, build(&two_days(), &query(UsageRange::Today)).totals.known_cost()));
+    }
+
+    #[test]
+    fn mixed_usage_filters_and_groups_models_without_losing_other_calls() {
+        use agent_session_core::model::{CodexHourly, CodexTotals, CostCoverage};
+        use agent_session_core::usage::{CodexUsageData, CodexSessionUsage};
+        let hour = ms("2026-11-16T09:00:00+08:00").div_euclid(3_600_000);
+        let totals = CodexTotals { responses: 1, input: 100, output: 10, cost: CostCoverage {
+            unknown: 1, ..Default::default()
+        }, ..Default::default() };
+        let owner = |id: &str, project: &str, originator: &str, models: Vec<String>| CodexSessionUsage {
+            id: id.into(),
+            thread: Some(agent_session_core::codex::ledger::LedgerThread {
+                id: id.into(), project_path: Some(project.into()),
+                facts: agent_session_core::model::CodexThread { originator: Some(originator.into()), ..Default::default() },
+                cwd: None, title: None, first_prompt: String::new(), started_at: None,
+                updated_at: 0, model: None, cli_version: None, git_branch: None,
+            }),
+            hours: models.into_iter().map(|model| CodexHourly { model, hour, totals, ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let mut codex = CodexUsageData::default();
+        codex.replace_all(vec![
+            owner("s1", "/p/alpha", "codex-tui", (0..8).map(|n| format!("example-{n}")).collect()),
+            owner("x", "/p/beta", "codex_exec", vec!["example-1".into()]),
+        ]);
+        let claude = two_days();
+        let mut q = query(UsageRange::Today);
+        let build_mixed = |q: &UsageQuery| UsageSnapshot::build_mixed(&claude, &codex, Some(true), q, now(), day("2026-11-16"), &tz());
+        let mixed = build_mixed(&q);
+        assert_eq!(mixed.totals.responses, 13);
+        assert!(mixed.cards[0].sub_text().contains("9 calls unpriced"));
+        assert!(mixed.chart.legend.iter().any(|entry| matches!(entry, Legend::Model(_, name) if name == "Other models")));
+        assert_eq!(mixed.chart.slots[5].by_model.iter().map(|t| t.responses).sum::<u64>(), 12);
+        q.source = Source::Codex;
+        q.filter.project = Some("/p/alpha".into());
+        q.filter.model = Some("example-1".into());
+        let found = build_mixed(&q);
+        assert_eq!(found.cards[0].value, "—");
+        assert_eq!(found.empty, Empty::No);
+        assert_eq!(found.sessions[0].id, "codex:s1");
+        q.kinds.cli = false;
+        let none = build_mixed(&q);
+        assert_eq!((none.empty, none.cards[0].value.as_ref()), (Empty::NoCalls, "$0.00"));
+        q.source = Source::Claude;
+        q.filter.project = None;
+        q.filter.model = Some(OPUS.into());
+        assert_eq!(build_mixed(&q).totals.responses, 3, "Claude still filters by its normalized models");
+        q.filter.cli = false;
+        assert_eq!(build_mixed(&q).totals.responses, 0, "Kind applies to Claude too");
+    }
+
+    #[test]
+    fn today_and_the_menu_bar_include_both_ledgers_from_local_four() {
+        use agent_session_core::model::{CodexHourly, CodexTotals, CostCoverage};
+        use agent_session_core::usage::CodexSessionUsage;
+        use crate::resident::{ResidentView, ScanRecord};
+        use crate::usage_data::today_totals;
+
+        let claude = ledger(&[
+            Calls { session: "same", project: "a", at: "2026-11-16T03:00:00+08:00", model: OPUS, n: 8 },
+            Calls { session: "same", project: "a", at: "2026-11-16T04:00:00+08:00", model: OPUS, n: 1 },
+        ]);
+        let bucket = |at: &str, responses, amount, unknown| CodexHourly {
+            hour: ms(at).div_euclid(3_600_000),
+            totals: CodexTotals { responses, input: 2_000, cache_read: 1_000, output: 500,
+                cost: CostCoverage { estimated_usd: amount, complete: responses - unknown, unknown, ..Default::default() },
+                ..Default::default()
+            }, ..Default::default()
+        };
+        let mut codex = CodexUsageData::default();
+        codex.replace_all(vec![CodexSessionUsage {
+            id: "same".into(),
+            hours: vec![
+                bucket("2026-11-16T03:00:00+08:00", 10, Some(50.0), 0),
+                bucket("2026-11-16T04:00:00+08:00", 1, Some(3.0), 0),
+                bucket("2026-11-16T15:00:00+08:00", 1, None, 1),
+                bucket("2026-11-16T16:00:00+08:00", 10, Some(50.0), 0),
+            ], ..Default::default()
+        }]);
+        let t = today_totals(&claude, &codex, day("2026-11-16"), now(), &tz());
+        assert_eq!((t.responses, t.claude.responses, t.codex.responses, t.input(), t.output()), (3, 1, 2, 56_000, 1_500));
+        assert_eq!(t.coverage().unknown, 1);
+        let menu = ResidentView::new(Some(&t), &ScanRecord::default(), false);
+        assert_eq!(menu.title, "$3*");
+        assert_eq!(menu.today, format!("Today  {}* (estimated subtotal · 1 calls unpriced)", agent_session_core::format::fmt_usd(cost(OPUS, 1) + 3.0)));
+        assert_eq!(menu.tokens, "In 56k · Out 2k");
     }
 
     #[test]
@@ -1935,8 +2140,10 @@ pub(crate) mod tests {
         assert_eq!(snap.cards[0].sub.last().unwrap(), &(SharedString::from(" · 3 calls unpriced"), Tone::Warn));
         assert_eq!(snap.cards[3].value, "4", "but they are calls");
         assert_eq!(snap.cards[1].value, "200k", "and their tokens count");
-        let unknown = snap.models.iter().find(|m| m.name == display_name("claude-unknown-9")).expect("a row of its own");
+        let unknown = snap.models.iter().find(|m| m.name == agent_session_core::pricing::display_name("claude-unknown-9")).expect("a row of its own");
         assert_eq!((unknown.slot, unknown.cost.as_ref(), unknown.calls.as_ref()), (Some(4), "—", "3"));
+        let slot = snap.chart.slots.iter().find(|slot| slot.totals.responses == 3).unwrap();
+        assert_eq!(slot.value(Metric::Cost), Some(0.0));
     }
 
     #[test]
@@ -1998,7 +2205,7 @@ pub(crate) mod tests {
         assert!((at - (11.0 + 53.0 / 60.0)).abs() < 1e-9);
         assert_eq!(label, "15:53");
         assert_eq!(chart.legend, [Legend::Model(0, "Opus 5.5".into()), Legend::Model(1, "Sonnet 5.5".into()), Legend::Ghost]);
-        let stacked: f64 = chart.slots[5].stack(Metric::Cost).iter().sum();
+        let stacked: f64 = chart.slots[5].stack(Metric::Cost).sum();
         assert!((stacked - chart.slots[5].value(Metric::Cost).unwrap()).abs() < 1e-9, "the segments make up the bar");
         assert!(chart.y_max >= cost(OPUS, 3) && chart.ticks.first().unwrap().0 == 0.0 && chart.ticks.last().unwrap().0 == chart.y_max);
 

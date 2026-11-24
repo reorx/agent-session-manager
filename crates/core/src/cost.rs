@@ -124,7 +124,7 @@ pub fn codex_call_cost(call: &CodexCall) -> (PromptTier, CodexCostLines) {
     (price.tier(call.tokens.input), price_openai_tokens(price, &call.tokens, None))
 }
 
-pub(crate) fn codex_session_cost(calls: &[CodexCall]) -> CodexSessionCost {
+pub fn codex_session_cost(calls: &[CodexCall]) -> CodexSessionCost {
     let mut session = CodexSessionCost::default();
     let mut models = BTreeMap::new();
     for call in calls {

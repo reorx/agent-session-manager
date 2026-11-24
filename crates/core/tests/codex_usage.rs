@@ -40,6 +40,56 @@ fn u_nofile() -> String { cid(0x6c) }
 /// The calls of the fixture's first scan, by thread.
 const CALLS: usize = 20;
 
+#[test]
+fn usage_updates_match_full_reads_after_owner_moves_and_child_deletion() {
+    let home = Home::new();
+    let mut db = home.open();
+    home.scan(&mut db);
+    let mut view = CodexUsageData::default();
+    let apply = |view: &mut CodexUsageData, db: &Db| {
+        let changed = db.codex_ledger_usage_update().unwrap().map(|update| {
+            let keys = update.sessions.iter().map(|s| s.id.clone()).collect::<HashSet<_>>();
+            if update.full { view.replace_all(update.sessions) } else { view.apply(update.sessions) }
+            (update.full, keys)
+        });
+        let mut full = CodexUsageData::default();
+        full.replace_all(db.codex_ledger_usage(None).unwrap().unwrap());
+        assert_eq!(view.sessions, full.sessions);
+        changed
+    };
+    assert!(apply(&mut view, &db).unwrap().0);
+    assert!(db.codex_ledger_usage_update().unwrap().is_none());
+
+    home.add_to_state(&u_late(), &u_parent());
+    home.scan(&mut db);
+    let (full, keys) = apply(&mut view, &db).unwrap();
+    assert!(!full, "a local scan can update just the affected owners");
+    assert!(keys.contains(&u_waits()) && keys.contains(&u_late()));
+    assert!(!view.sessions.contains_key(&u_waits()));
+
+    let child = u_child();
+    let parent = u_parent();
+    let old = u_main();
+    let ledger_path = codex_ledger_path(&home.sb.db_path());
+    let other = CodexLedger::open(&ledger_path).unwrap();
+    let edge = |owner: &str| agent_session_core::codex::ledger::OwnerEdge {
+        thread_id: child.clone(), owner_id: owner.into(), parent_id: Some(owner.into()), relation_from: None,
+    };
+    let batch = |owner: &str| agent_session_core::codex::ledger::UsageBatch {
+        owners: vec![edge(owner)], ..Default::default()
+    };
+    use agent_session_core::codex::ledger::Record;
+    other.record_usage(&batch(&old), Record::Read).unwrap();
+    assert!(apply(&mut view, &db).unwrap().0, "a different writer triggers a full refresh");
+    other.record_usage(&batch(&parent), Record::Read).unwrap();
+    apply(&mut view, &db);
+
+    let before = view.sessions[&parent].hours.clone();
+    delete_child(&home, &mut db);
+    apply(&mut view, &db);
+    assert_eq!(view.sessions[&parent].hours, before);
+}
+
 fn ms(iso: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(iso).unwrap().timestamp_millis()
 }

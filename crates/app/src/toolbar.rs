@@ -237,7 +237,7 @@ impl AppRoot {
     /// table and Usage share it, and Usage names models that way.
     pub fn set_model_filter(&mut self, model: Option<SharedString>, cx: &mut Context<Self>) {
         let mut filter = self.current_filter(cx);
-        filter.model = model.map(|m| normalize(&m).to_string().into());
+        filter.model = model.map(|m| if m.starts_with("claude-") { normalize(&m).to_string().into() } else { m });
         self.apply_filter(filter, cx);
     }
 
@@ -256,12 +256,12 @@ impl AppRoot {
 
     pub(crate) fn apply_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         // Project, Kind, Model and Source are the Usage view's filters too
-        let usage_changed = !crate::usage_view::same_filter(&crate::usage_view::usage_filter(&filter), &crate::usage_view::usage_filter(&self.current_filter(cx)))
-            || filter.source != self.current_filter(cx).source;
+        let current = self.current_filter(cx);
+        let usage_changed = (&filter.project, filter.kinds, &filter.model, filter.source)
+            != (&current.project, current.kinds, &current.model, current.source);
         // the sessions of the Active filter's days (and its model) come from the usage data,
         // ready before the filter asks for them
-        let current = self.current_filter(cx);
-        let active_ids = ((filter.active, &filter.model) != (current.active, &current.model)).then(|| self.active_ids_for(&filter));
+        let active_ids = ((filter.active, &filter.model, filter.source) != (current.active, &current.model, current.source)).then(|| self.active_ids_for(&filter));
         let (changed, ms, shown) = self.table.update(cx, |table, cx| {
             if let Some(ids) = active_ids {
                 table.delegate_mut().set_active_ids(ids);
@@ -931,7 +931,7 @@ impl AppRoot {
             })
             .child(separator().debug_selector(|| USAGE_SEPARATOR_SELECTOR.into()).when(!u.separator_shown.get(), |el| el.invisible()))
             .child(trigger("usage-project", "Project", project, cx).dropdown_menu(self.usage_project_menu(cx)))
-            .child(trigger("usage-kind", "Kind", usage_kind_label(&filter).into(), cx).dropdown_menu(self.usage_kind_menu(cx)))
+            .child(trigger("usage-kind", "Kind", filter.kinds.label(&usage_kinds(filter.source, &self.usage_view.kind_counts)).into(), cx).dropdown_menu(self.usage_kind_menu(cx)))
             .child(div().debug_selector(|| USAGE_MODEL_SELECTOR.into()).child(trigger("usage-model", "Model", filter.model.as_ref().map_or_else(|| "All".into(), |m| display_name(m).into()), cx).dropdown_menu(self.usage_model_menu(cx))))
             .child(trigger("usage-source", "Source", filter.source.label().into(), cx).dropdown_menu(self.source_menu(cx)))
             .child(
@@ -978,16 +978,17 @@ impl AppRoot {
         }
     }
 
-    /// CLI, SDK and BG with their sessions in the ledger; History means nothing here.
+    /// Kinds of owners with usage, plus the standard Claude kinds.
     fn usage_kind_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.entity().downgrade();
-        let kinds = self.current_filter(cx).kinds;
+        let filter = self.current_filter(cx);
         let counts = self.usage_view.kind_counts;
+        let offered = usage_kinds(filter.source, &counts);
         move |menu, _, _| {
             let mut menu = menu.min_w(px(160.));
-            for (ix, kind) in [Kind::Cli, Kind::Sdk, Kind::Background].into_iter().enumerate() {
+            for &kind in &offered {
                 let this = this.clone();
-                menu = menu.item(menu_item(kind.short().into(), counts[ix].to_string().into(), true, kinds.contains(kind), move |cx| {
+                menu = menu.item(menu_item(kind.short().into(), counts[kind as usize].to_string().into(), true, filter.kinds.contains(kind), move |cx| {
                     this.update(cx, |app, cx| app.toggle_kind(kind, cx)).ok();
                 }));
             }
@@ -999,7 +1000,7 @@ impl AppRoot {
     fn usage_model_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.entity().downgrade();
         let current = self.current_filter(cx).model;
-        let picked = current.as_ref().map(|m| normalize(m).to_string());
+        let picked = current.as_ref().map(ToString::to_string);
         let mut entries: Vec<(String, u64)> = self.usage_view.models.clone();
         if let Some(model) = picked.as_ref().filter(|m| !entries.iter().any(|e| e.0 == **m)) {
             entries.push((model.clone(), 0));
@@ -1024,12 +1025,9 @@ impl AppRoot {
     }
 }
 
-/// The Kind button's value in the Usage view: CLI, SDK, BG only.
-fn usage_kind_label(filter: &Filter) -> String {
-    let on: Vec<&str> = [Kind::Cli, Kind::Sdk, Kind::Background].into_iter().filter(|k| filter.kinds.contains(*k)).map(|k| k.short()).collect();
-    match on.len() {
-        0 => "None".into(),
-        3 => "All".into(),
-        _ => on.join(", "),
-    }
+fn usage_kinds(source: Source, counts: &[usize; Kind::ALL.len()]) -> Vec<Kind> {
+    Kind::ALL.into_iter().filter(|&kind| counts[kind as usize] > 0 || match source {
+        Source::Codex => matches!(kind, Kind::Cli | Kind::Subagent | Kind::Exec | Kind::AppServer | Kind::Other),
+        _ => matches!(kind, Kind::Cli | Kind::Sdk | Kind::Background),
+    }).collect()
 }

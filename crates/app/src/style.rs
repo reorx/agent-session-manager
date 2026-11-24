@@ -336,7 +336,8 @@ pub fn cost_down() -> Hsla {
 /// Usage view: the chart's model colors by `usage::model_slot` (Opus 5.5, Sonnet 5.5, Fable 5.2,
 /// Haiku 5.5, earlier models), also the swatches of the legend and the model table.
 pub fn model_color(slot: usize) -> Hsla {
-    hex([0x2a78d6, 0xeb6834, 0x1baf7a, 0xeda100, 0xa3a3ab][slot.min(4)])
+    const COLORS: [u32; 7] = [0x2a78d6, 0xeb6834, 0x1baf7a, 0xeda100, 0xa3a3ab, 0x8b5bc8, 0x626977];
+    hex(COLORS[slot % COLORS.len()])
 }
 /// Usage view, "Where the money goes": a kind of token.
 pub fn token_cache_read() -> Hsla {

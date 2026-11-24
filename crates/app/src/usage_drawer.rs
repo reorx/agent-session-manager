@@ -11,8 +11,10 @@
 
 use std::sync::Arc;
 
-use agent_session_core::model::{Reader, SessionId};
+use agent_session_core::format::{fmt_tokens, fmt_usd};
+use agent_session_core::model::{Provider, Reader, SessionId};
 use gpui_kit::component::ResizableState;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::AppRoot;
@@ -22,6 +24,8 @@ use crate::detail::DetailState;
 use crate::drilldown::GONE_NOTICE;
 use crate::model::SessionRow;
 use crate::store::ReadLane;
+use crate::style::{self, FluentBuilder};
+use crate::usage_data::{UsageTotals, coverage_note};
 
 /// The drawer's title and ✕ (tests click them).
 pub const DRAWER_TITLE_SELECTOR: &str = "usage-drawer-title";
@@ -35,6 +39,7 @@ pub const CONTENT_MIN_W: f32 = 320.;
 pub struct UsageDrawer {
     /// The session last opened in it; kept while the drawer is closed (`⌘\` opens it again).
     pub session: Option<Arc<SessionRow>>,
+    pub ledger_only: Option<SessionId>,
     /// Its tab, conversation and what is open in it: the detail panel's state.
     pub detail: DetailState,
     /// `Conversation` events of any other read are stale (`ReadLane::Usage`).
@@ -46,34 +51,79 @@ pub struct UsageDrawer {
 
 impl UsageDrawer {
     pub fn new(resizable: Entity<ResizableState>) -> Self {
-        UsageDrawer { session: None, detail: DetailState::default(), seq: 0, open: false, resizable }
+        UsageDrawer { session: None, ledger_only: None, detail: DetailState::default(), seq: 0, open: false, resizable }
     }
 
     /// The session on screen is the one of row key `id`.
-    fn shows(&self, id: &str) -> bool {
-        self.session.as_ref().is_some_and(|row| row.id == id)
+    pub fn row_key(&self) -> Option<&str> {
+        self.session.as_ref().map(|row| row.id.as_ref()).or_else(|| self.ledger_only.as_ref().map(SessionId::row_key))
     }
 }
 
 impl AppRoot {
     /// A click on a session line in Usage: open it in the drawer, or swap the drawer to it. The
-    /// one the drawer shows already stays as it is. A session the session table has no row for
-    /// (transcript and history gone) says so and leaves the drawer alone.
+    /// one the drawer shows already stays as it is. A Codex owner may only exist in the ledger.
     pub(crate) fn open_in_drawer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.table.read(cx).delegate().row_by_id(id).cloned() else {
-            self.say(GONE_NOTICE, window, cx);
+            let session = SessionId::from_row_key(id);
+            if session.provider() == Provider::Codex && self.codex_usage.sessions.contains_key(session.native()) {
+                self.show_ledger_owner(session);
+                self.usage_drawer.open = true;
+                self.focus_view(window, cx);
+                cx.notify();
+            } else {
+                self.say(GONE_NOTICE, window, cx);
+            }
             return;
         };
-        let same = self.usage_drawer.shows(id) && !matches!(self.usage_drawer.detail.load, crate::detail::Load::Failed(_));
+        let same = self.usage_drawer.row_key() == Some(id) && self.usage_drawer.session.is_some()
+            && !matches!(self.usage_drawer.detail.load, crate::detail::Load::Failed(_));
         if !same {
             self.read_for_drawer(&row);
         }
         self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
         println!("drawer: {}", row.short_id);
         self.usage_drawer.session = Some(row);
+        self.usage_drawer.ledger_only = None;
         self.usage_drawer.open = true;
+        self.request_codex_cost();
         self.focus_view(window, cx);
         cx.notify();
+    }
+
+    fn show_ledger_owner(&mut self, id: SessionId) {
+        println!("drawer: {} · ledger only", id.row_key());
+        self.usage_drawer.session = None;
+        self.usage_drawer.detail = DetailState::default();
+        self.usage_drawer.ledger_only = Some(id);
+    }
+
+    pub(crate) fn render_usage_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(id) = self.usage_drawer.ledger_only.clone() else { return self.render_detail(cx).into_any_element() };
+        let owner = self.codex_usage.sessions.get(id.native());
+        let title = owner.and_then(|s| s.thread.as_ref()).and_then(|t| t.title.as_deref()).filter(|t| !t.trim().is_empty()).unwrap_or(id.native());
+        let mut totals = UsageTotals::default();
+        for hour in owner.into_iter().flat_map(|s| &s.hours) {
+            totals.add(hour.into());
+        }
+        let amount = if totals.responses == 0 { "—".into() } else { totals.marked_cost(fmt_usd) };
+        let coverage = coverage_note(totals.coverage());
+        let title = SharedString::from(title.to_owned());
+        let native = id.native().to_owned();
+        v_flex().w_full().p(px(14.)).gap(px(8.))
+            .child(h_flex().gap(px(8.))
+                .child(style::codex_badge(cx))
+                .child(div().id(DRAWER_TITLE_SELECTOR).debug_selector(|| DRAWER_TITLE_SELECTOR.into())
+                    .flex_1().min_w_0().truncate().cursor_pointer().child(title)
+                    .on_click(cx.listener(move |this, _, window, cx| this.reveal_session(id.row_key(), window, cx))))
+                .child(div().id(DRAWER_CLOSE_SELECTOR).debug_selector(|| DRAWER_CLOSE_SELECTOR.into()).cursor_pointer().px(px(6.)).child("×")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_drawer(window, cx)))))
+            .child(div().text_color(style::muted()).child(native))
+            .child(div().text_color(style::muted()).child("Session unavailable in the table · All recorded usage"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("API-equivalent estimate {amount}")))
+            .when(!coverage.is_empty(), |el| el.child(div().text_color(style::warn()).child(coverage)))
+            .child(div().child(format!("{} calls · In {} · Cache read {} · Out {}", totals.responses, fmt_tokens(totals.input()), fmt_tokens(totals.cache_read()), fmt_tokens(totals.output()))))
+            .into_any_element()
     }
 
     /// Ask the reader thread for the drawer session's conversation, with nothing marked (Usage
@@ -106,13 +156,20 @@ impl AppRoot {
     /// New rows came in (a scan, a favorite): the drawer's session as the table has it now, and
     /// what its buttons allow. Read again if a Codex row changed carriers or history views.
     pub(crate) fn refresh_drawer_row(&mut self, cx: &App) {
-        let Some(old) = self.usage_drawer.session.as_ref() else { return };
-        let Some(row) = self.table.read(cx).delegate().row_by_id(&old.id).cloned() else { return };
-        if row.is_codex() && (row.reader != old.reader || row.codex_history_view() != old.codex_history_view()) {
+        let Some(id) = self.usage_drawer.row_key() else { return };
+        let old = self.usage_drawer.session.as_ref();
+        let Some(row) = self.table.read(cx).delegate().row_by_id(id).cloned() else {
+            if let Some(old) = old.filter(|r| r.is_codex() && self.codex_usage.sessions.contains_key(r.session_id.native())) {
+                self.show_ledger_owner(old.session_id.clone());
+            }
+            return;
+        };
+        if row.is_codex() && old.is_none_or(|old| row.reader != old.reader || row.codex_history_view() != old.codex_history_view()) {
             self.read_for_drawer(&row);
         }
         self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
         self.usage_drawer.session = Some(row);
+        self.usage_drawer.ledger_only = None;
     }
 
     /// ✕, Escape, `⌘\`: close it, the keys back on the view.
@@ -130,8 +187,9 @@ impl AppRoot {
     pub(crate) fn toggle_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.usage_drawer.open {
             self.close_drawer(window, cx);
-        } else if self.usage_drawer.session.is_some() {
+        } else if self.usage_drawer.row_key().is_some() {
             self.usage_drawer.open = true;
+            self.request_codex_cost();
             self.focus_view(window, cx);
             cx.notify();
         }

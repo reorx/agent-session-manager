@@ -49,11 +49,12 @@ store 线程启动后先自己走完一遍固定流程，然后才开始处理�
 | 事件 | 内容 | 界面的处理 |
 |---|---|---|
 | `Loaded` | 索引里的全部行 | 整表替换 |
-| `Usage { full: true }` | 账本里全部 session 的小时汇总，紧跟第一个 `Loaded` | 整份替换 `UsageData`，算今天的费用 |
-| `UsageUnavailable` | 这次运行没有账本（更新版本写的账本，或读不了） | 状态栏 `Today —` |
+| `Usage { full: true, codex }` | Claude 账本的完整小时汇总，紧跟第一个 `Loaded`；可附 Codex 账本的独立更新 | 替换 Claude 快照，按 Codex 更新的标记合并，再算今天的费用 |
+| `UsageUnavailable` | Claude 账本读不到（例如账本版本比应用新），Codex 的更新可独立送达 | 没有可用的 Codex 用量时显示 `Today —` |
 | `Progress` | 已处理与总文件数；安静的扫描不发 | 状态栏进度 |
 | `Session` | 扫描刚写入的一行（新增或有变化）；安静的扫描等事务提交后才一起发 | 按 session id 新增或替换 |
-| `Usage { full: false }` | 这次扫描写过的 session 在账本里的小时汇总，在 `ScanDone` 之前；没有就不发 | 按 session id 替换，算今天的费用 |
+| `Usage { full: false, codex }` | 这次扫描写过的 Claude session 以及 Codex 的新旧 owner 或完整快照，在 `ScanDone` 之前 | 按来源合并小时桶，刷新 Today、Usage、Active 和 Codex Cost |
+| `CodexCost` | store 为 Cost 面板查询的计入调用，带 `lane`、`seq`、会话键 | 只更新还匹配的面板，在主线程计算换模型比较 |
 | `ScanDone` | 扫描报告、消息数、索引大小、是不是安静的扫描（`quiet`） | 状态栏摘要（安静的扫描什么都没变时不改）；结束扫描计时 |
 | `ScanSkipped` | 安静的扫描等不到索引或账本的锁，回滚了；在它之前这次扫描什么都没发 | 只结束扫描计时，界面没有反应 |
 | `Conversation` | 读取线程读好的回合卡（`ConversationView`）或出错信息，带 `seq` 和读取 / 转换耗时 | 见下文"详情的读取" |
@@ -84,7 +85,7 @@ Rebuild
 - Index 菜单的 Rebuild 先清空索引，之后与冷启动相同，只是不重读账本（账本不随索引清空）；Scan for Changes 从"增量扫描"那一步开始，没有开头的 `Loaded`
 - session 没有变化的扫描不发任何 `Session`；模型目录窗口也没变时，不触发最后的 `Loaded`，所以热启动时表格不会闪，搜索也不会重跑。Codex 线程的对话行变了（整条重读、追加、清空，`CodexScanReport::changed`）也算有变化：线程行没变，但索引里能搜到的内容变了，要靠这次 `Loaded` 让搜索重跑
 - 启动时读取 Claude 数据目录下的模型缓存，每次扫描发完 `ScanDone` 后重读。只比较归一化后的窗口表，获取时间或无关字段变化不刷新；窗口变化（含文件损坏或删除导致回退）即使没有 session 改动也补发 `Loaded`。不监听缓存文件
-- `Loaded { sessions, catalog, elapsed }` 把 `Arc<ModelCatalog>` 与整表一起交给主线程，主线程先替换目录再构造行；流式 `Session` 使用最近一次 `Loaded` 的目录。Ctx 比例、排序与 Metadata 都从同一份窗口计算，SQLite 不存窗口，目录变化无需重建索引
+- `Loaded { sessions, catalog, elapsed }` 把 `Arc<ModelCatalog>` 与整表一起交给主线程，主线程先替换目录再构造行；流式 `Session` 使用最近一次 `Loaded` 的目录。Claude 的 Ctx 比例、排序与 Metadata 都从目录窗口计算，目录变化无需重建索引。Codex 使用索引中最近一次主线调用的输入和有效窗口。
 
 ### subagent 的记录文件
 
@@ -113,19 +114,21 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 
 ## 用量与今天的费用
 
-用量账本（core 的 `ledger.rs`，索引同目录的 `usage-ledger.sqlite`）在 `Db` 里接上：store 线程写索引时同时记账，界面不碰账本。账本只增不删，所以界面的 `UsageData` 也只替换、不删除：
+两份用量账本都在索引旁（Claude 为 `usage-ledger.sqlite`，Codex 为 `usage-ledger-codex.sqlite`）。store 在扫描时记账，主线程保留两份内存快照。
 
-- **只有启动时整份读一次**（`Usage { full: true }`）。之后每次扫描只发它写过的 session（`Usage { full: false }`，按 id 替换）。Rebuild 清空的是索引不是账本，这次扫描读不到的 session（记录文件已删、又不在 history.jsonl 里）不会出现在事件里，界面保留原来的用量（`store.rs` 的 `a_rebuild_does_not_drop_usage_the_ui_already_has`）
-- **今天的费用在主线程算**：`roll_day` → `refresh_today` 对 `UsageData` 求 `[今天 4:00, 下一个 UTC 整点)` 的合计。上界取下一个整点而不是现在，因为账本按 UTC 整点存小时桶，取现在会漏掉当前这个小时。状态栏的 `Today …` 在这里格式化成字段，render 只取
+- Claude 在启动时发全量，扫描后按写过的 session 替换。Rebuild 后界面继续保留账本中的用量（`a_rebuild_does_not_drop_usage_the_ui_already_has`）。
+- Codex 第一次读和账本有外部提交时发全量，其余竞争已由账本处理，store 只发本连接提交影响的新旧 owner。旧 owner 失去所有小时和客户端标量时收到空条目，界面清掉它的旧桶。同一次调用始终只进入一个 owner 的小时桶。
+- `roll_day` → `refresh_today` 在主线程合计两种来源的 `[今天 4:00, 下一个 UTC 整点)`。小时桶以 UTC 整点存放。全局的状态栏与菜单栏共用金额和覆盖口径。有 Codex 调用时，部分估价加 `*`，全部无法估价时显示 `—`。只有 Claude 调用时，显示原费用和未计价次数。
 - **用量日**（`AppRoot::usage_day`，4:00 起）是会话表时间预设、日期选择器快捷项和今天的唯一依据。它不在 render 里算：`roll_day` 在收到用量或扫描结束、窗口激活、定时器醒来时检查，换了日就重新应用时间过滤（`set_range`），再重算今天。所以跨过 4:00 后，最迟到下一次检查（不超过 10 分钟）才换日
-- 账本不可用（`UsageUnavailable`）时状态栏是 `Today —`，其余照常。还没收到账本时状态栏不显示这一段
+- `UsageUnavailable` 时状态栏显示 `Today —`。任一来源可读时继续显示能取得的汇总，开机等待账本时先隐藏 Today。
 
 ## Usage 视图
 
 主窗口有两个视图（`AppRoot::view`，`model.rs` 的 `MainView`）：会话表和 Usage。切换只有一个入口 `AppRoot::set_view`（`⌃1` / `⌃2`、View 菜单、工具栏左端的 `Sessions | Usage`、状态栏的 `Today $…`、菜单栏菜单的 Open Sessions / Open Usage 都走它）。
 
-- **Usage 屏幕上的一切来自一份快照**（`usage_view.rs` 的 `UsageSnapshot`），由纯函数 `UsageSnapshot::build(UsageData, 账本是否可用, 查询, 现在, 用量日, 时区)` 生成，render 只取其中的字符串。快照只在 Usage 显示时重算（`refresh_usage`）：切到 Usage、`roll_day`（收到用量、扫描结束、窗口激活、定时器醒来都会经过它）、过滤变化（`apply_filter`，只在 Project / Kind / Model 变了时）、范围 / 指标 / 点选某天变化。会话表显示时调用它直接返回；内容和上一份相同就不 `notify`，所以没有变化的扫描界面不动。在真实账本副本上重算一次 1.5–4.5ms
-- **过滤与会话表共用**：Project、Kind（CLI / SDK / BG）、Model、Source 就是会话表的那几个，在 Usage 里改了，回到会话表照样生效。Codex 的用量还没接入（P3），Source = Codex 时快照是 `Empty::CodexUsage`（指标卡是 `—`，图的位置写 `CODEX_USAGE`），All 和 Claude 显示的都是 Claude 的用量；状态栏的 Today 不看 Source。Model 存的是去掉日期和 `[1m]` 的名字（`pricing::normalize`，账本就这样记模型），会话行的主模型（`SessionRow::primary_model`）也存成这样，两边才对得上；旧版本存下的带日期的值在比较时同样去掉。**主模型**：Claude 的 session 是花费最高的模型（`cost::primary_model`，没有用量就没有主模型）；Codex 的线程没有用量可比（P1 不读），退回 Codex 给它记的模型（`SessionSummary.models`，状态库或 Codex 账本里的那一个），所以 Model 下拉会计入 Codex 线程，按这个模型过滤能找到它们。Usage 里没有 Codex 的调用，选了 Codex 的模型时 Usage 是「没有调用」（Source = All / Claude）或「Codex 的用量还没读」（Source = Codex）。隐藏的项目、空 session、收藏、History、会话表的时间范围不影响 Usage（花掉的钱都要算）。Usage 的时间范围是自己的一套（`UsageState::range` / `custom`），和会话表的 Updated 互不影响
+- **Usage 的界面数据来自一份快照**（`usage_view.rs` 的 `UsageSnapshot`），由 `UsageSnapshot::build_mixed` 根据两个账本、查询、当前时间和时区生成。切到 Usage、`roll_day`、Project / Kind / Model / Source 变化、范围或指标变化时会调用 `refresh_usage`。会话表可见时直接返回；快照内容和上一份相同则复用。
+- **过滤与会话表共用**。Project 和 Kind 按会话（Codex 按 owner），Model 按实际调用，Source 决定读哪份快照。Claude 模型名仍用 `pricing::normalize`；Codex 保留执行模型名。会话表在未启用 Active 时按主模型，Codex 缺少调用模型时用线程报告的模型。可用来源、项目和模型还可来自只有用量而没有会话行的 owner。会话表的 Updated、隐藏项目、空会话和收藏设置独立于 Usage 的统计范围。
+- 混合来源和 Codex 的堆叠图按范围内已估金额选取最多六个模型，其余合计为 Other。仅 Claude 时沿用原模型家族分组。费用明细、卡片和提示框保留估价覆盖，零调用的范围和有调用但全部无法估价的范围分别显示。
 - **Usage 显示时不搜索**：扫描后的整表重读在 Usage 下只记下 `search_stale = Refresh`，在 Usage 里改过滤只记下 `Rerun`（取较重的那个）；回到会话表时 `set_view` 按记下的跑 `refresh_search` 或 `run_search`。原因是 Usage 每分钟扫一次，正则搜索一次可能要几秒，看不见的结果没必要跟着重跑
 - **只属于会话表的动作在 Usage 下直接返回**：收藏（快捷键；抽屉头部的 ★ 是按钮）、Preview 1–4、隐藏项目、显示空 session、命中 / 回合跳转、正则 / 大小写开关。`⌘F` 先切回会话表再聚焦搜索框；Escape 在 Usage 下是 `usage_escape`（抽屉开着先关抽屉，否则 `leave_day` 退出点进去的那一天）；`⌘\` 在 Usage 下开关抽屉（`toggle_drawer`），没打开过 session 时不响应
 - **点选某一天**（`drill_into_day`）只在多天的图上、那天有调用时生效，`range` 变成 `Day`，记下来的 `back` 是点之前的范围；Escape 或小标签的 ✕ 调 `leave_day` 回去。保存视图状态时 `Day` 存成 `back`
@@ -137,9 +140,9 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 - **`reveal_session(id)`**：点 Usage 抽屉（见下节「Usage 抽屉」）里的标题；点「Most expensive sessions」的一行只在抽屉里打开它，不跳转。表格的全部行里没有它（`row_by_id`，记录和历史都没了）或它的项目被隐藏，就留在 Usage 弹通知。否则只放宽挡住它的：过滤由纯函数 `Filter::relaxed_for` 逐项算（Updated、Project、Kind、Model、Favorites、Empty sessions、Active；Active 开着时还要知道它在那些天里调用了什么，`CallsInRange`：一次都没有放宽 Active，只调用过别的模型放宽 Model）。搜索只在 `keeps_search` 说屏幕上的结果确定不会再变、而且有它时保留：搜索框里的词就是搜过的 `query`、`!search_pending`（这次搜索的第一批结果已经上屏；它不是「全部结果已返回」，正则扫描之后还会来，但只会添加命中，200 个的上限在搜索线程里，已上屏的命中不会被拿掉）、它在命中里，并且没有任何搜索要重跑：`search_stale` 为空（在 Usage 里改过 Project / Kind / Model 是 `Rerun`，扫描重读了表格是 `Refresh`，回到会话表都会重搜），这次跳转也没有放宽过滤。重搜的对象变多或数据变新，只留最新 200 个有命中的 session，旧结果完整不完整都保证不了它还在（usage-p4-rv R1.1）。否则清空搜索框并结束搜索（名字记作 `Search`），旧 `seq` 作废，迟到的结果被丢掉。表格在新搜索的第一批结果到达前一直留着旧命中，只看 `hit(id)` 会被旧命中骗过（R1）。放宽了什么就通知什么。先把 `wanted_id` 设成它，过滤变化途中选中别的行、或启动时还在等的选中，都让给它。然后切到会话表、选中、`scroll_to_row`（已经选中的行 `select_row` 不滚）、焦点给表格
 - **`show_active_sessions(project)`**：项目行的 `↗`（`Some(key)`）或 Sessions 卡的 `↗`（`None`，Project / Kind / Model 不动）。把 Usage 当前范围换成具体的起止用量日（`ActiveRange`）存进 `Filter.active`，Updated 改成 Any time，清空搜索，切到会话表，焦点给表格。Usage 按同样的 Project / Kind / Model 算到、表格却没列出的 session 数大于 0 就通知，并分开说多少个记录已被清理（没有行）、多少个被会话表的其他过滤挡住
 - **`clear_active`**：工具栏 `Active … ✕` 标签，只清 `active`，焦点给表格
-- **Active 下的 Model 按调用比**：`Filter.active` 为 `Some` 时 `Filter::matches` 不看主模型，Model 的选择并进活动集合：`active_ids_for(filter)` = `UsageData::active_sessions(span, filter.model)`，也就是这段时间里调用过这个模型的 session，和 Usage 按调用过滤算到的是同一批。`apply_filter` 在 `active` 或 `model` 变了时重算集合，所以跳转后再换模型也按调用比；清掉 Active 后回到主模型。通知因此只剩三种原因：记录已清理、被其他过滤挡住、项目被隐藏
+- **Active 下的 Model 按调用比**。活动集合由两个账本按 Source 和调用模型计算，使用完整行键（Codex 为 `codex:<thread-id>`）。更换范围、Source、Model 或收到用量更新会刷新集合；清掉 Active 后回到主模型。通知会说明记录已清理、被其他过滤挡住、项目被隐藏。
 
-**「这段时间里有活动」的集合不在 `Filter` 里。** `Filter` 只存起止日；集合（`Arc<HashSet<SharedString>>`）由 `AppRoot` 用 core `UsageData::active_sessions(span)` 算好，交给表格 delegate（`set_active_ids`），`passes_filters` 多查一次哈希。`active` 为 `Some` 而集合还没给时一行都不列。集合在两处更新：`apply_filter` 发现 `active` 变了（先给集合再 `set_filter`，过滤只重算一次）；`on_store_events` 收到用量之后（`sync_active_ids`，集合真变了才动），这时按扫描刷新的规矩走 `relocate_selection(false)`，搜索中走 `refresh_search`。行内的 `↗` 在自己的点击处理里 `cx.stop_propagation()`，否则行的点击（在 Usage 里按项目过滤）也会触发
+活动集合（`Arc<HashSet<SharedString>>`）由 `AppRoot` 交给表格 delegate（`set_active_ids`）。`Filter` 持久状态只含范围相关条件，`passes_filters` 检查行键是否在临时集合里。`apply_filter` 先给集合再设置过滤；`on_store_events` 收到用量后经 `sync_active_ids` 更新，集合变化时按扫描刷新规则选中和重搜。行内的 `↗` 自己处理点击并调用 `cx.stop_propagation()`。
 
 ### Usage 抽屉
 
@@ -147,8 +150,9 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 
 - **按视图取面板，不另写一套绘制。** 两个视图不会在同一帧渲染，监听器也只在看得见的元素上触发，所以渲染代码用 `AppRoot::shown_session()` / `shown_detail()` / `shown_detail_mut()`：`Sessions` 返回 `selected` 和 `detail`，`Usage` 返回抽屉的 `session` 和 `detail`。`render_detail`、头部和按钮、`render_metadata` / `render_files` / `resume_value`、`turn_cards.rs` 的全部绘制函数和它们的监听器、`set_detail_tab` 都走这组访问器。
 - **跟会话表选中绑定的逻辑继续直接用 `self.detail` / `self.selected`**：`select_row`、`relocate_selection`、`show_conversation`、`sync_projection`（状态栏的换模型预估只看会话表面板）、`step_hit` / `step_turn`、`first_frame_probe`（Usage 下不画）/ `detail_timing`、各 autoplay。抽屉里没有搜索，读对话不传 matcher：没有命中标记、命中导航，`[` / `]` 的提示不显示。
-- **读取走 `ReadLane::Usage`**（见「详情的读取」）。`open_in_drawer(id)`：表格里没有这一行就 `say(GONE_NOTICE)`，抽屉不动；打开的就是抽屉现在这个（且没读失败）就不重读；否则 `begin_loading`、发读取、`actions::check`、`open = true`、打印 `drawer: <短 id>`（测试和导览脚本靠这行）、焦点留在 `usage_view.focus`。`StoreEvent::Conversation` 先按会话表的 `conversation_seq` 匹配，不匹配再按 `usage_drawer.seq` 和 session id 交给抽屉。
+- **读取走 `ReadLane::Usage`**（见「详情的读取」）。先用完整行键找会话行。有行时共享详情读取、可用操作和 Cost；只有 Codex 账本 owner 时打开其用量摘要，点标题时留在 Usage 并提示记录已清理。Claude 缺行继续用原有提示。焦点保留在 Usage。对话按读取序号与行键投递。
 - **数据变化时更新抽屉**。`on_store_events` 的 `data_changed`（扫描、收藏）里 `refresh_drawer_row` 用 `row_by_id` 换掉抽屉的 `Arc<SessionRow>` 并重新调用 `actions::check`。Codex 的读取方式或历史视图变化时重读。行消失后保留原内容。
+- **Codex Cost** 由 store 读取 `Db::codex_counted_calls`。每个面板以行键和独立的请求序号收结果；换目标模型用已有调用重算。新的 Codex 用量使比较结果失效，正在显示的面板会重读。
 - **头部按钮作用于本面板的行**：都显式传 `Some(row.id)`（★ 走 `favorite_session(&row.id)`），不靠 `action_target(None)`（那是会话表选中的行）。抽屉里的提示不写快捷键，`⌘C` / `⇧⌘C` 只在 `DataTable` 的上下文里生效。Copy resume 在两个视图里都只有图标。抽屉头部多一个 ✕（`close_drawer`），标题是链接（悬停 accent 色加下划线，提示 `Show in session table`）。
 - **键盘**：Usage 下 Escape 先关抽屉再退出点开的那一天（`usage_escape`），`⌘\` 开关抽屉；焦点始终在 `usage_view.focus`，关抽屉、开抽屉都调 `focus_view`。
 - **布局**：抽屉挤占内容宽度，不做浮层（宽布局下 session 列表在右栏，浮层会盖住它，用户没法再点别的 session）。`usage-view` 的 div 里放 `h_resizable("usage-main")`，key context 和焦点不变。Usage 内容是否堆叠（`NARROW_W`）按内容区宽度判断（`usage_content_width`：抽屉开着时取 resizable 的第一块尺寸，还没排过版就用窗口宽减 `DETAIL_W`），所以 1440 宽的窗口打开抽屉后内容区 860，会变成堆叠布局。`AppRoot` 观察抽屉的 `ResizableState`，拖动时重新判断。

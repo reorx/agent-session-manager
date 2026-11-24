@@ -1321,6 +1321,16 @@ impl Db {
         Ok(self.with_codex_ledger(|ledger| ledger.write(rows, read_before))?.unwrap_or(false))
     }
 
+    /// Usage events for the desktop store. A Claude-only index has no Codex ledger to open.
+    pub fn codex_ledger_usage_update(&self) -> Result<Option<crate::usage::CodexUsageUpdate>> {
+        if matches!(*self.codex_ledger.borrow(), CodexLedgerSlot::Unopened)
+            && self.path.as_deref().is_some_and(|p| !codex_ledger_path(p).exists())
+        {
+            return Ok(None);
+        }
+        Ok(self.with_codex_ledger(CodexLedger::usage_update)?.flatten())
+    }
+
     /// Run `f` on the Codex ledger, opening it first if need be. A ledger found damaged is moved
     /// aside and made again once. `None` when there is none to use.
     pub(super) fn with_codex_ledger<T>(&self, f: impl Fn(&CodexLedger) -> Result<T>) -> Result<Option<T>> {

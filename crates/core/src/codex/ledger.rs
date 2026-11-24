@@ -5,6 +5,7 @@
 //! project, title and Kind, and its usage stays counted, through rebuilds of the index too. Schema
 //! in `ledger.sql` (version 1) and `ledger_usage.sql` (version 2).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -16,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use super::usage::WindowUpdate;
 use crate::cost::codex_call_cost;
 use crate::model::{CodexCall, CodexHourly, CodexSource, CodexThread, CodexTokens, ModelSource, SessionId};
-use crate::usage::{ClientTotal, ClientTotalSource, CodexSessionUsage};
+use crate::usage::{ClientTotal, ClientTotalSource, CodexSessionUsage, CodexUsageUpdate};
 
 pub const CODEX_LEDGER_VERSION: i32 = 2;
 const SCHEMA: &str = include_str!("ledger.sql");
@@ -104,6 +105,12 @@ pub struct LedgerThread {
 
 pub struct CodexLedger {
     conn: Connection,
+    usage_reader: RefCell<Option<UsageReader>>,
+}
+
+struct UsageReader {
+    data_version: i64,
+    changed: BTreeSet<String>,
 }
 
 impl CodexLedger {
@@ -138,13 +145,13 @@ impl CodexLedger {
         }
         conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
-        let ledger = CodexLedger { conn };
+        let ledger = CodexLedger { conn, usage_reader: RefCell::default() };
         ledger.migrate()?;
         Ok(ledger)
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let ledger = CodexLedger { conn: Connection::open_in_memory()? };
+        let ledger = CodexLedger { conn: Connection::open_in_memory()?, usage_reader: RefCell::default() };
         ledger.migrate()?;
         Ok(ledger)
     }
@@ -261,7 +268,19 @@ impl CodexLedger {
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![OBSERVED, (read_before + 1).to_string()],
         )?;
+        let mut reader = self.usage_reader.borrow_mut();
+        let mut changed = BTreeSet::new();
+        if reader.is_some() && !rows.is_empty() {
+            let mut owner = tx.prepare_cached("SELECT owner_id FROM owners WHERE thread_id = ?1")?;
+            for row in rows {
+                changed.insert(row.id.clone());
+                changed.extend(owner.query_row([&row.id], |r| r.get::<_, String>(0)).optional()?);
+            }
+        }
         tx.commit()?;
+        if let Some(reader) = reader.as_mut() {
+            reader.changed.extend(changed);
+        }
         Ok(true)
     }
 
@@ -344,7 +363,7 @@ impl CodexLedger {
         {
             let mut own = tx.prepare_cached("INSERT OR IGNORE INTO owners (thread_id, owner_id) VALUES (?1, ?1)")?;
             let mut owner = tx.prepare_cached("SELECT owner_id FROM owners WHERE thread_id = ?1")?;
-            for thread in threads {
+            for &thread in &threads {
                 own.execute([thread])?;
                 affected.insert(owner.query_row([thread], |r| r.get(0))?);
             }
@@ -354,6 +373,12 @@ impl CodexLedger {
             tx.prepare_cached(REFRESH_HOURLY)?.execute([owner])?;
         }
         tx.commit()?;
+        if let Some(reader) = self.usage_reader.borrow_mut().as_mut() {
+            reader.changed.extend(affected);
+            // A first response removes the scalar of its executing thread, even if its
+            // hours are stored only under a different owner.
+            reader.changed.extend(threads.into_iter().map(str::to_owned));
+        }
         Ok(())
     }
 
@@ -392,8 +417,11 @@ impl CodexLedger {
             let sub = owner != call.thread_id;
             let model = call.model.unwrap_or_default();
             let key = (owner, hour, model.clone(), call.model_provider.clone(), tier, sub);
-            hours.entry(key).or_insert_with(|| CodexHourly { hour, model, model_provider: call.model_provider, tier, sub, ..Default::default() })
-                .totals.record(&call.tokens, lines);
+            let hour = hours.entry(key).or_insert_with(|| CodexHourly { hour, model, model_provider: call.model_provider, tier, sub, ..Default::default() });
+            hour.totals.record(&call.tokens, lines);
+            if lines.total().is_some() {
+                hour.cost_lines.add(lines);
+            }
         }
         for ((owner, ..), hour) in hours {
             out.entry(owner.clone()).or_insert_with(|| CodexSessionUsage { id: owner, ..Default::default() }).hours.push(hour);
@@ -414,6 +442,25 @@ impl CodexLedger {
             usage.thread = threads.remove(&usage.id);
         }
         Ok(out.into_values().collect())
+    }
+
+    /// Read changes since the previous call on this connection. Local writes collect both
+    /// owner keys as they commit. SQLite's data version detects commits from other connections.
+    pub(crate) fn usage_update(&self) -> Result<Option<CodexUsageUpdate>> {
+        let mut reader = self.usage_reader.borrow_mut();
+        // Read the version before the snapshot. A concurrent commit can then cause a redundant
+        // full read next time, but cannot leave the reader on an older snapshot with a newer version.
+        let data_version = self.conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        let full = reader.as_ref().is_none_or(|r| r.data_version != data_version);
+        let ids = reader.as_ref().filter(|_| !full).map(|r| r.changed.iter().cloned().collect::<Vec<_>>());
+        if ids.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(None);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let sessions = self.usage(ids.as_deref())?;
+        tx.commit()?;
+        *reader = Some(UsageReader { data_version, changed: BTreeSet::new() });
+        Ok(Some(CodexUsageUpdate { sessions, full }))
     }
 
     /// How many responses the ledger has of each thread.

@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_session_core::cost::{Comparison, compare};
+use agent_session_core::cost::{CodexComparison, Comparison, compare, compare_codex};
 use agent_session_core::format::{fmt_change, fmt_tokens, fmt_usd};
-use agent_session_core::pricing::{CURRENT_MODELS, EARLIER_MODELS, LONG_PROMPT, ModelPrice, display_name, price};
+use agent_session_core::model::{CodexCall, CodexSessionCost, CostCoverage, SessionId};
+use agent_session_core::pricing::{CURRENT_MODELS, EARLIER_MODELS, LONG_PROMPT, OPENAI_MODELS, ModelPrice, display_name, price};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::table::ColumnSort;
@@ -16,12 +17,33 @@ use gpui_kit::*;
 
 use crate::AppRoot;
 use crate::detail::DetailTab;
-use crate::model::SessionRow;
+use crate::model::{MainView, SessionRow};
+use crate::store::{ReadLane, StoreRequest};
 use crate::style::{self, FluentBuilder};
 use crate::toolbar::{menu_item, trigger};
 
 /// What a session is compared with until another model is picked.
 pub const DEFAULT_COMPARE_MODEL: &str = "claude-fable-5-2";
+pub const DEFAULT_CODEX_COMPARE_MODEL: &str = "gpt-6.2-sol";
+
+pub struct CodexCostRead {
+    id: SessionId,
+    seq: u64,
+    result: Option<Result<CodexCostData, String>>,
+}
+
+struct CodexCostData {
+    calls: Vec<CodexCall>,
+    usage: CodexSessionCost,
+    comparison: Option<CodexComparison>,
+}
+
+#[cfg(test)]
+impl CodexCostRead {
+    pub fn comparison(&self) -> Option<&CodexComparison> {
+        self.result.as_ref()?.as_ref().ok()?.comparison.as_ref()
+    }
+}
 
 const TOKENS_W: f32 = 64.;
 const USD_W: f32 = 86.;
@@ -129,7 +151,57 @@ fn notes(c: &Comparison) -> Vec<String> {
     notes
 }
 
+pub(crate) fn codex_cost_label(coverage: CostCoverage) -> String {
+    let amount = coverage.estimated_usd.map_or_else(|| "—".into(), fmt_usd);
+    let coverage = crate::usage_data::coverage_note(coverage);
+    if coverage.is_empty() { amount } else { format!("{amount} · {coverage}") }
+}
+
 impl AppRoot {
+    pub(crate) fn request_codex_cost(&mut self) {
+        if self.shown_detail().tab != DetailTab::Cost
+            || !match self.view { MainView::Sessions => self.detail_visible, MainView::Usage => self.usage_drawer.open }
+        {
+            return;
+        }
+        let Some(id) = self.shown_session().filter(|row| row.is_codex()).map(|row| row.session_id.clone()) else { return };
+        if self.shown_detail().codex_cost.as_ref().is_some_and(|read| read.id == id) {
+            return;
+        }
+        let lane = match self.view { MainView::Sessions => ReadLane::Table, MainView::Usage => ReadLane::Usage };
+        self.codex_cost_seq += 1;
+        let seq = self.codex_cost_seq;
+        let sent = self.store.request(StoreRequest::CodexCost { lane, seq, id: id.clone() });
+        self.shown_detail_mut().codex_cost = Some(CodexCostRead {
+            id, seq, result: (!sent).then(|| Err("Usage store unavailable".into())),
+        });
+    }
+
+    pub(crate) fn show_codex_cost(&mut self, lane: ReadLane, seq: u64, id: SessionId, calls: Result<Vec<CodexCall>, String>) {
+        let detail = match lane { ReadLane::Table => &mut self.detail, ReadLane::Usage => &mut self.usage_drawer.detail };
+        if let Some(read) = detail.codex_cost.as_mut().filter(|read| read.seq == seq && read.id == id) {
+            read.result = Some(calls.map(|calls| CodexCostData {
+                usage: agent_session_core::cost::codex_session_cost(&calls),
+                comparison: compare_codex(&calls, &self.compare_codex_model),
+                calls,
+            }));
+        }
+    }
+
+    pub(crate) fn codex_cost_settled(&self) -> bool {
+        self.shown_detail().codex_cost.as_ref().is_none_or(|read| read.result.is_some())
+    }
+
+    fn set_codex_compare_model(&mut self, model: &'static str, cx: &mut Context<Self>) {
+        self.compare_codex_model = model.into();
+        for detail in [&mut self.detail, &mut self.usage_drawer.detail] {
+            if let Some(Ok(data)) = detail.codex_cost.as_mut().and_then(|read| read.result.as_mut()) {
+                data.comparison = compare_codex(&data.calls, model);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn set_compare_model(&mut self, model: SharedString, cx: &mut Context<Self>) {
         self.compare_model = model;
         self.sync_projection(cx);
@@ -139,8 +211,10 @@ impl AppRoot {
 
     /// The status bar prices the table with the compared model while the Cost tab is in view.
     pub(crate) fn sync_projection(&mut self, cx: &mut Context<Self>) {
-        let target = (self.detail_visible && self.detail.tab == DetailTab::Cost).then(|| self.compare_model.clone());
+        let target = (self.detail_visible && self.detail.tab == DetailTab::Cost && !self.selected.as_ref().is_some_and(|r| r.is_codex()))
+            .then(|| self.compare_model.clone());
         self.table.update(cx, |table, _| table.delegate_mut().set_compare_model(target));
+        self.request_codex_cost();
     }
 
     fn compare_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -165,14 +239,7 @@ impl AppRoot {
 
     pub(crate) fn render_cost(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> AnyElement {
         if row.is_codex() {
-            // the text in a full-width box of its own: a flex item is as wide as its one line
-            return div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .child(div().w_full().px(px(24.)).text_center().text_color(style::muted()).child(crate::detail::CODEX_USAGE_LATER))
-                .into_any_element();
+            return self.render_codex_cost(row, cx);
         }
         let Some(c) = compare(&row.model_usage, &self.compare_model) else {
             return div()
@@ -238,6 +305,50 @@ impl AppRoot {
                     .child(v_flex().mt(px(10.)).gap(px(4.)).children(notes(&c).into_iter().map(note))),
             )
             .into_any_element()
+    }
+
+    fn render_codex_cost(&self, row: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        let target = self.compare_codex_model.clone();
+        let menu = trigger("compare-codex-model", "", target.clone(), cx).dropdown_menu(move |menu, _, _| {
+            OPENAI_MODELS.iter().fold(menu.min_w(px(200.)), |menu, &model| {
+                let this = this.clone();
+                menu.item(menu_item(model.into(), "".into(), false, target.as_ref() == model, move |cx| {
+                    this.update(cx, |app, cx| app.set_codex_compare_model(model, cx)).ok();
+                }))
+            })
+        });
+        let result = self.shown_detail().codex_cost.as_ref().filter(|read| read.id == row.session_id).and_then(|read| read.result.as_ref());
+        let mut body = v_flex().px(px(14.)).py(px(12.)).gap(px(6.));
+        let Some(result) = result else {
+            return body.child(note("Loading API usage…".into())).into_any_element();
+        };
+        let data = match result {
+            Ok(data) if data.calls.is_empty() => return body.child(note("No per-response API usage recorded for this session".into())).into_any_element(),
+            Ok(data) => data,
+            Err(error) => return body.child(note(format!("Could not read API usage · {error}"))).into_any_element(),
+        };
+        let usage = &data.usage;
+        body = body.child(section_label("API-equivalent estimate"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(codex_cost_label(usage.cost)))
+            .children(usage.models.iter().map(|model| {
+                let t = model.totals;
+                let label = format!("{} · {}", model.model.as_deref().unwrap_or("Unknown model"), model.model_provider.as_deref().unwrap_or("Unknown provider"));
+                v_flex().gap(px(2.)).border_t_1().border_color(style::hairline()).pt(px(5.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                    .child(note(format!("{} calls · In {} · Cache read {} · Out {}", t.responses, fmt_tokens(t.input + t.cache_read + t.cache_write), fmt_tokens(t.cache_read), fmt_tokens(t.output))))
+                    .child(note(codex_cost_label(t.cost)))
+            }));
+        if let Some(c) = &data.comparison {
+            let delta = c.actual.complete_usd().zip(c.predicted.complete_usd()).map(|(a, p)| fmt_change(a, p));
+            body = body.child(h_flex().mt(px(8.)).gap(px(8.)).child(section_label("Compare with")).child(menu))
+                .child(note(format!("Reprices {} {} calls. Other models retain their estimates.", c.switched_responses, c.source)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(codex_cost_label(c.predicted)))
+                .when_some(delta, |el, delta| el.child(note(format!("Change {delta}"))));
+        } else {
+            body = body.child(note("Comparison requires a priced primary model".into()));
+        }
+        div().id("codex-cost").flex_1().min_h_0().overflow_y_scrollbar().child(body).into_any_element()
     }
 }
 

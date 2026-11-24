@@ -24,7 +24,8 @@ use gpui_kit::*;
 use crate::AppRoot;
 use crate::resident::thousands;
 use crate::style::{self, FluentBuilder};
-use crate::usage_view::{ChartData, MODEL_SLOT_NAMES, fmt_day, fmt_metric, fmt_pct, metric_value};
+use crate::usage_data::{UsageTotals, coverage_note};
+use crate::usage_view::{ChartData, fmt_day, fmt_metric, fmt_money, fmt_pct, metric_value};
 
 /// Room left of the plot area for the value labels.
 const LEFT: f32 = 56.;
@@ -171,7 +172,7 @@ impl Layout {
 
 /// A bar's pieces from the bottom up, each starting where the one below ends; models without a
 /// value are left out. `values` by color slot, `y` maps a value to its height.
-pub fn stack(values: [f64; 5], y: impl Fn(f64) -> f32) -> Vec<Segment> {
+pub fn stack(values: impl IntoIterator<Item = f64>, y: impl Fn(f64) -> f32) -> Vec<Segment> {
     let mut sum = 0.0;
     let mut segments = Vec::new();
     for (slot, value) in values.into_iter().enumerate().filter(|(_, v)| *v > 0.0) {
@@ -214,18 +215,32 @@ pub fn tip<T: TimeZone>(chart: &ChartData, ix: usize, tz: &T) -> Option<Tip> {
     }
     // the hit rate is a line, not a stack: the tooltip still says what each model cost
     let unit = if chart.metric == Metric::HitRate { Metric::Cost } else { chart.metric };
-    let value = |t| fmt_metric(unit, metric_value(t, unit).unwrap_or(0.0)).into();
-    let models = (0..MODEL_SLOT_NAMES.len()).filter(|&m| slot.by_model[m].responses > 0).map(|m| (m, MODEL_SLOT_NAMES[m].into(), value(&slot.by_model[m]))).collect();
+    let codex = slot.totals.codex.responses > 0;
+    let value = |t: &UsageTotals| {
+        if unit == Metric::Cost && (codex || t.codex.responses > 0) {
+            t.marked_cost(fmt_money).into()
+        } else {
+            fmt_metric(unit, metric_value(t, unit).unwrap_or(0.0)).into()
+        }
+    };
+    let models = chart.model_names.iter().enumerate().filter(|(m, _)| slot.by_model[*m].responses > 0)
+        .map(|(m, name)| (m, name.clone(), value(&slot.by_model[m]))).collect();
     let mut lines: Vec<(SharedString, SharedString)> = Vec::new();
     let t = &slot.totals;
     if t.responses > 0 {
         lines.push(("Total".into(), value(t)));
-        let input = t.tokens.input_total();
+        let input = t.input();
         if input > 0 {
-            let hit = fmt_pct(t.tokens.cache_read as f64 / input as f64);
-            lines.push(("In · hit · Out".into(), format!("{} · {hit} · {}", fmt_tokens(input), fmt_tokens(t.tokens.output)).into()));
+            let hit = t.hit_rate().map_or("—".into(), fmt_pct);
+            lines.push(("In · hit · Out".into(), format!("{} · {hit} · {}", fmt_tokens(input), fmt_tokens(t.output())).into()));
         }
         lines.push(("Calls".into(), thousands(t.responses).into()));
+        if t.codex.responses > 0 {
+            let coverage = coverage_note(t.coverage());
+            if !coverage.is_empty() {
+                lines.push(("Estimate".into(), coverage.into()));
+            }
+        }
     }
     if let Some(average) = slot.average {
         lines.push(("7-day average".into(), fmt_metric(chart.metric, average).into()));

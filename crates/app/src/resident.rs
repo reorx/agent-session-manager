@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use agent_session_core::format::{fmt_tokens, fmt_usd};
-use agent_session_core::usage::Totals;
+use crate::usage_data::{UsageTotals, coverage_note};
 use async_channel::Sender;
 use chrono::NaiveTime;
 use gpui_kit::{App, Global, Window};
@@ -65,9 +65,12 @@ pub struct ResidentView {
 
 impl ResidentView {
     /// `today`: `None` without a usage ledger (or before it was read).
-    pub fn new(today: Option<&Totals>, scans: &ScanRecord, scanning: bool) -> Self {
+    pub fn new(today: Option<&UsageTotals>, scans: &ScanRecord, scanning: bool) -> Self {
         ResidentView {
-            title: title(today.map(|t| t.cost.total())),
+            title: match today {
+                Some(t) if t.codex.responses > 0 => t.marked_cost(|cost| title(Some(cost))),
+                _ => title(today.map(|t| t.claude.cost.total())),
+            },
             today: menu_today(today),
             tokens: menu_tokens(today),
             scanned: menu_scanned(scanning, scans),
@@ -99,19 +102,28 @@ pub(crate) fn thousands(n: u64) -> String {
 
 /// `Today  $203.69`, with ` (2 unpriced)` when the status bar has it too; `Today  —` without a
 /// ledger.
-pub fn menu_today(today: Option<&Totals>) -> String {
+pub fn menu_today(today: Option<&UsageTotals>) -> String {
     let Some(today) = today else { return "Today  —".into() };
-    let unpriced = match today.unpriced_responses {
+    format!("Today  {}", today_cost(today))
+}
+
+pub fn today_cost(today: &UsageTotals) -> String {
+    if today.codex.responses > 0 {
+        let amount = today.marked_cost(fmt_usd);
+        let note = coverage_note(today.coverage());
+        return if note.is_empty() { format!("{amount} (API estimate)") } else { format!("{amount} ({note})") };
+    }
+    let unpriced = match today.claude.unpriced_responses {
         0 => String::new(),
         n => format!(" ({n} unpriced)"),
     };
-    format!("Today  {}{unpriced}", fmt_usd(today.cost.total()))
+    format!("{}{unpriced}", fmt_usd(today.claude.cost.total()))
 }
 
 /// `In 492.7M · Out 2.4M`: In is every input token (uncached, cache writes, cache reads).
-pub fn menu_tokens(today: Option<&Totals>) -> String {
+pub fn menu_tokens(today: Option<&UsageTotals>) -> String {
     match today {
-        Some(today) => format!("In {} · Out {}", fmt_tokens(today.tokens.input_total()), fmt_tokens(today.tokens.output)),
+        Some(today) => format!("In {} · Out {}", fmt_tokens(today.input()), fmt_tokens(today.output())),
         None => "In — · Out —".into(),
     }
 }
@@ -445,13 +457,13 @@ mod tests {
         NaiveTime::from_hms_opt(h, m, 0).unwrap()
     }
 
-    fn today(cost: f64, unpriced: u64) -> Totals {
-        Totals {
+    fn today(cost: f64, unpriced: u64) -> UsageTotals {
+        agent_session_core::usage::Totals {
             responses: 812,
             tokens: Tokens { input: 1_200_000, cache_write_5m: 0, cache_write_1h: 7_500_000, cache_read: 484_000_000, output: 2_400_000, web_search: 0 },
             cost: CostLines { input: cost, ..Default::default() },
             unpriced_responses: unpriced,
-        }
+        }.into()
     }
 
     #[test]
@@ -470,6 +482,8 @@ mod tests {
         let paid = today(203.69, 0);
         assert_eq!(menu_today(Some(&paid)), "Today  $203.69");
         assert_eq!(menu_today(Some(&today(203.69, 2))), "Today  $203.69 (2 unpriced)", "like the status bar");
+        assert_eq!(ResidentView::new(Some(&today(203.69, 2)), &ScanRecord::default(), false).title, "$204");
+        assert_eq!(menu_today(Some(&today(0.0, 812))), "Today  $0.00 (812 unpriced)");
         assert_eq!(menu_tokens(Some(&paid)), "In 492.7M · Out 2.4M");
         assert_eq!(menu_today(None), "Today  —");
         assert_eq!(menu_tokens(None), "In — · Out —");

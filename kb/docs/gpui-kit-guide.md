@@ -363,6 +363,8 @@ use core::prelude::v1::test;
 
 启动时 stderr 里的 `error messaging the mach port for IMKCFRunLoopWakeUpReliable` 是 macOS 输入法框架的噪音，无影响。
 
+Codex P3 的验收用 `ASM_USAGE_VIEW_STEPS=mixed,codex-drawer,codex-jump,codex-partial,codex-cost` 和 `USAGE_VIEW_FRESH=0`，将 `ASM_DB`、`ASM_STATE` 指到 scratch，将 `ASM_CLAUDE_DIR`、`ASM_CODEX_DIR` 指到冻结副本。设 `ASM_USAGE_VIEW_CODEX_ID=<部分估价的原始线程 ID>` 以固定最后两步的示例。脚本依次检查两种来源均有调用、Codex 抽屉打开、按完整行键跳回会话表、所选行费用带 `*`、Cost 比较加载完成。脚本默认导览仍跑原先的步骤。
+
 ## 已核实的 API
 
 调研文档里标了"待确认"或写法不对的条目，以下是源码里的实际情况：

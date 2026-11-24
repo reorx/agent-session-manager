@@ -1410,6 +1410,8 @@ pub struct CodexHourly {
     pub tier: crate::pricing::PromptTier,
     pub sub: bool,
     pub totals: CodexTotals,
+    /// Known amounts by token bucket, from the same calls as `totals.cost`.
+    pub cost_lines: crate::pricing::CodexCostLines,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

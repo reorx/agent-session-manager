@@ -40,7 +40,7 @@ pub enum DetailTab {
 impl DetailTab {
     const ALL: [DetailTab; 3] = [DetailTab::Metadata, DetailTab::Conversation, DetailTab::Cost];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             DetailTab::Metadata => "Metadata",
             DetailTab::Conversation => "Conversation",
@@ -62,9 +62,6 @@ pub enum Load {
     /// This row only has metadata; explain why the source has no conversation for it.
     Unreadable(SharedString),
 }
-
-/// The Cost tab of a Codex thread.
-pub const CODEX_USAGE_LATER: &str = "Codex usage is not read yet; costs and tokens of Codex sessions come in a later version. Codex's own token total is in the Metadata tab.";
 
 pub struct DetailState {
     pub tab: DetailTab,
@@ -96,6 +93,7 @@ pub struct DetailState {
     pub actions: SessionActions,
     /// Metadata lists every file the session changed, not only the first `FILES_SHOWN`.
     pub(crate) files_open: bool,
+    pub(crate) codex_cost: Option<crate::cost_tab::CodexCostRead>,
 }
 
 impl Default for DetailState {
@@ -116,6 +114,7 @@ impl Default for DetailState {
             reveal: Rc::default(),
             actions: SessionActions::default(),
             files_open: false,
+            codex_cost: None,
         }
     }
 }
@@ -739,15 +738,23 @@ impl AppRoot {
     }
 
     /// A Codex thread's Metadata: what it shares with Claude's sessions (project, working
-    /// directory, its own id, times, prompts, branch, version, models), then what only Codex
-    /// records (`SessionRow::codex_meta`: the raw values its Kind came from, where its facts and
-    /// its content are, Codex's own token total), its resume command or why it has none, and
-    /// its prompts. Nothing of its usage: P1 does not read it.
+    /// directory, id, times, prompts, branch and version), followed by the observed response
+    /// usage and by the thread's own state and content facts.
     fn render_codex_metadata(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pair_row = |a, b| h_flex().w_full().gap(px(8.)).child(a).child(b);
         let mono = |value: &SharedString, cx: &App| mono_value(value.clone(), cx).into_any_element();
         let meta_pair = |label, value| meta_pair_w(CODEX_LABEL_W, label, value);
         let codex = row.codex_meta.iter().map(|(label, value)| meta_pair(label, mono(value, cx)));
+        let summary = row.codex.as_deref();
+        let usage = summary.and_then(|s| s.codex_usage.as_deref());
+        let context = summary.and_then(|s| s.context_model.as_deref())
+            .map_or_else(|| row.context_detail.clone(), |model| format!("{} · {model}", row.context_detail).into());
+        let model = |m: &agent_session_core::model::CodexModelUsage| {
+            let name = m.model.as_deref().unwrap_or("Unknown model");
+            let provider = m.model_provider.as_deref().unwrap_or("Unknown provider");
+            let calls = m.totals.responses;
+            meta_pair("Model / provider", mono(&format!("{name} · {provider} · {calls} calls").into(), cx))
+        };
         div()
             .id("metadata")
             .flex_1()
@@ -767,7 +774,14 @@ impl AppRoot {
                     .child(pair_row(meta_pair("Started", mono(&row.started_full, cx)), meta_pair("Updated", mono(&row.updated_full, cx))))
                     .child(pair_row(meta_pair("Prompts", mono(&row.prompts_fmt, cx)), meta_pair("Size", mono(&row.size_fmt, cx))))
                     .child(pair_row(meta_pair("Version", mono(&row.version, cx)), meta_pair("Subagents", mono(&row.subagents_fmt, cx))))
-                    .child(meta_pair("Models", mono(&row.models, cx)))
+                    .when(usage.is_none(), |el| el.child(meta_pair("State model", mono(&row.models, cx))))
+                    .when_some(usage, |el, usage| {
+                        let amount = crate::cost_tab::codex_cost_label(usage.cost);
+                        el.child(meta_pair("API estimate", mono(&amount.into(), cx)))
+                            .child(meta_pair("Tokens", mono(&row.tokens_fmt, cx)))
+                            .child(meta_pair("Context", mono(&context, cx)))
+                            .children(usage.models.iter().map(model))
+                    })
                     .children(codex)
                     .child(meta_pair("Resume", self.resume_value(cx)))
                     .child(section("First prompt", row.first_prompt_full.clone()))

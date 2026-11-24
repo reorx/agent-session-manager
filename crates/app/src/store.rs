@@ -6,9 +6,9 @@
 //! table this way) → `ScanDone` → a second `Loaded` when the scan changed anything, so rows that
 //! were streamed before their project's path was known end up exact.
 //! The first load includes the local model catalog; scans also reload when its windows change.
-//! Right after the first `Loaded` comes `Usage { full: true }`: every session in the usage ledger
-//! (or `UsageUnavailable`). Every scan then sends `Usage { full: false }` with the ledger's rows
-//! of the sessions it wrote, before its `ScanDone`. A quiet scan (`Scan { quiet: true }`, the
+//! Right after the first `Loaded` comes the full ledger usage. Before `ScanDone` each scan
+//! sends the Claude sessions it wrote and an independent Codex usage update for the changed
+//! owners (full after an external ledger commit). A quiet scan (`Scan { quiet: true }`, the
 //! app's automatic ones) sends no `Progress`, and its `Session`s only once it committed; one that
 //! finds the index or the usage ledger locked by another process ends in `ScanSkipped` alone
 //! instead of `Failed`.
@@ -32,9 +32,10 @@ use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side, snapshot};
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
-use agent_session_core::model::{Conversation, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::model::{CodexCall, Conversation, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
+use agent_session_core::usage::CodexUsageUpdate;
 use anyhow::{Result, anyhow, ensure};
 use agent_session_core::{config, favorites::{self, FavoritesDir}};
 use async_channel::{Receiver, Sender};
@@ -50,6 +51,7 @@ pub enum StoreRequest {
     Unfavorite(SessionId),
     UnfavoriteConfirmed { id: SessionId, generation: String },
     SetFavoritesDir(Option<PathBuf>),
+    CodexCost { lane: ReadLane, seq: u64, id: SessionId },
     /// An incremental scan. `quiet` ones (automatic) show nothing until they are through (no
     /// `Progress`, `Session`s after the commit) and give up without a `Failed` when another
     /// process holds the index or the ledger (`ScanSkipped`).
@@ -72,9 +74,10 @@ pub enum StoreEvent {
     /// Usage ledger rows: every session in the ledger (`full`, once after the first `Loaded`),
     /// or those of the sessions a scan wrote (always before its `ScanDone`). Sessions a scan did
     /// not write keep what the UI has: the ledger never forgets a call.
-    Usage { sessions: Vec<SessionUsage>, full: bool },
+    Usage { sessions: Vec<SessionUsage>, full: bool, codex: Option<CodexUsageUpdate> },
     /// This run has no usage ledger (one written by a newer version, or it cannot be read).
     UsageUnavailable,
+    CodexCost { lane: ReadLane, seq: u64, id: SessionId, calls: Result<Vec<CodexCall>, String> },
     /// A transcript read for the detail panel (`Store::read_conversation`), or the prompts of a
     /// history-only session (`Store::read_history`), already built into cards. `read` is the
     /// file read, `build` the conversion; both ran on the reader thread.
@@ -417,6 +420,10 @@ impl Worker {
             StoreRequest::Unfavorite(id) => self.favorite(id, true, None),
             StoreRequest::UnfavoriteConfirmed { id, generation } => self.favorite(id, true, Some(&generation)),
             StoreRequest::SetFavoritesDir(dir) => self.set_favorites_dir(dir),
+            StoreRequest::CodexCost { lane, seq, id } => {
+                let calls = self.db.codex_counted_calls(&id).map_err(|error| format!("{error:#}"));
+                self.events.send_blocking(StoreEvent::CodexCost { lane, seq, id, calls }).map_err(Into::into)
+            }
             StoreRequest::Scan { quiet } => self.scan(false, quiet),
             StoreRequest::Rebuild => self.scan(true, false),
         };
@@ -494,12 +501,25 @@ impl Worker {
 
     /// Every session in the usage ledger, or `UsageUnavailable` when this run has none.
     fn load_usage(&self) -> Result<()> {
-        let event = match self.db.ledger_usage(None)? {
-            Some(sessions) => StoreEvent::Usage { sessions, full: true },
-            None => StoreEvent::UsageUnavailable,
-        };
-        self.events.send_blocking(event)?;
+        let codex = self.codex_usage_update();
+        let claude = self.db.ledger_usage(None);
+        if let Ok(Some(sessions)) = claude {
+            self.events.send_blocking(StoreEvent::Usage { sessions, full: true, codex })?;
+        } else {
+            if codex.is_some() {
+                self.events.send_blocking(StoreEvent::Usage { sessions: Vec::new(), full: false, codex })?;
+            }
+            claude?;
+            self.events.send_blocking(StoreEvent::UsageUnavailable)?;
+        }
         Ok(())
+    }
+
+    fn codex_usage_update(&self) -> Option<CodexUsageUpdate> {
+        self.db.codex_ledger_usage_update().unwrap_or_else(|error| {
+            eprintln!("Codex usage: {error:#}");
+            None
+        })
     }
 
     /// A rebuild empties the index but not the ledger, so the UI keeps the usage it has.
@@ -537,8 +557,10 @@ impl Worker {
         for s in held {
             self.events.send_blocking(StoreEvent::Session(s))?;
         }
-        if let Some(sessions) = self.db.ledger_usage(Some(&written))?.filter(|s| !s.is_empty()) {
-            self.events.send_blocking(StoreEvent::Usage { sessions, full: false })?;
+        let sessions = self.db.ledger_usage(Some(&written))?.unwrap_or_default();
+        let codex = self.codex_usage_update();
+        if !sessions.is_empty() || codex.is_some() {
+            self.events.send_blocking(StoreEvent::Usage { sessions, full: false, codex })?;
         }
         // a Codex thread deleted, or turned into a history row, has no event of its own: the
         // reload takes it off the table; what Codex added to a conversation changes no row, but
@@ -1149,7 +1171,7 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                StoreEvent::Usage { sessions, full } => Some((*full, sessions.iter().map(|s| s.session.id.as_str()).collect())),
+                StoreEvent::Usage { sessions, full, .. } => Some((*full, sessions.iter().map(|s| s.session.id.as_str()).collect())),
                 _ => None,
             })
             .collect()
@@ -1193,7 +1215,7 @@ mod tests {
         let mut usage = agent_session_core::usage::UsageData::default();
         let take = |seen: &[StoreEvent], usage: &mut agent_session_core::usage::UsageData| {
             for ev in seen {
-                if let StoreEvent::Usage { sessions, full } = ev {
+                if let StoreEvent::Usage { sessions, full, .. } = ev {
                     if *full { usage.replace_all(sessions.clone()) } else { usage.apply(sessions.clone()) }
                 }
             }

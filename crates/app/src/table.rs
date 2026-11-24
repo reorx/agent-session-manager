@@ -73,6 +73,9 @@ pub struct SessionTableDelegate {
     sort: Option<(SharedString, ColumnSort)>,
     /// Cost of the rows in `ix` (the status bar shows it).
     pub shown_cost: f64,
+    /// Codex calls with incomplete pricing in the cost shown by the status bar.
+    pub shown_cost_gaps: u64,
+    pub shown_cost_known: bool,
     /// Model the Cost tab prices sessions as, while it is open: the status bar then also shows
     /// what the rows in `ix` would cost with it as their main model.
     compare_model: Option<SharedString>,
@@ -133,6 +136,8 @@ impl SessionTableDelegate {
             active_ids: None,
             sort: None,
             shown_cost: 0.0,
+            shown_cost_gaps: 0,
+            shown_cost_known: false,
             compare_model: None,
             projection: None,
             last_filter_ms: 0,
@@ -331,7 +336,24 @@ impl SessionTableDelegate {
     fn recompute(&mut self) {
         let t = Instant::now();
         self.ix = (0..self.rows.len()).filter(|i| self.shows(&self.rows[*i])).collect();
-        self.shown_cost = self.ix.iter().filter_map(|i| self.rows[*i].cost).fold(0.0, |a, b| a + b);
+        self.shown_cost = 0.0;
+        self.shown_cost_gaps = 0;
+        self.shown_cost_known = false;
+        for row in self.ix.iter().map(|&i| &self.rows[i]) {
+            let codex = row.codex.as_deref();
+            if codex.and_then(|s| s.usage_owner.as_ref()).filter(|id| **id != row.session_id)
+                .and_then(|id| self.row_by_id(id.row_key())).is_some_and(|owner| self.shows(owner))
+            {
+                continue;
+            }
+            if let Some(cost) = row.cost {
+                self.shown_cost += cost;
+                self.shown_cost_known = true;
+            }
+            if let Some(usage) = codex.and_then(|s| s.codex_usage.as_ref()) {
+                self.shown_cost_gaps += usage.cost.partial + usage.cost.unknown;
+            }
+        }
         self.project();
         match self.sort.clone() {
             Some((key, sort)) => self.sort(&key, sort),
@@ -619,7 +641,7 @@ impl TableDelegate for SessionTableDelegate {
             "started" => self.mono_cell(row.started_fmt.clone(), style::text_secondary(), right, cx),
             "updated" => self.mono_cell(row.updated_fmt.clone(), style::text(), right, cx),
             "prompts" => self.mono_cell(row.prompts_fmt.clone(), style::text(), right, cx),
-            "cost" => self.mono_cell(row.cost_fmt.clone(), style::text(), right, cx),
+            "cost" => self.mono_cell(row.cost_fmt.clone(), if row.cost_fmt.ends_with('*') { style::warn() } else { style::text() }, right, cx),
             "context" => self.mono_cell(row.context_fmt.clone(), style::text_secondary(), right, cx),
             "input" => self.mono_cell(row.input_fmt.clone(), style::text_secondary(), right, cx),
             "cache_read" => self.mono_cell(row.cache_read_fmt.clone(), style::text_secondary(), right, cx),

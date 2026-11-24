@@ -10,12 +10,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use agent_session_core::model::SessionId;
 use agent_session_core::usage::{Span, day_start_ms, range_span, usage_day};
 use chrono::{Days, Local};
 use gpui_kit::*;
 
 use crate::AppRoot;
-use crate::model::{ActiveRange, CallsInRange, Filter, MainView, RangePreset};
+use crate::model::{ActiveRange, CallsInRange, Filter, MainView, RangePreset, Source};
+use crate::usage_data::UsageScope;
 use crate::usage_view::usage_filter;
 
 /// A click on a session the table has no row for: its transcript and its history are gone.
@@ -66,13 +68,23 @@ impl AppRoot {
     }
 
     /// The sessions with a call in `range`, of `model` when one is given, by the usage data.
-    pub(crate) fn active_ids_in(&self, range: ActiveRange, model: Option<&str>) -> Arc<HashSet<SharedString>> {
-        Arc::new(self.usage.active_sessions(span_of(range), model).into_iter().map(|id| SharedString::from(id.to_string())).collect())
+    pub(crate) fn active_ids_in(&self, range: ActiveRange, model: Option<&str>, source: Source) -> Arc<HashSet<SharedString>> {
+        let span = span_of(range);
+        let mut ids = HashSet::new();
+        if source != Source::Codex {
+            ids.extend(self.usage.active_sessions(span, model).into_iter().map(|id| SharedString::from(id.to_string())));
+        }
+        if source != Source::Claude {
+            ids.extend(self.codex_usage.sessions.values().filter(|session| session.hours.iter().any(|h| {
+                h.totals.responses > 0 && span.contains_hour(h.hour) && model.is_none_or(|name| name == h.model)
+            })).map(|s| SharedString::from(SessionId::codex(&s.id).row_key().to_string())));
+        }
+        Arc::new(ids)
     }
 
     /// The Active set `filter` asks for: its days, its model.
     pub(crate) fn active_ids_for(&self, filter: &Filter) -> Option<Arc<HashSet<SharedString>>> {
-        filter.active.map(|range| self.active_ids_in(range, filter.model.as_deref()))
+        filter.active.map(|range| self.active_ids_in(range, filter.model.as_deref(), filter.source))
     }
 
     /// New usage came in: the sessions active in the Active filter's days again. True when they
@@ -150,9 +162,11 @@ impl AppRoot {
     /// What `id` called in the days of `filter.active` (`Picked` without that filter).
     fn calls_in_active_days(&self, filter: &Filter, id: &str, cx: &App) -> CallsInRange {
         let Some(range) = filter.active else { return CallsInRange::Picked };
-        if self.table.read(cx).delegate().is_active(id) {
+        if self.table.read(cx).delegate().is_active(id)
+            || (filter.source != Source::All && self.active_ids_in(range, filter.model.as_deref(), Source::All).contains(id))
+        {
             CallsInRange::Picked
-        } else if filter.model.is_some() && self.active_ids_in(range, None).contains(id) {
+        } else if filter.model.is_some() && self.active_ids_in(range, None, Source::All).contains(id) {
             CallsInRange::OtherModels
         } else {
             CallsInRange::None
@@ -173,6 +187,9 @@ impl AppRoot {
         if project.is_some() {
             filter.project = project;
         }
+        let mut query = self.usage_query(cx);
+        query.filter = usage_filter(&filter);
+        let counted = (UsageScope { claude: &self.usage, codex: &self.codex_usage, query: &query }).summary(span);
         println!("active: {} – {} · project {}", range.first, range.last, filter.project.as_deref().unwrap_or("all"));
         self.range = RangePreset::Any;
         if self.searching() {
@@ -184,10 +201,9 @@ impl AppRoot {
         self.focus_table(window, cx);
         self.persist(cx);
 
-        let counted = self.usage.summary(span, &usage_filter(&filter));
         let delegate = self.table.read(cx).delegate();
         let shown: HashSet<&str> = delegate.ix.iter().map(|i| delegate.rows[*i].id.as_ref()).collect();
-        let unlisted: Vec<&str> = counted.by_session.iter().map(|s| s.id.as_str()).filter(|id| !shown.contains(id)).collect();
+        let unlisted: Vec<_> = counted.by_session.iter().map(|s| s.id.row_key()).filter(|id| !shown.contains(id)).collect();
         let gone = unlisted.iter().filter(|id| delegate.row_by_id(id).is_none()).count();
         if let Some(notice) = unlisted_notice(unlisted.len(), gone) {
             self.say(notice, window, cx);
