@@ -6,7 +6,7 @@ use std::{fs, path::{Path, PathBuf}};
 use agent_session_core::{
     codex::{CodexDir, conversation::{read_conversation, read_transcript, read_transcript_turns}, snapshot},
     favorites::{self, Trash},
-    index::{Db, Indexer},
+    index::{Db, Indexer, ScanReport},
     model::{ExportSource, Provider, SessionId, SessionSummary},
     search::{codex::search_thread, fts::{self, FtsQuery, FtsRoles}, regex::RegexOptions},
     transcript::TurnRange,
@@ -33,11 +33,11 @@ impl Home {
 
     fn package(&self, id: &SessionId) -> PathBuf { self.root().join("codex").join(id.native()) }
 
-    fn scan(&self, db: &mut Db, root: &Path) {
+    fn scan(&self, db: &mut Db, root: &Path) -> ScanReport {
         Indexer::new(self.sandbox.claude.clone(), Some(agent_session_core::claude::paths::ClaudeDir::new(root.join("claude"))))
             .with_codex(self.codex.clone())
             .with_codex_favorites(root.to_path_buf())
-            .scan(db, &mut |_| {}).unwrap();
+            .scan(db, &mut |_| {}).unwrap()
     }
 
     fn index(&self, root: &Path) -> Db {
@@ -48,6 +48,25 @@ impl Home {
 
     fn save(&self, db: &Db, id: &SessionId) -> anyhow::Result<()> {
         snapshot::save(&self.root(), &self.codex, &row(db, id), &db.list_sessions(&Default::default())?)
+    }
+
+    fn asm(&self) -> assert_cmd::Command {
+        let mut cmd = assert_cmd::Command::new(env!("CARGO_BIN_EXE_asm"));
+        cmd.env("ASM_CLAUDE_DIR", self.sandbox.root()).env("ASM_DB", self.sandbox.db_path())
+            .env("ASM_CODEX_DIR", self.codex.root()).env_remove("CODEX_SQLITE_HOME")
+            .env_remove("ASM_FAVORITES_DIR").env("ASM_TRASH_DIR", self.sandbox.tmp.path().join("trash"));
+        cmd
+    }
+
+    fn retire_original(&self, db: &Db, id: &SessionId) {
+        let rollout = row(db, id).file_path.unwrap();
+        fs::rename(rollout, self.sandbox.tmp.path().join(id.native())).unwrap();
+        let state = rusqlite::Connection::open(self.codex.root().join("state_5.sqlite")).unwrap();
+        state.execute("DELETE FROM threads WHERE id = ?1", [id.native()]).unwrap();
+        let history = rusqlite::Connection::open(self.codex.root().join("thread_history_1.sqlite")).unwrap();
+        for table in ["thread_items", "thread_turns", "thread_history_projection_state"] {
+            history.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [id.native()]).unwrap();
+        }
     }
 }
 
@@ -210,19 +229,168 @@ fn asm_moves_codex_packages_but_favorite_commands_still_see_only_claude() {
     let id = SessionId::codex(native(0x41));
     let db = h.index(&h.root());
     h.save(&db, &id).unwrap();
-    let asm = || {
-        let mut cmd = assert_cmd::Command::new(env!("CARGO_BIN_EXE_asm"));
-        cmd.env("ASM_CLAUDE_DIR", h.sandbox.root()).env("ASM_DB", h.sandbox.db_path())
-            .env("ASM_CODEX_DIR", h.codex.root()).env_remove("CODEX_SQLITE_HOME")
-            .env_remove("ASM_FAVORITES_DIR").env("ASM_TRASH_DIR", h.sandbox.tmp.path().join("trash"));
-        cmd
-    };
     for name in ["favorite", "unfavorite"] {
-        asm().args([name, id.native()]).assert().failure();
+        h.asm().args([name, id.native()]).assert().failure();
         assert!(h.package(&id).is_dir());
     }
     let new = h.sandbox.tmp.path().join("shared-new");
-    asm().arg("favorites-dir").arg(&new).assert().success().stdout(predicates::str::contains("moved 1, skipped 0"));
+    h.asm().arg("favorites-dir").arg(&new).assert().success().stdout(predicates::str::contains("moved 1, skipped 0"));
     assert!(new.join("codex").join(id.native()).join("manifest.json").is_file());
-    asm().args(["list", "alpha", "--favorites"]).assert().success().stdout(predicates::str::contains("(0 sessions, 0 with transcript)"));
+    h.asm().args(["list", "alpha", "--favorites"]).assert().success().stdout(predicates::str::contains("(0 sessions, 0 with transcript)"));
+}
+
+#[test]
+fn a_parent_favorite_keeps_an_existing_child_favorite_after_the_child_original_is_removed() {
+    let h = Home::new();
+    let parent = SessionId::codex(native(0x41));
+    let child = SessionId::codex(native(0x47));
+    let grandchild = SessionId::codex(native(0x49));
+    let state = rusqlite::Connection::open(h.codex.root().join("state_5.sqlite")).unwrap();
+    state.execute("INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'open')", [child.native(), grandchild.native()]).unwrap();
+    drop(state);
+    let mut db = h.index(&h.root());
+    h.save(&db, &child).unwrap();
+    let rollout = fs::read(h.package(&child).join("rollout.jsonl")).unwrap();
+    let grandchild_path = h.package(&child).join("children").join(grandchild.native());
+    let grandchild_body = fs::read(grandchild_path.join("conversation.json")).unwrap();
+    let grandchild_rollout = fs::read(grandchild_path.join("rollout.jsonl")).unwrap();
+    h.retire_original(&db, &child);
+    h.retire_original(&db, &grandchild);
+    h.scan(&mut db, &h.root());
+    let child_row = row(&db, &child);
+    assert!(child_row.favorite);
+    assert!(child_row.locator().original_file().is_none());
+    let mut view = child_row.history_view().unwrap();
+    let body = read_transcript(&h.codex, &view).unwrap().text;
+    assert!(!body.is_empty());
+
+    h.save(&db, &parent).unwrap();
+    snapshot::remove(&h.root(), &child, &Trash::Dir(h.sandbox.tmp.path().join("trash"))).unwrap();
+    assert!(!h.package(&child).exists());
+    let parent_package = h.package(&parent);
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(parent_package.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["children"], serde_json::json!([child.native(), grandchild.native()]));
+    let nested = parent_package.join("children").join(child.native());
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(nested.join("manifest.json")).unwrap()).unwrap();
+    let identity: SessionId = serde_json::from_value(manifest["summary"]["id"].clone()).unwrap();
+    assert_eq!(identity, child);
+    let saved = view.snapshot.as_mut().unwrap();
+    saved.path = nested.clone();
+    saved.generation = manifest["generation"].as_str().unwrap().to_string();
+    assert_eq!(read_transcript(&h.codex, &view).unwrap().text, body);
+    assert_eq!(fs::read(nested.join("rollout.jsonl")).unwrap(), rollout);
+    let saved_grandchild = parent_package.join("children").join(grandchild.native());
+    assert_eq!(fs::read(saved_grandchild.join("conversation.json")).unwrap(), grandchild_body);
+    assert_eq!(fs::read(saved_grandchild.join("rollout.jsonl")).unwrap(), grandchild_rollout);
+}
+
+#[test]
+fn favorites_dir_skips_valid_duplicates_and_rejects_invalid_codex_destinations() {
+    let h = Home::new();
+    let parent = SessionId::codex(native(0x41));
+    let child = SessionId::codex(native(0x47));
+    let db = h.index(&h.root());
+    h.save(&db, &parent).unwrap();
+    h.save(&db, &child).unwrap();
+    let before = tree_snapshot(&h.root());
+    for kind in ["empty", "file", "wrong-id", "invalid-body", "missing-rollout", "missing-child"] {
+        let new = h.sandbox.tmp.path().join(kind);
+        let target = new.join("codex").join(if kind == "missing-child" { parent.native() } else { child.native() });
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        match kind {
+            "empty" => fs::create_dir(&target).unwrap(),
+            "file" => fs::write(&target, b"legacy file").unwrap(),
+            "wrong-id" => copy_tree(&h.package(&parent), &target),
+            "invalid-body" => {
+                copy_tree(&h.package(&child), &target);
+                fs::write(target.join("conversation.json"), b"corrupt body").unwrap();
+            }
+            "missing-rollout" => {
+                copy_tree(&h.package(&child), &target);
+                fs::remove_file(target.join("rollout.jsonl")).unwrap();
+            }
+            "missing-child" => {
+                copy_tree(&h.package(&parent), &target);
+                fs::remove_dir_all(target.join("children").join(child.native())).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let occupied = tree_snapshot(&new);
+        h.asm().arg("favorites-dir").arg(&new).assert().failure()
+            .stderr(predicates::str::contains(target.to_string_lossy().as_ref()));
+        assert!(target.exists(), "keep the {kind} destination");
+        assert_eq!(tree_snapshot(&new), occupied);
+        assert_eq!(tree_snapshot(&h.root()), before);
+        h.asm().arg("favorites-dir").assert().success().stdout(format!("{}\n", h.root().display()));
+    }
+
+    let new = h.sandbox.tmp.path().join("duplicates");
+    let target = new.join("codex").join(parent.native());
+    copy_tree(&h.package(&parent), &target);
+    let duplicate = tree_snapshot(&target);
+    h.asm().arg("favorites-dir").arg(&new).assert().success().stdout(predicates::str::contains("moved 1, skipped 1"));
+    h.asm().arg("favorites-dir").assert().success().stdout(format!("{}\n", new.canonicalize().unwrap().display()));
+    assert_eq!(tree_snapshot(&target), duplicate);
+    assert!(h.package(&parent).is_dir());
+    assert!(!h.package(&child).exists());
+    assert!(new.join("codex").join(child.native()).is_dir());
+}
+
+#[test]
+fn a_legacy_codex_file_in_the_favorites_root_does_not_block_a_claude_index() {
+    let h = Home::new();
+    let blocked = h.root().join("codex");
+    fs::create_dir(&h.root()).unwrap();
+    fs::write(&blocked, b"legacy file").unwrap();
+    h.asm().env("ASM_CODEX_DIR", NO_CODEX).arg("index").assert().success()
+        .stdout(predicates::str::contains("8 sessions, 18 messages"));
+    assert_eq!(fs::read(&blocked).unwrap(), b"legacy file");
+}
+
+#[test]
+fn a_failed_favorites_listing_preserves_indexed_snapshots_until_a_successful_listing() {
+    let h = Home::new();
+    let live = SessionId::codex(native(0x41));
+    let removed = SessionId::codex(native(0x47));
+    let mut db = h.index(&h.root());
+    h.save(&db, &live).unwrap();
+    h.save(&db, &removed).unwrap();
+    h.retire_original(&db, &removed);
+    h.scan(&mut db, &h.root());
+    let saved = [&live, &removed].map(|id| (row(&db, id), db.messages(id).unwrap()));
+    assert!(saved.iter().all(|(row, messages)| row.favorite && !messages.is_empty()));
+    let mut rebuilt = h.index(&h.root());
+    let other_home = Indexer::new(h.sandbox.claude.clone(), None)
+        .with_codex(CodexDir::new(h.sandbox.tmp.path().join("other-codex")))
+        .with_codex_favorites(h.root());
+
+    let packages = h.root().join("codex");
+    let offline = h.sandbox.tmp.path().join("offline");
+    fs::rename(&packages, &offline).unwrap();
+    fs::write(&packages, b"legacy file").unwrap();
+    let report = h.scan(&mut db, &h.root()).codex.unwrap();
+    assert!(report.conversations.unread.unwrap().contains(packages.to_str().unwrap()));
+    for (session, messages) in &saved {
+        assert_eq!(&row(&db, &session.id), session);
+        assert_eq!(&db.messages(&session.id).unwrap(), messages);
+    }
+    assert_eq!(fs::read(&packages).unwrap(), b"legacy file");
+    other_home.rebuild(&mut rebuilt, &mut |_| {}).unwrap();
+    assert!(row(&rebuilt, &removed).favorite);
+    assert!(rebuilt.session(&SessionId::codex(native(0x43))).unwrap().is_none());
+
+    fs::rename(&packages, h.sandbox.tmp.path().join("legacy")).unwrap();
+    fs::rename(offline, &packages).unwrap();
+    other_home.scan(&mut rebuilt, &mut |_| {}).unwrap();
+    for (session, messages) in &saved {
+        assert!(row(&rebuilt, &session.id).favorite);
+        assert_eq!(&rebuilt.messages(&session.id).unwrap(), messages);
+    }
+    let trash = Trash::Dir(h.sandbox.tmp.path().join("trash"));
+    snapshot::remove(&h.root(), &live, &trash).unwrap();
+    snapshot::remove(&h.root(), &removed, &trash).unwrap();
+    h.scan(&mut db, &h.root());
+    assert!(!row(&db, &live).favorite);
+    assert!(db.session(&removed).unwrap().is_none());
+    assert!(db.messages(&removed).unwrap().is_empty());
 }

@@ -102,7 +102,7 @@ pub struct HistoryScan {
     pub appended: usize,
     pub cleared: usize,
     pub rows: usize,
-    /// Why the history database could not be read this time (every thread kept its rows).
+    /// Why the history database or favorites could not be read this time.
     pub unread: Option<String>,
 }
 
@@ -150,7 +150,7 @@ pub(super) fn marks(db: &Db) -> Result<HashMap<String, HistoryMark>> {
 
 /// Read what changed of the rows' conversations. Nothing is planned (every thread keeps its
 /// rows) when the history database cannot be read now.
-pub(super) fn prepare(history: Option<&HistoryDb>, rows: &[SessionSummary], stored: &HashMap<String, HistoryMark>, favorites: &HashMap<String, SessionSummary>) -> Result<HistoryPlan> {
+pub(super) fn prepare(history: Option<&HistoryDb>, rows: &[SessionSummary], stored: &HashMap<String, HistoryMark>, favorites: &HashSet<String>) -> Result<HistoryPlan> {
     let mut plan = HistoryPlan::default();
     let readable = match history {
         Some(db) => match db.missing_layout()? {
@@ -168,7 +168,7 @@ pub(super) fn prepare(history: Option<&HistoryDb>, rows: &[SessionSummary], stor
     };
     for s in rows {
         let id = s.id.native();
-        if favorites.contains_key(id) {
+        if favorites.contains(id) {
             continue;
         }
         let mark = stored.get(id);

@@ -129,9 +129,10 @@ fn save_children(staging: &Path, files: &RolloutFiles, history: &HistoryDb, view
     let mut seen: HashSet<_> = view.prefix.iter().map(|part| part.thread.clone()).collect();
     seen.insert(view.thread.clone());
     let mut pending = child_ids(read, sessions);
-    let mut saved = Vec::new();
+    let children_dir = staging.join("children");
+    let mut saved = BTreeSet::new();
     while let Some(id) = pending.pop_first() {
-        if !seen.insert(id.clone()) || validate_component(&id).is_err() || id.starts_with('.') {
+        if seen.contains(&id) || validate_component(&id).is_err() || id.starts_with('.') {
             continue;
         }
         let fallback = SessionSummary::codex(&id, None, Default::default());
@@ -139,10 +140,18 @@ fn save_children(staging: &Path, files: &RolloutFiles, history: &HistoryDb, view
         let mut view = row.history_view().unwrap_or_else(|| HistoryView { thread: id.clone(), ..Default::default() });
         view.snapshot = None;
         let read = history.read_view(&view, ItemFilter::default(), true)?;
-        if read.is_none() && files.locate(&id, row.locator().original_file()).is_none() {
-            continue;
+        let target = children_dir.join(&id);
+        if read.is_none() {
+            if let Some(snapshot) = row.locator().snapshot() {
+                let manifest = manifest(&snapshot.path, &id)?;
+                ensure!(manifest.generation == snapshot.generation, "the Codex favorite has been replaced");
+                copy_saved_children(&children_dir, snapshot, &manifest, &mut seen, &mut saved)?;
+                continue;
+            }
+            if files.locate(&id, row.locator().original_file()).is_none() {
+                continue;
+            }
         }
-        let target = staging.join("children").join(&id);
         fs::create_dir_all(&target)?;
         let rollout = copy_rollout(&target, files, row)?;
         let children = match read {
@@ -157,9 +166,42 @@ fn save_children(staging: &Path, files: &RolloutFiles, history: &HistoryDb, view
         };
         let manifest = Manifest { version: VERSION, generation: generation.into(), summary: metadata(row), view, rollout, children };
         write_json(&target.join(MANIFEST), &manifest)?;
-        saved.push(id);
+        seen.insert(id.clone());
+        saved.insert(id);
     }
-    Ok(saved)
+    Ok(saved.into_iter().collect())
+}
+
+/// A standalone child favorite owns its descendants in a flat `children/` directory.
+fn copy_saved_children(target: &Path, snapshot: &SnapshotRef, root: &Manifest, seen: &mut HashSet<String>, saved: &mut BTreeSet<String>) -> Result<()> {
+    let id = &root.view.thread;
+    copy_saved_thread(&snapshot.path, &target.join(id), root, true)?;
+    seen.insert(id.clone());
+    saved.insert(id.clone());
+    for id in &root.children {
+        let from = child_path(&snapshot.path, id)?;
+        if seen.insert(id.clone()) {
+            let child = manifest(&from, id)?;
+            copy_saved_thread(&from, &target.join(id), &child, false)?;
+            saved.insert(id.clone());
+        }
+    }
+    Ok(())
+}
+
+fn copy_saved_thread(from: &Path, to: &Path, manifest: &Manifest, needs_body: bool) -> Result<()> {
+    let has_body = check_content_files(from, manifest, needs_body)?;
+    fs::create_dir_all(to)?;
+    for name in [Some(MANIFEST), has_body.then_some(CONVERSATION), manifest.rollout.map(rollout_name)].into_iter().flatten() {
+        copy_verbatim(&from.join(name), &to.join(name))?;
+    }
+    Ok(())
+}
+
+fn child_path(package: &Path, id: &str) -> Result<PathBuf> {
+    validate_component(id)?;
+    ensure!(!id.starts_with('.'), "invalid Codex child thread id {id}");
+    Ok(package.join("children").join(id))
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -242,10 +284,48 @@ pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
 }
 
 pub(crate) fn manifest(path: &Path, id: &str) -> Result<Manifest> {
-    let manifest: Manifest = serde_json::from_reader(BufReader::new(File::open(path.join(MANIFEST))?))?;
+    let file = path.join(MANIFEST);
+    let manifest: Manifest = serde_json::from_reader(BufReader::new(File::open(&file).with_context(|| format!("open {}", file.display()))?))?;
     ensure!(manifest.version == VERSION, "unsupported Codex favorite version {}", manifest.version);
     ensure!(manifest.summary.id == SessionId::codex(id) && manifest.view.thread == id && manifest.view.snapshot.is_none(), "Codex favorite identity does not match {id}");
     Ok(manifest)
+}
+
+/// Only a complete package of this identity is safe to keep instead of migrating the source.
+pub(crate) fn validate_duplicate(path: &Path, id: &str) -> Result<()> {
+    let root = validate_saved_thread(path, id, true)?;
+    for child in root.children {
+        validate_saved_thread(&child_path(path, &child)?, &child, false)?;
+    }
+    Ok(())
+}
+
+fn validate_saved_thread(path: &Path, id: &str, needs_body: bool) -> Result<Manifest> {
+    ensure!(path.symlink_metadata()?.is_dir(), "not a package directory: {}", path.display());
+    check_regular_file(&path.join(MANIFEST))?;
+    let manifest = manifest(path, id)?;
+    if check_content_files(path, &manifest, needs_body)? {
+        read_body(path, id)?;
+    }
+    Ok(manifest)
+}
+
+fn check_regular_file(path: &Path) -> Result<()> {
+    let metadata = path.symlink_metadata().with_context(|| format!("inspect {}", path.display()))?;
+    ensure!(metadata.is_file(), "not a regular file: {}", path.display());
+    Ok(())
+}
+
+fn check_content_files(path: &Path, manifest: &Manifest, needs_body: bool) -> Result<bool> {
+    let body = path.join(CONVERSATION);
+    let has_body = needs_body || manifest.rollout.is_none() || path_exists(&body)?;
+    if has_body {
+        check_regular_file(&body)?;
+    }
+    if let Some(form) = manifest.rollout {
+        check_regular_file(&path.join(rollout_name(form)))?;
+    }
+    Ok(has_body)
 }
 
 /// Package directories, excluding staging and entries without a manifest.
@@ -272,8 +352,14 @@ pub(crate) fn read(view: &HistoryView) -> Result<ThreadRead> {
     let SnapshotRef { path, generation } = view.snapshot.as_ref().context("no Codex snapshot location")?;
     let manifest = manifest(path, &view.thread)?;
     ensure!(&manifest.generation == generation, "the Codex favorite has been replaced");
-    let read: ThreadRead = serde_json::from_reader(BufReader::new(File::open(path.join(CONVERSATION))?))?;
-    ensure!(read.parts.last().is_some_and(|part| part.thread == view.thread), "missing the favorite's own conversation");
+    read_body(path, &view.thread)
+}
+
+fn read_body(path: &Path, id: &str) -> Result<ThreadRead> {
+    let file = path.join(CONVERSATION);
+    let read: ThreadRead = serde_json::from_reader(BufReader::new(File::open(&file)?))
+        .with_context(|| format!("read {}", file.display()))?;
+    ensure!(read.parts.last().is_some_and(|part| part.thread == id), "missing the favorite's own conversation for {id}");
     Ok(read)
 }
 

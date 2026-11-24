@@ -1228,6 +1228,11 @@ impl Db {
         Ok(self.conn.execute("DELETE FROM sessions WHERE provider = 'codex'", [])?)
     }
 
+    /// Keep favorite rows when a rebuild from another home cannot enumerate their directory.
+    pub(super) fn delete_codex_original_rows(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM sessions WHERE provider = 'codex' AND NOT favorite", [])?)
+    }
+
     /// The project of a session at `path` with no Claude directory name; `None`: the unknown
     /// project (`model::UNKNOWN_PROJECT`).
     pub fn codex_project(&self, path: Option<&str>) -> Result<i64> {
