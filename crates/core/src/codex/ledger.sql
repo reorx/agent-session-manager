@@ -2,7 +2,8 @@
 -- thread, kept after Codex deletes it, so its row keeps its project and title (plan
 -- 2026-11-23-codex-integration, S5). Rows are added or replaced, never deleted. Its own version
 -- (PRAGMA user_version, codex::ledger::CODEX_LEDGER_VERSION); a change needs a migration, the
--- index's "rebuild when the version differs" does not apply. Codex usage joins it in P3.
+-- index's "rebuild when the version differs" does not apply. This is version 1; version 2 adds
+-- Codex usage (ledger_usage.sql).
 
 CREATE TABLE threads (
   id TEXT PRIMARY KEY,                  -- Codex thread id

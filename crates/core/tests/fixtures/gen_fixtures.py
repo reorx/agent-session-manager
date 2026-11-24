@@ -1934,10 +1934,299 @@ def codex_main():
     print(f'wrote {CODEX_MIN_OUT}')
 
 
+# ---------------------------------------------------------------------------------------------
+# Codex usage (P3, usage-cache.md): a home of its own, `codex_usage`, whose rollouts carry the
+# per-response `token_usage_record`s, the `token_count` events after them, `turn_context` and
+# `task_started` (shapes from a frozen rollout's structure, values made up and hand-checkable).
+# Tests: crates/core/tests/codex_usage.rs.
+
+CODEX_USAGE_OUT = Path(__file__).parent / 'codex_usage'
+
+U_MAIN = cid(0x61)  # hand vectors, twin calls, 04:00, model changes in a turn, missing / contradictory parts
+U_STATE = cid(0x62)  # a call before any turn_context: the state database's model
+U_UNKNOWN = cid(0x63)  # no turn_context, no model in the state database: model not known
+U_PARENT = cid(0x64)  # parent of U_CHILD
+U_CHILD = cid(0x65)  # subagent of U_PARENT, compressed: its records' session_id is the parent
+U_WAITS = cid(0x66)  # subagent of U_LATE, which the state database does not have yet
+U_LATE = cid(0x67)  # a rollout only: the tests add it to the state database
+U_EDGELESS = cid(0x68)  # a subagent of U_PARENT that says so nowhere yet: no edge, its records name itself
+U_FORK = cid(0x69)  # fork of U_MAIN: its cumulative counts start from U_MAIN's
+U_FORK2 = cid(0x6A)  # another fork of U_MAIN whose first call has U_FORK's very tokens
+U_SCALAR = cid(0x6B)  # a rollout without per-response records: the client's total only
+U_NOFILE = cid(0x6C)  # no rollout at all: the client's total only
+
+USAGE_KEYS = (
+    'input_tokens',
+    'cached_input_tokens',
+    'cache_write_input_tokens',
+    'output_tokens',
+    'reasoning_output_tokens',
+    'total_tokens',
+)
+
+
+def tokens(inp, cached, write, out, reasoning, drop=()):
+    """One response's usage as Codex writes it; `drop` leaves fields out (an older client)."""
+    u = dict(zip(USAGE_KEYS, (inp, cached, write, out, reasoning, inp + out)))
+    for key in drop:
+        del u[key]
+    return u
+
+
+def add_tokens(a, b):
+    return {k: a.get(k, 0) + b.get(k, 0) for k in USAGE_KEYS}
+
+
+class UsageRollout:
+    """The records of one rollout, in order; `call` writes a token_usage_record and the token_count
+    after it, with the running turn and thread totals Codex keeps (a fork's start from `inherited`)."""
+
+    def __init__(self, t, inherited=None):
+        self.t = t
+        self.records = []
+        self.ordinal = 0
+        self.thread_total = dict(inherited or tokens(0, 0, 0, 0, 0))
+        self.turn_totals = {}
+        meta = next(rollout_records(t))
+        self.add(t['created'], 'session_meta', meta['payload'])
+
+    def add(self, ts, kind, payload):
+        self.records.append({'timestamp': ts, 'ordinal': self.ordinal, 'type': kind, 'payload': payload})
+        self.ordinal += 1
+
+    def task_started(self, ts, turn, window):
+        self.add(
+            ts,
+            'event_msg',
+            {'type': 'task_started', 'turn_id': turn, 'root_turn_id': turn, 'model_context_window': window},
+        )
+
+    def context(self, ts, turn, model):
+        self.add(
+            ts,
+            'turn_context',
+            {'turn_id': turn, 'root_turn_id': turn, 'cwd': self.t['cwd'], 'model': model, 'effort': 'high'},
+        )
+
+    def call(self, ts, turn, response, usage, window=258400, session=None):
+        self.thread_total = add_tokens(self.thread_total, usage)
+        self.turn_totals[turn] = add_tokens(self.turn_totals.get(turn, {}), usage)
+        payload = {
+            'thread_id': self.t['id'],
+            'turn_id': turn,
+            'session_id': session or self.t['parent'] or self.t['id'],
+            'root_turn_id': turn,
+            'response_id': response,
+            'usage': usage,
+            'turn_token_usage': self.turn_totals[turn],
+            'thread_token_usage': self.thread_total,
+        }
+        self.add(ts, 'token_usage_record', payload)
+        # an item completing between the record and its count, as Codex writes it
+        self.add(ts, 'event_msg', {'type': 'item_completed', 'turn_id': turn})
+        info = {
+            'total_token_usage': self.thread_total,
+            'last_token_usage': usage,
+            'last_usage_includes_reasoning': True,
+            'model_context_window': window,
+        }
+        self.add(ts, 'event_msg', {'type': 'token_count', 'info': info, 'rate_limits': {'limit_id': 'codex'}})
+
+    def write(self, root: Path, extra_lines=()):
+        path = root / rollout_rel(self.t)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('w', encoding='utf-8') as fp:
+            for r in self.records:
+                fp.write(dumps(r) + '\n')
+            for line in extra_lines:
+                fp.write(line + '\n')
+        if self.t['form'] == 'zst':
+            from compression import zstd
+
+            data = path.read_bytes()
+            path.unlink()
+            path.with_name(path.name + '.zst').write_bytes(zstd.compress(data, level=3))
+
+
+def at(day, hms):
+    return f'2026-10-{day}T{hms}.000Z'
+
+
+def usage_threads():
+    base = dict(
+        source='cli',
+        originator='codex-tui',
+        thread_source='user',
+        model='gpt-6.2-sol',
+        effort='high',
+        version='0.171.0',
+        branch='main',
+        form='plain',
+        where='sessions',
+        path='exact',
+        name=None,
+        archived=0,
+        fork_of=None,
+        fork_base=None,
+        parent=None,
+        nickname=None,
+        role=None,
+        agent_path=None,
+        history_db=False,
+        tokens=1000,
+        cwd=DELTA,
+    )
+    threads = [
+        dict(id=U_MAIN, first='usage main', created=at(10, '03:50:00'), updated=at(10, '05:10:00')),
+        dict(id=U_STATE, first='model from the state database', model='gpt-6.2-astra', created=at(10, '06:00:00')),
+        dict(id=U_UNKNOWN, first='model nowhere', model=None, created=at(10, '07:00:00')),
+        # in the history database too, so that it can be saved as a favorite
+        dict(id=U_PARENT, first='parent work', created=at(11, '08:55:00'), updated=at(11, '10:10:00'), history_db=True),
+        dict(
+            id=U_CHILD,
+            first='',
+            thread_source='subagent',
+            parent=U_PARENT,
+            nickname='Kepler',
+            agent_path='/root/kepler',
+            form='zst',
+            created=at(11, '09:05:00'),
+        ),
+        dict(
+            id=U_WAITS,
+            first='',
+            thread_source='subagent',
+            parent=U_LATE,
+            nickname='Halley',
+            agent_path='/root/halley',
+            created=at(12, '07:55:00'),
+        ),
+        dict(id=U_LATE, first='a parent seen late', created=at(12, '07:45:00')),
+        dict(id=U_EDGELESS, first='edgeless helper', created=at(11, '09:15:00')),
+        dict(id=U_FORK, first='fork one', fork_of=U_MAIN, fork_base=40, created=at(13, '09:00:00')),
+        dict(id=U_FORK2, first='fork two', fork_of=U_MAIN, fork_base=40, created=at(13, '09:30:00')),
+        dict(id=U_SCALAR, first='an older client', tokens=4321, created=at(14, '09:00:00')),
+        dict(id=U_NOFILE, first='no record left', tokens=999, form=None, created=at(14, '10:00:00')),
+    ]
+    threads = [{**base, **t} for t in threads]
+    for t in threads:
+        t.setdefault('updated', t['created'])
+        t['recency'] = t['updated']
+    return threads
+
+
+def usage_rollouts(threads):
+    """The rollouts, by thread; the expected values are in codex_usage.rs."""
+    by = {t['id']: t for t in threads}
+    out = {}
+
+    m = UsageRollout(by[U_MAIN])
+    m.task_started(at(10, '03:50:01'), 't1', 258400)
+    m.context(at(10, '03:50:02'), 't1', 'gpt-6.2-sol')
+    # the plan's example: normal input 300, hit 60 %, output 200 with 80 of reasoning
+    m.call(at(10, '03:59:00'), 't1', 'resp_m1', tokens(1000, 600, 100, 200, 80))
+    # the very same tokens, another response: a call of its own
+    m.call(at(10, '03:59:59'), 't1', 'resp_m2', tokens(1000, 600, 100, 200, 80))
+    m.task_started(at(10, '04:00:00'), 't2', 258400)
+    m.context(at(10, '04:00:00'), 't2', 'gpt-6.2-sol')
+    m.call(at(10, '04:00:01'), 't2', 'resp_m3', tokens(2000, 1500, 0, 300, 0))
+    m.context(at(10, '04:05:00'), 't2', 'gpt-6.1-sol')  # the model changes within the turn
+    m.call(at(10, '04:10:00'), 't2', 'resp_m4', tokens(2500, 2000, 0, 100, 40))
+    # before its turn's turn_context: the previous one's model
+    m.call(at(10, '05:00:00'), 't3', 'resp_m5', tokens(3000, 0, 0, 50, 0))
+    m.task_started(at(10, '05:00:30'), 't3', 475000)
+    m.context(at(10, '05:00:31'), 't3', 'gpt-6-astra')
+    m.call(at(10, '05:01:00'), 't3', 'resp_m6', tokens(3100, 2900, 0, 60, 10), window=475000)
+    # a rate-limit notice: a token_count without info
+    m.add(at(10, '05:01:30'), 'event_msg', {'type': 'token_count', 'info': None, 'rate_limits': {'limit_id': 'codex'}})
+    # an older client's fields: no cache write, no reasoning; the cache read an explicit 0
+    m.call(
+        at(10, '05:02:00'),
+        't3',
+        'resp_m7',
+        tokens(500, 0, 0, 20, 0, drop=('cache_write_input_tokens', 'reasoning_output_tokens')),
+        window=475000,
+    )
+    # parts that contradict each other: kept as written, not split
+    m.call(at(10, '05:03:00'), 't3', 'resp_m8', tokens(100, 90, 20, 10, 30), window=475000)
+    replay = dumps(m.records[3])  # resp_m1's record written again
+    out[U_MAIN] = (m, ['not json', replay])
+
+    s = UsageRollout(by[U_STATE])
+    s.call(at(10, '06:01:00'), 't1', 'resp_s1', tokens(400, 100, 0, 40, 0))
+    s.context(at(10, '06:02:00'), 't1', 'gpt-6.1-terra')
+    s.call(at(10, '06:03:00'), 't1', 'resp_s2', tokens(500, 400, 0, 50, 0))
+    out[U_STATE] = (s, [])
+
+    u = UsageRollout(by[U_UNKNOWN])
+    u.call(at(10, '07:01:00'), 't1', 'resp_u1', tokens(700, 0, 0, 70, 0))
+    out[U_UNKNOWN] = (u, [])
+
+    p = UsageRollout(by[U_PARENT])
+    p.context(at(11, '08:55:01'), 'pt1', 'gpt-6.2-sol')
+    p.call(at(11, '09:00:00'), 'pt1', 'resp_p1', tokens(1000, 0, 0, 100, 0))
+    p.call(at(11, '09:30:00'), 'pt1', 'resp_p2', tokens(1200, 1000, 0, 120, 0))
+    out[U_PARENT] = (p, [])
+
+    c = UsageRollout(by[U_CHILD])
+    c.context(at(11, '09:05:01'), 'ct1', 'gpt-6-astra')
+    c.call(at(11, '09:10:00'), 'ct1', 'resp_c1', tokens(800, 0, 0, 80, 0))
+    c.call(at(11, '10:05:00'), 'ct1', 'resp_c2', tokens(900, 700, 0, 90, 0))
+    out[U_CHILD] = (c, [])
+
+    w = UsageRollout(by[U_WAITS])
+    w.context(at(12, '07:55:01'), 'wt1', 'gpt-6-astra')
+    w.call(at(12, '08:00:00'), 'wt1', 'resp_w1', tokens(600, 0, 0, 60, 0))
+    out[U_WAITS] = (w, [])
+
+    late = UsageRollout(by[U_LATE])
+    late.context(at(12, '07:45:01'), 'lt1', 'gpt-6.2-sol')
+    late.call(at(12, '07:50:00'), 'lt1', 'resp_l1', tokens(300, 0, 0, 30, 0))
+    out[U_LATE] = (late, [])
+
+    e = UsageRollout(by[U_EDGELESS])
+    e.context(at(11, '09:15:01'), 'et1', 'gpt-6-astra')
+    e.call(at(11, '09:20:00'), 'et1', 'resp_e1', tokens(200, 0, 0, 20, 0))
+    out[U_EDGELESS] = (e, [])
+
+    # forks: the thread totals go on from the parent's, the usage is the fork's own
+    for t, first, when in ((U_FORK, 'resp_f1', '09:01:00'), (U_FORK2, 'resp_g1', '09:31:00')):
+        f = UsageRollout(by[t], inherited=m.thread_total)
+        f.context(at(13, '09:00:01'), 'ft1', 'gpt-6.2-sol')
+        f.call(at(13, when), 'ft1', first, tokens(4000, 3500, 0, 100, 0))
+        out[t] = (f, [])
+    out[U_FORK][0].call(at(13, '09:05:00'), 'ft1', 'resp_f2', tokens(4200, 4000, 0, 50, 0))
+
+    old = UsageRollout(by[U_SCALAR])
+    old.context(at(14, '09:00:01'), 'ot1', 'gpt-6.2-sol')
+    old.add(
+        at(14, '09:01:00'),
+        'response_item',
+        {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'done'}]},
+    )
+    out[U_SCALAR] = (old, [])
+    return out
+
+
+def codex_usage_main():
+    if CODEX_USAGE_OUT.exists():
+        shutil.rmtree(CODEX_USAGE_OUT)
+    threads = usage_threads()
+    for rollout, extra in usage_rollouts(threads).values():
+        rollout.write(CODEX_USAGE_OUT, extra)
+    # U_LATE is not in the state database yet; U_EDGELESS has no edge (its parent is nowhere)
+    write_state_db(CODEX_USAGE_OUT, [t for t in threads if t['id'] != U_LATE])
+    write_history_db(CODEX_USAGE_OUT, threads)
+    write_jsonl(CODEX_USAGE_OUT / 'history.jsonl', [])
+    write_jsonl(CODEX_USAGE_OUT / 'session_index.jsonl', [])
+    print(f'wrote {CODEX_USAGE_OUT}')
+
+
 if __name__ == '__main__':
     main()
     codex_main()
     codex_history_main()
+    codex_usage_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

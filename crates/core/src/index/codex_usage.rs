@@ -1,0 +1,653 @@
+//! Codex usage in the index (plan `2026-11-23-codex-integration`, P3 `usage-cache.md`). A scan
+//! reads each Codex row's rollout for its calls before the write transaction (`prepare`), from
+//! where the last scan stopped when the file still starts with what was read, and writes them in
+//! it (`write`), with the session each thread's usage counts under:
+//!
+//! - the calls go into `codex_calls` and, through `Db::transaction`, into ASM's Codex ledger after
+//!   Claude's ledger and before the index commits; a ledger held locked fails the scan as busy (the
+//!   index stays as it was and the next scan reads the same calls again), a damaged one is moved
+//!   aside and filled again from the index;
+//! - a rollout is read again from the start when it is new to the index, replaced by another file
+//!   of the same form (a new inode), cut short, or rewritten in place (the same length, another
+//!   time); it is read on when it grew, or when it was compressed or decompressed since (then all
+//!   that was read is checked); one moved (archived) keeps its place; one that cannot be read now
+//!   keeps what it had;
+//! - a row with no rollout and no calls gets the calls the Codex ledger keeps of it (a thread
+//!   Codex deleted, after a rebuild of the index);
+//! - a subagent's usage counts under the session its records name (their `session_id`), else the
+//!   one its thread's facts name, once ASM knows that session (it is a row, or the Codex ledger
+//!   has it): `sessions.usage_owner`. Its row keeps its own totals; the owner's hold its calls too.
+//!   Every Codex row's token columns are summed by `Db::refresh_codex_usage` alone.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use rayon::prelude::*;
+use rusqlite::{OptionalExtension, params};
+
+use super::db::{Db, is_busy};
+use super::indexer::{ScanEvent, emit_session};
+use crate::codex::ledger::{self, CodexLedger, LedgerThread, OwnerEdge, Record, Relation, UsageBatch, call_at};
+use crate::codex::usage::{Carry, Check, ReadOut, Resume, UsageCheck, WindowUpdate, read_calls};
+use crate::model::{CodexCall, Provider, RolloutForm, SessionId, SessionSummary};
+use crate::usage::CodexSessionUsage;
+
+/// What a scan did with Codex's usage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsageScan {
+    /// Rollouts read from the start, and read on from where the last scan stopped.
+    pub full: usize,
+    pub appended: usize,
+    /// Calls those reads found.
+    pub calls: usize,
+    /// Rows whose calls came back from the Codex ledger (no rollout to read).
+    pub restored: usize,
+    /// Rows whose usage now counts under another session, or under itself again.
+    pub regrouped: usize,
+    /// Rollouts that could not be read now, and why: each keeps what it had.
+    pub unread: Vec<(String, String)>,
+}
+
+impl UsageScan {
+    pub fn changed(&self) -> bool {
+        self.full + self.appended + self.restored + self.regrouped > 0
+    }
+}
+
+/// The file a rollout read read: its size, modification time and inode then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stamp {
+    size: u64,
+    mtime_ns: i64,
+    inode: Option<u64>,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> std::io::Result<Stamp> {
+        let m = std::fs::metadata(path)?;
+        Ok(Stamp { size: m.len(), mtime_ns: m.mtime() * 1_000_000_000 + m.mtime_nsec(), inode: Some(m.ino()) })
+    }
+}
+
+/// The index's record of how far a thread's rollout was read (`codex_rollouts`), less what only
+/// reading on needs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct RolloutMark {
+    /// `None`: no rollout was read, the calls came from the Codex ledger.
+    path: Option<PathBuf>,
+    form: Option<RolloutForm>,
+    stamp: Stamp,
+    read_to: u64,
+    claimed: Option<String>,
+}
+
+/// What a scan read of a thread's rollout.
+pub(super) enum Outcome {
+    /// As it was read; at `path` now (it may have been moved).
+    Same { path: PathBuf, form: RolloutForm },
+    Read { path: PathBuf, form: RolloutForm, stamp: Stamp, out: ReadOut },
+    Unread(String),
+}
+
+/// What `prepare` read of Codex's usage, for `write`.
+#[derive(Default)]
+pub(super) struct UsagePlan {
+    reads: Vec<(String, Outcome)>,
+    /// The calls the Codex ledger keeps of rows with no rollout and none in the index.
+    restore: Vec<(String, Vec<CodexCall>)>,
+}
+
+/// How to read a rollout, from the file as it is and as the last read found it.
+fn plan(mark: Option<&RolloutMark>, form: RolloutForm, now: Stamp) -> Option<Option<Check>> {
+    // `None`: nothing to read; `Some(None)`: from the start; `Some(Some(check))`: read on
+    let Some(mark) = mark.filter(|m| m.path.is_some()) else { return Some(None) };
+    let same_form = mark.form == Some(form);
+    if same_form && mark.stamp == now {
+        return None;
+    }
+    if same_form && mark.stamp.inode != now.inode {
+        return Some(None);
+    }
+    match (mark.form, form) {
+        (Some(RolloutForm::Plain), RolloutForm::Plain) if now.size < mark.read_to || now.size == mark.stamp.size => Some(None),
+        (Some(RolloutForm::Plain), RolloutForm::Plain) => Some(Some(Check::Tail)),
+        _ => Some(Some(Check::Prefix)),
+    }
+}
+
+struct Target<'a> {
+    id: &'a str,
+    path: &'a Path,
+    form: RolloutForm,
+    state_model: Option<&'a str>,
+}
+
+/// Read the rollouts of `rows` (those `wanted`) as far as they need reading, and what the Codex
+/// ledger keeps of the rows with neither a rollout nor calls (outside the write transaction).
+pub(super) fn prepare(db: &Db, rows: &[SessionSummary], wanted: impl Fn(&str) -> bool) -> Result<UsagePlan> {
+    let marks = db.codex_rollout_marks()?;
+    let targets: Vec<Target> = rows
+        .iter()
+        .filter(|s| wanted(s.id.native()))
+        .filter_map(|s| {
+            let t = s.codex.as_ref()?;
+            Some(Target { id: s.id.native(), path: t.rollout.as_deref()?, form: t.rollout_form?, state_model: s.models.iter().next().map(String::as_str) })
+        })
+        .collect();
+    let stamps: Vec<std::io::Result<Stamp>> = targets.par_iter().map(|t| Stamp::of(t.path)).collect();
+    let mut jobs = Vec::new();
+    let mut reads = Vec::new();
+    for (t, stamp) in targets.iter().zip(stamps) {
+        let stamp = match stamp {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                reads.push((t.id.to_string(), Outcome::Unread(format!("{}: {e}", t.path.display()))));
+                continue;
+            }
+        };
+        let mark = marks.get(t.id);
+        match plan(mark, t.form, stamp) {
+            None => reads.push((t.id.to_string(), Outcome::Same { path: t.path.to_path_buf(), form: t.form })),
+            Some(None) => jobs.push((t, stamp, None)),
+            Some(Some(check)) => {
+                let from = match db.codex_resume(t.id)? {
+                    Some(resume) => Some((resume, check, db.codex_response_ids(t.id)?)),
+                    None => None,
+                };
+                jobs.push((t, stamp, from));
+            }
+        }
+    }
+    let done: Vec<(String, Outcome)> = jobs
+        .into_par_iter()
+        .map(|(t, stamp, from)| {
+            let none = HashSet::new();
+            let (resume, known) = match &from {
+                Some((resume, check, known)) => (Some((resume, *check)), known),
+                None => (None, &none),
+            };
+            let outcome = match read_calls(t.path, t.form, t.id, t.state_model, resume, known) {
+                Ok(out) => Outcome::Read { path: t.path.to_path_buf(), form: t.form, stamp, out },
+                Err(e) => Outcome::Unread(format!("{}: {e:#}", t.path.display())),
+            };
+            (t.id.to_string(), outcome)
+        })
+        .collect();
+    reads.extend(done);
+    // the rows with nothing to read: what the Codex ledger keeps of them, unless the index has some
+    let lacking: Vec<String> = rows
+        .iter()
+        .filter(|s| wanted(s.id.native()) && s.codex.as_ref().is_some_and(|t| t.rollout.is_none()) && !marks.contains_key(s.id.native()))
+        .map(|s| s.id.native().to_string())
+        .filter(|id| db.codex_call_count(id).is_ok_and(|n| n == 0))
+        .collect();
+    let restore = match lacking.is_empty() {
+        true => Vec::new(),
+        false => match db.with_codex_ledger(|l| l.calls(&lacking)) {
+            // held by another process: the next scan gives them back
+            Err(e) if is_busy(&e) => Vec::new(),
+            result => {
+                let mut calls: HashMap<String, Vec<CodexCall>> = HashMap::new();
+                for call in result?.unwrap_or_default() {
+                    calls.entry(call.thread_id.clone()).or_default().push(call);
+                }
+                lacking.into_iter().map(|id| (id.clone(), calls.remove(&id).unwrap_or_default())).collect()
+            }
+        },
+    };
+    Ok(UsagePlan { reads, restore })
+}
+
+/// Who a row's thread is a subagent of, and what says so.
+pub(super) struct Relative {
+    pub id: String,
+    pub parent: Option<String>,
+}
+
+/// Write what `prepare` read (inside the scan's write transaction): the calls, how far each
+/// rollout was read, the owners, and every changed row's totals; queues the Codex ledger's batch.
+/// `relatives`: the rows of this scan with their thread's parent; `ledger`: the threads the Codex
+/// ledger had.
+pub(super) fn write(
+    db: &Db,
+    plan: UsagePlan,
+    relatives: &[Relative],
+    ledger: &HashMap<String, LedgerThread>,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<UsageScan> {
+    let mut report = UsageScan::default();
+    let mut batch = UsageBatch::default();
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    let facts = db.codex_owner_facts()?;
+    for (id, outcome) in plan.reads {
+        if !facts.contains_key(&id) {
+            continue;
+        }
+        match outcome {
+            Outcome::Same { path, form } => db.move_codex_rollout(&id, &path, form)?,
+            Outcome::Read { path, form, stamp, out } => {
+                match out.continued {
+                    true => report.appended += 1,
+                    false => {
+                        report.full += 1;
+                        db.delete_codex_calls(&id)?;
+                    }
+                }
+                report.calls += out.calls.len();
+                db.add_codex_calls(&id, &out.calls)?;
+                db.update_codex_windows(&id, &out.updates)?;
+                db.set_codex_rollout(&id, Some((&path, form, stamp)), &out.end)?;
+                if !out.calls.is_empty() || !out.continued {
+                    changed.insert(id.clone());
+                }
+                batch.calls.extend(out.calls);
+                batch.updates.extend(out.updates.into_iter().map(|u| (id.clone(), u)));
+            }
+            Outcome::Unread(why) => report.unread.push((id, why)),
+        }
+    }
+    for (id, calls) in plan.restore {
+        if !facts.contains_key(&id) {
+            continue;
+        }
+        let mut end = Resume::default();
+        end.carry.claimed = calls.iter().rev().find_map(|c| c.session_id.clone().filter(|s| *s != id));
+        db.add_codex_calls(&id, &calls)?;
+        db.set_codex_rollout(&id, None, &end)?;
+        if !calls.is_empty() {
+            report.restored += 1;
+            changed.insert(id);
+        }
+    }
+    // the owners, from the claims as they are now
+    let facts = db.codex_owner_facts()?;
+    let relation: HashMap<&str, (Option<&str>, Option<Relation>)> = relatives
+        .iter()
+        .map(|r| {
+            let claimed = facts.get(&r.id).and_then(|f| f.claimed.as_deref());
+            let found = match (claimed, r.parent.as_deref()) {
+                (Some(c), _) => (Some(c), Some(Relation::Record)),
+                (None, Some(p)) => (Some(p), Some(Relation::Thread)),
+                (None, None) => (None, None),
+            };
+            (r.id.as_str(), found)
+        })
+        .collect();
+    let known = |id: &str| facts.contains_key(id) || ledger.contains_key(id);
+    for r in relatives {
+        let Some(f) = facts.get(&r.id) else { continue };
+        let owner = owner_of(&r.id, &relation, &facts, &known);
+        let stored = f.owner.clone().unwrap_or_else(|| r.id.clone());
+        if owner == stored {
+            continue;
+        }
+        db.set_usage_owner(&r.id, (owner != r.id).then_some(owner.as_str()))?;
+        let (parent, from) = relation.get(r.id.as_str()).copied().unwrap_or((None, None));
+        batch.owners.push(OwnerEdge { thread_id: r.id.clone(), owner_id: owner.clone(), parent_id: parent.map(str::to_string), relation_from: from });
+        report.regrouped += 1;
+        changed.extend([r.id.clone(), owner, stored]);
+    }
+    for id in &changed {
+        if facts.contains_key(id) {
+            let id = SessionId::codex(id.as_str());
+            db.refresh_codex_usage(&id)?;
+            emit_session(db, &id, emit)?;
+        }
+    }
+    db.queue_codex_usage(batch);
+    Ok(report)
+}
+
+/// The session `id`'s usage counts under: up the relations while the one named is known.
+fn owner_of(
+    id: &str,
+    relation: &HashMap<&str, (Option<&str>, Option<Relation>)>,
+    facts: &HashMap<String, OwnerFacts>,
+    known: &impl Fn(&str) -> bool,
+) -> String {
+    let mut seen = HashSet::from([id.to_string()]);
+    let mut at = id.to_string();
+    loop {
+        let up = match relation.get(at.as_str()) {
+            Some((parent, _)) => parent.map(str::to_string),
+            // not of this scan: where the index counts it
+            None => facts.get(&at).and_then(|f| f.owner.clone()),
+        };
+        match up {
+            Some(p) if known(&p) && seen.insert(p.clone()) => at = p,
+            _ => return at,
+        }
+    }
+}
+
+/// A Codex row's owner as the index has it, and the session its latest record names.
+pub(super) struct OwnerFacts {
+    owner: Option<String>,
+    claimed: Option<String>,
+}
+
+fn form_str(form: RolloutForm) -> &'static str {
+    match form {
+        RolloutForm::Plain => "plain",
+        RolloutForm::Compressed => "compressed",
+    }
+}
+
+fn form_of(s: &str) -> Option<RolloutForm> {
+    match s {
+        "plain" => Some(RolloutForm::Plain),
+        "compressed" => Some(RolloutForm::Compressed),
+        _ => None,
+    }
+}
+
+/// The columns of `codex_calls` in `ledger::CALL_COLUMNS`' order, the thread being the row key.
+const CALLS_SELECT: &str = "SELECT session_id, response_id, record_session, turn_id, root_turn_id, seq, turn_seq, ordinal, ts, model, \
+     model_from, input, cached, cache_write, output, reasoning, total, window, matched FROM codex_calls";
+
+impl Db {
+    /// Every Codex row's record of its rollout read, by thread.
+    fn codex_rollout_marks(&self) -> Result<HashMap<String, RolloutMark>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.native_id, r.path, r.form, r.size, r.mtime_ns, r.inode, r.read_to, r.claimed
+             FROM codex_rollouts r JOIN sessions s ON s.id = r.session_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                RolloutMark {
+                    path: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    form: r.get::<_, Option<String>>(2)?.as_deref().and_then(form_of),
+                    stamp: Stamp { size: r.get::<_, i64>(3)? as u64, mtime_ns: r.get(4)?, inode: r.get::<_, Option<i64>>(5)?.map(|n| n as u64) },
+                    read_to: r.get::<_, i64>(6)? as u64,
+                    claimed: r.get(7)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Where the last read of thread `native`'s rollout stopped.
+    fn codex_resume(&self, native: &str) -> Result<Option<Resume>> {
+        let row = self
+            .conn
+            .prepare_cached("SELECT read_to, tail_start, prefix_hash, tail_hash, carry FROM codex_rollouts WHERE session_id = ?1 AND path IS NOT NULL")?
+            .query_row([SessionId::codex(native).row_key()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?))
+            })
+            .optional()?;
+        // a carry that does not read back is none: the read then starts over
+        Ok(row.and_then(|(offset, tail_start, prefix, tail, carry)| {
+            Some(Resume {
+                offset: offset as u64,
+                tail_start: tail_start as u64,
+                prefix_hash: prefix as u64,
+                tail_hash: tail as u64,
+                carry: serde_json::from_str(&carry).ok()?,
+            })
+        }))
+    }
+
+    fn codex_response_ids(&self, native: &str) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT response_id FROM codex_calls WHERE session_id = ?1")?;
+        let rows = stmt.query_map([SessionId::codex(native).row_key()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn codex_call_count(&self, native: &str) -> Result<u64> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT count(*) FROM codex_calls WHERE session_id = ?1")?
+            .query_row([SessionId::codex(native).row_key()], |r| r.get::<_, i64>(0))? as u64)
+    }
+
+    fn delete_codex_calls(&self, native: &str) -> Result<()> {
+        self.conn.prepare_cached("DELETE FROM codex_calls WHERE session_id = ?1")?.execute([SessionId::codex(native).row_key()])?;
+        Ok(())
+    }
+
+    fn add_codex_calls(&self, native: &str, calls: &[CodexCall]) -> Result<()> {
+        let key = SessionId::codex(native).row_key().to_string();
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT OR REPLACE INTO codex_calls (session_id, response_id, record_session, turn_id, root_turn_id, seq, turn_seq, ordinal,
+                ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        )?;
+        for c in calls {
+            let t = &c.tokens;
+            let n = |v: Option<u64>| v.map(|n| n as i64);
+            stmt.execute(params![
+                key,
+                c.response_id,
+                c.session_id,
+                c.turn_id,
+                c.root_turn_id,
+                c.seq,
+                c.turn_seq,
+                c.ordinal,
+                c.ts,
+                c.model,
+                c.model_from.as_str(),
+                n(t.input),
+                n(t.cached),
+                n(t.cache_write),
+                n(t.output),
+                n(t.reasoning),
+                n(t.total),
+                n(c.window),
+                c.matched
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn update_codex_windows(&self, native: &str, updates: &[WindowUpdate]) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE codex_calls SET window = coalesce(?3, window), matched = coalesce(?4, matched) WHERE session_id = ?1 AND response_id = ?2",
+        )?;
+        for u in updates {
+            stmt.execute(params![SessionId::codex(native).row_key(), u.response_id, u.window.map(|n| n as i64), u.matched])?;
+        }
+        Ok(())
+    }
+
+    /// Record how far thread `native`'s rollout (`file`, `None`: none, its calls came from the
+    /// Codex ledger) was read.
+    fn set_codex_rollout(&self, native: &str, file: Option<(&Path, RolloutForm, Stamp)>, end: &Resume) -> Result<()> {
+        let (path, form, stamp) = match file {
+            Some((path, form, stamp)) => (Some(path.to_string_lossy().into_owned()), Some(form_str(form)), stamp),
+            None => (None, None, Stamp::default()),
+        };
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO codex_rollouts (session_id, path, form, size, mtime_ns, inode, read_to, tail_start, prefix_hash,
+                    tail_hash, claimed, carry) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?
+            .execute(params![
+                SessionId::codex(native).row_key(),
+                path,
+                form,
+                stamp.size as i64,
+                stamp.mtime_ns,
+                stamp.inode.map(|n| n as i64),
+                end.offset as i64,
+                end.tail_start as i64,
+                end.prefix_hash as i64,
+                end.tail_hash as i64,
+                end.carry.claimed,
+                serde_json::to_string(&end.carry)?
+            ])?;
+        Ok(())
+    }
+
+    /// The rollout read is at `path` now (moved, as Codex archives it).
+    fn move_codex_rollout(&self, native: &str, path: &Path, form: RolloutForm) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE codex_rollouts SET path = ?2, form = ?3 WHERE session_id = ?1 AND (path IS NOT ?2 OR form IS NOT ?3)")?
+            .execute(params![SessionId::codex(native).row_key(), path.to_string_lossy(), form_str(form)])?;
+        Ok(())
+    }
+
+    /// Every Codex row's owner and its latest record's claim, by thread.
+    fn codex_owner_facts(&self) -> Result<HashMap<String, OwnerFacts>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.native_id, s.usage_owner, r.claimed FROM sessions s LEFT JOIN codex_rollouts r ON r.session_id = s.id
+             WHERE s.provider = 'codex'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let owner: Option<String> = r.get(1)?;
+            Ok((r.get::<_, String>(0)?, OwnerFacts { owner: owner.map(|o| SessionId::from_row_key(&o).native().to_string()), claimed: r.get(2)? }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn set_usage_owner(&self, native: &str, owner: Option<&str>) -> Result<()> {
+        let owner = owner.map(|o| SessionId::codex(o).row_key().to_string());
+        self.conn.prepare_cached("UPDATE sessions SET usage_owner = ?2 WHERE id = ?1")?.execute(params![SessionId::codex(native).row_key(), owner])?;
+        Ok(())
+    }
+
+    /// Sum a Codex row's token columns from the calls it counts: its own and those of the threads
+    /// counted under it. Its context is its own last call's input (the whole prompt, cache
+    /// included), its peak its largest. No cost: Codex has no price yet, so every model is one
+    /// without. The one place these columns of a Codex row are written.
+    pub fn refresh_codex_usage(&self, id: &SessionId) -> Result<()> {
+        if id.provider() != Provider::Codex {
+            return Ok(());
+        }
+        self.conn
+            .prepare_cached(
+                "UPDATE sessions SET (cost_usd, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, unpriced_models) = (
+                    SELECT NULL,
+                        coalesce(sum(CASE WHEN splits THEN input - cached - cache_write ELSE coalesce(input, 0) END), 0),
+                        coalesce(sum(coalesce(output, 0)), 0),
+                        coalesce(sum(CASE WHEN splits THEN cached ELSE 0 END), 0),
+                        coalesce(sum(CASE WHEN splits THEN cache_write ELSE 0 END), 0),
+                        (SELECT json_group_array(model) FROM (SELECT DISTINCT c.model FROM codex_calls c
+                            WHERE (c.session_id = ?1 OR c.session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1))
+                                AND c.model IS NOT NULL ORDER BY c.model))
+                    FROM (SELECT *, coalesce(input IS NOT NULL AND cached IS NOT NULL AND cache_write IS NOT NULL
+                                AND cached + cache_write <= input, 0) AS splits
+                          FROM codex_calls WHERE session_id = ?1 OR session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1))),
+                 (context_tokens, context_model) = (SELECT input, model FROM codex_calls WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1),
+                 context_peak = (SELECT max(input) FROM codex_calls WHERE session_id = ?1)
+                 WHERE id = ?1",
+            )?
+            .execute([id.row_key()])?;
+        Ok(())
+    }
+
+    /// Hand the Codex ledger `batch` when the transaction commits (`Db::transaction`).
+    fn queue_codex_usage(&self, batch: UsageBatch) {
+        let mut pending = self.codex_usage.borrow_mut();
+        pending.calls.extend(batch.calls);
+        pending.updates.extend(batch.updates);
+        pending.owners.extend(batch.owners);
+    }
+
+    /// Record what the transaction queued in the Codex ledger: before the index commits, after
+    /// Claude's ledger. A ledger held locked fails as busy; one found damaged is moved aside, made
+    /// again and filled from the index (whose uncommitted rows this connection sees).
+    pub(super) fn flush_codex_usage(&self) -> Result<()> {
+        let batch = self.codex_usage.take();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.with_codex_ledger(|l| l.record_usage(&batch, Record::Read))?;
+        if !self.codex_reconciled.get() {
+            self.reconcile_codex_ledger()?;
+        }
+        Ok(())
+    }
+
+    /// Once per open (and after a damaged Codex ledger was made again): copy what the ledger
+    /// lacks of the index's Codex calls (it was deleted, damaged, or another index wrote them).
+    pub(super) fn reconcile_codex_ledger_once(&self) -> Result<()> {
+        if self.codex_reconciled.get() {
+            return Ok(());
+        }
+        self.reconcile_codex_ledger()
+    }
+
+    fn reconcile_codex_ledger(&self) -> Result<()> {
+        let Some(counts) = self.with_codex_ledger(CodexLedger::response_counts)? else { return Ok(()) };
+        let mut stmt = self.conn.prepare("SELECT session_id, count(*) FROM codex_calls GROUP BY session_id")?;
+        let mut missing = BTreeSet::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))? {
+            let (key, count) = row?;
+            let id = SessionId::from_row_key(&key);
+            if counts.get(id.native()).copied().unwrap_or(0) < count {
+                missing.insert(id.native().to_string());
+            }
+        }
+        if !missing.is_empty() {
+            let calls = ledger::index_calls(&self.conn, Some(&missing))?;
+            let owners = ledger::index_owners(&self.conn)?.into_iter().filter(|e| missing.contains(&e.thread_id)).collect();
+            let batch = UsageBatch { calls, updates: Vec::new(), owners };
+            self.with_codex_ledger(|l| l.record_usage(&batch, Record::Missing))?;
+        }
+        self.codex_reconciled.set(true);
+        Ok(())
+    }
+
+    /// Before an index of another version is rebuilt: what it has of Codex's usage goes to the
+    /// Codex ledger (only what that lacks).
+    pub(super) fn salvage_codex_usage(&self, source: &rusqlite::Connection) -> Result<()> {
+        // an index with no Codex call leaves the Codex ledger unopened (a Claude-only index
+        // never touches it, even held locked by another process)
+        let has_calls = source
+            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'codex_calls'", [], |_| Ok(()))
+            .optional()?
+            .is_some()
+            && source.query_row("SELECT EXISTS (SELECT 1 FROM codex_calls)", [], |r| r.get::<_, bool>(0))?;
+        if has_calls {
+            self.with_codex_ledger(|l| l.salvage_from(source))?;
+        }
+        Ok(())
+    }
+
+    /// A Codex thread's own calls in its order; none for other rows.
+    pub fn codex_calls(&self, id: &SessionId) -> Result<Vec<CodexCall>> {
+        let mut stmt = self.conn.prepare_cached(&format!("{CALLS_SELECT} WHERE session_id = ?1 ORDER BY seq, response_id"))?;
+        let rows = stmt.query_map([id.row_key()], |r| call_at(r, 0, Some(id.native().to_string())))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The calls a Codex row counts (its own and its subagents'), by time.
+    pub fn codex_counted_calls(&self, id: &SessionId) -> Result<Vec<CodexCall>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "{CALLS_SELECT} WHERE session_id = ?1 OR session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1)
+             ORDER BY ts, session_id, seq"
+        ))?;
+        let rows = stmt.query_map([id.row_key()], |r| {
+            let key: String = r.get(0)?;
+            call_at(r, 0, Some(SessionId::from_row_key(&key).native().to_string()))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What each Codex thread's rollout says of the calls read from it (its own totals, the
+    /// `token_count`s after the calls), by thread.
+    pub fn codex_usage_checks(&self) -> Result<Vec<(String, UsageCheck)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.native_id, r.carry FROM codex_rollouts r JOIN sessions s ON s.id = r.session_id WHERE r.path IS NOT NULL ORDER BY 1",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, carry) = row?;
+            out.push((id, serde_json::from_str::<Carry>(&carry).unwrap_or_default().check));
+        }
+        Ok(out)
+    }
+
+    /// The Codex ledger's usage of the sessions `ids` count under (`None`: of every one), Codex
+    /// ids only; `None` without a Codex ledger.
+    pub fn codex_ledger_usage(&self, ids: Option<&[SessionId]>) -> Result<Option<Vec<CodexSessionUsage>>> {
+        let native: Option<Vec<String>> =
+            ids.map(|ids| ids.iter().filter(|id| id.provider() == Provider::Codex).map(|id| id.native().to_owned()).collect());
+        self.with_codex_ledger(|l| l.usage(native.as_deref()))
+    }
+}

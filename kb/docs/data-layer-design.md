@@ -60,6 +60,21 @@ tags:
 >
 > 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7、§8，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`、`../sessions/2026-11-24-cdx-p2-search.md`，行为测试见 `crates/core/tests/codex_history.rs`、`codex_search.rs`。
 >
+> **Codex 用量（schema 17，2026-11-24，Codex 接入 P3 cdx-p3-ingest）**：Codex 的每次调用从 rollout 的 `token_usage_record` 读（明文或流式解压 `.zst`），一个 `(thread_id, response_id)` 一行。
+>
+> - **索引**：
+>   - `codex_calls(session_id, response_id, …)` 存调用的原始计数、模型与来源、回合与位置、窗口；
+>   - `codex_rollouts(session_id, …)` 存每个 rollout 读到哪、前缀与末行哈希、文件戳和继续读需要的状态；
+>   - `sessions.usage_owner` 存子线程的用量算在哪个会话下。
+>   - `SESSION_COLUMNS` 末尾加了 `s.usage_owner`。
+> - **会话行的 token 列**：Codex 行只由 `Db::refresh_codex_usage` 从 `codex_calls` 汇总，父行含归到它的子线程，`cost_usd` 为空。Claude 行仍只由 `refresh_session_usage` 写，Codex 的计数不进 `api_usage`。
+> - **账本**：Codex 账本升到 v2（`codex/ledger_usage.sql`：`responses`、`owners`、`usage_hourly`），按自己的版本号迁移。Claude 的 `usage-ledger.sqlite` 格式和主键不变。
+> - **提交顺序**：先 Claude 账本，再 Codex 账本，最后索引。Codex 账本写不进时整次扫描回滚，和 Claude 账本被锁一样。
+> - **重建**：重建前先把旧索引的 Codex 调用抢救进 Codex 账本。重建后从头读 rollout，原件已删的从账本恢复。
+> - **增量**：从头读与任意断点接着读的结果必须相同（有测试）。
+>
+> 规则、增量表与实测见 [Codex 数据格式](codex-session-data-format.md) §10，实现与取舍见 `../sessions/2026-11-24-cdx-p3-ingest.md`，行为测试见 `crates/core/tests/codex_usage.rs`。
+>
 > **本文是开工前的设计稿，以下两处不要照着写**：§7.2 的 Rust 记录类型用了 `#[serde(tag)]`，实际实现是"大结构体 + `Option` 字段 + 按 `type` 匹配"，因为 `&RawValue` 不能放在 tag 之下；§2.1 提到的 closure 通道与 `Arc<Mutex<Connection>>` 都没有采用，线程划分、事件顺序和搜索连接的现状在 [运行时架构](app-architecture.md)。§2 的选型论证（为什么不用 tantivy、redb）仍然有效。
 
 ## 1. 决定设计的关键实测

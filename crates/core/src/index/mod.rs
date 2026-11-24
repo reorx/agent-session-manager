@@ -3,6 +3,7 @@ pub mod db;
 pub mod indexer;
 pub use codex::{CodexScanReport, CodexState};
 pub use codex_history::HistoryScan;
+pub use codex_usage::UsageScan;
 pub use db::*;
 pub use indexer::*;
 
@@ -13,3 +14,5 @@ mod cache_query;
 mod codex;
 
 pub(crate) mod codex_history;
+
+mod codex_usage;

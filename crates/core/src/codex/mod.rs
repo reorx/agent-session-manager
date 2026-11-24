@@ -11,9 +11,11 @@
 //!   ancestors' parts) read in one read transaction, or a page at a time
 //! - `items`: what each item type holds, read field by field, and the index rows it gives
 //! - `conversation`: a thread's cards and its compact export, from one assembly of its items
+//! - `usage`: the per-response usage of a rollout (`token_usage_record`), read on from where the
+//!   last read stopped
 //!
-//! What a scan makes of them is in `index::codex` (rows) and `index::codex_history` (messages).
-//! Nothing here writes to the Codex home.
+//! What a scan makes of them is in `index::codex` (rows, and with `index::codex_usage` their
+//! usage) and `index::codex_history` (messages). Nothing here writes to the Codex home.
 
 pub mod conversation;
 pub mod history;
@@ -24,6 +26,7 @@ pub mod rollout;
 pub mod side;
 pub mod snapshot;
 pub mod store;
+pub mod usage;
 
 pub use paths::CodexDir;
 

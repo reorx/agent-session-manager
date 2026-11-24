@@ -675,6 +675,11 @@ pub struct SessionSummary {
     /// What a Codex thread has beyond these columns; `None` for Claude's sessions.
     #[serde(default)]
     pub codex: Option<CodexThread>,
+    /// The session this one's usage is counted under, when another one's: a Codex subagent's
+    /// calls count under its parent, whose token columns hold them; this row's columns are its
+    /// own, so a sum over the table leaves it out. `None`: counted under itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_owner: Option<SessionId>,
 }
 
 impl SessionSummary {
@@ -726,6 +731,7 @@ impl SessionSummary {
             unpriced_models: BTreeSet::new(),
             model_usage: Vec::new(),
             codex: None,
+            usage_owner: None,
         }
     }
 
@@ -1163,6 +1169,155 @@ pub struct LedgerSession {
 pub struct SessionUsage {
     pub session: LedgerSession,
     pub hours: Vec<HourlyUsage>,
+}
+
+// ---- Codex usage (plan 2026-11-23-codex-integration, P3) --------------------------------------
+
+/// A Codex response's tokens as its `token_usage_record` wrote them (`usage`). `None`: the field
+/// was not in the record, which is not the same as a written 0. The input includes what was read
+/// from and written to the cache; the output includes the reasoning.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexTokens {
+    pub input: Option<u64>,
+    pub cached: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub output: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub total: Option<u64>,
+}
+
+impl CodexTokens {
+    /// Whether the input splits into what was read from the cache, what was written to it and
+    /// the rest: all three written, the cached parts no more than the input.
+    pub fn input_splits(&self) -> bool {
+        matches!((self.input, self.cached, self.cache_write), (Some(i), Some(c), Some(w)) if c.checked_add(w).is_some_and(|cw| cw <= i))
+    }
+
+    /// Whether every part is written and they agree: the input splits, and the output is there
+    /// with no more reasoning than it. The others are kept as written and not split.
+    pub fn splits(&self) -> bool {
+        self.input_splits() && matches!((self.output, self.reasoning), (Some(o), Some(r)) if r <= o)
+    }
+
+    /// The input neither read from nor written to the cache: input − cached − cache write, when
+    /// the input splits.
+    pub fn normal_input(&self) -> Option<u64> {
+        match self.input_splits() {
+            true => Some(self.input? - self.cached? - self.cache_write?),
+            false => None,
+        }
+    }
+
+    /// Add `other` field by field; a field either side has is there in the sum.
+    pub fn add(&mut self, other: &CodexTokens) {
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        };
+        self.input = sum(self.input, other.input);
+        self.cached = sum(self.cached, other.cached);
+        self.cache_write = sum(self.cache_write, other.cache_write);
+        self.output = sum(self.output, other.output);
+        self.reasoning = sum(self.reasoning, other.reasoning);
+        self.total = sum(self.total, other.total);
+    }
+
+    /// `self − other` field by field, where both have the field (saturating at 0).
+    pub fn minus(&self, other: &CodexTokens) -> CodexTokens {
+        let diff = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_sub(b?));
+        CodexTokens {
+            input: diff(self.input, other.input),
+            cached: diff(self.cached, other.cached),
+            cache_write: diff(self.cache_write, other.cache_write),
+            output: diff(self.output, other.output),
+            reasoning: diff(self.reasoning, other.reasoning),
+            total: diff(self.total, other.total),
+        }
+    }
+}
+
+/// Where a Codex call's model came from: its records carry none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelSource {
+    /// The latest `turn_context` of its turn before it.
+    Turn,
+    /// It came before its turn's `turn_context`: the latest one before it, of another turn.
+    Previous,
+    /// No `turn_context` before it: the state database's model of the thread.
+    State,
+    /// None of those.
+    #[default]
+    Unknown,
+}
+
+impl ModelSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelSource::Turn => "turn",
+            ModelSource::Previous => "previous",
+            ModelSource::State => "state",
+            ModelSource::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> ModelSource {
+        match s {
+            "turn" => ModelSource::Turn,
+            "previous" => ModelSource::Previous,
+            "state" => ModelSource::State,
+            _ => ModelSource::Unknown,
+        }
+    }
+}
+
+/// One Codex response, as its rollout's `token_usage_record` tells it, with what the records
+/// around it say: a call is (`thread_id`, `response_id`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexCall {
+    /// The thread that made the call: the rollout's.
+    pub thread_id: String,
+    pub response_id: String,
+    /// The record's `session_id`: a subagent's names its parent session.
+    pub session_id: Option<String>,
+    pub turn_id: Option<String>,
+    /// Crosses threads; no key.
+    pub root_turn_id: Option<String>,
+    /// Its place among the thread's calls, from 0.
+    pub seq: u32,
+    /// Its place among its turn's calls, from 0; `None` without a turn.
+    pub turn_seq: Option<u32>,
+    /// The record's ordinal in the rollout.
+    pub ordinal: Option<i64>,
+    /// Unix ms of the record (of the latest record before it when it has none).
+    pub ts: i64,
+    pub model: Option<String>,
+    pub model_from: ModelSource,
+    pub tokens: CodexTokens,
+    /// The context window then: the `token_count` after the call (`info.model_context_window`),
+    /// else its turn's `task_started`.
+    pub window: Option<u64>,
+    /// Whether that `token_count` told the same usage (`info.last_token_usage`); `None`: none came
+    /// after the call before the next one.
+    pub matched: Option<bool>,
+}
+
+/// UTC-hour Codex usage of one owner session: the calls of one model, its own or its subagents'
+/// (`sub`). `input` is the input neither read from nor written to the cache (with the whole input
+/// of calls whose parts do not split, `unsplit` of them); cache read and write are summed over
+/// the calls whose input splits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexHourly {
+    pub hour: i64,
+    /// Empty when not known.
+    pub model: String,
+    pub sub: bool,
+    pub responses: u64,
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub unsplit: u64,
 }
 
 /// A text-free projection of a transcript record. Retained before filtering so replay can

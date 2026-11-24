@@ -65,6 +65,9 @@ CREATE TABLE sessions (
   context_peak INTEGER,
   context_model TEXT,
   favorite INTEGER NOT NULL DEFAULT 0,
+  -- a Codex subagent's: the row its usage counts under (its token columns then hold only its
+  -- own calls, and the owner's hold them too); NULL: counted under itself. index::codex_usage
+  usage_owner TEXT,
   UNIQUE (provider, native_id)
 );
 CREATE INDEX sessions_updated ON sessions(updated_at DESC);
@@ -81,6 +84,54 @@ CREATE TABLE codex_threads (
   fingerprint TEXT NOT NULL,
   data TEXT NOT NULL,
   meta_path TEXT                        -- the rollout whose first line gave the facts; NULL until one was read
+) WITHOUT ROWID;
+
+-- A Codex thread's calls as its rollout's token_usage_record lines told them (model::CodexCall),
+-- the index's copy of what ASM's Codex ledger keeps (responses there): a Codex row's token
+-- columns are summed from these by Db::refresh_codex_usage alone. A full read of the rollout
+-- replaces the thread's rows; the ledger keeps every response it was told. NULL parts: the field
+-- was not in the record.
+CREATE TABLE codex_calls (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,  -- the thread that made the call
+  response_id TEXT NOT NULL,
+  record_session TEXT,                  -- the record's session_id (a subagent's names its parent)
+  turn_id TEXT,
+  root_turn_id TEXT,
+  seq INTEGER NOT NULL,                 -- its place among the thread's calls, from 0
+  turn_seq INTEGER,                     -- its place among its turn's calls, from 0
+  ordinal INTEGER,
+  ts INTEGER NOT NULL,                  -- unix ms
+  model TEXT,
+  model_from TEXT NOT NULL,             -- 'turn' | 'previous' | 'state' | 'unknown'
+  input INTEGER,
+  cached INTEGER,
+  cache_write INTEGER,
+  output INTEGER,
+  reasoning INTEGER,
+  total INTEGER,
+  window INTEGER,                       -- the context window then
+  matched INTEGER,                      -- the token_count after it told the same usage
+  PRIMARY KEY (session_id, response_id)
+) WITHOUT ROWID;
+
+-- How far a Codex thread's rollout was read for its calls (index::codex_usage): the file as it
+-- was then, the bytes read (of its text, decompressed) at a line's end, the hashes that tell
+-- whether a file still starts with what was read, and what reading on needs (codex::usage::Carry
+-- as JSON). path NULL: no rollout was read, the calls came from the Codex ledger. Kept when the
+-- rollout goes; Db::clear_all empties it with codex_calls.
+CREATE TABLE codex_rollouts (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  path TEXT,
+  form TEXT,                            -- 'plain' | 'compressed'
+  size INTEGER NOT NULL DEFAULT 0,
+  mtime_ns INTEGER NOT NULL DEFAULT 0,
+  inode INTEGER,
+  read_to INTEGER NOT NULL DEFAULT 0,
+  tail_start INTEGER NOT NULL DEFAULT 0,
+  prefix_hash INTEGER NOT NULL DEFAULT 0,
+  tail_hash INTEGER NOT NULL DEFAULT 0,
+  claimed TEXT,                         -- the session its latest record names other than itself (Carry::claimed)
+  carry TEXT NOT NULL DEFAULT '{}'
 ) WITHOUT ROWID;
 
 CREATE TABLE session_tool_counts (

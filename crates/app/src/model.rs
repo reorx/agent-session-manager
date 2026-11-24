@@ -426,9 +426,19 @@ impl SessionRow {
 
     pub fn from_summary(s: &SessionSummary, catalog: &ModelCatalog) -> SessionRow {
         let short_id = if s.id_known { s.id.native().chars().take(8).collect() } else { "(unknown)".to_string() };
-        let context_pct = s.context_ratio(catalog).map(|r| r as f32);
         let files = files_touched(s);
         let codex = s.codex.is_some();
+        // core sums a Codex row's usage since P3 (cdx-p3-ingest), but the table shows it only
+        // once it is priced and its window known (cdx-p3-app): until then its cells read as before
+        let unshown;
+        let u = match codex {
+            true => {
+                unshown = without_usage(s);
+                &unshown
+            }
+            false => s,
+        };
+        let context_pct = u.context_ratio(catalog).map(|r| r as f32);
         // P1 reads neither the usage nor the text of a Codex thread: what they would give is
         // unknown, not 0 (the In / Hit / Out cells already say so without any input)
         let unread = |known: SharedString| if codex { SharedString::from(NONE) } else { known };
@@ -474,28 +484,28 @@ impl SessionRow {
             prompts_fmt: if codex && s.user_msg_count == 0 { NONE.into() } else { s.user_msg_count.to_string().into() },
             size: s.file_size.unwrap_or(0),
             size_fmt: format_size(s.file_size),
-            cost: s.cost_usd,
-            cost_fmt: format_cost(s.cost_usd),
+            cost: u.cost_usd,
+            cost_fmt: format_cost(u.cost_usd),
             cc_cost_fmt: format_cost(s.total_cost_usd),
             context_pct,
             context_fmt: format_context(context_pct),
-            context_detail: context_detail(s, catalog),
-            tokens_fmt: unread(tokens_summary(s)),
-            input_tokens: s.input_tokens_total(),
-            input_fmt: format_tokens(s.input_tokens_total(), s),
-            output_tokens: s.tokens_out,
-            output_fmt: format_tokens(s.tokens_out, s),
-            cache_read_tokens: s.tokens_cache_read,
-            cache_read_fmt: format_tokens(s.tokens_cache_read, s),
-            cache_hit: s.cache_hit_ratio().map(|r| r as f32),
-            cache_hit_fmt: format_hit(s),
+            context_detail: context_detail(u, catalog),
+            tokens_fmt: unread(tokens_summary(u)),
+            input_tokens: u.input_tokens_total(),
+            input_fmt: format_tokens(u.input_tokens_total(), u),
+            output_tokens: u.tokens_out,
+            output_fmt: format_tokens(u.tokens_out, u),
+            cache_read_tokens: u.tokens_cache_read,
+            cache_read_fmt: format_tokens(u.tokens_cache_read, u),
+            cache_hit: u.cache_hit_ratio().map(|r| r as f32),
+            cache_hit_fmt: format_hit(u),
             // Codex's usage is not read (P1): no cost to rank by, so the model Codex recorded for
             // the thread; Claude's stays the costliest one
             primary_model: primary_model(&s.model_usage)
                 .or_else(|| if codex { s.models.iter().next().map(String::as_str) } else { None })
                 .map(|m| SharedString::from(normalize(m).to_string())),
-            model_usage: s.model_usage.clone(),
-            unpriced: s.unpriced_models.iter().cloned().collect::<Vec<_>>().join(", ").into(),
+            model_usage: u.model_usage.clone(),
+            unpriced: u.unpriced_models.iter().cloned().collect::<Vec<_>>().join(", ").into(),
             branch: or_none(s.git_branch.as_deref()),
             tools: s.tool_use_count,
             tools_fmt: unread(s.tool_use_count.to_string().into()),
@@ -519,6 +529,16 @@ impl SessionRow {
             codex_meta: codex_meta(s),
         }
     }
+}
+
+/// `s` with no usage: what a Codex row's usage cells are built from until the table shows it.
+fn without_usage(s: &SessionSummary) -> SessionSummary {
+    let mut u = s.clone();
+    (u.tokens_in, u.tokens_out, u.tokens_cache_read, u.tokens_cache_write) = (0, 0, 0, 0);
+    (u.cost_usd, u.context_tokens, u.context_peak, u.context_model) = (None, None, None, None);
+    u.unpriced_models.clear();
+    u.model_usage.clear();
+    u
 }
 
 /// What fills the window between the toolbar and the status bar.
@@ -1697,6 +1717,15 @@ pub mod tests {
         let cells = [&r.cost_fmt, &r.cc_cost_fmt, &r.context_fmt, &r.input_fmt, &r.cache_read_fmt, &r.cache_hit_fmt, &r.output_fmt, &r.tokens_fmt, &r.tools_fmt, &r.messages_fmt];
         assert!(cells.iter().all(|c| c.as_ref() == "—"), "{cells:?}");
         assert_eq!((r.cost, r.context_pct, r.cache_hit), (None, None, None), "sorted where missing values are");
+        // core sums its calls since P3; the table still shows none of them (cdx-p3-app does)
+        (s.tokens_in, s.tokens_out, s.tokens_cache_read, s.tokens_cache_write) = (300, 940, 7_600, 200);
+        (s.context_tokens, s.context_peak, s.context_model) = (Some(100), Some(3_100), Some("claude-opus-5".into()));
+        s.unpriced_models.insert("gpt-6-astra".into());
+        let with_usage = builtin_row(&s);
+        let cells = [&with_usage.context_fmt, &with_usage.context_detail, &with_usage.input_fmt, &with_usage.cache_read_fmt, &with_usage.cache_hit_fmt, &with_usage.output_fmt, &with_usage.tokens_fmt];
+        assert!(cells.iter().all(|c| c.as_ref() == "—"), "{cells:?}");
+        assert_eq!((with_usage.input_tokens, with_usage.output_tokens, with_usage.cache_read_tokens, with_usage.unpriced.as_ref()), (0, 0, 0, ""));
+        assert_eq!((with_usage.context_pct, with_usage.cache_hit), (None, None));
         // Codex's own token total is in Metadata only
         let tokens: Vec<&SharedString> = r.codex_meta.iter().filter(|(label, _)| *label == "Codex tokens").map(|(_, v)| v).collect();
         assert_eq!(tokens.len(), 1);

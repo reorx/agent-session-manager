@@ -1,19 +1,78 @@
 //! ASM's Codex ledger (`usage-ledger-codex.sqlite` beside the index, `paths::codex_ledger_path`):
-//! what each Codex thread looked like when ASM last saw it in Codex's state database. Codex's
+//! what each Codex thread looked like when ASM last saw it in Codex's state database, and (version
+//! 2) every response its rollouts told, with the session each thread's usage counts under. Codex's
 //! `delete` leaves only the thread's prompts in `history.jsonl`; with this the row keeps its
-//! project, title and Kind, through rebuilds of the index too. Schema in `ledger.sql`.
+//! project, title and Kind, and its usage stays counted, through rebuilds of the index too. Schema
+//! in `ledger.sql` (version 1) and `ledger_usage.sql` (version 2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::model::{CodexSource, CodexThread};
+use super::usage::WindowUpdate;
+use crate::model::{CodexCall, CodexHourly, CodexSource, CodexThread, CodexTokens, ModelSource};
+use crate::usage::{ClientTotal, ClientTotalSource, CodexSessionUsage};
 
-pub const CODEX_LEDGER_VERSION: i32 = 1;
+pub const CODEX_LEDGER_VERSION: i32 = 2;
 const SCHEMA: &str = include_str!("ledger.sql");
+/// Version 2's tables: the second half of a new ledger, and the migration from version 1.
+const USAGE_SCHEMA: &str = include_str!("ledger_usage.sql");
+
+/// What a scan hands the ledger of Codex's usage, recorded in one transaction.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageBatch {
+    pub calls: Vec<CodexCall>,
+    /// The window and check of calls recorded before, by thread.
+    pub updates: Vec<(String, WindowUpdate)>,
+    pub owners: Vec<OwnerEdge>,
+}
+
+impl UsageBatch {
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.updates.is_empty() && self.owners.is_empty()
+    }
+}
+
+/// The session a thread's usage counts under, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerEdge {
+    pub thread_id: String,
+    pub owner_id: String,
+    pub parent_id: Option<String>,
+    pub relation_from: Option<Relation>,
+}
+
+/// What names a subagent's parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    /// Its records' `session_id`.
+    Record,
+    /// The thread's own facts: its spawn edge, its structured source, its rollout's first line.
+    Thread,
+}
+
+impl Relation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Relation::Record => "record",
+            Relation::Thread => "thread",
+        }
+    }
+}
+
+/// How `record_usage` treats a response the ledger has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// A rollout read now: what it says replaces what the ledger had (the window and check of
+    /// an earlier read stay when this one has none), and the owners given replace the ledger's.
+    Read,
+    /// Copied from an index (another one, an older one, a backup): only what the ledger lacks,
+    /// responses and owners both.
+    Missing,
+}
 
 /// A Codex ledger of a version this build does not know: left alone, not used.
 #[derive(Debug)]
@@ -50,18 +109,28 @@ impl CodexLedger {
     /// Open (or create) the ledger at `path`. A damaged file is moved aside and a new one made:
     /// the next scan writes every thread Codex still has into it again.
     pub fn open(path: &Path) -> Result<Self> {
-        match Self::open_checked(path) {
+        Self::open_with(path, Duration::from_secs(5))
+    }
+
+    /// `open`, waiting at most `busy_timeout` for another connection's lock.
+    pub fn open_with(path: &Path, busy_timeout: Duration) -> Result<Self> {
+        match Self::open_checked(path, busy_timeout) {
             Err(e) if crate::ledger::corrupt(&e) => {
                 Self::quarantine(path)?;
-                Self::open_checked(path)
+                Self::open_checked(path, busy_timeout)
             }
             result => result,
         }
     }
 
-    fn open_checked(path: &Path) -> Result<Self> {
+    pub fn set_busy_timeout(&self, timeout: Duration) -> Result<()> {
+        self.conn.busy_timeout(timeout)?;
+        Ok(())
+    }
+
+    fn open_checked(path: &Path, busy_timeout: Duration) -> Result<Self> {
         let conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(busy_timeout)?;
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > CODEX_LEDGER_VERSION {
             return Err(NewerCodexLedger(version).into());
@@ -86,10 +155,16 @@ impl CodexLedger {
         if version > CODEX_LEDGER_VERSION {
             return Err(NewerCodexLedger(version).into());
         }
+        if version == CODEX_LEDGER_VERSION {
+            return Ok(());
+        }
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", CODEX_LEDGER_VERSION)?;
         }
+        if version < 2 {
+            tx.execute_batch(USAGE_SCHEMA)?;
+        }
+        tx.pragma_update(None, "user_version", CODEX_LEDGER_VERSION)?;
         tx.commit()?;
         Ok(())
     }
@@ -188,7 +263,286 @@ impl CodexLedger {
         tx.commit()?;
         Ok(true)
     }
+
+    // ---- usage (version 2) ------------------------------------------------------------------
+
+    /// Record `batch` in one transaction: its owners, its responses (by thread and response id,
+    /// so a response told again counts once, whichever index tells it), the windows of responses
+    /// recorded before; then the hourly rows of every owner whose responses or threads changed,
+    /// rewritten from the responses. A thread with no owner yet counts under itself. Two scans
+    /// recording the same responses at once, or one again after its index did not commit, leave
+    /// what one leaves.
+    pub fn record_usage(&self, batch: &UsageBatch, mode: Record) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut current = tx.prepare_cached("SELECT owner_id FROM owners WHERE thread_id = ?1")?;
+            let mut upsert = tx.prepare_cached(match mode {
+                Record::Read => {
+                    "INSERT INTO owners (thread_id, owner_id, parent_id, relation_from) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (thread_id) DO UPDATE SET owner_id = excluded.owner_id, parent_id = excluded.parent_id,
+                        relation_from = excluded.relation_from"
+                }
+                Record::Missing => "INSERT OR IGNORE INTO owners (thread_id, owner_id, parent_id, relation_from) VALUES (?1, ?2, ?3, ?4)",
+            })?;
+            for e in &batch.owners {
+                if let Some(owner) = current.query_row([&e.thread_id], |r| r.get::<_, String>(0)).optional()? {
+                    affected.insert(owner);
+                }
+                upsert.execute(params![e.thread_id, e.owner_id, e.parent_id, e.relation_from.map(Relation::as_str)])?;
+                affected.insert(e.owner_id.clone());
+            }
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut threads: HashSet<&str> = HashSet::new();
+        {
+            let mut upsert = tx.prepare_cached(match mode {
+                Record::Read => UPSERT_RESPONSE,
+                Record::Missing => INSERT_MISSING_RESPONSE,
+            })?;
+            for c in &batch.calls {
+                let t = &c.tokens;
+                upsert.execute(params![
+                    c.thread_id,
+                    c.response_id,
+                    c.session_id,
+                    c.turn_id,
+                    c.root_turn_id,
+                    c.seq,
+                    c.turn_seq,
+                    c.ordinal,
+                    c.ts,
+                    c.model,
+                    c.model_from.as_str(),
+                    t.input.map(|n| n as i64),
+                    t.cached.map(|n| n as i64),
+                    t.cache_write.map(|n| n as i64),
+                    t.output.map(|n| n as i64),
+                    t.reasoning.map(|n| n as i64),
+                    t.total.map(|n| n as i64),
+                    c.window.map(|n| n as i64),
+                    c.matched,
+                    now
+                ])?;
+                threads.insert(&c.thread_id);
+            }
+            let mut update = tx.prepare_cached(
+                "UPDATE responses SET window = coalesce(?3, window), matched = coalesce(?4, matched)
+                 WHERE thread_id = ?1 AND response_id = ?2",
+            )?;
+            for (thread, u) in &batch.updates {
+                update.execute(params![thread, u.response_id, u.window.map(|n| n as i64), u.matched])?;
+            }
+        }
+        {
+            let mut own = tx.prepare_cached("INSERT OR IGNORE INTO owners (thread_id, owner_id) VALUES (?1, ?1)")?;
+            let mut owner = tx.prepare_cached("SELECT owner_id FROM owners WHERE thread_id = ?1")?;
+            for thread in threads {
+                own.execute([thread])?;
+                affected.insert(owner.query_row([thread], |r| r.get(0))?);
+            }
+        }
+        for owner in &affected {
+            tx.prepare_cached("DELETE FROM usage_hourly WHERE owner_id = ?1")?.execute([owner])?;
+            tx.prepare_cached(REFRESH_HOURLY)?.execute([owner])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The usage of owners `ids` (`None`: of every one), by hour, with each thread's facts; and,
+    /// apart, the one total the client keeps of each thread no response of which the ledger has.
+    pub fn usage(&self, ids: Option<&[String]>) -> Result<Vec<CodexSessionUsage>> {
+        let wanted: Option<HashSet<&str>> = ids.map(|ids| ids.iter().map(String::as_str).collect());
+        let wants = |id: &str| wanted.as_ref().is_none_or(|w| w.contains(id));
+        let mut threads = self.threads()?;
+        let mut out: std::collections::BTreeMap<String, CodexSessionUsage> = std::collections::BTreeMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT owner_id, hour, model, sub, responses, input, cache_read, cache_write, output, reasoning, unsplit
+             FROM usage_hourly ORDER BY owner_id, hour, model, sub",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, hourly(r, 1)?)))? {
+            let (owner, hour) = row?;
+            if wants(&owner) {
+                out.entry(owner.clone()).or_insert_with(|| CodexSessionUsage { id: owner, ..Default::default() }).hours.push(hour);
+            }
+        }
+        let with_calls: HashSet<String> =
+            self.conn.prepare("SELECT DISTINCT thread_id FROM responses")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for (id, t) in &threads {
+            let Some(tokens) = t.facts.tokens_used.filter(|_| !with_calls.contains(id) && wants(id)) else { continue };
+            out.entry(id.clone()).or_insert_with(|| CodexSessionUsage { id: id.clone(), ..Default::default() }).client_total =
+                Some(ClientTotal { tokens, source: ClientTotalSource::StateDatabase });
+        }
+        for usage in out.values_mut() {
+            usage.thread = threads.remove(&usage.id);
+        }
+        Ok(out.into_values().collect())
+    }
+
+    /// How many responses the ledger has of each thread.
+    pub fn response_counts(&self) -> Result<HashMap<String, u64>> {
+        let mut stmt = self.conn.prepare("SELECT thread_id, count(*) FROM responses GROUP BY thread_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The responses of `threads`, each thread's in its order.
+    pub fn calls(&self, threads: &[String]) -> Result<Vec<CodexCall>> {
+        let mut stmt = self.conn.prepare_cached(&format!("SELECT {CALL_COLUMNS} FROM responses WHERE thread_id = ?1 ORDER BY seq, response_id"))?;
+        let mut out = Vec::new();
+        for thread in threads {
+            for call in stmt.query_map([thread], |r| call_at(r, 0, None))? {
+                out.push(call?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The owner of each thread the ledger has one of.
+    pub fn owners(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT thread_id, owner_id FROM owners")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Add what an index (`source`: an index of any schema, an older version's, a read-only
+    /// backup) has of Codex's usage and the ledger lacks: its calls (`codex_calls`) and the
+    /// owners its rows name (`sessions.usage_owner`). An index without them gives nothing; the
+    /// source is only read.
+    pub fn salvage_from(&self, source: &Connection) -> Result<()> {
+        let has = |table: &str| -> Result<bool> {
+            Ok(source.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(())).optional()?.is_some())
+        };
+        if !has("codex_calls")? {
+            return Ok(());
+        }
+        let calls = index_calls(source, None)?;
+        let owners = index_owners(source)?;
+        self.record_usage(&UsageBatch { calls, updates: Vec::new(), owners }, Record::Missing)
+    }
 }
+
+/// `responses` columns `call_at` reads, in its order.
+const CALL_COLUMNS: &str = "thread_id, response_id, session_id, turn_id, root_turn_id, seq, turn_seq, ordinal, ts, model, model_from, \
+     input, cached, cache_write, output, reasoning, total, window, matched";
+
+/// The index's `codex_calls` columns in `CALL_COLUMNS`' order (the thread is its row key, read
+/// apart; the first column stands in for it).
+pub(crate) const INDEX_CALL_COLUMNS: &str = "response_id, response_id, record_session, turn_id, root_turn_id, seq, turn_seq, ordinal, ts, \
+     model, model_from, input, cached, cache_write, output, reasoning, total, window, matched";
+
+/// A call from `CALL_COLUMNS` (or `INDEX_CALL_COLUMNS`) starting
+/// at column `at`; `thread` replaces the first column when the source keys it otherwise.
+pub(crate) fn call_at(r: &Row, at: usize, thread: Option<String>) -> rusqlite::Result<CodexCall> {
+    let n = |ix: usize| -> rusqlite::Result<Option<u64>> { Ok(r.get::<_, Option<i64>>(at + ix)?.map(|n| n as u64)) };
+    Ok(CodexCall {
+        thread_id: match thread {
+            Some(t) => t,
+            None => r.get(at)?,
+        },
+        response_id: r.get(at + 1)?,
+        session_id: r.get(at + 2)?,
+        turn_id: r.get(at + 3)?,
+        root_turn_id: r.get(at + 4)?,
+        seq: r.get(at + 5)?,
+        turn_seq: r.get(at + 6)?,
+        ordinal: r.get(at + 7)?,
+        ts: r.get(at + 8)?,
+        model: r.get(at + 9)?,
+        model_from: ModelSource::parse(&r.get::<_, String>(at + 10)?),
+        tokens: CodexTokens { input: n(11)?, cached: n(12)?, cache_write: n(13)?, output: n(14)?, reasoning: n(15)?, total: n(16)? },
+        window: n(17)?,
+        matched: r.get(at + 18)?,
+    })
+}
+
+/// The index's Codex calls (`codex_calls`, rows keyed `codex:<thread>`), of `threads` or all.
+pub(crate) fn index_calls(source: &Connection, threads: Option<&BTreeSet<String>>) -> Result<Vec<CodexCall>> {
+    let mut stmt = source.prepare(&format!("SELECT session_id, {INDEX_CALL_COLUMNS} FROM codex_calls ORDER BY session_id, seq, response_id"))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map([], |r| {
+        let key: String = r.get(0)?;
+        let thread = key.strip_prefix("codex:").unwrap_or(&key).to_string();
+        call_at(r, 1, Some(thread))
+    })? {
+        let call = row?;
+        if threads.is_none_or(|t| t.contains(&call.thread_id)) {
+            out.push(call);
+        }
+    }
+    Ok(out)
+}
+
+/// The owners the index's Codex rows name (`sessions.usage_owner`); none from an index without.
+pub(crate) fn index_owners(source: &Connection) -> Result<Vec<OwnerEdge>> {
+    let has_column = source
+        .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'usage_owner'")?
+        .query_row([], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !has_column {
+        return Ok(Vec::new());
+    }
+    let mut stmt = source.prepare("SELECT native_id, usage_owner FROM sessions WHERE provider = 'codex' AND usage_owner IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| {
+        let (thread, owner): (String, String) = (r.get(0)?, r.get(1)?);
+        let owner = owner.strip_prefix("codex:").unwrap_or(&owner).to_string();
+        Ok(OwnerEdge { thread_id: thread, owner_id: owner.clone(), parent_id: Some(owner), relation_from: None })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// An hourly row from column `at` on: hour, model, sub, responses, input, cache read, cache
+/// write, output, reasoning, unsplit.
+fn hourly(r: &Row, at: usize) -> rusqlite::Result<CodexHourly> {
+    let n = |ix: usize| -> rusqlite::Result<u64> { Ok(r.get::<_, i64>(at + ix)? as u64) };
+    Ok(CodexHourly {
+        hour: r.get(at)?,
+        model: r.get(at + 1)?,
+        sub: r.get(at + 2)?,
+        responses: n(3)?,
+        input: n(4)?,
+        cache_read: n(5)?,
+        cache_write: n(6)?,
+        output: n(7)?,
+        reasoning: n(8)?,
+        unsplit: n(9)?,
+    })
+}
+
+/// `record_usage`'s rule for a response read now.
+const UPSERT_RESPONSE: &str = "INSERT INTO responses (thread_id, response_id, session_id, turn_id, root_turn_id, seq, turn_seq, ordinal,
+        ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched, seen_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+    ON CONFLICT (thread_id, response_id) DO UPDATE SET session_id = excluded.session_id, turn_id = excluded.turn_id,
+        root_turn_id = excluded.root_turn_id, seq = excluded.seq, turn_seq = excluded.turn_seq, ordinal = excluded.ordinal,
+        ts = excluded.ts, model = excluded.model, model_from = excluded.model_from, input = excluded.input,
+        cached = excluded.cached, cache_write = excluded.cache_write, output = excluded.output,
+        reasoning = excluded.reasoning, total = excluded.total, window = coalesce(excluded.window, window),
+        matched = coalesce(excluded.matched, matched), seen_at = excluded.seen_at";
+
+/// `record_usage`'s rule for a response copied from an index.
+const INSERT_MISSING_RESPONSE: &str = "INSERT OR IGNORE INTO responses (thread_id, response_id, session_id, turn_id, root_turn_id, seq,
+        turn_seq, ordinal, ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched, seen_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)";
+
+/// One owner's hourly rows from its threads' responses (`ledger_usage.sql` says what each sums).
+const REFRESH_HOURLY: &str = "INSERT INTO usage_hourly (owner_id, hour, model, sub, responses, input, cache_read, cache_write, output,
+        reasoning, unsplit)
+    SELECT owner_id, ts / 3600000, coalesce(model, ''), thread_id <> owner_id, count(*),
+        sum(CASE WHEN splits THEN input - cached - cache_write ELSE coalesce(input, 0) END),
+        sum(CASE WHEN splits THEN cached ELSE 0 END),
+        sum(CASE WHEN splits THEN cache_write ELSE 0 END),
+        sum(coalesce(output, 0)), sum(coalesce(reasoning, 0)),
+        sum(NOT (splits AND output IS NOT NULL AND reasoning IS NOT NULL AND reasoning <= output))
+    FROM (SELECT o.owner_id, r.*, coalesce(r.input IS NOT NULL AND r.cached IS NOT NULL AND r.cache_write IS NOT NULL
+                AND r.cached + r.cache_write <= r.input, 0) AS splits
+          FROM responses r JOIN owners o ON o.thread_id = r.thread_id WHERE o.owner_id = ?1)
+    GROUP BY 2, 3, 4";
 
 /// The `meta` key of `CodexLedger::observed`.
 const OBSERVED: &str = "observed";

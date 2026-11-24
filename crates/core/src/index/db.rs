@@ -1,7 +1,7 @@
 //! The SQLite index and its separate durable usage ledger, owned by one indexing thread.
 //! Schema in `schema.sql`; a version mismatch or an unreadable index rebuilds only the index.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavio
 
 use crate::ledger::{self, Ledger, LedgerBatch, LedgerFailure, NewerVersion, ProviderBatches};
 use crate::claude::paths::{codex_ledger_path, ledger_path, legacy_index};
-use crate::codex::ledger::{CodexLedger, LedgerThread, NewerCodexLedger};
+use crate::codex::ledger::{CodexLedger, LedgerThread, NewerCodexLedger, UsageBatch};
 use crate::model::{
     CodexThread, ItemAddress, MessageAt, MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary, SessionUsage,
     TextKind, Tokens, UNKNOWN_PROJECT, UsageRow,
@@ -30,7 +30,8 @@ use crate::model::{
 // 15: a Codex turn without a row (or a whole ordinal) is placed at its first item of any type.
 // 16: Codex rows keyed by their turn's place among the part's turns (tied ordinals: a placed
 //     turn first), not by the turn's ordinal, so a turn's rows stay together.
-pub const SCHEMA_VERSION: i32 = 16;
+// 17: Codex usage: codex_calls, codex_rollouts, sessions.usage_owner (index::codex_usage).
+pub const SCHEMA_VERSION: i32 = 17;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -60,6 +61,12 @@ pub struct Db {
     pending: RefCell<ProviderBatches>,
     /// ASM's Codex ledger, opened the first time a scan of Codex needs it.
     codex_ledger: RefCell<CodexLedgerSlot>,
+    /// Codex usage this transaction recorded, for the Codex ledger (`index::codex_usage`).
+    pub(super) codex_usage: RefCell<UsageBatch>,
+    /// The Codex ledger was given what it lacked of the index's Codex calls since it was opened.
+    pub(super) codex_reconciled: Cell<bool>,
+    /// How long the Codex ledger's connection waits for a lock: the index's.
+    busy_timeout: Cell<std::time::Duration>,
 }
 
 enum CodexLedgerSlot {
@@ -186,7 +193,7 @@ const SESSION_COLUMNS: &str = "s.provider, s.native_id, s.id_known, p.key, s.enc
      s.user_msg_count, s.assistant_msg_count, s.tool_use_count, s.subagent_count, s.file_size, \
      s.total_cost_usd, s.duration_ms, s.lines_added, s.lines_removed, s.pr_url, s.models, \
      s.cost_usd, s.tokens_in, s.tokens_out, s.tokens_cache_read, s.tokens_cache_write, s.unpriced_models, \
-     s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data";
+     s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data, s.usage_owner";
 /// The tables `SESSION_COLUMNS` are read from.
 const SESSION_FROM: &str = "sessions s JOIN projects p ON p.id = s.project_id LEFT JOIN codex_threads ct ON ct.session_id = s.id";
 
@@ -238,6 +245,9 @@ impl Db {
             ledger_required: false,
             pending: RefCell::default(),
             codex_ledger: RefCell::new(CodexLedgerSlot::Off),
+            codex_usage: RefCell::default(),
+            codex_reconciled: Cell::new(false),
+            busy_timeout: Cell::new(std::time::Duration::from_secs(2)),
         })
     }
 
@@ -250,6 +260,9 @@ impl Db {
             ledger_required: true,
             pending: RefCell::default(),
             codex_ledger: RefCell::new(CodexLedgerSlot::Unopened),
+            codex_usage: RefCell::default(),
+            codex_reconciled: Cell::new(false),
+            busy_timeout: Cell::new(DEFAULT_BUSY_TIMEOUT),
         };
         db.configure()?;
         db.ensure_schema()?;
@@ -266,6 +279,9 @@ impl Db {
             ledger_required: false,
             pending: RefCell::default(),
             codex_ledger: RefCell::new(CodexLedgerSlot::Unopened),
+            codex_usage: RefCell::default(),
+            codex_reconciled: Cell::new(false),
+            busy_timeout: Cell::new(busy_timeout),
         };
         db.use_wal(busy_timeout).map_err(|e| match is_busy(&e) {
             true => e.context(format!("{}: another connection kept it locked", path.display())),
@@ -352,6 +368,7 @@ impl Db {
                 _ => pending_legacy(&tx)?,
             };
             self.salvage_into_ledger(&tx)?;
+            self.salvage_codex_usage(&tx)?;
             reset_schema(&tx)?;
             if let Some(legacy) = legacy {
                 tx.execute("INSERT INTO meta VALUES (?1, ?2)", params![LEGACY_SALVAGE, legacy])?;
@@ -407,7 +424,7 @@ impl Db {
             "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
              DELETE FROM sessions WHERE provider <> 'codex'; UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
-             DELETE FROM index_state; DELETE FROM api_usage;
+             DELETE FROM index_state; DELETE FROM api_usage; DELETE FROM codex_calls; DELETE FROM codex_rollouts;
              INSERT OR REPLACE INTO meta (key, value) SELECT '{CODEX_ROOT_BEFORE_REBUILD}', value FROM meta WHERE key = 'codex_root';
              INSERT INTO meta (key, value) VALUES ('{CODEX_VERSION}', '1')
                  ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
@@ -442,6 +459,10 @@ impl Db {
     /// (rusqlite's default is 5 s).
     pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
         self.conn.busy_timeout(timeout)?;
+        self.busy_timeout.set(timeout);
+        if let CodexLedgerSlot::Open(ledger) = &*self.codex_ledger.borrow() {
+            ledger.set_busy_timeout(timeout)?;
+        }
         Ok(())
     }
 
@@ -458,6 +479,7 @@ impl Db {
         let result = f(self).and_then(|out| { self.flush_ledger()?; Ok(out) });
         // Clear even on a failed ledger write: the index transaction is about to roll back.
         self.pending.take();
+        self.codex_usage.take();
         let out = result?;
         tx.commit()?;
         Ok(out)
@@ -531,12 +553,15 @@ impl Db {
         Ok(())
     }
 
-    /// Write what this transaction recorded to the Claude ledger. Codex's batch is dropped until
-    /// its ledger exists (P3); nothing produces one before then.
+    /// Write what this transaction recorded to the Claude ledger, then Codex's usage to the
+    /// Codex ledger (`index::codex_usage`). `ProviderBatches::codex` (Claude's format) stays
+    /// unused: nothing records Codex usage in it.
     fn flush_ledger(&self) -> Result<()> {
         let ProviderBatches { claude, codex: _ } = self.pending.take();
-        if claude.is_empty() { return Ok(()); }
-        self.write_ledger(&claude, &self.conn)
+        if !claude.is_empty() {
+            self.write_ledger(&claude, &self.conn)?;
+        }
+        self.flush_codex_usage()
     }
 
     fn write_ledger(&self, batch: &LedgerBatch, source: &Connection) -> Result<()> {
@@ -1290,7 +1315,7 @@ impl Db {
 
     /// Run `f` on the Codex ledger, opening it first if need be. A ledger found damaged is moved
     /// aside and made again once. `None` when there is none to use.
-    fn with_codex_ledger<T>(&self, f: impl Fn(&CodexLedger) -> Result<T>) -> Result<Option<T>> {
+    pub(super) fn with_codex_ledger<T>(&self, f: impl Fn(&CodexLedger) -> Result<T>) -> Result<Option<T>> {
         self.open_codex_ledger()?;
         let result = match &*self.codex_ledger.borrow() {
             CodexLedgerSlot::Open(ledger) => f(ledger),
@@ -1300,6 +1325,8 @@ impl Db {
             Err(e) if ledger::corrupt(&e) && self.path.is_some() => {
                 let path = codex_ledger_path(self.path.as_deref().unwrap());
                 self.codex_ledger.replace(CodexLedgerSlot::Unopened);
+                // made again empty: the index's calls go back in at the next record
+                self.codex_reconciled.set(false);
                 CodexLedger::quarantine(&path).map_err(|e| e.context(LedgerFailure).context("preserve corrupt Codex ledger"))?;
                 self.open_codex_ledger()?;
                 match &*self.codex_ledger.borrow() {
@@ -1316,7 +1343,7 @@ impl Db {
             return Ok(());
         }
         let opened = match self.path.as_deref() {
-            Some(index) => CodexLedger::open(&codex_ledger_path(index)),
+            Some(index) => CodexLedger::open_with(&codex_ledger_path(index), self.busy_timeout.get()),
             None => CodexLedger::open_in_memory(),
         };
         let slot = match opened {
@@ -1517,6 +1544,7 @@ fn row_to_session(r: &Row) -> rusqlite::Result<SessionSummary> {
         favorite: r.get(42)?,
         model_usage: Vec::new(),
         codex: r.get::<_, Option<String>>(43)?.map(|data| serde_json::from_str(&data).unwrap_or_default()),
+        usage_owner: r.get::<_, Option<String>>(44)?.map(|key| SessionId::from_row_key(&key)),
     })
 }
 

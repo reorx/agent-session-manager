@@ -9,9 +9,9 @@ tags:
 
 # Codex 会话数据格式与 ASM 的读取规则
 
-本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行、对话从哪里读。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）、`cdx-p2-reader` 的读取器与消息索引（`../sessions/2026-11-24-cdx-p2-reader.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`、`conversation-search.md`。代码在 core `codex/`（读取）、`index/codex.rs`（建行、增量）和 `index/codex_history.rs`（消息行），行为测试是 `crates/core/tests/codex_sessions.rs`、`codex_history.rs`。
+本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行、对话从哪里读。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）、`cdx-p2-reader` 的读取器与消息索引（`../sessions/2026-11-24-cdx-p2-reader.md`）、`cdx-p3-ingest` 的用量入账（`../sessions/2026-11-24-cdx-p3-ingest.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`、`conversation-search.md`、`usage-cache.md`。代码在 core `codex/`（读取）、`index/codex.rs`（建行、增量）、`index/codex_history.rs`（消息行）和 `index/codex_usage.rs`（用量），行为测试是 `crates/core/tests/codex_sessions.rs`、`codex_history.rs`、`codex_usage.rs`。
 
-P1 接入线程发现和恢复。P2 的 core 从历史库读对话、建消息行和生成 TXT（§7）。文本搜索查索引，正则搜索不带 Tools 时读索引和之后投影的新条目，带 Tools 时按页读历史库（§8）。收藏可独立提供同一套历史条目给阅读、搜索与导出（§9）。只有输入历史的行从 `history.jsonl` 读卡片。rollout 正文和用量将在 P3 使用。
+P1 接入线程发现和恢复。P2 的 core 从历史库读对话、建消息行和生成 TXT（§7）。文本搜索查索引，正则搜索不带 Tools 时读索引和之后投影的新条目，带 Tools 时按页读历史库（§8）。收藏可独立提供同一套历史条目给阅读、搜索与导出（§9）。只有输入历史的行从 `history.jsonl` 读卡片。P3 从 rollout 读每次调用的用量，记进 Codex 账本和索引（§10）；rollout 的其余正文不读。
 
 ## 1. 数据源
 
@@ -22,7 +22,7 @@ Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from
 | `<库目录>/state_<n>.sqlite` | `threads` 一线程一行；`thread_spawn_edges(parent, child)` 子线程关系 | 线程清单与元数据的主来源 |
 | `<库目录>/thread_history_<n>.sqlite` | `thread_turns`、`thread_items`、`thread_history_projection_state`，对话的分页历史 | 查询线程是否存在并提供对话、消息行与导出所需的条目（§7），收藏时固化这些条目（§9） |
 | `<收藏根>/codex/<thread-id>/` | 线程的独立收藏包，含历史条目、元数据及已有 rollout | 收藏行的详情、搜索、导出和 Finder 定位（§9） |
-| `<根>/sessions/YYYY/MM/DD/rollout-<时间>-<uuid>.jsonl[.zst]` | 线程的完整记录，首行 `session_meta` | 定位记录在哪、以什么形态；状态库读不了时从首行建行 |
+| `<根>/sessions/YYYY/MM/DD/rollout-<时间>-<uuid>.jsonl[.zst]` | 线程的完整记录，首行 `session_meta` | 定位记录在哪、以什么形态；状态库读不了时从首行建行；用量的唯一来源（§10） |
 | `<根>/archived_sessions/rollout-…` | 归档线程的 rollout，**平铺**，不按日期分目录 | 同上 |
 | `<根>/history.jsonl` | 输入历史，一行一条 `{session_id, ts（秒）, text}`；Codex 删线程时**不删**这里的行 | 每线程的首末输入与条数；状态库里没有的线程 = 被 Codex 删掉的线程 |
 | `<根>/session_index.jsonl` | `{id, thread_name, updated_at}`，用户给线程起的名字，同一 id 后写的为准，空名字等于清除 | 标题的第二来源 |
@@ -132,6 +132,7 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。ASM 读 `history_
   - 读计数或读账本时（扫描开始读 Codex 前；一个进程第一次打开账本时，要拿一次写锁核对版本、建表）：和状态库被锁一样记 `Locked`，Codex 行一律不动。
   - 只在记账本时（长期开着账本的进程，读得到、写不进）：这次读到的 Codex 行照写进索引，账本这次不记（`CodexScanReport::ledger_locked`）。下一次扫描把账本与它读到的比，差的照样记上。
   - 两种情况 Claude 部分都照常提交。
+  - 例外是这次有用量要记（§10.4）：用量在索引提交前写进账本，写不进就整次扫描回滚，Claude 部分也不提交，和 Claude 账本被锁一样（app 发 `ScanSkipped`，`asm` 报忙）。
 - 状态库缺失或读不了：只从 rollout 首行补索引里还没有的线程（`CodexState::Degraded`），已有的行不改不删。
 - 名字分三种情况：
   - 读到了名字。
@@ -155,7 +156,7 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。ASM 读 `history_
 
 ## 6. ASM 的 Codex 账本
 
-`usage-ledger-codex.sqlite`，在索引同目录（`claude::paths::codex_ledger_path`），表结构在 `crates/core/src/codex/ledger.sql`，版本 `CODEX_LEDGER_VERSION`（1），比本版本新的库不打开（这一期不写它，Codex 行照常建）。`threads` 一线程一行：项目路径、工作目录、标题、首条输入、开始与更新时间、模型、CLI 版本、分支、完整的 `CodexThread`（`facts`），以及事实来自状态库还是 rollout。
+`usage-ledger-codex.sqlite`，在索引同目录（`claude::paths::codex_ledger_path`），表结构在 `crates/core/src/codex/ledger.sql`（v1：`meta`、`threads`）和 `ledger_usage.sql`（v2 加的用量三张表，§10.4），版本 `CODEX_LEDGER_VERSION`（2）。迁移按自己的版本号走（`CodexLedger::migrate`），1 → 2 只加表，不动 v1 的行。比本版本新的库不打开（这一期不写它，Codex 行照常建）：P2 的二进制遇到 v2 只提示，不删不改。`threads` 一线程一行：项目路径、工作目录、标题、首条输入、开始与更新时间、模型、CLI 版本、分支、完整的 `CodexThread`（`facts`），以及事实来自状态库还是 rollout。
 
 app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描在这里记过（`CodexLedger::observed`）。扫描在读 Codex 的文件之前读它，记的时候在账本的写事务里再比一次（`CodexLedger::write`）：
 
@@ -171,7 +172,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 损坏时改名为 `usage-ledger-codex.corrupt-<时间>.sqlite` 再新建，计数从零开始。
 
-用途：线程被删后的历史行、索引重建后，都从这里恢复项目、标题和元数据（S5）。它不存对话内容，也还不存用量（P3 的事）。
+用途：线程被删后的历史行、索引重建后，都从这里恢复项目、标题和元数据（S5），以及用量（§10.4）。它不存对话内容。
 
 ## 7. 历史库与对话
 
@@ -366,7 +367,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 | 包内路径 | 内容 |
 |---|---|
 | `conversation.json` | `ThreadRead` 的回合位置、状态与条目原始 JSON。fork 按阅读顺序保存可见的祖先前缀，再保存线程自己的条目，同时保留已有的前缀缺段信息。 |
-| `rollout.jsonl` 或 `rollout.jsonl.zst` | 当时存在的 rollout 字节。明文和压缩形态各自保留，供 P3 读取用量。搜索和详情使用上面的历史条目。 |
+| `rollout.jsonl` 或 `rollout.jsonl.zst` | 当时存在的 rollout 字节。明文和压缩形态各自保留。搜索和详情使用上面的历史条目。用量入账不读这份：原件删掉后，用量从 Codex 账本恢复（§10.4）。 |
 | `children/<子线程 ID>/` | 按索引里的父子关系和已保存条目里的协作工具引用收集子线程。子线程的原历史视图已清理时，从它已有的收藏复制正文、rollout 和已保存的后代。所有依赖按身份平铺，每条线程各有 manifest，索引只发现顶层收藏。 |
 
 保存时独立读取线程及所需子线程，完整写入 `codex/.staging/` 下的目录后独占发布。保存失败会清理临时目录，两个保存操作同时到达时只发布一个。迁移遇到同 ID 的完整包时跳过并保留两份。同代包需要保有源包已有的子线程正文，子线程只有 rollout 的合法包也可跳过。目标位置存在空目录、普通文件或损坏的包时，返回该位置的冲突，保留源包、目标内容和原配置。旧根的 `codex` 若是普通文件，迁移保留该文件并继续处理 Claude 收藏。目录无法读取时迁移报错。跨卷迁移先复制并发布到新目录，失败时回滚。
@@ -374,4 +375,105 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 收藏目录独立于 Codex 根。即使原状态库、历史库、rollout 和输入历史都消失，冷建索引也会从快照重建会话行和 FTS。阅读、正则搜索和 TXT 导出继续使用 `Item::parse` 与相同的回合和条目标识。Finder 显示收藏包。恢复仍检查原 rollout 和 P1 的约束。移除收藏时如果原历史视图已无法读取，应用会先确认再移到废纸篓。
 
 无法枚举 `codex/` 时，扫描报告保存错误原因，Claude 扫描照常完成。增量扫描保留当前收藏根已有的 Codex 收藏行和消息索引。索引记录包所在收藏根解析后的路径。换收藏根时，旧根的快照退出索引，对应线程回到可读的原件或从索引移除。下一次成功枚举后，按当前目录里的实际包更新索引。
+
+## 10. 用量入账（P3）
+
+代码：`codex/usage.rs`（读 rollout）、`codex/ledger.rs` 与 `ledger_usage.sql`（账本 v2）、`index/codex_usage.rs`（读的计划、索引的两张表、归属、会话行的 token 列）、`usage.rs` 末尾（按来源分开的聚合）。行为测试 `crates/core/tests/codex_usage.rs`，fixture 由 `gen_fixtures.py` 的 `codex_usage` 段生成。独立的对账脚本 `scripts/codex-usage/expected_usage.py` 不共用生产解析器，用法见它的 docstring。
+
+这一期只入账：界面的用量列仍是 `—`，Usage、Today、菜单栏只算 Claude，`asm` 的输出不变。价格、Ctx 比例、换模型计价在 cdx-p3-price，缓存诊断在 cdx-p3-cache。
+
+### 10.1 读哪些记录
+
+| 记录 | 读什么 | 用途 |
+|---|---|---|
+| `token_usage_record` | payload 的 `thread_id`、`response_id`、`turn_id`、`root_turn_id`、`session_id`、`usage`、`thread_token_usage`；记录顶层的 `ordinal`、`timestamp` | 一次调用，入账的唯一依据 |
+| `turn_context` | `turn_id`、`model` | 调用的模型 |
+| `event_msg` / `task_started` | `turn_id`、`model_context_window` | 回合的窗口（后面没有 `token_count` 时用） |
+| `event_msg` / `token_count` | `info.model_context_window`、`info.last_token_usage` | 前一次调用的窗口；核对它的 token，不入账 |
+
+- 一次调用 = 一个 `(thread_id, response_id)`。同一个 `response_id` 再出现只算一次（`repeated`）；token 完全相同、`response_id` 不同是两次。没有 `response_id` 的记录不算（`unkeyed`）。
+- `thread_id` 与文件所属线程不同的记录照样记在文件的线程下，计 `foreign`（实测 0）。
+- 字段逐个读（同 §1.2）：缺失、类型不对、负数、超过 2^40 的计数都是「不知道」，存 NULL，不是 0。超过 2^40 也算不知道，是为了让 SQLite 的 `sum()` 不溢出。
+- 只读以换行结尾的行，正在写的末行留给下次。
+
+**拆分**（`model::CodexTokens`）：Codex 的 `input_tokens` 含缓存读写，`output_tokens` 含 reasoning。普通输入 = input − cached − cache_write，只在三项都知道、且 cached + cache_write ≤ input 时拆。拆不开的调用把整个 input 算普通输入，不进缓存读写，`unsplit` 计一次。原始的 6 个计数照原样存，拆分在汇总时现算。
+
+**模型**依次取：调用所在回合在它之前最后一条 `turn_context`（`turn`）；之前任何回合的最后一条（`previous`）；状态库 `threads.model`（`state`）；不知道（`unknown`）。来源存 `model_from`。冻结副本：61736 / 6 / 1 / 0。
+
+**位置**：`seq` 是调用在线程里的序号，`turn_seq` 是在回合里的序号，都从 0 开始；没有 `turn_id` 时 `turn_seq` 为空。`ordinal` 是记录自己的 `ordinal`，`ts` 是这一行的 `timestamp`（毫秒）。
+
+**窗口**：调用之后第一条 `token_count` 的 `info.model_context_window`，没有时取它回合 `task_started` 的，存 `window`。同一条 `token_count` 的 `last_token_usage` 与调用的 token 逐项相同时 `matched = 1`。冻结副本：61320 次相同，423 次不同，没有缺的。
+
+**线程核对**（`codex::usage::UsageCheck`，存在 `codex_rollouts.carry` 里，`Db::codex_usage_checks` 读）：fork 和带上下文的子线程，`thread_token_usage` 从父线程的累计开始。所以继承值 = 第一条记录的 `thread_token_usage` − 它自己的 `usage`。核对条件：最后一条的 `thread_token_usage` − 继承值 = 各调用之和。冻结副本 687 个有调用的线程全部一致。另有 3 个线程只有状态库的 `tokens_used`（客户端总量），没有任何调用，单独作为 `ClientTotal` 给出，不并进调用的汇总。
+
+### 10.2 子线程的用量归属
+
+- 关系：rollout 记录里与本线程不同的 `session_id`（`claimed`，冻结副本里都等于 spawn 边的父线程），否则 §4 的 `parent_id`。来源存 `relation_from`（`record` / `thread`）。
+- 归属（owner）：沿关系往上走，上一级是已知线程才继续。已知是指索引里有它的 Codex 行，或 Codex 账本 `threads` 里有它。遇到环就停。关系指向不认识的线程时，用量独立，owner 是自己。
+- owner 存在 `sessions.usage_owner`（行键，自己是 owner 时为空），变了才发给账本的 `owners`。父线程晚到只改归属和受影响的小时汇总，调用行不动。
+- 会话行的 token 列：父行 = 自己的调用 + `usage_owner` 指向它的行的调用，子行保留自己的。所以会话行的 token 列不能加总，否则子线程会算两次。按时间的汇总只用账本的 `usage_hourly`，它按 owner 记，每次调用只出现一次。
+
+### 10.3 增量（`index/codex_usage.rs::plan`）
+
+索引的 `codex_rollouts` 每线程一行，记下次接着读需要的东西：
+- 读到哪：`read_to`，以及末行起点 `tail_start`；
+- 已读部分的前缀哈希和末行哈希；
+- 文件的大小、mtime、inode 和形态；
+- `carry`：调用计数、各回合的模型 / 窗口 / 调用数、在等 `token_count` 的调用、核对。
+
+| 情况 | 怎么读 |
+|---|---|
+| 没有记录，或记录的路径为空（调用是从账本恢复的） | 从头读 |
+| 形态、大小、mtime、inode 都没变 | 不读；路径变了只改路径 |
+| 明文、同一个 inode、变长了 | 核对末行哈希（`Check::Tail`），对得上就从 `read_to` 接着读 |
+| 明文变短了，或大小相同而 mtime 变了（等长替换） | 从头读 |
+| 同一形态换了 inode | 从头读 |
+| 形态变了（压缩、解压），或压缩文件变了 | 解压到 `read_to`，核对前缀哈希（`Check::Prefix`），对得上就接着读。所以明文压缩成 `.zst` 后进度保留 |
+| 核对不过，或 `carry` 解析不了 | 从头读，先删这个线程的调用 |
+| stat 或读失败 | 这次不动它，原因记在 `UsageScan::unread` |
+
+从头读与接着读的结果必须相同：测试在每个行边界切开，明文、压缩各验一遍。接着读时，已入账的 `response_id` 不再计。改 `Carry`、`Scan` 或计划表时，这条最容易破。
+
+### 10.4 账本（`usage-ledger-codex.sqlite` v2）
+
+三张表（`ledger_usage.sql`）：
+- `responses`：主键 `(thread_id, response_id)`。一次调用的全部事实：6 个原始计数（缺的为 NULL）、记录里的 `session_id`、`turn_id` / `root_turn_id`、`seq` / `turn_seq` / `ordinal`、`ts`、模型与 `model_from`、`window`、`matched`、`seen_at`。
+- `owners`：`thread_id → owner_id`，加 `parent_id`、`relation_from`。
+- `usage_hourly`：按 `(owner_id, hour, model, sub)` 汇总，`sub = 1` 是子线程的调用，模型不知道时 `model = ''`。列有 responses、input（含拆不开的整个 input）、cache_read、cache_write、output、reasoning、unsplit。
+
+写入（`CodexLedger::record_usage`）在一个 IMMEDIATE 事务里：
+- 本次读到的调用（`Record::Read`）覆盖同主键的行。`window` / `matched` 新值为空时保留旧值。从索引补的（`Record::Missing`，对账和重建前的抢救）只插账本没有的。
+- 归属的变化、受影响 owner 的小时汇总（先删，再按 `responses` 现算）在同一个事务里。所以两次扫描交错，或提交一半后重试，每次调用都只算一次。
+- 只增不删：删原件、重建索引、收藏、压缩、归档都不会少掉账本的行。
+
+和索引的先后：`Db::transaction` 提交时，先写 Claude 账本，再写 Codex 账本（`flush_codex_usage`），最后提交索引。Codex 账本写不进（包括被锁），整次扫描回滚，Claude 部分也不提交：app 发 `ScanSkipped`，`asm` 报忙。这和 §5 里元数据「账本这次不记、Claude 照常提交」的做法不同。原因是调用按增量读，索引已经提交、账本却没记上的调用，下次扫描不会再读到。真正的错误带「Codex ledger」的来源说明，不会被当成索引损坏去删索引。
+
+恢复：
+- 对账：每个进程第一次读 Codex 时一次，账本损坏重建后再一次。某线程的调用索引比账本多时，把索引的补进账本。
+- 重建索引前（`build_schema`），旧索引有非空的 `codex_calls`，先抢救进账本。
+- 原件已删、索引里也没有调用的线程，从账本恢复调用，`codex_rollouts.path` 置空，归属照常算。
+- 账本损坏时按 §6 隔离改名再新建，新建后对账，把索引的调用补回去。
+
+### 10.5 索引里的用量
+
+- `codex_calls`：主键 `(session_id, response_id)`，`session_id` 是行键。列与账本的 `responses` 相同（记录里的 `session_id` 叫 `record_session`），行随会话删除。
+- `codex_rollouts`：§10.3 的读进度。
+- `sessions.usage_owner`：§10.2。
+- Codex 行的用量列只由 `Db::refresh_codex_usage` 写：
+  - `tokens_in` = 普通输入，`tokens_cache_read` / `tokens_cache_write` 只算拆得开的调用，`tokens_out` = output（含 reasoning）；
+  - `cost_usd` 为 NULL（价格在 cdx-p3-price），`unpriced_models` 是出现过的模型；
+  - `context_tokens` / `context_model` 取自己最后一次调用（按 `seq`）的整个 input 和模型，`context_peak` 是自己调用里最大的 input。
+  - `upsert_session` 会覆盖 context 列，所以每次写 Codex 行后要紧跟着调它。
+- 重建（`clear_all`）清空 `codex_calls` 和 `codex_rollouts`，保留 `usage_owner`。重建后的扫描从头读 rollout；原件已不在的，从账本恢复。
+
+### 10.6 实测（`codex-fz`，release）
+
+- 690 个 rollout（526 个压缩），61743 次调用，分布在 687 个线程，22 个子线程归到父线程。
+- 与独立脚本逐调用比对 0 处不同，线程核对 687 个全部一致，只有客户端总量的线程 3 个。
+- 只扫 Codex，交替各 3 轮：
+  - 热缓存冷建：P2 1.6–1.9 s，P3 2.35–2.63 s。读多 0.2–0.4 s，写多约 0.35 s。
+  - 冷缓存第一次：P2 4.0 s，P3 4.8 s。
+  - 无变化重扫：0.03 s，与 P2 相同。
+- 单线程逐个读：526 个压缩文件解压出 1.83 GB，用 1.87 s；164 个明文文件 0.77 GB，用 0.50 s。
+- 大小：只有 Codex 的索引从 33.3 MB 到 54.5 MB，Codex 账本从 3.4 MB 到 21.8 MB。
 

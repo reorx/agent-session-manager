@@ -37,6 +37,7 @@ use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 
 use super::codex_history::{self, HistoryMark, HistoryPlan, HistoryScan, HistoryUpdate};
+use super::codex_usage::{self, Relative, UsagePlan, UsageScan};
 use super::db::{CODEX_ROOT_BEFORE_REBUILD, CODEX_VERSION, CodexStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
 use crate::codex::{CodexDir, snapshot};
@@ -95,6 +96,8 @@ pub struct CodexScanReport {
     pub ledger_locked: bool,
     /// The threads' conversations: what was read of the history database and written.
     pub conversations: HistoryScan,
+    /// The threads' usage: what was read of their rollouts and written.
+    pub usage: UsageScan,
     /// Codex's own time: `read` (its files, before the write transaction) + `write` (its rows,
     /// in it); Claude's parsing and writing between them is not in it.
     pub elapsed: Duration,
@@ -108,7 +111,7 @@ impl CodexScanReport {
     /// changes no thread row, but a search of the index finds it.
     pub fn changed(&self) -> bool {
         let c = &self.conversations;
-        self.written + self.removed > 0 || (!self.superseded && c.full + c.appended + c.cleared > 0)
+        self.written + self.removed > 0 || (!self.superseded && (c.full + c.appended + c.cleared > 0 || self.usage.changed()))
     }
 }
 
@@ -161,6 +164,8 @@ pub(super) struct Prepared {
     history: HistoryPlan,
     /// How far the index had read each thread's conversation.
     marks: HashMap<String, HistoryMark>,
+    /// What was read of the rows' usage.
+    usage: UsagePlan,
     /// Favorite rows use frozen metadata. Ledger observations still come from their live rows.
     favorite_originals: HashMap<String, SessionSummary>,
     favorites_scan: FavoritesScan,
@@ -181,6 +186,7 @@ impl Prepared {
             ledger: HashMap::new(),
             history: HistoryPlan::default(),
             marks: HashMap::new(),
+            usage: UsagePlan::default(),
             favorite_originals: HashMap::new(),
             favorites_scan: FavoritesScan::Unconfigured,
         }
@@ -420,6 +426,11 @@ fn prepare_live(
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), CodexState::Locked, started)),
         result => result?,
     };
+    // what the Codex ledger lacks of the index's calls, once per open
+    match db.reconcile_codex_ledger_once() {
+        Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), CodexState::Locked, started)),
+        result => result?,
+    }
     let counts = Counts { index: index_version, ledger: ledger_count };
     // the rows a rebuild kept are of another home: this scan starts from none (`settle_rebuild`)
     let stored = match other_home {
@@ -489,6 +500,8 @@ fn prepare_live(
     };
     let unread = unopened.or(unread).or_else(|| history.report.unread.clone());
     let conversations = HistoryScan { unread, ..history.report.clone() };
+    // the usage of the rows this scan writes: all of them, or the new ones of a degraded read
+    let usage = codex_usage::prepare(db, &built.rows, |id| state == CodexState::Read || !stored.contains_key(id))?;
     Ok(Prepared {
         only_new: state != CodexState::Read,
         report: CodexScanReport { state, threads: built.threads, history_only: built.history_only, conversations, ..Default::default() },
@@ -502,6 +515,7 @@ fn prepare_live(
         ledger,
         history,
         marks: HashMap::new(),
+        usage,
         favorite_originals: HashMap::new(),
         favorites_scan: FavoritesScan::Unconfigured,
     })
@@ -908,6 +922,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
     let mut projects = ProjectResolver::default();
     let mut ledger_rows = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
+    let mut relatives = Vec::new();
     for mut s in p.rows {
         let id = s.id.native().to_string();
         listed.insert(id.clone());
@@ -916,6 +931,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
         if p.only_new && now.is_some() && !had_snapshot && !s.favorite {
             continue;
         }
+        relatives.push(Relative { id: id.clone(), parent: s.codex.as_ref().and_then(|t| t.parent_id.clone()) });
         let project = match s.project_path.take() {
             Some(path) => Some(projects.resolve(db, &path)?),
             None => None,
@@ -934,6 +950,8 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
             if changed {
                 let project_id = db.codex_project(s.project_path.as_deref())?;
                 db.upsert_codex_session(&s, project_id, &fingerprint, meta_path.map(PathBuf::as_path))?;
+                // its totals are its calls', which the row as built does not carry
+                db.refresh_codex_usage(&s.id)?;
             }
             if let Some(update) = update {
                 codex_history::apply(db, &s.id, update)?;
@@ -978,6 +996,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
     if report.written + report.removed > 0 || reset {
         db.drop_empty_projects()?;
     }
+    report.usage = codex_usage::write(db, p.usage, &relatives, &p.ledger, emit)?;
     db.set_meta(CODEX_VERSION, &(counts.index + 1).to_string())?;
     if let Some(read_before) = counts.ledger {
         match db.record_codex_threads(&ledger_rows, read_before) {
