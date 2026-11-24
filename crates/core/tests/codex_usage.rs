@@ -1245,6 +1245,160 @@ fn an_explicit_rebuild_salvages_calls_before_clearing_the_index() {
     }
 }
 
+fn delete_child(h: &Home, db: &mut Db) -> Vec<CodexCall> {
+    h.scan(db);
+    let child = u_child();
+    let state = h.state();
+    state.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id = ?1", [&child]).unwrap();
+    state.execute("DELETE FROM threads WHERE id = ?1", [&child]).unwrap();
+    std::fs::remove_file(h.rollout(&child)).unwrap();
+    h.scan(db);
+    assert!(db.session(&SessionId::codex(child)).unwrap().is_none());
+    db.codex_counted_calls(&SessionId::codex(u_parent())).unwrap()
+}
+
+fn check_deleted_child_recovery(rebuild: bool, damaged: bool, retained_only: bool) {
+    let h = Home::new();
+    let child = u_child();
+    if retained_only {
+        let sibling = cid(0xa0);
+        let rollout = h.rollout(&child);
+        let packed_name = rollout.file_name().unwrap().to_str().unwrap();
+        let new_name = packed_name.strip_suffix(".zst").unwrap().replace(&child, &sibling);
+        let bytes = zstd::stream::decode_all(std::fs::File::open(&rollout).unwrap()).unwrap();
+        let body = String::from_utf8(bytes).unwrap().replace(&child, &sibling);
+        std::fs::write(rollout.with_file_name(new_name), body).unwrap();
+        h.add_to_state(&sibling, &child);
+    }
+    let mut db = h.open();
+    let before = delete_child(&h, &mut db);
+    let expected_responses = if retained_only { 6 } else { 4 };
+    assert_eq!(before.len(), expected_responses);
+    let parent = SessionId::codex(u_parent());
+    let backup_responses: Vec<_> = ledger_calls(&h.ledger()).into_iter().filter(|call| call.0 == child).collect();
+    let expected = db.session(&parent).unwrap().unwrap();
+    let comparison = agent_session_core::cost::compare_codex(&before, "gpt-6.2-astra");
+    if retained_only {
+        db.conn().execute("DELETE FROM codex_calls", []).unwrap();
+    }
+    drop(db);
+
+    let ledger_path = codex_ledger_path(&h.sb.db_path());
+    std::fs::remove_file(&ledger_path).unwrap();
+    if damaged {
+        std::fs::write(&ledger_path, b"damaged ledger").unwrap();
+    }
+    let mut db = h.open();
+    if rebuild {
+        h.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    } else {
+        h.scan(&mut db);
+    }
+    for stage in ["recovered", "rescanned"] {
+        let responses: Vec<_> = ledger_calls(&h.ledger()).into_iter().filter(|call| call.0 == child).collect();
+        assert_eq!(responses, backup_responses, "{stage}: response keys and tokens");
+        let ledger = CodexLedger::open(&ledger_path).unwrap();
+        assert_eq!(ledger.owners().unwrap()[&child], parent.native(), "{stage}");
+        assert_eq!(ledger.threads().unwrap()[&child].facts.model_provider.as_deref(), Some("openai"), "{stage}");
+        let row = db.session(&parent).unwrap().unwrap();
+        let read_only = Db::open_read_only(&h.sb.db_path()).unwrap();
+        let calls = read_only.codex_counted_calls(&parent).unwrap();
+        assert_eq!(calls, before, "{stage}");
+        assert_eq!(agent_session_core::cost::compare_codex(&calls, "gpt-6.2-astra"), comparison, "{stage}");
+        assert_eq!(row.cost_usd, expected.cost_usd, "{stage}");
+        assert_eq!(row.context_tokens, expected.context_tokens, "{stage}");
+        let hours = ledger.usage(Some(&[parent.native().to_owned()])).unwrap();
+        let mut total = agent_session_core::model::CodexTotals::default();
+        for hour in hours[0].hours.iter() {
+            total.add(hour.totals);
+        }
+        let cost = row.codex_usage.unwrap().cost;
+        assert_eq!(total.responses as usize, expected_responses, "{stage}: ledger hours include living and deleted children");
+        assert_eq!((cost.complete as usize, cost.partial, cost.unknown), (expected_responses, 0, 0), "{stage}");
+        assert!((total.cost.complete_usd().unwrap() - cost.complete_usd().unwrap()).abs() < 1e-12, "{stage}");
+        if stage == "recovered" {
+            h.scan(&mut db);
+        }
+    }
+    if damaged {
+        let names: Vec<_> = std::fs::read_dir(h.sb.tmp.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(names.iter().any(|name| name.starts_with("usage-ledger-codex.corrupt-")), "{names:?}");
+    }
+}
+
+#[test]
+fn deleted_child_ledger_recovery_on_scan() {
+    check_deleted_child_recovery(false, false, false);
+}
+
+#[test]
+fn deleted_child_ledger_recovery_on_rebuild() {
+    check_deleted_child_recovery(true, false, false);
+}
+
+#[test]
+fn deleted_child_ledger_recovery_after_quarantine() {
+    check_deleted_child_recovery(false, true, false);
+}
+
+#[test]
+fn deleted_child_ledger_recovery_with_only_retained_calls() {
+    check_deleted_child_recovery(true, false, true);
+}
+
+#[test]
+fn deleted_child_ledger_recovery_on_schema_rebuild() {
+    let h = Home::new();
+    let mut db = h.open();
+    delete_child(&h, &mut db);
+    let expected: Vec<_> = ledger_calls(&h.ledger()).into_iter().filter(|call| call.0 == u_child()).collect();
+    db.conn().execute("DELETE FROM codex_calls", []).unwrap();
+    db.set_user_version_for_test(SCHEMA_VERSION - 1);
+    drop(db);
+    std::fs::remove_file(codex_ledger_path(&h.sb.db_path())).unwrap();
+    let _db = h.open();
+    assert_eq!(ledger_calls(&h.ledger()), expected, "salvaged before the index is rebuilt");
+}
+
+#[test]
+fn deleted_child_ledger_recovery_fills_gaps_without_replacing_evidence() {
+    let h = Home::new();
+    let mut db = h.open();
+    let child = u_child();
+    let before = delete_child(&h, &mut db);
+    let mut calls = before.iter().filter(|call| call.thread_id == child);
+    let existing = calls.next().unwrap();
+    let missing = calls.next().unwrap();
+    drop(db);
+    let input = existing.tokens.input.unwrap() + 1;
+    let ts = existing.ts + 1;
+    let seq = existing.seq + 10;
+    {
+        let ledger = h.ledger();
+        ledger.execute(
+            "UPDATE responses SET input = ?3, output = NULL, ts = ?4, seq = ?5, model = 'existing-model', model_from = 'turn'
+             WHERE thread_id = ?1 AND response_id = ?2",
+            rusqlite::params![child, existing.response_id, input as i64, ts, seq],
+        ).unwrap();
+        ledger.execute("UPDATE responses SET response_id = 'ledger-only' WHERE thread_id = ?1 AND response_id = ?2",
+            rusqlite::params![child, missing.response_id]).unwrap();
+        ledger.execute("UPDATE owners SET owner_id = ?2 WHERE thread_id = ?1", [&child, &u_main()]).unwrap();
+        ledger.execute("UPDATE threads SET facts = json_set(facts, '$.model_provider', 'third-party') WHERE id = ?1", [&child]).unwrap();
+    }
+    let mut db = h.open();
+    h.scan(&mut db);
+    let ledger = CodexLedger::open(&codex_ledger_path(&h.sb.db_path())).unwrap();
+    let restored = ledger.calls(std::slice::from_ref(&child)).unwrap();
+    assert_eq!(restored.len(), 3, "recover the missing key even when the response count matched");
+    assert_eq!(call(&restored, &missing.response_id).tokens, missing.tokens);
+    let kept = call(&restored, &existing.response_id);
+    assert_eq!(kept.tokens.input, Some(input));
+    assert_eq!(kept.tokens.output, existing.tokens.output);
+    assert_eq!((kept.ts, kept.seq, kept.model.as_deref()), (ts, seq, Some("existing-model")));
+    assert_eq!(ledger.owners().unwrap()[&child], u_main());
+    assert_eq!(ledger.threads().unwrap()[&child].facts.model_provider.as_deref(), Some("third-party"));
+}
+
 #[test]
 fn an_explicit_rebuild_keeps_the_index_when_ledger_salvage_is_locked() {
     let h = Home::new();

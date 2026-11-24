@@ -384,7 +384,12 @@ impl Db {
         threads: &HashMap<String, LedgerThread>,
         changed: &mut BTreeSet<String>,
     ) -> Result<usize> {
-        let Some(retained) = self.with_codex_ledger(|ledger| {
+        let read = |threads: &HashMap<String, LedgerThread>| self.with_codex_ledger(|ledger| {
+            // If this read had to reopen a damaged ledger, recover before using it to replace
+            // the index's remaining evidence.
+            if !self.codex_reconciled.get() {
+                return Ok(None);
+            }
             let owners = ledger.owners()?;
             let children = owners.iter()
                 .filter(|(child, owner)| !facts.contains_key(*child) && facts.contains_key(*owner))
@@ -396,8 +401,14 @@ impl Db {
                 call.model_provider = threads.get(child).and_then(|row| row.facts.model_provider.clone());
                 retained.entry(child.clone()).or_insert_with(|| (owners[child].clone(), Vec::new())).1.push(call);
             }
-            Ok(retained)
-        })? else { return Ok(0) };
+            Ok(Some(retained))
+        });
+        let mut snapshot = read(threads)?;
+        if matches!(snapshot, Some(None)) {
+            self.reconcile_codex_ledger()?;
+            snapshot = read(&self.codex_ledger_threads()?)?;
+        }
+        let Some(Some(retained)) = snapshot else { return Ok(0) };
         let mut stmt = self.conn.prepare_cached("SELECT thread_id, owner_id, calls FROM codex_retained_children")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?;
         let mut previous = rows.collect::<rusqlite::Result<HashMap<_, _>>>()?;
@@ -680,6 +691,7 @@ impl Db {
 
     fn reconcile_codex_ledger(&self) -> Result<()> {
         let Some(counts) = self.with_codex_ledger(CodexLedger::response_counts)? else { return Ok(()) };
+        let read = self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
         let mut stmt = self.conn.prepare("SELECT session_id, count(*) FROM codex_calls GROUP BY session_id")?;
         let mut missing = BTreeSet::new();
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))? {
@@ -689,11 +701,12 @@ impl Db {
                 missing.insert(id.native().to_string());
             }
         }
-        if !missing.is_empty() {
-            let calls = ledger::index_calls(&self.conn, Some(&missing))?;
-            let owners = ledger::index_owners(&self.conn)?.into_iter().filter(|e| missing.contains(&e.thread_id)).collect();
-            let batch = UsageBatch { calls, updates: Vec::new(), owners };
+        let batch = ledger::index_recovery_batch(&self.conn, Some(&missing))?;
+        if !batch.is_empty() {
             self.with_codex_ledger(|l| l.record_usage(&batch, Record::Missing))?;
+        }
+        if let Some(read) = read {
+            read.commit()?;
         }
         self.codex_reconciled.set(true);
         Ok(())
@@ -704,13 +717,9 @@ impl Db {
     pub(super) fn salvage_codex_usage(&self, source: &rusqlite::Connection) -> Result<()> {
         // an index with no Codex call leaves the Codex ledger unopened (a Claude-only index
         // never touches it, even held locked by another process)
-        let has_calls = source
-            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'codex_calls'", [], |_| Ok(()))
-            .optional()?
-            .is_some()
-            && source.query_row("SELECT EXISTS (SELECT 1 FROM codex_calls)", [], |r| r.get::<_, bool>(0))?;
-        if has_calls {
-            self.with_codex_ledger(|l| l.salvage_from(source))?
+        let batch = ledger::index_recovery_batch(source, None)?;
+        if !batch.is_empty() {
+            self.with_codex_ledger(|l| l.record_usage(&batch, Record::Missing))?
                 .context("Codex ledger unavailable for rebuild")
                 .context(crate::ledger::LedgerFailure)?;
         }

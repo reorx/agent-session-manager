@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::usage::WindowUpdate;
 use crate::cost::codex_call_cost;
-use crate::model::{CodexCall, CodexHourly, CodexSource, CodexThread, CodexTokens, ModelSource};
+use crate::model::{CodexCall, CodexHourly, CodexSource, CodexThread, CodexTokens, ModelSource, SessionId};
 use crate::usage::{ClientTotal, ClientTotalSource, CodexSessionUsage};
 
 pub const CODEX_LEDGER_VERSION: i32 = 2;
@@ -298,6 +298,9 @@ impl CodexLedger {
             }
         }
         let now = chrono::Utc::now().timestamp_millis();
+        if mode == Record::Missing {
+            restore_providers(&tx, &batch.calls, now)?;
+        }
         let mut threads: HashSet<&str> = HashSet::new();
         {
             let mut upsert = tx.prepare_cached(match mode {
@@ -440,20 +443,68 @@ impl CodexLedger {
     }
 
     /// Add what an index (`source`: an index of any schema, an older version's, a read-only
-    /// backup) has of Codex's usage and the ledger lacks: its call evidence (`codex_calls`) and the
-    /// owners its rows name (`sessions.usage_owner`). An index without them gives nothing; the
-    /// source is only read.
+    /// backup) has of Codex's usage and the ledger lacks, including calls kept for deleted
+    /// subagents. An index without them gives nothing; the source is only read.
     pub fn salvage_from(&self, source: &Connection) -> Result<()> {
-        let has = |table: &str| -> Result<bool> {
-            Ok(source.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(())).optional()?.is_some())
-        };
-        if !has("codex_calls")? {
-            return Ok(());
-        }
-        let calls = index_calls(source, None)?;
-        let owners = index_owners(source)?;
-        self.record_usage(&UsageBatch { calls, updates: Vec::new(), owners }, Record::Missing)
+        self.record_usage(&index_recovery_batch(source, None)?, Record::Missing)
     }
+}
+
+/// Restore the executing thread's provider. A retained call can be all that survives of its
+/// thread. When the ledger still has that thread, only fill an absent provider in its facts.
+fn restore_providers(tx: &Connection, calls: &[CodexCall], now: i64) -> Result<()> {
+    let mut seen = HashSet::new();
+    let mut put = tx.prepare_cached(
+        "INSERT INTO threads (id, facts, facts_from, seen_at) VALUES (?1, ?2, 'rollout', ?3)
+         ON CONFLICT (id) DO UPDATE SET facts = json_set(threads.facts, '$.model_provider', json_extract(excluded.facts, '$.model_provider'))
+         WHERE nullif(trim(json_extract(threads.facts, '$.model_provider')), '') IS NULL",
+    )?;
+    for call in calls {
+        let Some(provider) = call.model_provider.as_deref().filter(|p| !p.trim().is_empty()) else { continue };
+        if seen.insert(call.thread_id.as_str()) {
+            let facts = CodexThread { model_provider: Some(provider.to_owned()), facts_from: CodexSource::Rollout, ..Default::default() };
+            put.execute(params![call.thread_id, serde_json::to_string(&facts)?, now])?;
+        }
+    }
+    Ok(())
+}
+
+/// Read recovery evidence from both index projections. A scan can limit the live side to threads
+/// short of calls. Always inspect retained children: a matching count can conceal missing keys
+/// or fields, and these threads may have no other source of evidence.
+pub(crate) fn index_recovery_batch(source: &Connection, live_threads: Option<&BTreeSet<String>>) -> Result<UsageBatch> {
+    let mut batch = UsageBatch::default();
+    if !live_threads.is_some_and(BTreeSet::is_empty) && has_index_table(source, "codex_calls")? {
+        batch.calls = index_calls(source, live_threads)?;
+    }
+    let mut retained_owners = Vec::new();
+    if has_index_table(source, "codex_retained_children")? {
+        let mut stmt = source.prepare("SELECT thread_id, owner_id, calls FROM codex_retained_children")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        for row in rows {
+            let (thread_id, owner_key, data) = row?;
+            let calls: Vec<CodexCall> = serde_json::from_str(&data)?;
+            if calls.is_empty() {
+                continue;
+            }
+            let parent_id = calls.iter().rev().find_map(|c| c.session_id.as_ref().filter(|p| **p != thread_id)).cloned();
+            let relation_from = parent_id.as_ref().map(|_| Relation::Record);
+            let owner_id = SessionId::from_row_key(&owner_key).native().to_owned();
+            retained_owners.push(OwnerEdge { thread_id, owner_id, parent_id, relation_from });
+            batch.calls.extend(calls);
+        }
+    }
+    if !batch.calls.is_empty() && !live_threads.is_some_and(BTreeSet::is_empty) {
+        // A rebuild keeps the live rows' owners. Restore them even when the only surviving
+        // calls are in the retained projection: rereading a live child may leave its owner unchanged.
+        batch.owners = index_owners(source)?.into_iter().filter(|e| live_threads.is_none_or(|t| t.contains(&e.thread_id))).collect();
+    }
+    batch.owners.extend(retained_owners);
+    Ok(batch)
+}
+
+fn has_index_table(source: &Connection, table: &str) -> Result<bool> {
+    Ok(source.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(())).optional()?.is_some())
 }
 
 /// `responses` columns `call_at` reads, in its order.
@@ -492,7 +543,7 @@ pub(crate) fn call_at(r: &Row, at: usize, thread: Option<String>) -> rusqlite::R
 }
 
 /// The index's Codex calls (`codex_calls`, rows keyed `codex:<thread>`), of `threads` or all.
-pub(crate) fn index_calls(source: &Connection, threads: Option<&BTreeSet<String>>) -> Result<Vec<CodexCall>> {
+fn index_calls(source: &Connection, threads: Option<&BTreeSet<String>>) -> Result<Vec<CodexCall>> {
     let mut stmt = source.prepare(&format!("SELECT session_id, {INDEX_CALL_COLUMNS} FROM codex_calls ORDER BY session_id, seq, response_id"))?;
     let mut out = Vec::new();
     for row in stmt.query_map([], |r| {
@@ -509,7 +560,7 @@ pub(crate) fn index_calls(source: &Connection, threads: Option<&BTreeSet<String>
 }
 
 /// The owners the index's Codex rows name (`sessions.usage_owner`); none from an index without.
-pub(crate) fn index_owners(source: &Connection) -> Result<Vec<OwnerEdge>> {
+fn index_owners(source: &Connection) -> Result<Vec<OwnerEdge>> {
     let has_column = source
         .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'usage_owner'")?
         .query_row([], |_| Ok(()))
