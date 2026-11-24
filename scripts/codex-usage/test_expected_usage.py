@@ -139,7 +139,8 @@ class Behaviors(unittest.TestCase):
         conn = sqlite3.connect(home / 'state_5.sqlite')
         conn.execute('CREATE TABLE threads (id TEXT, model TEXT, tokens_used INTEGER)')
         conn.executemany(
-            'INSERT INTO threads VALUES (?, ?, ?)', [(THREAD, 'm', 11), ('scalar', 'm', 4321), ('empty', 'm', 0)]
+            'INSERT INTO threads VALUES (?, ?, ?)',
+            [(THREAD, 'm', 11), ('scalar', 'm', 4321), ('zero', 'm', 0), ('unknown', 'm', None)],
         )
         conn.commit()
         conn.close()
@@ -148,7 +149,14 @@ class Behaviors(unittest.TestCase):
     def test_threads_with_only_the_client_s_total_are_listed_apart(self):
         threads, scalar = read_home(self.make_home())
         self.assertEqual(list(threads), [THREAD])
-        self.assertEqual(scalar, {'scalar': 4321})
+        self.assertEqual(scalar, {'scalar': 4321, 'zero': 0})
+
+    def test_a_foreign_record_does_not_consume_the_local_response_key(self):
+        foreign = record('a', usage(100, 0, 0, 10, 0), session='parent')
+        foreign['payload']['thread_id'] = 'another-thread'
+        local = record('a', usage(20, 0, 0, 2, 0))
+        t = self.read([foreign, local])
+        self.assertEqual([(c.response, c.seq, c.tokens['output']) for c in t.calls], [('a', 0, 2)])
 
     def test_a_ledger_that_differs_is_reported_with_why(self):
         threads, _ = read_home(self.make_home())

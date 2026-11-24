@@ -31,7 +31,8 @@ use crate::model::{
 // 16: Codex rows keyed by their turn's place among the part's turns (tied ordinals: a placed
 //     turn first), not by the turn's ordinal, so a turn's rows stay together.
 // 17: Codex usage: codex_calls, codex_rollouts, sessions.usage_owner (index::codex_usage).
-pub const SCHEMA_VERSION: i32 = 17;
+// 18: restart failed rollout resumes and exclude usage records belonging to another thread.
+pub const SCHEMA_VERSION: i32 = 18;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -419,8 +420,11 @@ impl Db {
     /// them. The next scan that reads Codex settles them (`index::codex`): it reads every
     /// rollout's first line again, and the scan of another Codex home starts from none. It counts
     /// as a write of the Codex rows (`CODEX_VERSION`): a scan that read Codex before it writes none.
+    /// Preserve the Codex calls in the ledger before clearing them, while holding the write lock.
     pub fn clear_all(&mut self) -> Result<()> {
-        self.conn.execute_batch(&format!(
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.salvage_codex_usage(&tx)?;
+        tx.execute_batch(&format!(
             "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
              DELETE FROM sessions WHERE provider <> 'codex'; UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
@@ -432,6 +436,7 @@ impl Db {
              DELETE FROM session_model_usage;
              INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');"
         ))?;
+        tx.commit()?;
         Ok(())
     }
 

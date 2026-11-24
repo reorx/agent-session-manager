@@ -144,10 +144,12 @@ def read_rollout(path: Path, thread: str, state_model: str | None) -> Thread:
         if not isinstance(rec, dict):
             t.bad_lines += 1
             continue
-        if isinstance(rec.get('timestamp'), str):
-            last_ts = rec['timestamp']
         p = rec.get('payload') if isinstance(rec.get('payload'), dict) else {}
         kind = rec.get('type')
+        if kind == 'token_usage_record' and text(p.get('thread_id')) not in (None, thread):
+            continue
+        if isinstance(rec.get('timestamp'), str):
+            last_ts = rec['timestamp']
         if kind == 'turn_context':
             model = text(p.get('model'))
             if model:
@@ -221,7 +223,9 @@ def read_home(home: Path):
                 files[thread] = path
     threads = {tid: read_rollout(path, tid, (state.get(tid) or (None, None))[0]) for tid, path in sorted(files.items())}
     scalar = {
-        tid: used for tid, (_, used) in sorted(state.items()) if used and not (threads.get(tid) and threads[tid].calls)
+        tid: used
+        for tid, (_, used) in sorted(state.items())
+        if used is not None and not (threads.get(tid) and threads[tid].calls)
     }
     return threads, scalar
 
@@ -326,7 +330,11 @@ def main(argv=None):
             if t.calls
         ),
     )
-    write_tsv(args.out / 'scalar.tsv', ('thread', 'tokens_used'), sorted(scalar.items()))
+    write_tsv(
+        args.out / 'scalar.tsv',
+        ('thread', 'source', 'tokens_used'),
+        ((tid, 'state_database', used) for tid, used in sorted(scalar.items())),
+    )
     summary = {
         'rollouts': len(threads),
         'threads_with_calls': len(checks),

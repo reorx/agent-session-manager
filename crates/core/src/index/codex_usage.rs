@@ -22,8 +22,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use rusqlite::{OptionalExtension, params};
 
@@ -232,7 +233,7 @@ pub(super) fn write(
                     true => report.appended += 1,
                     false => {
                         report.full += 1;
-                        db.delete_codex_calls(&id)?;
+                        db.retain_codex_calls(&id, &out.calls)?;
                     }
                 }
                 report.calls += out.calls.len();
@@ -281,6 +282,9 @@ pub(super) fn write(
         let owner = owner_of(&r.id, &relation, &facts, &known);
         let stored = f.owner.clone().unwrap_or_else(|| r.id.clone());
         if owner == stored {
+            if changed.contains(&r.id) {
+                changed.insert(owner);
+            }
             continue;
         }
         db.set_usage_owner(&r.id, (owner != r.id).then_some(owner.as_str()))?;
@@ -403,18 +407,19 @@ impl Db {
             .query_row([SessionId::codex(native).row_key()], |r| r.get::<_, i64>(0))? as u64)
     }
 
-    fn delete_codex_calls(&self, native: &str) -> Result<()> {
-        self.conn.prepare_cached("DELETE FROM codex_calls WHERE session_id = ?1")?.execute([SessionId::codex(native).row_key()])?;
+    /// After a full read, discard calls no longer in this rollout. Matching keys stay until the
+    /// upsert so a weaker observation can use the evidence already in the index.
+    fn retain_codex_calls(&self, native: &str, calls: &[CodexCall]) -> Result<()> {
+        let ids: Vec<_> = calls.iter().map(|c| c.response_id.as_str()).collect();
+        self.conn
+            .prepare_cached("DELETE FROM codex_calls WHERE session_id = ?1 AND response_id NOT IN (SELECT value FROM json_each(?2))")?
+            .execute(params![SessionId::codex(native).row_key(), serde_json::to_string(&ids)?])?;
         Ok(())
     }
 
     fn add_codex_calls(&self, native: &str, calls: &[CodexCall]) -> Result<()> {
         let key = SessionId::codex(native).row_key().to_string();
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT OR REPLACE INTO codex_calls (session_id, response_id, record_session, turn_id, root_turn_id, seq, turn_seq, ordinal,
-                ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&UPSERT_CALL)?;
         for c in calls {
             let t = &c.tokens;
             let n = |v: Option<u64>| v.map(|n| n as i64);
@@ -592,8 +597,8 @@ impl Db {
         Ok(())
     }
 
-    /// Before an index of another version is rebuilt: what it has of Codex's usage goes to the
-    /// Codex ledger (only what that lacks).
+    /// Before any rebuild: give the Codex ledger the response evidence it lacks. The caller holds
+    /// the index write lock until the ledger commits and the old index is cleared.
     pub(super) fn salvage_codex_usage(&self, source: &rusqlite::Connection) -> Result<()> {
         // an index with no Codex call leaves the Codex ledger unopened (a Claude-only index
         // never touches it, even held locked by another process)
@@ -603,7 +608,9 @@ impl Db {
             .is_some()
             && source.query_row("SELECT EXISTS (SELECT 1 FROM codex_calls)", [], |r| r.get::<_, bool>(0))?;
         if has_calls {
-            self.with_codex_ledger(|l| l.salvage_from(source))?;
+            self.with_codex_ledger(|l| l.salvage_from(source))?
+                .context("Codex ledger unavailable for rebuild")
+                .context(crate::ledger::LedgerFailure)?;
         }
         Ok(())
     }
@@ -644,10 +651,23 @@ impl Db {
     }
 
     /// The Codex ledger's usage of the sessions `ids` count under (`None`: of every one), Codex
-    /// ids only; `None` without a Codex ledger.
+    /// ids only; `None` without a Codex ledger. A filtered query includes empty entries for
+    /// requested owners that have no hours or scalar, so an incremental consumer can remove them.
     pub fn codex_ledger_usage(&self, ids: Option<&[SessionId]>) -> Result<Option<Vec<CodexSessionUsage>>> {
         let native: Option<Vec<String>> =
             ids.map(|ids| ids.iter().filter(|id| id.provider() == Provider::Codex).map(|id| id.native().to_owned()).collect());
         self.with_codex_ledger(|l| l.usage(native.as_deref()))
     }
 }
+
+static UPSERT_CALL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO codex_calls (session_id, response_id, record_session, turn_id, root_turn_id, seq, turn_seq, ordinal,
+            ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+         ON CONFLICT (session_id, response_id) DO UPDATE SET record_session = excluded.record_session,
+            turn_id = excluded.turn_id, root_turn_id = excluded.root_turn_id, seq = excluded.seq, turn_seq = excluded.turn_seq,
+            ordinal = excluded.ordinal, ts = coalesce(nullif(excluded.ts, 0), ts), {}",
+        ledger::response_evidence_updates(Record::Read)
+    )
+});

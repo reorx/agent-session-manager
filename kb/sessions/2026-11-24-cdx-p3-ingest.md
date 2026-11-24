@@ -29,6 +29,19 @@ tags:
 
 证据目录 `$E` = `tmp/2026-11-23-codex-integration/cdx-p3-ingest/evidence/`。脚本在上一级：`u2.sh`、`u2-control.sh`、`selfcheck.sh`、`cleanup.sh`。数据克隆和索引副本已按字面路径删掉（`cleanup.sh`）。
 
+## 协调者摘要（cdx-p3-ingest-r1）
+
+- G1 显式重建先抢救调用，账本缺失或损坏时恢复，遇锁保留原索引。测试 `an_explicit_rebuild_salvages_calls_before_clearing_the_index`、`an_explicit_rebuild_keeps_the_index_when_ledger_salvage_is_locked`。
+- G2 末行或前缀校验失败后，从零重算调用、序号、累计和会话汇总。测试 `a_failed_resume_check_restarts_without_the_previous_response_keys`。
+- G3 子线程追加调用时重算现有父行。测试 `a_child_append_refreshes_its_existing_parent`。
+- G4 重读按字段合并，弱观测保留已知分量和高质量模型。测试 `a_weaker_rollout_preserves_known_usage_on_reread_and_in_the_shared_ledger`。
+- G5 归属变化后用空条目移除旧 owner 桶，增量聚合与全量一致。测试 `an_incremental_usage_update_removes_an_owner_that_lost_its_last_hour`。
+- G6 跳过外线程记录，不占本地响应键。测试 `a_foreign_record_cannot_claim_usage_or_consume_a_local_response_key`、`test_a_foreign_record_does_not_consume_the_local_response_key`。
+- G7 仅标量按 NULL 与显式零分别处理。测试 `test_threads_with_only_the_client_s_total_are_listed_apart`。
+- `make test` 992 通过、18 忽略，Python 9 通过。冻结 Codex 的 61,743 条响应和 687 条线程累计都一致，6 个仅标量线程的键、来源、值全部一致。
+- U2 保留快照中全部 183,448 条 Claude 响应。实时和冻结 Claude 的 Python 比对各 21 项通过。Claude-only 与 a51b7ac 的隔离输出仅收藏路径有差异。P0 原始差分另有既存的索引文件大小差异和已确认的命中修正。
+- 提交与本总结同一笔。证据在 `tmp/2026-11-23-codex-integration/cdx-p3-ingest-r1/`。索引升到 18，Codex 账本仍为 v2。实机验收由协调者另派。
+
 ## 一、先写的行为测试（红 → 绿）
 
 fixture 在 `crates/core/tests/fixtures/codex_usage/`，由 `gen_fixtures.py` 的 `codex_usage_main` 生成（`uv run gen_fixtures.py`）。账本 v1 的建表语句存在 `fixtures/codex_ledger_v1.sql`，供迁移测试用。线程如下：
@@ -106,7 +119,8 @@ fixture 在 `crates/core/tests/fixtures/codex_usage/`，由 `gen_fixtures.py` �
   - 小时汇总在账本 `usage_hourly(owner_id, hour, model, sub, responses, input, cache_read, cache_write, output, reasoning, unsplit)`，`model = ''` 是不知道，`sub = 1` 是子线程的调用。没有价格，计价时按模型现算。
 - **按来源取用量**：
   - `Db::codex_ledger_usage(ids)` → `Vec<usage::CodexSessionUsage>`（每个 owner 的小时行、线程事实 `LedgerThread`、客户端总量 `ClientTotal`），没有 Codex 账本时是 `None`。
-  - `usage::CodexUsageData`（`replace_all`、`apply`、`totals(span)`、`client_totals()`）。
+  - 归属改变后，增量查询传入旧 owner 和新 owner，包含没有索引行的 owner。传了 `ids` 就返回每个请求的 Codex 键，无小时与标量的键返回空条目。全量查询只返回有小时或标量的条目。
+  - `usage::CodexUsageData`（`replace_all`、`apply`、`totals(span)`、`client_totals()`）。`apply` 用空条目移除旧 owner 的内存数据，标量 `Some(0)` 仍保留。
   - `usage::source_totals(&UsageData, &CodexUsageData, span)` → `SourceTotals { claude, codex }`。
   - Claude 的 `UsageData` 和 `StoreEvent::Usage` 没动。
 - **逐调用**：
@@ -128,7 +142,7 @@ fixture 在 `crates/core/tests/fixtures/codex_usage/`，由 `gen_fixtures.py` �
 4. **拆不开的调用**（缺字段或 cached + cache_write > input）：整个 input 算普通输入，不进缓存读写，`unsplit` 计数。
 5. **计数超过 2^40 算不知道**，让 SQLite 的 `sum()` 不溢出。
 6. **「上一个 `turn_context`」取之前任何回合的最后一条**，不限于上一个回合。
-7. **`thread_id` 与文件不同的记录仍记在文件所属线程下**，计 `foreign`（实测 0）。
+7. **外线程记录**：a51b7ac 曾挂到文件所属线程下。返工 G6 改为跳过并计 `foreign`（冻结样本为 0）。
 8. **对账每个进程只做一次**（第一次读 Codex 时，账本重建后再一次），不是每次扫描都做。
 9. **原件已删的线程从账本恢复调用**，读进度的路径置空。原件再出现时从头读，同主键覆盖。
 10. **收藏包里的 rollout 不读**：原件删掉后，用量的来源是账本。
@@ -206,7 +220,7 @@ fixture 在 `crates/core/tests/fixtures/codex_usage/`，由 `gen_fixtures.py` �
 - **定下的做法**：
   - 只有 `token_usage_record` 入账，按 `(thread_id, response_id)` 去重；原始计数原样存，缺的为 NULL，拆分在汇总时算。
   - 归属只沿已知线程走；父行含子线程，可加总的只有 `usage_hourly`。
-  - 用量写不进账本就整次回滚；账本只增不删，`Read` 覆盖，`Missing` 只插缺的。
+  - 用量写不进账本就整次回滚。账本只增不删，`Read` 合并证据，`Missing` 补缺，详见返工 r1。
 - **踩过的坑**：
   - `upsert_session` 会覆盖 context 列，refresh 必须跟在它后面。
   - `token_count` 可能落在下一次读里，所以有 `WindowUpdate`；索引和账本都要「新值为空就保留旧值」。
@@ -228,3 +242,46 @@ fixture 在 `crates/core/tests/fixtures/codex_usage/`，由 `gen_fixtures.py` �
 7. **给 cdx-p3-app**：子行的 `usage_owner` 可能指向只在账本里、索引里没有行的线程（父线程已被删且不在 `history.jsonl`）。界面要能处理这种归属。
 8. **收藏的已删线程**：用量只在账本里。原件和账本都没了（例如换机器只带着收藏目录），用量就没了。以后可以退回读收藏包里的 rollout。
 9. **小的性能点**：`ledger::index_calls` 读出全部调用再在 Rust 里按线程过滤，61743 行时没问题。P1 的 `CodexLedger::migrate` 每次打开都拿一次写锁，新进程在别人锁着账本时只能 `Locked`。
+
+## 返工 r1（Codex）
+
+证据根目录为 `tmp/2026-11-23-codex-integration/cdx-p3-ingest-r1/`。原报告中的数字属于 a51b7ac，以下是返工验证。
+
+### 修复与复核
+
+| 项目 | 行为与验证 |
+|---|---|
+| G1 | `Db::clear_all` 和换版共用 `salvage_codex_usage`。清理持有索引写锁，等账本事务提交才清索引。测试移走 rollout 并分别移走、损坏或锁住账本。前两种恢复原调用与小时桶，遇锁保留索引和根记录，解锁重试恢复调用。 |
+| G2 | `read_calls` 只在接续成功时用旧响应键。测试同 inode 增长但末行被改、换为前缀有变化的压缩文件。两种回退的调用、位置、累计核对和 token 列都等于干净全读，后续无变化重扫也一致。 |
+| G3 | 已归属的子线程追加输出 203 的调用，子行、父行、父归属明细和小时桶都增加 203。仅子 rollout 变化，归属保持原值。 |
+| G4 | 索引全读保留同键行直到合并，移除当前 rollout 已消失的键。索引和账本共用证据合并。少任一已有 token 字段的重复观测只补空位，字段齐全的重读允许更正计数。相同等级的模型保留已存值，更可靠的来源可升级。抢救补空字段和缺失键。用缺缓存与输出、输入改为 0、仅有状态库模型的重读，核对同一索引明细、共享账本和小时桶。第二个索引单独扫弱来源后，账本明细和小时桶仍等于强观测。 |
+| G5 | 父线程晚到后，旧子 owner 的小时桶消失。测试同时移除旧 owner 的索引行，限定新旧两键的增量查询仍返回清除旧桶所需的空条目，应用后和全量的 owner 集合、小时行与合计相同。 |
+| G6 | 先验证响应声明的线程，再更新去重键、累计、序号、归属或调用时间。外线程响应计入 `foreign`，它的后续用量通知不占本线程的核对。Rust 和独立脚本都验证相同响应 ID 的合法本地响应随后仍可入账。 |
+| G7 | `scalar.tsv` 现在导出线程、来源、标量三列。测试覆盖有响应的线程、正数、显式零和 NULL。 |
+
+Rust 回归在 a51b7ac 上先红，日志为 `red-rust.log` 和 `red-an.log`（G4 早期测试名 `a_weaker_rollout_cannot_erase_tokens_or_a_better_model_in_either_index`）。独立脚本的 G6、G7 在 `red-python.log` 失败。最终 `make-test.log` 中 28 组、992 通过、0 失败、18 忽略，包含任意行边界分段的明文和压缩全读等价测试。独立脚本在 `green-python.log` 中 9 通过。
+
+### 冻结副本对账
+
+- `real-234820/script/comparison.tsv` 无差异。690 个 rollout 含 526 个压缩文件，61,743 条响应、687 个有调用线程、22 个子线程归属均与 a51b7ac 相同。累计核对逐线程比对 `thread-checks.diff` 为空。账本原始 input 合计 7,297,472,497，output 合计 26,624,733。
+- `scalar.diff` 为空，6 个键的来源都为 `state_database`。值为 0（3 个）、24,611、43,625、114,596。原报告的标量列表漏掉 3 个显式零，逐响应和累计校验的数量与原报告相同。
+- 本轮 Codex 冷建 4.689 s（读 3.087 s、写 1.602 s，整次 4.910 s），同进程无变化重扫 0.031–0.034 s。a51b7ac 记录的冷缓存首建约 4.8 s，无变化重扫约 0.03 s。本轮只记录一次首建，缓存状态未单独控制。索引 55,861,248 字节，Codex 账本 21,811,200 字节。证据在 `real-234820/ingest.log`。
+- 对审阅的 G1 线程 `01a1fb98-dd8e-7bd3-94e6-1c4d70619db2`，在同一克隆里移走 rollout 和 Codex 账本，再用 release `asm index --rebuild`。新账本和索引各有原来的 14 条调用，账本逐响应字段差分为空。见 `real-rebuild.log`、`real-234820/rebuild.diff`。
+
+### U2 升级比对
+
+- 真实 Claude v1 账本与两个旧索引以只读方式备份到 scratch。升级保留了快照中全部 183,448 条响应的键和值，14,356 条调用只在账本里。冻结 Claude 数据带来 779 条追加调用，共 184,227 条。P2 对照组与升级组的逐响应、小时、会话和按使用日的 token 导出逐字节相同。原始快照与升级组的按日 token 只差 2026-11-23。见 `u2/run.log`、`u2/control.log` 和 `u2/out/`。
+- 用生产 `UsageData` 把 Claude 账本按 Asia/Singapore 04:00 分日计价。P2 对照组与升级组的 86 日金额导出逐字节相同。相对原始快照，仅 2026-11-23 因 779 条新增调用从 327.1027589 USD 增至 392.1112199 USD。见 `u2/out/control-vs-final-usd.diff`、`u2/out/before-vs-final-usd.diff` 和 `u2-daily.rs`。
+- 3a243a9 读出费用，以该版本显式重建旧索引后仍能读出费用，Claude 账本的各组导出逐字节相同。P2 打开 Codex v2 账本时提示账本较新，前后账本文件逐字节相同。再用当前二进制重扫，恢复 61,743 条索引调用。
+
+### Claude-only 与 Python 比对
+
+- 冻结 Claude 文件用 `export.sh` 导出后，与 P0 基线的 Claude 会话表、调用、缓存诊断、消息、文件和账本导出相同。`asm cost --compare` 逐字节相同。命令原始差分在 `claude-only/p0-raw.diff`。`conv-match` 的 AUTO 24 → 25、总计 381 → 382 按 brief 算一致，基线文件保持原样。
+- P0 原始差分还有收藏路径和 `stats` 的索引文件大小（341.9M → 343.9M）。收藏路径指向本次隔离目录，索引体积与 a51b7ac 的 Claude-only 输出相同。这两项保留为原始差异。与 a51b7ac 的完整导出比，只差本次收藏目录路径，详见 `claude-only/a51b7ac.diff`。
+- `cargo build --release -p agent-session-core --bin asm` 后，用仓库原版 `scripts/compare-with-python.sh` 对只读的本机 Claude 数据比对，21 通过、0 失败。脚本第二参数和 `ASM_DB` 均指 scratch。见 `parity-235600/run.log`。冻结 Claude 额外比对也为 21 通过、0 失败，脚本的 scratch 副本只调整了数据根和脚本位置。见 `parity-235225/run.log`。
+- 验证后的数据克隆和索引副本由 scratch 中的 `cleanup.sh` 按字面路径清理，保留日志和差分。
+
+### 交给协调者
+
+- 索引换版到 18 会让 rollout 用量重投影。Codex 账本仍是 v2，已存在的响应照常保留。账本旧行没有记录原 payload 的独立线程字段，无法从旧账本反推某条记录曾被错误挂靠。冻结样本没有这样的记录。
+- App 接入增量聚合时须传新旧 owner 键。归属仍可指向仅在账本、没有会话行的线程。实机、计价、Ctx、缓存诊断和 CLI 跨来源契约由各自后续任务验证。

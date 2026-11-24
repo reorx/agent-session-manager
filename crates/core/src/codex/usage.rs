@@ -81,6 +81,9 @@ pub struct Carry {
     last_ts: Option<i64>,
     /// The latest call, until the `token_count` after it.
     awaiting: Option<Awaiting>,
+    /// The next count can belong to a rejected record, even with a local call awaiting its own.
+    #[serde(default)]
+    foreign_pending_count: bool,
     /// The latest `session_id` a record gave other than the thread's own: the session it is a
     /// subagent of.
     pub claimed: Option<String>,
@@ -112,8 +115,8 @@ pub struct UsageCheck {
     /// `token_count`s with no call before them, and rate-limit notices (no `info`).
     pub unpaired: u32,
     pub no_info: u32,
-    /// Records without a response id, responses written again, records of another thread (read
-    /// as this one's), lines that are no JSON object.
+    /// Records without a response id, responses written again, rejected records of another thread,
+    /// lines that are no JSON object.
     pub unkeyed: u32,
     pub repeated: u32,
     pub foreign: u32,
@@ -136,8 +139,8 @@ impl UsageCheck {
 
 /// Read the calls of the rollout at `path`: from where `from` stopped when the file still starts
 /// with what it read (`Check`), else from the start. `state_model`: the state database's model of
-/// the thread. `known`: the calls the earlier reads found, by response id (a response written
-/// again after them is no new call).
+/// the thread. `known`: the calls the earlier reads found, by response id, used only when a read
+/// resumes successfully (a response written again after them is no new call).
 pub fn read_calls(
     path: &Path,
     form: RolloutForm,
@@ -152,7 +155,8 @@ pub fn read_calls(
         return Ok(out);
     }
     let mut reader = open(path, form)?;
-    let mut scan = Scan::new(thread, state_model, Resume::default(), known);
+    let empty = HashSet::new();
+    let mut scan = Scan::new(thread, state_model, Resume::default(), &empty);
     scan.lines(&mut reader)?;
     Ok(scan.finish(false))
 }
@@ -306,14 +310,27 @@ impl<'a> Scan<'a> {
             self.at.carry.check.damaged += 1;
             return;
         };
-        if let Some(ts) = text(&record, "timestamp").as_deref().and_then(crate::format::parse_ts).and_then(super::date_ms) {
+        let kind = text(&record, "type");
+        let payload = record.get("payload").and_then(|raw| members(raw.get())).unwrap_or_default();
+        if kind.as_deref() == Some("token_usage_record") && text(&payload, "thread_id").is_some_and(|t| t != self.thread) {
+            self.records += 1;
+            self.at.carry.check.foreign += 1;
+            self.at.carry.foreign_pending_count = true;
+            return;
+        }
+        let event = match kind.as_deref() {
+            Some("event_msg") => text(&payload, "type"),
+            _ => None,
+        };
+        if !(self.at.carry.foreign_pending_count && event.as_deref() == Some("token_count"))
+            && let Some(ts) = text(&record, "timestamp").as_deref().and_then(crate::format::parse_ts).and_then(super::date_ms)
+        {
             self.at.carry.last_ts = Some(ts);
         }
-        let payload = record.get("payload").and_then(|raw| members(raw.get())).unwrap_or_default();
-        match text(&record, "type").as_deref() {
+        match kind.as_deref() {
             Some("token_usage_record") => self.record(&payload, int(&record, "ordinal")),
             Some("turn_context") => self.turn_context(&payload),
-            Some("event_msg") => match text(&payload, "type").as_deref() {
+            Some("event_msg") => match event.as_deref() {
                 Some("token_count") => self.token_count(&payload),
                 Some("task_started") => self.task_started(&payload),
                 _ => {}
@@ -349,9 +366,6 @@ impl<'a> Scan<'a> {
             carry.check.repeated += 1;
             return;
         }
-        if text(p, "thread_id").is_some_and(|t| t != self.thread) {
-            carry.check.foreign += 1;
-        }
         let session_id = text(p, "session_id");
         if let Some(session) = session_id.as_ref().filter(|s| s.as_str() != self.thread) {
             carry.claimed = Some(session.clone());
@@ -379,6 +393,7 @@ impl<'a> Scan<'a> {
             *n - 1
         });
         let window = turn_id.as_ref().and_then(|t| carry.turn_windows.get(t)).copied();
+        carry.foreign_pending_count = false;
         carry.awaiting = Some(Awaiting { response_id: response_id.clone(), tokens: tokens.clone() });
         self.calls.push(CodexCall {
             thread_id: self.thread.to_string(),
@@ -405,6 +420,9 @@ impl<'a> Scan<'a> {
             carry.check.no_info += 1;
             return;
         };
+        if std::mem::take(&mut carry.foreign_pending_count) {
+            return;
+        }
         let Some(awaiting) = carry.awaiting.take() else {
             carry.check.unpaired += 1;
             return;

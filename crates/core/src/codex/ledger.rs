@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -66,11 +67,10 @@ impl Relation {
 /// How `record_usage` treats a response the ledger has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Record {
-    /// A rollout read now: what it says replaces what the ledger had (the window and check of
-    /// an earlier read stay when this one has none), and the owners given replace the ledger's.
+    /// A rollout read now: replace positions and owners, and merge response evidence.
     Read,
-    /// Copied from an index (another one, an older one, a backup): only what the ledger lacks,
-    /// responses and owners both.
+    /// Copied from an index: fill missing responses, owners and evidence. Keep existing positions,
+    /// owners and observed counts on conflict.
     Missing,
 }
 
@@ -300,8 +300,8 @@ impl CodexLedger {
         let mut threads: HashSet<&str> = HashSet::new();
         {
             let mut upsert = tx.prepare_cached(match mode {
-                Record::Read => UPSERT_RESPONSE,
-                Record::Missing => INSERT_MISSING_RESPONSE,
+                Record::Read => &UPSERT_RESPONSE,
+                Record::Missing => &SALVAGE_RESPONSE,
             })?;
             for c in &batch.calls {
                 let t = &c.tokens;
@@ -355,6 +355,7 @@ impl CodexLedger {
 
     /// The usage of owners `ids` (`None`: of every one), by hour, with each thread's facts; and,
     /// apart, the one total the client keeps of each thread no response of which the ledger has.
+    /// An explicit list includes an empty entry when an owner no longer has usage.
     pub fn usage(&self, ids: Option<&[String]>) -> Result<Vec<CodexSessionUsage>> {
         let wanted: Option<HashSet<&str>> = ids.map(|ids| ids.iter().map(String::as_str).collect());
         let wants = |id: &str| wanted.as_ref().is_none_or(|w| w.contains(id));
@@ -376,6 +377,11 @@ impl CodexLedger {
             let Some(tokens) = t.facts.tokens_used.filter(|_| !with_calls.contains(id) && wants(id)) else { continue };
             out.entry(id.clone()).or_insert_with(|| CodexSessionUsage { id: id.clone(), ..Default::default() }).client_total =
                 Some(ClientTotal { tokens, source: ClientTotalSource::StateDatabase });
+        }
+        if let Some(wanted) = wanted {
+            for id in wanted {
+                out.entry(id.to_owned()).or_insert_with(|| CodexSessionUsage { id: id.to_owned(), ..Default::default() });
+            }
         }
         for usage in out.values_mut() {
             usage.thread = threads.remove(&usage.id);
@@ -410,7 +416,7 @@ impl CodexLedger {
     }
 
     /// Add what an index (`source`: an index of any schema, an older version's, a read-only
-    /// backup) has of Codex's usage and the ledger lacks: its calls (`codex_calls`) and the
+    /// backup) has of Codex's usage and the ledger lacks: its call evidence (`codex_calls`) and the
     /// owners its rows name (`sessions.usage_owner`). An index without them gives nothing; the
     /// source is only read.
     pub fn salvage_from(&self, source: &Connection) -> Result<()> {
@@ -514,21 +520,57 @@ fn hourly(r: &Row, at: usize) -> rusqlite::Result<CodexHourly> {
     })
 }
 
-/// `record_usage`'s rule for a response read now.
-const UPSERT_RESPONSE: &str = "INSERT INTO responses (thread_id, response_id, session_id, turn_id, root_turn_id, seq, turn_seq, ordinal,
+const INSERT_RESPONSE: &str = "INSERT INTO responses (thread_id, response_id, session_id, turn_id, root_turn_id, seq, turn_seq, ordinal,
         ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched, seen_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-    ON CONFLICT (thread_id, response_id) DO UPDATE SET session_id = excluded.session_id, turn_id = excluded.turn_id,
-        root_turn_id = excluded.root_turn_id, seq = excluded.seq, turn_seq = excluded.turn_seq, ordinal = excluded.ordinal,
-        ts = excluded.ts, model = excluded.model, model_from = excluded.model_from, input = excluded.input,
-        cached = excluded.cached, cache_write = excluded.cache_write, output = excluded.output,
-        reasoning = excluded.reasoning, total = excluded.total, window = coalesce(excluded.window, window),
-        matched = coalesce(excluded.matched, matched), seen_at = excluded.seen_at";
-
-/// `record_usage`'s rule for a response copied from an index.
-const INSERT_MISSING_RESPONSE: &str = "INSERT OR IGNORE INTO responses (thread_id, response_id, session_id, turn_id, root_turn_id, seq,
-        turn_seq, ordinal, ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched, seen_at)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)";
+
+static UPSERT_RESPONSE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{INSERT_RESPONSE} ON CONFLICT (thread_id, response_id) DO UPDATE SET
+            session_id = coalesce(excluded.session_id, session_id), turn_id = coalesce(excluded.turn_id, turn_id),
+            root_turn_id = coalesce(excluded.root_turn_id, root_turn_id), seq = excluded.seq,
+            turn_seq = coalesce(excluded.turn_seq, turn_seq), ordinal = coalesce(excluded.ordinal, ordinal),
+            ts = coalesce(nullif(excluded.ts, 0), ts), seen_at = excluded.seen_at, {}",
+        response_evidence_updates(Record::Read)
+    )
+});
+
+static SALVAGE_RESPONSE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{INSERT_RESPONSE} ON CONFLICT (thread_id, response_id) DO UPDATE SET {}",
+        response_evidence_updates(Record::Missing)
+    )
+});
+
+/// Merge the columns common to the ledger and the index. A read that omits any previously
+/// observed token field can only fill gaps. With equal or better coverage it can correct
+/// the previous counts. Zero is evidence in both cases. A salvaged copy only fills gaps,
+/// and a model inferred from a weaker source cannot replace a better one.
+pub(crate) fn response_evidence_updates(mode: Record) -> String {
+    const TOKEN_FIELDS: [&str; 6] = ["input", "cached", "cache_write", "output", "reasoning", "total"];
+    let weaker = TOKEN_FIELDS
+        .map(|field| format!("({field} IS NOT NULL AND excluded.{field} IS NULL)"))
+        .join(" OR ");
+    let mut updates = Vec::new();
+    for field in TOKEN_FIELDS.into_iter().chain(["matched"]) {
+        let value = match mode {
+            Record::Read => format!("coalesce(CASE WHEN {weaker} THEN {field} ELSE excluded.{field} END, {field}, excluded.{field})"),
+            Record::Missing => format!("coalesce({field}, excluded.{field})"),
+        };
+        updates.push(format!("{field} = {value}"));
+    }
+    let window = match mode {
+        Record::Read => "coalesce(excluded.window, window)",
+        Record::Missing => "coalesce(window, excluded.window)",
+    };
+    updates.push(format!("window = {window}"));
+    let rank = |source| format!("CASE {source} WHEN 'turn' THEN 3 WHEN 'previous' THEN 2 WHEN 'state' THEN 1 ELSE 0 END");
+    let better = format!("excluded.model IS NOT NULL AND (model IS NULL OR {} > {})", rank("excluded.model_from"), rank("model_from"));
+    for field in ["model", "model_from"] {
+        updates.push(format!("{field} = CASE WHEN {better} THEN excluded.{field} ELSE {field} END"));
+    }
+    updates.join(", ")
+}
 
 /// One owner's hourly rows from its threads' responses (`ledger_usage.sql` says what each sums).
 const REFRESH_HOURLY: &str = "INSERT INTO usage_hourly (owner_id, hour, model, sub, responses, input, cache_read, cache_write, output,

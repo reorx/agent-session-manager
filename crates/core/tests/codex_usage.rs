@@ -398,6 +398,81 @@ fn a_parent_seen_late_moves_only_its_subagent_s_calls_and_hours() {
     assert_eq!(db.session(&SessionId::codex(&u_late())).unwrap().unwrap().tokens_in, 300 + 600);
 }
 
+#[test]
+fn a_child_append_refreshes_its_existing_parent() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let parent = SessionId::codex(u_parent());
+    let child = SessionId::codex(u_child());
+    let before = db.session(&parent).unwrap().unwrap().tokens_out;
+    let packed = h.rollout(&u_child());
+    let mut bytes = zstd::decode_all(std::fs::File::open(&packed).unwrap()).unwrap();
+    bytes.extend(record_lines(&u_child(), &u_parent(), "ct2", "resp_c3", "2026-10-11T11:00:00.000Z", [50, 0, 0, 203, 0]).bytes());
+    std::fs::write(&packed, zstd::encode_all(bytes.as_slice(), 3).unwrap()).unwrap();
+    let change = h.scan(&mut db);
+    assert_eq!((change.usage.appended, change.usage.calls, change.usage.regrouped), (1, 1, 0));
+    assert_eq!(db.session(&child).unwrap().unwrap().tokens_out, 170 + 203);
+    assert_eq!(db.session(&parent).unwrap().unwrap().tokens_out, before + 203);
+    let counted: u64 = db.codex_counted_calls(&parent).unwrap().iter().filter_map(|c| c.tokens.output).sum();
+    assert_eq!(counted, before + 203);
+    assert_eq!(hours_of(&ledger_hours(&h.ledger()), parent.native()).iter().map(|h| h.8).sum::<i64>(), counted as i64);
+    assert!(!h.scan(&mut db).usage.changed());
+    assert_eq!(db.session(&parent).unwrap().unwrap().tokens_out, counted);
+}
+
+#[test]
+fn an_incremental_usage_update_removes_an_owner_that_lost_its_last_hour() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let waits = SessionId::codex(u_waits());
+    let late = SessionId::codex(u_late());
+    let mut incremental = CodexUsageData::default();
+    incremental.replace_all(db.codex_ledger_usage(None).unwrap().unwrap());
+    assert!(incremental.sessions.contains_key(waits.native()));
+    h.add_to_state(late.native(), &u_parent());
+    h.scan(&mut db);
+    db.delete_session(&waits).unwrap();
+    incremental.apply(db.codex_ledger_usage(Some(&[waits, late])).unwrap().unwrap());
+    let mut full = CodexUsageData::default();
+    full.replace_all(db.codex_ledger_usage(None).unwrap().unwrap());
+    let span = Span { from_ms: ms("2026-10-12T07:00:00Z"), until_ms: ms("2026-10-12T09:00:00Z") };
+    assert_eq!((full.totals(span).responses, full.totals(span).input), (2, 900));
+    assert_eq!(incremental.totals(span), full.totals(span));
+    assert_eq!(incremental.sessions, full.sessions);
+}
+
+#[test]
+fn a_foreign_record_cannot_claim_usage_or_consume_a_local_response_key() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let path = h.rollout(&u_state());
+    let before = ledger_calls(&h.ledger());
+    let check_for = |db: &Db| db.codex_usage_checks().unwrap().into_iter().find(|(id, _)| id == &u_state()).unwrap().1;
+    let mut expected_check = check_for(&db);
+    let foreign = record_lines(&u_parent(), &u_parent(), "pt1", "resp_p1", "2026-10-11T11:00:00.000Z", [1000, 0, 0, 100, 0]);
+    append(&path, &foreign);
+    let count = calls(&db, &u_state()).len();
+    h.scan(&mut db);
+    expected_check.foreign += 1;
+    assert_eq!(check_for(&db), expected_check);
+    assert_eq!(calls(&db, &u_state()).len(), count);
+    assert_eq!(ledger_calls(&h.ledger()), before);
+    assert_eq!(db.session(&SessionId::codex(u_state())).unwrap().unwrap().usage_owner, None);
+    let local = record_lines(&u_state(), &u_state(), "new", "resp_p1", "2026-10-11T12:00:00.000Z", [50, 0, 0, 5, 0]);
+    append(&path, &local);
+    h.scan(&mut db);
+    let own = calls(&db, &u_state());
+    let local = own.last().unwrap();
+    assert_eq!((&local.tokens, local.seq, local.turn_seq), (&tokens(50, 0, 0, 5, 0), count as u32, Some(0)));
+    assert_eq!(ledger_calls(&h.ledger()).len(), before.len() + 1);
+    let check = check_for(&db);
+    assert_eq!((check.foreign, check.repeated), (1, 0));
+    assert_eq!(check.counted.output, Some(own.iter().filter_map(|c| c.tokens.output).sum()));
+}
+
 /// A thread nothing says is a subagent keeps its own usage; when the relation turns up (a spawn
 /// edge), its calls go under the parent.
 #[test]
@@ -504,6 +579,83 @@ fn compress(path: &Path, bytes: &[u8]) -> PathBuf {
     let zst = PathBuf::from(format!("{}.zst", path.display()));
     std::fs::write(&zst, zstd::encode_all(bytes, 3).unwrap()).unwrap();
     zst
+}
+
+#[test]
+fn a_failed_resume_check_restarts_without_the_previous_response_keys() {
+    for packed in [false, true] {
+        let h = Home::new();
+        let mut db = h.open();
+        h.scan(&mut db);
+        let path = h.rollout(&u_main());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last = text.lines().last().unwrap();
+        let changed = format!("{}{},\"rewrite\":true}}\n", &text[..text.len() - last.len() - 1], last.strip_suffix('}').unwrap());
+        if packed {
+            compress(&path, changed.as_bytes());
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            // Same inode and more bytes: the tail check, rather than the stamp, rejects it.
+            std::fs::write(&path, &changed).unwrap();
+        }
+        let mut clean = h.open_at("clean.sqlite");
+        h.scan(&mut clean);
+        let report = h.scan(&mut db);
+        assert_eq!((report.usage.full, report.usage.appended), (1, 0));
+        let id = SessionId::codex(u_main());
+        assert_eq!(db.codex_calls(&id).unwrap(), clean.codex_calls(&id).unwrap(), "compressed: {packed}");
+        assert_eq!(db.codex_usage_checks().unwrap(), clean.codex_usage_checks().unwrap());
+        let summary = |db: &Db| {
+            let s = db.session(&id).unwrap().unwrap();
+            (s.tokens_in, s.tokens_cache_read, s.tokens_cache_write, s.tokens_out, s.context_tokens, s.context_peak)
+        };
+        assert_eq!(summary(&db), summary(&clean));
+        assert!(!h.scan(&mut db).usage.changed());
+        assert_eq!(summary(&db), summary(&clean));
+    }
+}
+
+#[test]
+fn a_weaker_rollout_preserves_known_usage_on_reread_and_in_the_shared_ledger() {
+    let h = Home::new();
+    let mut first = h.open();
+    h.scan(&mut first);
+    let thread = u_parent();
+    let before = call(&calls(&first, &thread), "resp_p1").clone();
+    let hours = ledger_hours(&h.ledger());
+    let path = h.rollout(&thread);
+    let replacement = h.sb.tmp.path().join("replacement.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let weak = text.lines().filter(|line| !line.contains("\"type\":\"turn_context\"")).map(|line| {
+        let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+        if record["type"] == "token_usage_record" && record["payload"]["response_id"] == "resp_p1" {
+            let usage = record["payload"]["usage"].as_object_mut().unwrap();
+            usage.remove("output_tokens").unwrap();
+            usage.remove("cached_input_tokens").unwrap();
+            usage.insert("input_tokens".into(), 0.into());
+        }
+        format!("{record}\n")
+    }).collect::<String>();
+    std::fs::write(&replacement, weak).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    h.state().execute("UPDATE threads SET model = 'state-fallback' WHERE id = ?1", [&thread]).unwrap();
+    let compare_ledger = || {
+        let ledger = CodexLedger::open(&codex_ledger_path(&h.sb.db_path())).unwrap();
+        let got = ledger.calls(std::slice::from_ref(&thread)).unwrap();
+        let got = call(&got, "resp_p1");
+        assert_eq!(got.tokens, before.tokens);
+        assert_eq!((&got.model, got.model_from), (&before.model, before.model_from));
+        assert_eq!(ledger_hours(&h.ledger()), hours);
+    };
+    h.scan(&mut first);
+    compare_ledger();
+    let reread = calls(&first, &thread);
+    let reread = call(&reread, "resp_p1");
+    assert_eq!(reread.tokens, before.tokens);
+    assert_eq!((&reread.model, reread.model_from), (&before.model, before.model_from));
+    let mut second = h.open_at("second.sqlite");
+    h.scan(&mut second);
+    compare_ledger();
 }
 
 /// A plain rollout read part way and then compressed (the same bytes, plus what was written
@@ -805,6 +957,50 @@ fn an_index_of_another_version_hands_its_codex_calls_to_the_ledger_before_it_is_
     let db = h.open();
     assert_eq!(ledger_calls(&h.ledger()), once);
     assert!(calls(&db, &u_main()).is_empty(), "the index was rebuilt");
+}
+
+#[test]
+fn an_explicit_rebuild_salvages_calls_before_clearing_the_index() {
+    for damaged in [false, true] {
+        let h = Home::new();
+        let mut db = h.open();
+        h.scan(&mut db);
+        let id = u_parent();
+        let expected = calls(&db, &id);
+        let hours = ledger_hours(&h.ledger());
+        drop(db);
+        std::fs::remove_file(h.rollout(&id)).unwrap();
+        let ledger_path = codex_ledger_path(&h.sb.db_path());
+        std::fs::remove_file(&ledger_path).unwrap();
+        if damaged {
+            std::fs::write(&ledger_path, b"damaged ledger").unwrap();
+        }
+        let mut db = h.open();
+        h.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+        assert_eq!(calls(&db, &id), expected, "damaged: {damaged}");
+        assert_eq!(ledger_hours(&h.ledger()), hours);
+    }
+}
+
+#[test]
+fn an_explicit_rebuild_keeps_the_index_when_ledger_salvage_is_locked() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let id = u_parent();
+    let expected = calls(&db, &id);
+    let root = db.meta("codex_root").unwrap();
+    std::fs::remove_file(h.rollout(&id)).unwrap();
+    db.set_busy_timeout(std::time::Duration::ZERO).unwrap();
+    let held = h.ledger();
+    held.execute_batch("DELETE FROM responses; DELETE FROM usage_hourly; BEGIN IMMEDIATE").unwrap();
+    let err = h.indexer().rebuild(&mut db, &mut |_| {}).unwrap_err();
+    assert!(agent_session_core::index::is_busy(&err), "{err:#}");
+    assert_eq!(calls(&db, &id), expected);
+    assert_eq!(db.meta("codex_root").unwrap(), root);
+    held.execute_batch("ROLLBACK").unwrap();
+    h.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(calls(&db, &id), expected);
 }
 
 /// A read-only copy of an index (a backup) gives its Codex calls to a ledger without being changed.

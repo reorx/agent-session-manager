@@ -347,9 +347,14 @@ impl CodexUsageData {
         self.apply(sessions);
     }
 
+    /// Replace the listed owners' data. Empty entries clear an owner whose usage moved elsewhere.
     pub fn apply(&mut self, sessions: Vec<CodexSessionUsage>) {
         for session in sessions {
-            self.sessions.insert(session.id.clone(), session);
+            if session.hours.is_empty() && session.client_total.is_none() {
+                self.sessions.remove(&session.id);
+            } else {
+                self.sessions.insert(session.id.clone(), session);
+            }
         }
     }
 
