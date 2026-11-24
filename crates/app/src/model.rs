@@ -95,6 +95,14 @@ impl Source {
             Source::Codex => provider == Provider::Codex,
         }
     }
+
+    pub fn provider(self) -> Option<Provider> {
+        match self {
+            Self::All => None,
+            Self::Claude => Some(Provider::Claude),
+            Self::Codex => Some(Provider::Codex),
+        }
+    }
 }
 
 /// What the Project column and dropdown call the project of Codex threads whose working
@@ -269,9 +277,12 @@ fn format_context(pct: Option<f32>) -> SharedString {
 }
 
 fn context_detail(s: &SessionSummary, catalog: &ModelCatalog) -> SharedString {
-    let Some(tokens) = s.context_tokens else { return NONE.into() };
-    let mut text = fmt_tokens(tokens);
-    let window = if s.id.provider() == Provider::Codex {
+    let codex = s.id.provider() == Provider::Codex;
+    if !codex && s.context_tokens.is_none() {
+        return NONE.into();
+    }
+    let mut text = s.context_tokens.map_or_else(|| NONE.into(), fmt_tokens);
+    let window = if codex {
         s.codex_context_window
     } else {
         s.context_model.as_deref().and_then(|model| context_window(catalog, model))
@@ -402,8 +413,9 @@ fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
         ("Input history", yes_no(t.input_history)),
         ("State updated", t.state_updated_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)).into())),
     ];
-    if s.codex_usage.is_none() && let Some(n) = t.tokens_used {
-        meta.push(("Codex tokens", format!("{} · client total from state database", fmt_tokens(n)).into()));
+    if !s.codex_has_own_usage && let Some(n) = t.tokens_used {
+        let source = if s.codex_usage.is_some() { "this thread’s client total from state database" } else { "client total from state database" };
+        meta.push(("Codex tokens", format!("{} · {source}", fmt_tokens(n)).into()));
     }
     if let Some(snapshot) = s.locator().snapshot() {
         meta.push(("Favorite", snapshot.path.display().to_string().into()));
@@ -446,11 +458,8 @@ impl SessionRow {
         let unsplit: u64 = usage.into_iter().flat_map(|u| &u.models).map(|m| m.totals.unsplit).sum();
         let token_fmt = |n| if usage.is_some() { fmt_tokens(n).into() } else { format_tokens(n, u) };
         let hit_fmt = if unsplit == 0 { format_hit(u) } else { NONE.into() };
-        let read_fmt = match (unsplit, u.tokens_cache_read) {
-            (0, n) => token_fmt(n),
-            (_, 0) => NONE.into(),
-            (_, n) => format!("≥{}", fmt_tokens(n)).into(),
-        };
+        let read_fmt = if unsplit == 0 { token_fmt(u.tokens_cache_read) }
+            else { crate::usage_data::cache_bucket_tokens(u.tokens_cache_read, unsplit).into() };
         let tokens_fmt = if codex {
             usage.map_or(NONE.into(), |_| {
                 let hit = if unsplit == 0 && u.input_tokens_total() > 0 { format!(" · hit {hit_fmt}") } else { String::new() };
@@ -461,7 +470,9 @@ impl SessionRow {
             tokens_summary(u)
         };
         let cost_fmt = match usage.map(|usage| usage.cost) {
-            Some(c) if c.estimated_usd.is_some() && c.complete_usd().is_none() => format!("{}*", format_cost(c.estimated_usd)).into(),
+            Some(c) if (c.partial + c.unknown > 0) || s.has_codex_client_total() => {
+                crate::usage_data::partial_cost(c.estimated_usd.unwrap_or_default(), 0.01, fmt_usd).into()
+            }
             _ => format_cost(u.cost_usd),
         };
         let primary = if codex {
@@ -967,6 +978,8 @@ pub struct Filter {
     /// Only sessions whose main model is this one; under `active`, only sessions that called
     /// it in those days (the Active set is worked out with it, as Usage counts).
     pub model: Option<SharedString>,
+    /// The source of a menu pick. Older saved picks carry only a model key.
+    pub model_source: Option<Provider>,
     /// `project_key`s whose sessions never show (noise such as a probe tool's directory).
     pub hidden_projects: BTreeSet<SharedString>,
     /// Only sessions with a call in these days (a jump from Usage), of `model` when one is
@@ -1031,8 +1044,12 @@ impl Filter {
     }
 
     fn main_model_ok(&self, row: &SessionRow) -> bool {
-        // a pick saved by an older version may still carry a date
-        self.model.as_deref().is_none_or(|m| row.primary_model.as_deref() == Some(if row.is_codex() { m } else { normalize(m) }))
+        self.model.is_none() || row.primary_model.as_deref().is_some_and(|m| self.model_is_picked(row.provider(), m))
+    }
+
+    pub fn model_is_picked(&self, source: Provider, key: &str) -> bool {
+        self.model_source.is_none_or(|picked| picked == source)
+            && self.model.as_deref().is_some_and(|picked| key == model_key(source, picked))
     }
 
     /// The filter that lets `row` through with as little changed as possible, and the names of
@@ -1063,6 +1080,7 @@ impl Filter {
         }
         if model_off {
             out.model = None;
+            out.model_source = None;
             names.push("Model");
         }
         if !self.source.matches(row.provider()) {
@@ -1178,24 +1196,51 @@ pub fn project_entries<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> V
     out
 }
 
-/// One entry of the Model dropdown: a main model and how many sessions it is the main model of.
+pub fn model_key(source: Provider, model: &str) -> &str {
+    match source {
+        Provider::Claude => normalize(model),
+        Provider::Codex => model,
+    }
+}
+
+pub fn model_name(source: Provider, model: &str) -> SharedString {
+    match source {
+        Provider::Claude => display_name(model).into(),
+        Provider::Codex => model.to_owned().into(),
+    }
+}
+
+/// One Model dropdown entry, with its session or call count.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelEntry {
+    pub source: Provider,
     pub model: SharedString,
-    /// `Opus 5.5`.
     pub name: SharedString,
     pub count: usize,
 }
 
+impl ModelEntry {
+    pub fn new(source: Provider, model: &str, count: usize) -> Self {
+        let model = model_key(source, model);
+        Self { source, model: model.to_owned().into(), name: model_name(source, model), count }
+    }
+
+    pub fn sort(entries: &mut [Self]) {
+        entries.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.model.cmp(&b.model)).then_with(|| a.source.cmp(&b.source)));
+    }
+}
+
 /// Distinct main models of `rows`, most sessions first.
 pub fn model_entries<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> Vec<ModelEntry> {
-    let mut counts: HashMap<SharedString, usize> = HashMap::new();
-    for model in rows.filter_map(|r| r.primary_model.clone()) {
-        *counts.entry(model).or_default() += 1;
+    let mut counts: HashMap<(Provider, SharedString), usize> = HashMap::new();
+    for row in rows {
+        if let Some(model) = &row.primary_model {
+            *counts.entry((row.provider(), model.clone())).or_default() += 1;
+        }
     }
     let mut out: Vec<ModelEntry> =
-        counts.into_iter().map(|(model, count)| ModelEntry { name: display_name(&model).into(), model, count }).collect();
-    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.model.cmp(&b.model)));
+        counts.into_iter().map(|((source, model), count)| ModelEntry::new(source, &model, count)).collect();
+    ModelEntry::sort(&mut out);
     out
 }
 
@@ -1757,6 +1802,7 @@ pub mod tests {
         assert_eq!(with_usage.primary_model.as_deref(), Some("gpt-6-astra"));
         totals.cost = CostCoverage { estimated_usd: Some(1.25), partial: 1, ..Default::default() };
         s.cost_usd = totals.cost.estimated_usd;
+        s.codex_has_own_usage = true;
         s.codex_usage = Some(usage(totals));
         let partial = builtin_row(&s);
         assert_eq!(partial.cost_fmt, "$1.25*");
@@ -1767,6 +1813,17 @@ pub mod tests {
         assert!(tokens[0].starts_with("1.2M"), "{tokens:?}");
         // a Claude row keeps its zeros
         assert_eq!(builtin_row(&summary("c", "/p/a", 1)).tools_fmt, "0");
+    }
+
+    #[test]
+    fn codex_app_r1_context_keeps_peak_and_window_without_latest_input() {
+        let mut s = codex_summary("x", Some("/p/alpha"), 10_000);
+        s.context_peak = Some(20_000);
+        s.codex_context_window = Some(258_400);
+        let row = builtin_row(&s);
+        assert_eq!((row.context_fmt.as_ref(), row.context_detail.as_ref()), ("—", "— / 258k · peak 20k"));
+        s.codex_context_window = None;
+        assert_eq!(builtin_row(&s).context_detail, "— · peak 20k");
     }
 
     #[test]

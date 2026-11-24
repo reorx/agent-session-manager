@@ -13,9 +13,9 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
 
-use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, Source, entry_for, offered_kinds};
+use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, Source, entry_for, model_key, model_name, offered_kinds};
 use crate::usage_view::{RANGE_BUTTONS, fmt_day_in};
-use agent_session_core::pricing::{display_name, normalize};
+use agent_session_core::model::Provider;
 use agent_session_core::usage::UsageRange;
 use crate::search::{LABELS, MAX_RESULT_SESSIONS, SearchEvent, SearchMode};
 use crate::style::{self, FluentBuilder};
@@ -186,6 +186,26 @@ pub(crate) fn menu_item(
         .on_click(move |_, _, cx| on_click(cx))
 }
 
+fn model_menu_item(
+    model: &str,
+    name: SharedString,
+    hint: SharedString,
+    checked: bool,
+    on_click: impl Fn(&mut App) + 'static,
+) -> PopupMenuItem {
+    let selector = format!("model-option:{model}:{hint}:{checked}");
+    PopupMenuItem::element(move |_, cx| {
+        let selector = selector.clone();
+        menu_row(name.clone(), hint.clone(), true, cx).debug_selector(move || selector.clone())
+    }).checked(checked).on_click(move |_, _, cx| on_click(cx))
+}
+
+fn model_label(filter: &Filter) -> SharedString {
+    filter.model.as_deref().map_or_else(|| "All".into(), |model| {
+        model_name(filter.model_source.or(filter.source.provider()).unwrap_or(Provider::Claude), model)
+    })
+}
+
 impl AppRoot {
     pub(crate) fn current_filter(&self, cx: &App) -> Filter {
         self.table.read(cx).delegate().filter().clone()
@@ -232,12 +252,17 @@ impl AppRoot {
         self.apply_filter(filter, cx);
     }
 
-    /// Only sessions whose main model is `model` (a model id), or all of them; under the Active
-    /// filter, those that called it in its days. Kept without its date or `[1m]`: the session
-    /// table and Usage share it, and Usage names models that way.
+    /// Set an unqualified model key, as in a saved filter from before model picks had a source.
     pub fn set_model_filter(&mut self, model: Option<SharedString>, cx: &mut Context<Self>) {
+        let source = self.current_filter(cx).source.provider().unwrap_or(Provider::Claude);
+        let model = model.map(|model| model_key(source, &model).to_owned().into());
+        self.pick_model(model, None, cx);
+    }
+
+    fn pick_model(&mut self, model: Option<SharedString>, source: Option<Provider>, cx: &mut Context<Self>) {
         let mut filter = self.current_filter(cx);
-        filter.model = model.map(|m| if m.starts_with("claude-") { normalize(&m).to_string().into() } else { m });
+        filter.model = model;
+        filter.model_source = source;
         self.apply_filter(filter, cx);
     }
 
@@ -257,11 +282,13 @@ impl AppRoot {
     pub(crate) fn apply_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         // Project, Kind, Model and Source are the Usage view's filters too
         let current = self.current_filter(cx);
-        let usage_changed = (&filter.project, filter.kinds, &filter.model, filter.source)
-            != (&current.project, current.kinds, &current.model, current.source);
+        let model_changed = (&filter.model, filter.model_source) != (&current.model, current.model_source);
+        let usage_changed = model_changed || (&filter.project, filter.kinds, filter.source)
+            != (&current.project, current.kinds, current.source);
         // the sessions of the Active filter's days (and its model) come from the usage data,
         // ready before the filter asks for them
-        let active_ids = ((filter.active, &filter.model, filter.source) != (current.active, &current.model, current.source)).then(|| self.active_ids_for(&filter));
+        let active_ids = (model_changed || (filter.active, filter.source) != (current.active, current.source))
+            .then(|| self.active_ids_for(&filter));
         let (changed, ms, shown) = self.table.update(cx, |table, cx| {
             if let Some(ids) = active_ids {
                 table.delegate_mut().set_active_ids(ids);
@@ -665,26 +692,37 @@ impl AppRoot {
     }
 
     fn model_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        self.model_popup(&self.models, false, cx)
+    }
+
+    fn model_popup(&self, entries: &[ModelEntry], usage: bool, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.entity().downgrade();
-        let current: Option<SharedString> = self.current_filter(cx).model.map(|m| normalize(&m).to_string().into());
-        let mut entries = self.models.clone();
+        let filter = self.current_filter(cx);
+        let mut entries: Vec<_> = entries.iter().filter(|e| filter.source.matches(e.source)).cloned().collect();
         // a saved pick whose sessions are gone (or not loaded yet) stays listed, so it can be undone
-        if let Some(model) = current.as_ref().filter(|m| !entries.iter().any(|e| e.model == **m)) {
-            entries.push(ModelEntry { model: model.clone(), name: display_name(model).into(), count: 0 });
+        if let Some(model) = filter.model.as_deref().filter(|_| !entries.iter().any(|e| filter.model_is_picked(e.source, &e.model))) {
+            let source = filter.model_source.or(filter.source.provider()).unwrap_or(Provider::Claude);
+            entries.push(ModelEntry::new(source, model, 0));
         }
         move |menu, _, _| {
             let all = this.clone();
-            let mut menu = menu.min_w(px(180.)).max_h(px(420.)).scrollable(true).item(menu_item("All".into(), "".into(), false, current.is_none(), move |cx| {
+            let mut menu = menu.min_w(px(if usage { 200. } else { 180. })).max_h(px(420.)).scrollable(true).item(menu_item("All".into(), "".into(), false, filter.model.is_none(), move |cx| {
                 all.update(cx, |app, cx| app.set_model_filter(None, cx)).ok();
             }));
             if !entries.is_empty() {
                 menu = menu.separator();
             }
             for entry in &entries {
-                let (this, model) = (this.clone(), entry.model.clone());
-                let checked = current.as_ref() == Some(&entry.model);
-                menu = menu.item(menu_item(entry.name.clone(), entry.count.to_string().into(), true, checked, move |cx| {
-                    this.update(cx, |app, cx| app.set_model_filter(Some(model.clone()), cx)).ok();
+                let (this, model, source) = (this.clone(), entry.model.clone(), entry.source);
+                let checked = filter.model_is_picked(source, &model);
+                let label = if entries.iter().any(|e| e.source != source && e.name == entry.name) {
+                    format!("{} · {}", entry.name, if source == Provider::Codex { "Codex" } else { "Claude" }).into()
+                } else {
+                    entry.name.clone()
+                };
+                let hint = if usage { format!("{} calls", crate::resident::thousands(entry.count as u64)) } else { entry.count.to_string() };
+                menu = menu.item(model_menu_item(&entry.model, label, hint.into(), checked, move |cx| {
+                    this.update(cx, |app, cx| app.pick_model(Some(model.clone()), Some(source), cx)).ok();
                 }));
             }
             menu
@@ -774,7 +812,7 @@ impl AppRoot {
             })
             .children(filter.active.map(|range| self.active_tag(range, cx)))
             .child(trigger("kind", "Kind", self.kind_label(&filter), cx).dropdown_menu(self.kind_menu(cx)))
-            .child(trigger("model", "Model", filter.model.as_ref().map_or_else(|| "All".into(), |m| display_name(m).into()), cx).dropdown_menu(self.model_menu(cx)))
+            .child(trigger("model", "Model", model_label(&filter), cx).dropdown_menu(self.model_menu(cx)))
             .child(trigger("source", "Source", filter.source.label().into(), cx).dropdown_menu(self.source_menu(cx)))
             .child(
                 div().debug_selector(|| SEARCH_BOX_SELECTOR.into()).ml(px(4.)).flex_basis(px(SEARCH_MIN_W)).flex_grow(1.).max_w(px(SEARCH_W)).child(
@@ -932,7 +970,7 @@ impl AppRoot {
             .child(separator().debug_selector(|| USAGE_SEPARATOR_SELECTOR.into()).when(!u.separator_shown.get(), |el| el.invisible()))
             .child(trigger("usage-project", "Project", project, cx).dropdown_menu(self.usage_project_menu(cx)))
             .child(trigger("usage-kind", "Kind", filter.kinds.label(&usage_kinds(filter.source, &self.usage_view.kind_counts)).into(), cx).dropdown_menu(self.usage_kind_menu(cx)))
-            .child(div().debug_selector(|| USAGE_MODEL_SELECTOR.into()).child(trigger("usage-model", "Model", filter.model.as_ref().map_or_else(|| "All".into(), |m| display_name(m).into()), cx).dropdown_menu(self.usage_model_menu(cx))))
+            .child(div().debug_selector(|| USAGE_MODEL_SELECTOR.into()).child(trigger("usage-model", "Model", model_label(&filter), cx).dropdown_menu(self.usage_model_menu(cx))))
             .child(trigger("usage-source", "Source", filter.source.label().into(), cx).dropdown_menu(self.source_menu(cx)))
             .child(
                 h_flex()
@@ -998,30 +1036,7 @@ impl AppRoot {
 
     /// Every model in the ledger and its calls: Usage filters each call by its own model.
     fn usage_model_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-        let this = cx.entity().downgrade();
-        let current = self.current_filter(cx).model;
-        let picked = current.as_ref().map(ToString::to_string);
-        let mut entries: Vec<(String, u64)> = self.usage_view.models.clone();
-        if let Some(model) = picked.as_ref().filter(|m| !entries.iter().any(|e| e.0 == **m)) {
-            entries.push((model.clone(), 0));
-        }
-        move |menu, _, _| {
-            let all = this.clone();
-            let mut menu = menu.min_w(px(200.)).max_h(px(420.)).scrollable(true).item(menu_item("All".into(), "".into(), false, current.is_none(), move |cx| {
-                all.update(cx, |app, cx| app.set_model_filter(None, cx)).ok();
-            }));
-            if !entries.is_empty() {
-                menu = menu.separator();
-            }
-            for (model, calls) in &entries {
-                let (this, pick) = (this.clone(), SharedString::from(model.clone()));
-                let hint = format!("{} calls", crate::resident::thousands(*calls));
-                menu = menu.item(menu_item(display_name(model).into(), hint.into(), true, picked.as_ref() == Some(model), move |cx| {
-                    this.update(cx, |app, cx| app.set_model_filter(Some(pick.clone()), cx)).ok();
-                }));
-            }
-            menu
-        }
+        self.model_popup(&self.usage_view.models, true, cx)
     }
 }
 

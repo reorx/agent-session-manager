@@ -458,7 +458,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 显式重建（`clear_all`）和 schema 换版（`build_schema`）都在持有索引写锁时从 `codex_calls` 和 `codex_retained_children` 抢救，再清空索引。只有保留子线程调用时也会抢救，同时补回 `sessions.usage_owner` 中的归属，让重读仍有会话行的子线程时，小时桶接着算到原 owner。账本写入失败时保留原索引。
 - 原件已删、索引里也没有调用的线程，从账本恢复调用，`codex_rollouts.path` 置空，归属照常算。
 - 账本损坏时按 §6 隔离改名再新建，新建后对账，把索引的调用补回去。
-- 账本维持 v2。`CodexLedger::usage` 从 `responses` 按 owner、UTC 小时、执行线程的供应方及原始模型、价格档、是否子线程分组，再计算金额和覆盖数。`usage_hourly` 继续随写入更新，保留原有按 token 汇总的口径。账本只存调用事实和 token，价格表更新后小时金额随查询重算。
+- 账本维持 v2。`CodexLedger::usage` 从 `responses` 按 owner、UTC 小时、执行线程的供应方及原始模型、价格档、是否子线程分组，再计算金额和覆盖数。每个费用分量也保留已估金额和缺价调用数，合并小时桶时两者分别相加。`usage_hourly` 继续随写入更新，保留原有按 token 汇总的口径。账本只存调用事实和 token，价格表更新后小时金额随查询重算。
 
 ### 10.5 索引里的用量
 
@@ -466,6 +466,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - `codex_retained_children`：只有子行消失且 owner 仍有会话行时，才保存账本里该子线程的响应和执行供应方。owner 的费用和 `Db::codex_counted_calls` 都读这份索引快照，子行重新出现时使用子行的调用。子线程自己的查询 `Db::codex_calls` 仍只读 `codex_calls`。
 - `codex_rollouts`：§10.3 的读进度。
 - `sessions.usage_owner`：§10.2。
+- 取会话行时按 `codex_calls.session_id` 查本线程是否有自己的调用。只有子线程调用的父线程仍在 Metadata 单列其 `tokens_used` 客户端标量；API 估价与用量注明来自子线程，Usage 和 Today 均按账本归属计入子响应。
 - `Db::refresh_codex_usage` 统一重算 Codex 会话行的用量和 Ctx：
   - `tokens_in` = 普通输入，`tokens_cache_read` / `tokens_cache_write` 只算拆得开的调用，`tokens_out` = output（含 reasoning）；
   - `cost_usd` 是有依据的已估金额，完全未知时为空。`codex_usage` 保存完整、部分、未知的调用数和按执行供应方、原始模型、价格档分组的用量。已知金额最高的模型为主模型，金额全未知时仍可显示实际使用过的模型。

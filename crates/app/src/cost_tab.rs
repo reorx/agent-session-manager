@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use agent_session_core::cost::{CodexComparison, Comparison, compare, compare_codex};
 use agent_session_core::format::{fmt_change, fmt_tokens, fmt_usd};
-use agent_session_core::model::{CodexCall, CodexSessionCost, CostCoverage, SessionId};
+use agent_session_core::model::{CodexCall, CodexSessionCost, CodexTotals, CostCoverage, SessionId};
 use agent_session_core::pricing::{CURRENT_MODELS, EARLIER_MODELS, LONG_PROMPT, OPENAI_MODELS, ModelPrice, display_name, price};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -42,6 +42,10 @@ struct CodexCostData {
 impl CodexCostRead {
     pub fn comparison(&self) -> Option<&CodexComparison> {
         self.result.as_ref()?.as_ref().ok()?.comparison.as_ref()
+    }
+
+    pub fn usage(&self) -> Option<&CodexSessionCost> {
+        self.result.as_ref()?.as_ref().ok().map(|data| &data.usage)
     }
 }
 
@@ -152,9 +156,17 @@ fn notes(c: &Comparison) -> Vec<String> {
 }
 
 pub(crate) fn codex_cost_label(coverage: CostCoverage) -> String {
-    let amount = coverage.estimated_usd.map_or_else(|| "—".into(), fmt_usd);
+    let amount = if coverage.partial + coverage.unknown > 0 {
+        crate::usage_data::partial_cost(coverage.estimated_usd.unwrap_or_default(), 0.01, fmt_usd)
+    } else {
+        coverage.estimated_usd.map_or_else(|| "—".into(), fmt_usd)
+    };
     let coverage = crate::usage_data::coverage_note(coverage);
     if coverage.is_empty() { amount } else { format!("{amount} · {coverage}") }
+}
+
+pub(crate) fn codex_model_tokens(t: CodexTotals) -> String {
+    crate::usage_data::codex_tokens_line(t.responses, t.input + t.cache_read + t.cache_write, t.output, t.cache_read, t.unsplit)
 }
 
 impl AppRoot {
@@ -331,12 +343,15 @@ impl AppRoot {
         let usage = &data.usage;
         body = body.child(section_label("API-equivalent estimate"))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(codex_cost_label(usage.cost)))
+            .when(row.codex.as_deref().is_some_and(|s| s.has_codex_client_total()), |body| {
+                body.child(note("These API calls ran in subagents. This thread has a client token total in Metadata.".into()))
+            })
             .children(usage.models.iter().map(|model| {
                 let t = model.totals;
                 let label = format!("{} · {}", model.model.as_deref().unwrap_or("Unknown model"), model.model_provider.as_deref().unwrap_or("Unknown provider"));
                 v_flex().gap(px(2.)).border_t_1().border_color(style::hairline()).pt(px(5.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                    .child(note(format!("{} calls · In {} · Cache read {} · Out {}", t.responses, fmt_tokens(t.input + t.cache_read + t.cache_write), fmt_tokens(t.cache_read), fmt_tokens(t.output))))
+                    .child(note(codex_model_tokens(t)))
                     .child(note(codex_cost_label(t.cost)))
             }));
         if let Some(c) = &data.comparison {

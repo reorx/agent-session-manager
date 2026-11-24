@@ -73,9 +73,8 @@ pub struct SessionTableDelegate {
     sort: Option<(SharedString, ColumnSort)>,
     /// Cost of the rows in `ix` (the status bar shows it).
     pub shown_cost: f64,
-    /// Codex calls with incomplete pricing in the cost shown by the status bar.
-    pub shown_cost_gaps: u64,
-    pub shown_cost_known: bool,
+    /// The cost shown by the status bar omits unpriced usage.
+    pub shown_cost_incomplete: bool,
     /// Model the Cost tab prices sessions as, while it is open: the status bar then also shows
     /// what the rows in `ix` would cost with it as their main model.
     compare_model: Option<SharedString>,
@@ -136,8 +135,7 @@ impl SessionTableDelegate {
             active_ids: None,
             sort: None,
             shown_cost: 0.0,
-            shown_cost_gaps: 0,
-            shown_cost_known: false,
+            shown_cost_incomplete: false,
             compare_model: None,
             projection: None,
             last_filter_ms: 0,
@@ -337,8 +335,9 @@ impl SessionTableDelegate {
         let t = Instant::now();
         self.ix = (0..self.rows.len()).filter(|i| self.shows(&self.rows[*i])).collect();
         self.shown_cost = 0.0;
-        self.shown_cost_gaps = 0;
-        self.shown_cost_known = false;
+        self.shown_cost_incomplete = false;
+        let mut has_codex = false;
+        let mut claude_unpriced = false;
         for row in self.ix.iter().map(|&i| &self.rows[i]) {
             let codex = row.codex.as_deref();
             if codex.and_then(|s| s.usage_owner.as_ref()).filter(|id| **id != row.session_id)
@@ -348,12 +347,16 @@ impl SessionTableDelegate {
             }
             if let Some(cost) = row.cost {
                 self.shown_cost += cost;
-                self.shown_cost_known = true;
             }
-            if let Some(usage) = codex.and_then(|s| s.codex_usage.as_ref()) {
-                self.shown_cost_gaps += usage.cost.partial + usage.cost.unknown;
+            if let Some(summary) = codex {
+                has_codex = true;
+                self.shown_cost_incomplete |= summary.has_codex_client_total()
+                    || summary.codex_usage.as_ref().is_none_or(|usage| usage.cost.complete_usd().is_none());
+            } else {
+                claude_unpriced |= !row.unpriced.is_empty();
             }
         }
+        self.shown_cost_incomplete |= has_codex && claude_unpriced;
         self.project();
         match self.sort.clone() {
             Some((key, sort)) => self.sort(&key, sort),
@@ -377,8 +380,13 @@ impl SessionTableDelegate {
     /// Sums over the shown rows whose main model has a price, so both sides cover the same calls.
     fn project(&mut self) {
         self.projection = self.compare_model.as_ref().map(|target| {
-            let mut p = Projection { target: target.clone(), actual: 0.0, predicted: 0.0 };
-            for c in self.ix.iter().filter_map(|i| compare(&self.rows[*i].model_usage, target)) {
+            let mut p = Projection { target: target.clone(), actual: 0.0, predicted: 0.0, claude_subtotal: false };
+            for row in self.ix.iter().map(|&i| &self.rows[i]) {
+                if row.is_codex() {
+                    p.claude_subtotal = true;
+                    continue;
+                }
+                let Some(c) = compare(&row.model_usage, target) else { continue };
                 if let Some(actual) = c.actual_total() {
                     p.actual += actual;
                     p.predicted += c.predicted_total();
@@ -511,6 +519,7 @@ pub struct Projection {
     pub target: SharedString,
     pub actual: f64,
     pub predicted: f64,
+    pub claude_subtotal: bool,
 }
 
 /// A context menu label with its shortcut on the right.

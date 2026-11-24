@@ -5,12 +5,13 @@ use std::path::Path;
 
 use agent_session_core::claude::paths::encode_project_path;
 use agent_session_core::model::{CodexHourly, CodexTotals, CostCoverage, Provider, SessionId, UNKNOWN_PROJECT};
-use agent_session_core::pricing::{self, CodexCostLines};
+use agent_session_core::pricing::{self, CodexCostBreakdown};
+use agent_session_core::format::fmt_tokens;
 use agent_session_core::session::{SessionKind, codex_kind};
 use agent_session_core::usage::{self, CodexSessionUsage, CodexUsageData, ProjectEntry, Span, Totals, UsageData};
 use chrono::{NaiveDate, TimeZone};
 
-use crate::model::{Kind, Source, UNKNOWN_PROJECT_NAME};
+use crate::model::{Kind, ModelEntry, Source, UNKNOWN_PROJECT_NAME};
 use crate::resident::thousands;
 use crate::usage_view::UsageQuery;
 
@@ -19,7 +20,7 @@ pub struct UsageTotals {
     pub responses: u64,
     pub claude: Totals,
     pub codex: CodexTotals,
-    pub codex_lines: CodexCostLines,
+    pub codex_breakdown: CodexCostBreakdown,
 }
 
 impl UsageTotals {
@@ -27,7 +28,7 @@ impl UsageTotals {
         self.responses += other.responses;
         self.claude.add(&other.claude);
         self.codex.add(other.codex);
-        self.codex_lines.add(other.codex_lines);
+        self.codex_breakdown.add(other.codex_breakdown);
     }
 
     pub fn input(self) -> u64 {
@@ -56,7 +57,8 @@ impl UsageTotals {
     pub fn known_cost(self) -> f64 { self.claude.cost.total() + self.codex.cost.estimated_usd.unwrap_or_default() }
 
     pub fn visible_cost(self) -> Option<f64> {
-        if self.responses == 0 { Some(0.0) } else { self.coverage().estimated_usd }
+        let coverage = self.coverage();
+        if self.responses == 0 { Some(0.0) } else { coverage.complete_usd().or(positive_estimate(coverage)) }
     }
 
     pub fn cost_label(self, fmt: impl FnOnce(f64) -> String) -> String {
@@ -64,12 +66,11 @@ impl UsageTotals {
     }
 
     pub fn marked_cost(self, fmt: impl FnOnce(f64) -> String) -> String {
-        let cost = self.cost_label(fmt);
         let coverage = self.coverage();
-        if coverage.estimated_usd.is_some() && coverage.partial + coverage.unknown > 0 {
-            format!("{cost}*")
+        if coverage.partial + coverage.unknown > 0 {
+            partial_cost(coverage.estimated_usd.unwrap_or_default(), 0.01, fmt)
         } else {
-            cost
+            self.cost_label(fmt)
         }
     }
 }
@@ -82,13 +83,52 @@ impl From<Totals> for UsageTotals {
 
 impl From<&CodexHourly> for UsageTotals {
     fn from(hour: &CodexHourly) -> Self {
-        Self { responses: hour.totals.responses, codex: hour.totals, codex_lines: hour.cost_lines, ..Default::default() }
+        Self { responses: hour.totals.responses, codex: hour.totals, codex_breakdown: hour.cost_breakdown, ..Default::default() }
     }
+}
+
+fn positive_estimate(coverage: CostCoverage) -> Option<f64> {
+    coverage.estimated_usd.filter(|&amount| amount > 0.0)
+}
+
+pub fn partial_cost(usd: f64, smallest_unit: f64, fmt: impl FnOnce(f64) -> String) -> String {
+    if usd <= 0.0 {
+        "—".into()
+    } else if usd < smallest_unit {
+        format!("<{}*", fmt(smallest_unit))
+    } else {
+        format!("{}*", fmt(usd))
+    }
+}
+
+pub fn cache_bucket_tokens(known: u64, unsplit: u64) -> String {
+    if unsplit == 0 {
+        return fmt_tokens(known);
+    }
+    let (unit, suffix) = match known {
+        0 => return "—".into(),
+        1..=999 => return format!("≥{known}"),
+        1_000..=999_999 => (1_000, "k"),
+        1_000_000..=999_999_999 => (1_000_000, "M"),
+        _ => (1_000_000_000, "B"),
+    };
+    let whole = known / unit;
+    let decimal = (known % unit) / (unit / 10);
+    if decimal == 0 { format!("≥{whole}{suffix}") } else { format!("≥{whole}.{decimal}{suffix}") }
+}
+
+pub fn codex_tokens_line(responses: u64, input: u64, output: u64, cache_read: u64, unsplit: u64) -> String {
+    let read = cache_bucket_tokens(cache_read, unsplit);
+    let mut line = format!("{responses} calls · In {} · Cache read {read} · Out {}", fmt_tokens(input), fmt_tokens(output));
+    if unsplit > 0 {
+        line.push_str(&format!(" · {} calls missing input split", thousands(unsplit)));
+    }
+    line
 }
 
 pub fn coverage_note(coverage: CostCoverage) -> String {
     let mut notes = Vec::new();
-    if coverage.estimated_usd.is_some() && coverage.partial + coverage.unknown > 0 {
+    if positive_estimate(coverage).is_some() && coverage.partial + coverage.unknown > 0 {
         notes.push("estimated subtotal".into());
     }
     if coverage.partial > 0 {
@@ -205,7 +245,7 @@ impl UsageScope<'_> {
 
     fn visit(&self, accepts_hour: impl Fn(i64) -> bool, mut visit: impl FnMut(Provider, &Owner<'_>, &str, i64, UsageTotals)) {
         let filter = &self.query.filter;
-        if self.query.source.matches(Provider::Claude) {
+        if self.query.source.matches(Provider::Claude) && self.query.model_source.is_none_or(|p| p == Provider::Claude) {
             let selected = filter.model.as_deref().map(pricing::normalize);
             for s in self.claude.sessions.values().filter(|s| filter.accepts(&s.session)) {
                 let owner = Owner {
@@ -223,7 +263,7 @@ impl UsageScope<'_> {
                 }
             }
         }
-        if self.query.source.matches(Provider::Codex) {
+        if self.query.source.matches(Provider::Codex) && self.query.model_source.is_none_or(|p| p == Provider::Codex) {
             for session in self.codex.sessions.values() {
                 if !has_calls(session) || !self.query.kinds.contains(codex_owner_kind(session)) {
                     continue;
@@ -301,13 +341,13 @@ impl UsageScope<'_> {
         totals
     }
 
-    pub fn menus(&self) -> (Vec<ProjectEntry>, Vec<(String, u64)>, [usize; Kind::ALL.len()]) {
+    pub fn menus(&self) -> (Vec<ProjectEntry>, Vec<ModelEntry>, [usize; Kind::ALL.len()]) {
         let mut projects = BTreeMap::new();
         let mut models = BTreeMap::new();
         let mut kinds = [0; Kind::ALL.len()];
         if self.query.source.matches(Provider::Claude) {
             projects.extend(self.claude.project_entries().into_iter().map(|p| (p.key.clone(), p)));
-            models.extend(self.claude.model_entries());
+            models.extend(self.claude.model_entries().into_iter().map(|(model, count)| ((Provider::Claude, model), count)));
             for s in self.claude.sessions.values().filter(|s| s.hours.iter().any(|h| h.responses > 0)) {
                 let kind = SessionKind::from_metadata(s.session.is_background, s.session.entrypoint.as_deref());
                 kinds[Kind::from(kind) as usize] += 1;
@@ -323,10 +363,12 @@ impl UsageScope<'_> {
                 entry.aliases.extend(self.codex_aliases(key));
                 kinds[codex_owner_kind(s) as usize] += 1;
                 for h in s.hours.iter().filter(|h| h.totals.responses > 0 && !h.model.is_empty()) {
-                    *models.entry(h.model.clone()).or_default() += h.totals.responses;
+                    *models.entry((Provider::Codex, h.model.clone())).or_default() += h.totals.responses;
                 }
             }
         }
-        (projects.into_values().collect(), models.into_iter().collect(), kinds)
+        let mut models: Vec<_> = models.into_iter().map(|((source, model), count)| ModelEntry::new(source, &model, count as usize)).collect();
+        ModelEntry::sort(&mut models);
+        (projects.into_values().collect(), models, kinds)
     }
 }

@@ -776,7 +776,10 @@ impl AppRoot {
                     .child(pair_row(meta_pair("Version", mono(&row.version, cx)), meta_pair("Subagents", mono(&row.subagents_fmt, cx))))
                     .when(usage.is_none(), |el| el.child(meta_pair("State model", mono(&row.models, cx))))
                     .when_some(usage, |el, usage| {
-                        let amount = crate::cost_tab::codex_cost_label(usage.cost);
+                        let mut amount = crate::cost_tab::codex_cost_label(usage.cost);
+                        if summary.is_some_and(|s| s.has_codex_client_total()) {
+                            amount.push_str(" · subagent calls");
+                        }
                         el.child(meta_pair("API estimate", mono(&amount.into(), cx)))
                             .child(meta_pair("Tokens", mono(&row.tokens_fmt, cx)))
                             .child(meta_pair("Context", mono(&context, cx)))

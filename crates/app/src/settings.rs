@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use agent_session_core::claude::paths::default_db_path;
+use agent_session_core::model::Provider;
 use anyhow::Result;
 use chrono::NaiveDate;
 use gpui_kit::component::table::ColumnSort;
@@ -52,6 +53,8 @@ pub struct ViewState {
     pub kinds: KindSet,
     /// Main model the table is limited to (`claude-opus-5-5`).
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<Provider>,
     /// What the Cost tab prices the selected session as.
     pub compare_model: Option<String>,
     pub favorites_only: bool,
@@ -90,6 +93,7 @@ impl Default for ViewState {
             show_empty: false,
             kinds: KindSet::default(),
             model: None,
+            model_source: None,
             compare_model: None,
             favorites_only: false,
             hidden_projects: Vec::new(),
@@ -151,6 +155,7 @@ mod tests {
             show_empty: true,
             kinds,
             model: Some("claude-opus-5-5".into()),
+            model_source: Some(Provider::Claude),
             compare_model: Some("claude-sonnet-5-5".into()),
             favorites_only: true,
             hidden_projects: vec!["-Users-me-Code-probe".into()],

@@ -68,7 +68,10 @@ impl ResidentView {
     pub fn new(today: Option<&UsageTotals>, scans: &ScanRecord, scanning: bool) -> Self {
         ResidentView {
             title: match today {
-                Some(t) if t.codex.responses > 0 => t.marked_cost(|cost| title(Some(cost))),
+                Some(t) if t.codex.responses > 0 && t.coverage().complete_usd().is_none() => {
+                    crate::usage_data::partial_cost(t.known_cost(), 1.0, |cost| title(Some(cost)))
+                }
+                Some(t) if t.codex.responses > 0 => title(Some(t.known_cost())),
                 _ => title(today.map(|t| t.claude.cost.total())),
             },
             today: menu_today(today),

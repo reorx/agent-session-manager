@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use agent_session_core::model::SessionId;
+use agent_session_core::model::{Provider, SessionId};
 use agent_session_core::usage::{Span, day_start_ms, range_span, usage_day};
 use chrono::{Days, Local};
 use gpui_kit::*;
@@ -68,13 +68,13 @@ impl AppRoot {
     }
 
     /// The sessions with a call in `range`, of `model` when one is given, by the usage data.
-    pub(crate) fn active_ids_in(&self, range: ActiveRange, model: Option<&str>, source: Source) -> Arc<HashSet<SharedString>> {
+    pub(crate) fn active_ids_in(&self, range: ActiveRange, model: Option<&str>, model_source: Option<Provider>, source: Source) -> Arc<HashSet<SharedString>> {
         let span = span_of(range);
         let mut ids = HashSet::new();
-        if source != Source::Codex {
+        if source.matches(Provider::Claude) && model_source.is_none_or(|p| p == Provider::Claude) {
             ids.extend(self.usage.active_sessions(span, model).into_iter().map(|id| SharedString::from(id.to_string())));
         }
-        if source != Source::Claude {
+        if source.matches(Provider::Codex) && model_source.is_none_or(|p| p == Provider::Codex) {
             ids.extend(self.codex_usage.sessions.values().filter(|session| session.hours.iter().any(|h| {
                 h.totals.responses > 0 && span.contains_hour(h.hour) && model.is_none_or(|name| name == h.model)
             })).map(|s| SharedString::from(SessionId::codex(&s.id).row_key().to_string())));
@@ -84,7 +84,7 @@ impl AppRoot {
 
     /// The Active set `filter` asks for: its days, its model.
     pub(crate) fn active_ids_for(&self, filter: &Filter) -> Option<Arc<HashSet<SharedString>>> {
-        filter.active.map(|range| self.active_ids_in(range, filter.model.as_deref(), filter.source))
+        filter.active.map(|range| self.active_ids_in(range, filter.model.as_deref(), filter.model_source, filter.source))
     }
 
     /// New usage came in: the sessions active in the Active filter's days again. True when they
@@ -163,10 +163,10 @@ impl AppRoot {
     fn calls_in_active_days(&self, filter: &Filter, id: &str, cx: &App) -> CallsInRange {
         let Some(range) = filter.active else { return CallsInRange::Picked };
         if self.table.read(cx).delegate().is_active(id)
-            || (filter.source != Source::All && self.active_ids_in(range, filter.model.as_deref(), Source::All).contains(id))
+            || (filter.source != Source::All && self.active_ids_in(range, filter.model.as_deref(), filter.model_source, Source::All).contains(id))
         {
             CallsInRange::Picked
-        } else if filter.model.is_some() && self.active_ids_in(range, None, Source::All).contains(id) {
+        } else if filter.model.is_some() && self.active_ids_in(range, None, None, Source::All).contains(id) {
             CallsInRange::OtherModels
         } else {
             CallsInRange::None

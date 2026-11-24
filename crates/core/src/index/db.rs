@@ -196,7 +196,9 @@ const SESSION_COLUMNS: &str = "s.provider, s.native_id, s.id_known, p.key, s.enc
      s.user_msg_count, s.assistant_msg_count, s.tool_use_count, s.subagent_count, s.file_size, \
      s.total_cost_usd, s.duration_ms, s.lines_added, s.lines_removed, s.pr_url, s.models, \
      s.cost_usd, s.tokens_in, s.tokens_out, s.tokens_cache_read, s.tokens_cache_write, s.unpriced_models, \
-     s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data, s.usage_owner, s.codex_usage, s.codex_context_window";
+     s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data, s.usage_owner, s.codex_usage, s.codex_context_window, \
+     CASE WHEN s.provider = 'codex' AND s.codex_usage IS NOT NULL THEN \
+         EXISTS (SELECT 1 FROM codex_calls c WHERE c.session_id = s.id) ELSE 0 END";
 /// The tables `SESSION_COLUMNS` are read from.
 const SESSION_FROM: &str = "sessions s JOIN projects p ON p.id = s.project_id LEFT JOIN codex_threads ct ON ct.session_id = s.id";
 
@@ -1565,6 +1567,7 @@ fn row_to_session(r: &Row) -> rusqlite::Result<SessionSummary> {
         usage_owner: r.get::<_, Option<String>>(44)?.map(|key| SessionId::from_row_key(&key)),
         codex_usage: r.get::<_, Option<String>>(45)?.and_then(|data| serde_json::from_str(&data).ok()),
         codex_context_window: tokens(46)?,
+        codex_has_own_usage: r.get(47)?,
     })
 }
 

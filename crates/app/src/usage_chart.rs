@@ -215,9 +215,8 @@ pub fn tip<T: TimeZone>(chart: &ChartData, ix: usize, tz: &T) -> Option<Tip> {
     }
     // the hit rate is a line, not a stack: the tooltip still says what each model cost
     let unit = if chart.metric == Metric::HitRate { Metric::Cost } else { chart.metric };
-    let codex = slot.totals.codex.responses > 0;
     let value = |t: &UsageTotals| {
-        if unit == Metric::Cost && (codex || t.codex.responses > 0) {
+        if unit == Metric::Cost && chart.strict_cost {
             t.marked_cost(fmt_money).into()
         } else {
             fmt_metric(unit, metric_value(t, unit).unwrap_or(0.0)).into()
@@ -235,7 +234,7 @@ pub fn tip<T: TimeZone>(chart: &ChartData, ix: usize, tz: &T) -> Option<Tip> {
             lines.push(("In · hit · Out".into(), format!("{} · {hit} · {}", fmt_tokens(input), fmt_tokens(t.output())).into()));
         }
         lines.push(("Calls".into(), thousands(t.responses).into()));
-        if t.codex.responses > 0 {
+        if chart.strict_cost {
             let coverage = coverage_note(t.coverage());
             if !coverage.is_empty() {
                 lines.push(("Estimate".into(), coverage.into()));

@@ -685,9 +685,16 @@ pub struct SessionSummary {
     /// Effective Codex context window for the last call, including any catalog fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_context_window: Option<u64>,
+    /// Whether the index contains a call executed by this thread itself.
+    #[serde(skip, default)]
+    pub codex_has_own_usage: bool,
 }
 
 impl SessionSummary {
+    pub fn has_codex_client_total(&self) -> bool {
+        !self.codex_has_own_usage && self.codex.as_ref().and_then(|t| t.tokens_used).is_some()
+    }
+
     fn empty(id: &str, encoded_dir: &str) -> Self {
         SessionSummary {
             id: SessionId::claude(id),
@@ -739,6 +746,7 @@ impl SessionSummary {
             usage_owner: None,
             codex_usage: None,
             codex_context_window: None,
+            codex_has_own_usage: false,
         }
     }
 
@@ -1410,8 +1418,8 @@ pub struct CodexHourly {
     pub tier: crate::pricing::PromptTier,
     pub sub: bool,
     pub totals: CodexTotals,
-    /// Known amounts by token bucket, from the same calls as `totals.cost`.
-    pub cost_lines: crate::pricing::CodexCostLines,
+    /// Amount and pricing gaps by token bucket, from the same calls as `totals.cost`.
+    pub cost_breakdown: crate::pricing::CodexCostBreakdown,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

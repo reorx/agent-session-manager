@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use agent_session_core::format::{fmt_tokens, fmt_usd};
+use agent_session_core::format::fmt_usd;
 use agent_session_core::model::{Provider, Reader, SessionId};
 use gpui_kit::component::ResizableState;
 use gpui_kit::component::{h_flex, v_flex};
@@ -98,16 +98,26 @@ impl AppRoot {
         self.usage_drawer.ledger_only = Some(id);
     }
 
+    pub(crate) fn ledger_drawer_totals(&self, id: &SessionId) -> UsageTotals {
+        let mut totals = UsageTotals::default();
+        for hour in self.codex_usage.sessions.get(id.native()).into_iter().flat_map(|s| &s.hours) {
+            totals.add(hour.into());
+        }
+        totals
+    }
+
+    pub(crate) fn ledger_drawer_tokens(totals: UsageTotals) -> String {
+        crate::usage_data::codex_tokens_line(totals.responses, totals.input(), totals.output(), totals.cache_read(), totals.codex.unsplit)
+    }
+
     pub(crate) fn render_usage_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(id) = self.usage_drawer.ledger_only.clone() else { return self.render_detail(cx).into_any_element() };
         let owner = self.codex_usage.sessions.get(id.native());
         let title = owner.and_then(|s| s.thread.as_ref()).and_then(|t| t.title.as_deref()).filter(|t| !t.trim().is_empty()).unwrap_or(id.native());
-        let mut totals = UsageTotals::default();
-        for hour in owner.into_iter().flat_map(|s| &s.hours) {
-            totals.add(hour.into());
-        }
+        let totals = self.ledger_drawer_totals(&id);
         let amount = if totals.responses == 0 { "—".into() } else { totals.marked_cost(fmt_usd) };
         let coverage = coverage_note(totals.coverage());
+        let tokens = Self::ledger_drawer_tokens(totals);
         let title = SharedString::from(title.to_owned());
         let native = id.native().to_owned();
         v_flex().w_full().p(px(14.)).gap(px(8.))
@@ -122,7 +132,7 @@ impl AppRoot {
             .child(div().text_color(style::muted()).child("Session unavailable in the table · All recorded usage"))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("API-equivalent estimate {amount}")))
             .when(!coverage.is_empty(), |el| el.child(div().text_color(style::warn()).child(coverage)))
-            .child(div().child(format!("{} calls · In {} · Cache read {} · Out {}", totals.responses, fmt_tokens(totals.input()), fmt_tokens(totals.cache_read()), fmt_tokens(totals.output()))))
+            .child(div().child(tokens))
             .into_any_element()
     }
 

@@ -419,9 +419,7 @@ impl CodexLedger {
             let key = (owner, hour, model.clone(), call.model_provider.clone(), tier, sub);
             let hour = hours.entry(key).or_insert_with(|| CodexHourly { hour, model, model_provider: call.model_provider, tier, sub, ..Default::default() });
             hour.totals.record(&call.tokens, lines);
-            if lines.total().is_some() {
-                hour.cost_lines.add(lines);
-            }
+            hour.cost_breakdown.record(lines);
         }
         for ((owner, ..), hour) in hours {
             out.entry(owner.clone()).or_insert_with(|| CodexSessionUsage { id: owner, ..Default::default() }).hours.push(hour);

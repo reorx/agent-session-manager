@@ -359,6 +359,7 @@ impl AppRoot {
             show_empty: saved.show_empty,
             kinds: saved.kinds,
             model: saved.model.clone().map(Into::into),
+            model_source: saved.model.as_ref().and(saved.model_source),
             favorites_only: saved.favorites_only,
             hidden_projects: saved.hidden_projects.iter().cloned().map(Into::into).collect(),
             // a jump from Usage is not kept across a restart: its range came from that moment
@@ -907,6 +908,7 @@ impl AppRoot {
             show_empty: delegate.filter().show_empty,
             kinds: delegate.filter().kinds,
             model: delegate.filter().model.as_ref().map(|m| m.to_string()),
+            model_source: delegate.filter().model_source,
             compare_model: Some(self.compare_model.to_string()),
             favorites_only: delegate.filter().favorites_only,
             hidden_projects: delegate.filter().hidden_projects.iter().map(|p| saved_project_name(p, delegate.rows.iter())).collect::<BTreeSet<_>>().into_iter().collect(),
@@ -1789,12 +1791,16 @@ impl AppRoot {
     fn status_counts(&self, cx: &App) -> String {
         let delegate = self.table.read(cx).delegate();
         let (shown, total, cost) = (delegate.ix.len(), delegate.rows.len(), delegate.shown_cost);
-        let projection = delegate.projection().map(|p| format!(" · {} {} ({})", display_name(&p.target), fmt_usd(p.predicted), fmt_change(p.actual, p.predicted))).unwrap_or_default();
-        let cost = match (delegate.shown_cost_gaps, delegate.shown_cost_known) {
-            (0, _) => fmt_usd(cost),
-            (_, true) => format!("{}*", fmt_usd(cost)),
-            (_, false) => "—".into(),
-        };
+        let projection = delegate.projection().map(|p| {
+            let target = display_name(&p.target);
+            if p.claude_subtotal {
+                let amount = crate::usage_data::partial_cost(p.predicted, 0.01, fmt_usd);
+                format!(" · {target} {amount} (Claude subtotal)")
+            } else {
+                format!(" · {target} {} ({})", fmt_usd(p.predicted), fmt_change(p.actual, p.predicted))
+            }
+        }).unwrap_or_default();
+        let cost = if delegate.shown_cost_incomplete { crate::usage_data::partial_cost(cost, 0.01, fmt_usd) } else { fmt_usd(cost) };
         format!("{shown} / {total} sessions · {cost}{projection}")
     }
 

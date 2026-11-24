@@ -248,19 +248,6 @@ pub struct CodexCostLines {
 }
 
 impl CodexCostLines {
-    pub fn add(&mut self, other: Self) {
-        for (total, value) in [
-            (&mut self.input, other.input),
-            (&mut self.cache_read, other.cache_read),
-            (&mut self.cache_write, other.cache_write),
-            (&mut self.output, other.output),
-        ] {
-            if let Some(value) = value {
-                *total.get_or_insert(0.0) += value;
-            }
-        }
-    }
-
     pub fn complete(self) -> bool {
         [self.input, self.cache_read, self.cache_write, self.output].into_iter().all(|usd| usd.is_some())
     }
@@ -270,6 +257,41 @@ impl CodexCostLines {
     pub fn total(self) -> Option<f64> {
         let total: f64 = [self.input, self.cache_read, self.cache_write, self.output].into_iter().flatten().sum();
         (self.complete() || total > 0.0).then_some(total)
+    }
+}
+
+/// Known dollars and missing prices for a single token bucket across responses.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CodexCostBucket {
+    pub usd: f64,
+    pub missing: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CodexCostBreakdown {
+    pub input: CodexCostBucket,
+    pub cache_read: CodexCostBucket,
+    pub cache_write: CodexCostBucket,
+    pub output: CodexCostBucket,
+}
+
+impl CodexCostBreakdown {
+    pub(crate) fn record(&mut self, lines: CodexCostLines) {
+        let bucket = |usd: Option<f64>| CodexCostBucket { usd: usd.unwrap_or_default(), missing: u64::from(usd.is_none()) };
+        self.add(Self {
+            input: bucket(lines.input), cache_read: bucket(lines.cache_read),
+            cache_write: bucket(lines.cache_write), output: bucket(lines.output),
+        });
+    }
+
+    pub fn add(&mut self, other: Self) {
+        for (total, bucket) in [
+            (&mut self.input, other.input), (&mut self.cache_read, other.cache_read),
+            (&mut self.cache_write, other.cache_write), (&mut self.output, other.output),
+        ] {
+            total.usd += bucket.usd;
+            total.missing += bucket.missing;
+        }
     }
 }
 
