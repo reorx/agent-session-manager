@@ -3916,6 +3916,43 @@ fn codex_app_r1_table_compares_unknown_subtotal_and_known_zero(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn codex_app_r2_visible_scalar_child_makes_the_parent_subtotal_incomplete(cx: &mut TestAppContext) {
+    let parent_id = cid(0x64);
+    let child_id = cid(0x65);
+    let parent_key = codex_key(&parent_id);
+    let child_key = codex_key(&child_id);
+    let h = launch_with(cx, |dir| {
+        let conn = copy_codex_usage(dir);
+        let rollout: String = conn.query_row("SELECT rollout_path FROM threads WHERE id = ?1", [&child_id], |r| r.get(0)).unwrap();
+        std::fs::remove_file(format!("{rollout}.zst")).unwrap();
+    });
+    let (parent, child) = h.app.read_with(cx, |app, cx| {
+        let table = app.table.read(cx).delegate();
+        (table.row_by_id(&parent_key).unwrap().clone(), table.row_by_id(&child_key).unwrap().clone())
+    });
+    let parent_cost = parent.cost.unwrap();
+    assert!((parent_cost - 0.0047).abs() < 1e-9);
+    assert_eq!(parent.codex.as_ref().unwrap().codex_usage.as_ref().unwrap().cost.complete, 2);
+    let child_summary = child.codex.as_ref().unwrap();
+    assert_eq!(child_summary.usage_owner.as_ref().unwrap().row_key(), parent_key);
+    assert_eq!(child_summary.codex.as_ref().unwrap().tokens_used, Some(1000));
+    assert!(child_summary.codex_usage.is_none());
+    assert_eq!(child.cost_fmt, "—");
+    shows_empty(cx, &h);
+
+    let mut status = |rows| {
+        h.app.update(cx, |app, cx| app.table.update(cx, |table, _| table.delegate_mut().set_rows(rows)));
+        h.app.read_with(cx, |app, cx| (app.table.read(cx).delegate().shown_cost, app.status_counts(cx)))
+    };
+    let actual = [status(vec![parent.clone()]), status(vec![child.clone()]), status(vec![parent, child])];
+    assert_eq!(actual, [
+        (parent_cost, "1 / 1 sessions · $0.00".into()),
+        (0.0, "1 / 1 sessions · —".into()),
+        (parent_cost, "2 / 2 sessions · <$0.01*".into()),
+    ]);
+}
+
+#[gpui_kit::test]
 fn codex_app_r1_cost_model_reports_the_fixture_cache_read_as_a_lower_bound(cx: &mut TestAppContext) {
     use crate::detail::DetailTab;
     use crate::model::Source;

@@ -61,17 +61,17 @@ impl UsageTotals {
         if self.responses == 0 { Some(0.0) } else { coverage.complete_usd().or(positive_estimate(coverage)) }
     }
 
-    pub fn cost_label(self, fmt: impl FnOnce(f64) -> String) -> String {
-        self.visible_cost().map_or_else(|| "—".into(), fmt)
-    }
-
     pub fn marked_cost(self, fmt: impl FnOnce(f64) -> String) -> String {
         let coverage = self.coverage();
         if coverage.partial + coverage.unknown > 0 {
             partial_cost(coverage.estimated_usd.unwrap_or_default(), 0.01, fmt)
         } else {
-            self.cost_label(fmt)
+            self.visible_cost().map_or_else(|| "—".into(), fmt)
         }
+    }
+
+    pub fn cost_shares_known(self) -> bool {
+        self.codex.responses == 0 || self.coverage().complete_usd().is_some()
     }
 }
 

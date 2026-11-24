@@ -118,6 +118,7 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 
 - Claude 在启动时发全量，扫描后按写过的 session 替换。Rebuild 后界面继续保留账本中的用量（`a_rebuild_does_not_drop_usage_the_ui_already_has`）。
 - Codex 第一次读和账本有外部提交时发全量，其余竞争已由账本处理，store 只发本连接提交影响的新旧 owner。旧 owner 失去所有小时和客户端标量时收到空条目，界面清掉它的旧桶。同一次调用始终只进入一个 owner 的小时桶。
+- 会话表状态栏按可见行合计。Codex 父子同时可见时，已归入父行的调用只计一次。子线程独有且无法计价的客户端标量仍使合计标为不完整。
 - `roll_day` → `refresh_today` 在主线程合计两种来源的 `[今天 4:00, 下一个 UTC 整点)`。小时桶以 UTC 整点存放。全局的状态栏与菜单栏共用金额和覆盖口径。有 Codex 调用时，部分估价加 `*`，全部无法估价时显示 `—`。只有 Claude 调用时，显示原费用和未计价次数。
 - **用量日**（`AppRoot::usage_day`，4:00 起）是会话表时间预设、日期选择器快捷项和今天的唯一依据。它不在 render 里算：`roll_day` 在收到用量或扫描结束、窗口激活、定时器醒来时检查，换了日就重新应用时间过滤（`set_range`），再重算今天。所以跨过 4:00 后，最迟到下一次检查（不超过 10 分钟）才换日
 - `UsageUnavailable` 时状态栏显示 `Today —`。任一来源可读时继续显示能取得的汇总，开机等待账本时先隐藏 Today。
@@ -128,7 +129,7 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 
 - **Usage 的界面数据来自一份快照**（`usage_view.rs` 的 `UsageSnapshot`），由 `UsageSnapshot::build_mixed` 根据两个账本、查询、当前时间和时区生成。切到 Usage、`roll_day`、Project / Kind / Model / Source 变化、范围或指标变化时会调用 `refresh_usage`。会话表可见时直接返回；快照内容和上一份相同则复用。
 - **过滤与会话表共用**。Project 和 Kind 按会话（Codex 按 owner），Model 按实际调用，Source 决定读哪份快照。Claude 模型名仍用 `pricing::normalize`；Codex 保留执行模型名。会话表在未启用 Active 时按主模型，Codex 缺少调用模型时用线程报告的模型。可用来源、项目和模型还可来自只有用量而没有会话行的 owner。会话表的 Updated、隐藏项目、空会话和收藏设置独立于 Usage 的统计范围。
-- 混合来源和 Codex 的堆叠图按范围内已估金额选取最多六个模型，其余合计为 Other。仅 Claude 时沿用原模型家族分组。费用明细、卡片和提示框保留估价覆盖，零调用的范围和有调用但全部无法估价的范围分别显示。
+- 混合来源和 Codex 的堆叠图按范围内已估金额选取最多六个模型，其余合计为 Other。仅 Claude 时沿用原模型家族分组。含 Codex 调用的合计显示计价覆盖，各费用桶还检查自身能否拆分。仅含 Claude 调用的合计沿用原格式，包括 By model 有已计价调用时的 `$0.00`。零调用的范围和有调用但全部无法估价的范围分别显示。
 - **Usage 显示时不搜索**：扫描后的整表重读在 Usage 下只记下 `search_stale = Refresh`，在 Usage 里改过滤只记下 `Rerun`（取较重的那个）；回到会话表时 `set_view` 按记下的跑 `refresh_search` 或 `run_search`。原因是 Usage 每分钟扫一次，正则搜索一次可能要几秒，看不见的结果没必要跟着重跑
 - **只属于会话表的动作在 Usage 下直接返回**：收藏（快捷键；抽屉头部的 ★ 是按钮）、Preview 1–4、隐藏项目、显示空 session、命中 / 回合跳转、正则 / 大小写开关。`⌘F` 先切回会话表再聚焦搜索框；Escape 在 Usage 下是 `usage_escape`（抽屉开着先关抽屉，否则 `leave_day` 退出点进去的那一天）；`⌘\` 在 Usage 下开关抽屉（`toggle_drawer`），没打开过 session 时不响应
 - **点选某一天**（`drill_into_day`）只在多天的图上、那天有调用时生效，`range` 变成 `Day`，记下来的 `back` 是点之前的范围；Escape 或小标签的 ✕ 调 `leave_day` 回去。保存视图状态时 `Day` 存成 `back`

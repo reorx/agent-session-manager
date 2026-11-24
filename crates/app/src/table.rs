@@ -339,22 +339,20 @@ impl SessionTableDelegate {
         let mut has_codex = false;
         let mut claude_unpriced = false;
         for row in self.ix.iter().map(|&i| &self.rows[i]) {
-            let codex = row.codex.as_deref();
-            if codex.and_then(|s| s.usage_owner.as_ref()).filter(|id| **id != row.session_id)
-                .and_then(|id| self.row_by_id(id.row_key())).is_some_and(|owner| self.shows(owner))
-            {
-                continue;
-            }
-            if let Some(cost) = row.cost {
-                self.shown_cost += cost;
-            }
-            if let Some(summary) = codex {
+            if let Some(summary) = row.codex.as_deref() {
                 has_codex = true;
-                self.shown_cost_incomplete |= summary.has_codex_client_total()
-                    || summary.codex_usage.as_ref().is_none_or(|usage| usage.cost.complete_usd().is_none());
+                // A client total belongs to the executing thread and is absent from the owner's calls.
+                self.shown_cost_incomplete |= summary.has_codex_client_total();
+                if summary.usage_owner.as_ref().filter(|id| **id != row.session_id)
+                    .and_then(|id| self.row_by_id(id.row_key())).is_some_and(|owner| self.shows(owner))
+                {
+                    continue;
+                }
+                self.shown_cost_incomplete |= summary.codex_usage.as_ref().is_none_or(|usage| usage.cost.complete_usd().is_none());
             } else {
                 claude_unpriced |= !row.unpriced.is_empty();
             }
+            self.shown_cost += row.cost.unwrap_or_default();
         }
         self.shown_cost_incomplete |= has_codex && claude_unpriced;
         self.project();

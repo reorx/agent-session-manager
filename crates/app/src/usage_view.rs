@@ -339,7 +339,6 @@ impl ChartSlot {
 /// What the chart draws, all in the units of `metric` (a fraction for the hit rate).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChartData {
-    pub strict_cost: bool,
     /// One day by the hour (24 bars, 23 or 25 on a DST day), else one bar a day.
     pub hourly: bool,
     pub metric: Metric,
@@ -535,17 +534,16 @@ impl UsageSnapshot {
         let previous = previous_span(q.range, span, now_ms, tz).map(|p| (p, data.series(&[p], 0, |_, _| None).remove(0).totals));
         let comparison = previous.map(|(p, totals)| (comparison_label(q, span, p, tz), totals));
         let t = summary.totals;
-        let mixed = data.dynamic_models();
         UsageSnapshot {
             empty: if t.responses == 0 { Empty::NoCalls } else { Empty::No },
             span: Some(span),
             range_label,
-            cards: cards(&summary, comparison.as_ref(), mixed),
+            cards: cards(&summary, comparison.as_ref()),
             chart,
-            parts: parts(&t, mixed),
+            parts: parts(&t),
             models: models(&summary.by_model, &t, &groups),
-            projects: projects(&summary.by_project, t, mixed, q.filter.project.as_deref()),
-            sessions: summary.by_session.iter().take(TOP_SESSIONS).map(|s| session_line(s, mixed)).collect(),
+            projects: projects(&summary.by_project, t, q.filter.project.as_deref()),
+            sessions: summary.by_session.iter().take(TOP_SESSIONS).map(session_line).collect(),
             totals: t,
         }
     }
@@ -554,7 +552,7 @@ impl UsageSnapshot {
 const CARD_LABELS: [&str; 5] = ["Cost", "In", "Out", "Calls", "Sessions"];
 
 /// The cards for `summary`; `comparison`: what the period before is called and its totals.
-fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>, strict_cost: bool) -> Vec<Card> {
+fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>) -> Vec<Card> {
     let t = &summary.totals;
     let earlier = comparison.filter(|(_, before)| before.responses > 0);
     let compare = |value: f64, before: &dyn Fn(&UsageTotals) -> f64, fmt: &dyn Fn(f64) -> String| -> Vec<(SharedString, Tone)> {
@@ -569,22 +567,23 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>, strict_c
     };
     let coverage = t.coverage();
     let gap = coverage.partial + coverage.unknown;
+    let has_codex = t.codex.responses > 0;
     let mut cost_sub = match earlier {
-        Some((label, before)) if strict_cost
+        Some((label, before)) if (has_codex || before.codex.responses > 0)
             && (gap > 0 || before.coverage().complete_usd().is_none()) =>
         {
-            vec![(format!("{label} {}", before.marked_cost(fmt_money)).into(), Tone::Plain)]
+            vec![(format!("{label} {}", range_cost(*before)).into(), Tone::Plain)]
         }
         _ => compare(t.known_cost(), &|b| b.known_cost(), &fmt_money),
     };
     if gap > 0 {
-        let text = if strict_cost {
+        let text = if has_codex {
             coverage_note(coverage)
         } else {
             format!("{} calls unpriced", thousands(gap))
         };
         cost_sub.push((format!(" · {text}").into(), Tone::Warn));
-    } else if t.codex.responses > 0 {
+    } else if has_codex {
         cost_sub.push((" · API estimate".into(), Tone::Plain));
     }
     let input_sub = match t.hit_rate() {
@@ -597,7 +596,7 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>, strict_c
         None if t.codex.unsplit > 0 => format!("{} calls missing input split", thousands(t.codex.unsplit)),
         None => String::new(),
     };
-    let per_call = if t.responses > 0 && (gap == 0 || !strict_cost) {
+    let per_call = if t.responses > 0 && (gap == 0 || !has_codex) {
         format!("{} per call", fmt_money(t.known_cost() / t.responses as f64))
     } else { String::new() };
     let projects = match summary.by_project.len() {
@@ -606,7 +605,7 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>, strict_c
     };
     let plain = |text: String| if text.is_empty() { Vec::new() } else { vec![(text.into(), Tone::Plain)] };
     vec![
-        Card { label: "Cost".into(), value: range_cost(*t, strict_cost).into(), sub: cost_sub },
+        Card { label: "Cost".into(), value: range_cost(*t).into(), sub: cost_sub },
         Card { label: "In".into(), value: fmt_tokens(t.input()).into(), sub: plain(input_sub) },
         Card { label: "Out".into(), value: fmt_tokens(t.output()).into(), sub: compare(t.output() as f64, &|b| b.output() as f64, &|v| fmt_tokens(v as u64)) },
         Card { label: "Calls".into(), value: thousands(t.responses).into(), sub: plain(per_call) },
@@ -616,10 +615,11 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>, strict_c
 
 /// "Where the money goes": cache read, cache write (both lifetimes), output, uncached input, and
 /// web searches when there were any.
-fn parts(t: &UsageTotals, strict_cost: bool) -> Vec<PartRow> {
+fn parts(t: &UsageTotals) -> Vec<PartRow> {
     let (c, d, k) = (t.claude.cost, t.codex_breakdown, t.claude.tokens);
     let total = t.known_cost();
-    let shares_known = !strict_cost || t.coverage().complete_usd().is_some();
+    let shares_known = t.cost_shares_known();
+    let claude_gaps = if t.codex.responses > 0 { t.claude.unpriced_responses } else { 0 };
     let split_count = |n| cache_bucket_tokens(n, t.codex.unsplit);
     let mut rows = vec![
         (Part::CacheRead, "Cache read", split_count(t.cache_read()), c.cache_read, d.cache_read),
@@ -632,7 +632,7 @@ fn parts(t: &UsageTotals, strict_cost: bool) -> Vec<PartRow> {
     }
     rows.into_iter()
         .map(|(part, name, tokens, claude, codex)| {
-            let missing_prices = codex.missing + if strict_cost { t.claude.unpriced_responses } else { 0 };
+            let missing_prices = codex.missing + claude_gaps;
             let usd = claude + codex.usd;
             PartRow {
                 part, name: name.into(), tokens: tokens.into(), missing_prices,
@@ -654,6 +654,7 @@ fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &
         return Vec::new();
     }
     let cost = total.known_cost();
+    let shares_known = total.cost_shares_known();
     let row = |slot: Option<usize>, name: String, t: &UsageTotals| ModelRow {
         slot,
         name: name.into(),
@@ -661,8 +662,11 @@ fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &
         input: fmt_tokens(t.input()).into(),
         hit: t.hit_rate().map_or("—".into(), fmt_pct).into(),
         output: fmt_tokens(t.output()).into(),
-        cost: if groups.slots.is_some() { t.marked_cost(fmt_money) } else { t.cost_label(fmt_money) }.into(),
-        share: if slot.is_none() { "".into() } else if groups.slots.is_some() && total.coverage().complete_usd().is_none() {
+        // Keep the Claude table's original distinction between an unpriced row and a known zero.
+        cost: if t.codex.responses == 0 && t.responses > 0 && t.claude.unpriced_responses == t.responses {
+            "—".into()
+        } else { range_cost(*t).into() },
+        share: if slot.is_none() { "".into() } else if !shares_known {
             "—".into()
         } else { share(t.known_cost(), cost).into() },
     };
@@ -672,9 +676,10 @@ fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &
 }
 
 /// The `TOP_PROJECTS` most expensive projects, then `N other projects` for the rest.
-fn projects(by_project: &[ProjectTotal], total: UsageTotals, mixed: bool, picked: Option<&str>) -> Vec<ProjectRow> {
+fn projects(by_project: &[ProjectTotal], total: UsageTotals, picked: Option<&str>) -> Vec<ProjectRow> {
     let top = by_project.first().map_or(0.0, |p| p.totals.known_cost());
-    let share_of = |cost| if !mixed || total.coverage().complete_usd().is_some() { share(cost, total.known_cost()) } else { "—".into() };
+    let shares_known = total.cost_shares_known();
+    let share_of = |cost| if shares_known { share(cost, total.known_cost()) } else { "—".into() };
     let mut rows: Vec<ProjectRow> = by_project
         .iter()
         .take(TOP_PROJECTS)
@@ -684,7 +689,7 @@ fn projects(by_project: &[ProjectTotal], total: UsageTotals, mixed: bool, picked
                 key: Some(p.entry.key.clone().into()),
                 name: p.entry.name.clone().into(),
                 fraction: if top > 0.0 { (cost / top) as f32 } else { 0.0 },
-                cost: range_cost(p.totals, mixed).into(),
+                cost: range_cost(p.totals).into(),
                 share: share_of(cost).into(),
                 sessions: thousands(p.entry.sessions as u64).into(),
                 selected: picked.is_some_and(|picked| p.entry.covers(picked)),
@@ -702,7 +707,7 @@ fn projects(by_project: &[ProjectTotal], total: UsageTotals, mixed: bool, picked
             key: None,
             name: format!("{} other projects", rest.len()).into(),
             fraction: 0.0,
-            cost: range_cost(totals, mixed).into(),
+            cost: range_cost(totals).into(),
             share: share_of(totals.known_cost()).into(),
             sessions: thousands(sessions as u64).into(),
             selected: false,
@@ -711,11 +716,11 @@ fn projects(by_project: &[ProjectTotal], total: UsageTotals, mixed: bool, picked
     rows
 }
 
-fn range_cost(totals: UsageTotals, strict_cost: bool) -> String {
-    if strict_cost { totals.marked_cost(fmt_money) } else { fmt_money(totals.known_cost()) }
+fn range_cost(totals: UsageTotals) -> String {
+    if totals.codex.responses > 0 { totals.marked_cost(fmt_money) } else { fmt_money(totals.known_cost()) }
 }
 
-fn session_line(s: &SessionTotal, mixed: bool) -> SessionLine {
+fn session_line(s: &SessionTotal) -> SessionLine {
     SessionLine {
         id: s.id.row_key().to_owned().into(),
         source: s.id.provider(),
@@ -723,7 +728,7 @@ fn session_line(s: &SessionTotal, mixed: bool) -> SessionLine {
         title: if s.title.trim().is_empty() { "(untitled)".into() } else { s.title.clone().into() },
         project: s.project_name.clone().into(),
         input: fmt_tokens(s.totals.input()).into(),
-        cost: range_cost(s.totals, mixed).into(),
+        cost: range_cost(s.totals).into(),
         listed: true,
     }
 }
@@ -817,7 +822,6 @@ fn chart<T: TimeZone>(data: &UsageScope, groups: &ModelGroups, span: Span, now_m
         label
     };
     ChartData {
-        strict_cost: data.dynamic_models(),
         hourly,
         metric,
         title: if hourly { "By hour" } else { "By day" }.into(),
@@ -898,8 +902,10 @@ fn day_chart<T: TimeZone>(data: &UsageScope, groups: &ModelGroups, span: Span, t
     let series = data.series(&days.iter().map(|(_, s)| *s).collect::<Vec<_>>(), groups.names.len(), |source, name| groups.slot(source, name));
     let values: Vec<f64> = series.iter().map(|t| metric_value(&t.totals, data.query.metric).unwrap_or(0.0)).collect();
     let average = moving_average(&values, AVERAGE_DAYS);
-    let strict_cost = data.query.metric == Metric::Cost && data.dynamic_models();
-    let complete: Vec<_> = series.iter().map(|s| s.totals.responses == 0 || s.totals.coverage().complete_usd().is_some()).collect();
+    let coverage: Vec<_> = series.iter().map(|s| {
+        let t = s.totals;
+        (t.codex.responses > 0, t.responses == 0 || t.coverage().complete_usd().is_some())
+    }).collect();
     days.into_iter()
         .zip(series)
         .zip(average)
@@ -910,7 +916,10 @@ fn day_chart<T: TimeZone>(data: &UsageScope, groups: &ModelGroups, span: Span, t
             let mut slot = slot_of(span, label, day, t);
             slot.weekend = matches!(day.weekday(), Weekday::Sat | Weekday::Sun);
             slot.partial = day == today;
-            let covered = !strict_cost || complete[ix.saturating_sub(lead as usize)..=ix].iter().all(|&ok| ok);
+            let window = &coverage[ix - lead as usize..=ix];
+            let covered = data.query.metric != Metric::Cost
+                || !window.iter().any(|&(has_codex, _)| has_codex)
+                || window.iter().all(|&(_, complete)| complete);
             slot.average = covered.then_some(average);
             slot
         })
@@ -2147,6 +2156,56 @@ pub(crate) mod tests {
         assert_eq!((unknown.slot, unknown.cost.as_ref(), unknown.calls.as_ref()), (Some(4), "—", "3"));
         let slot = snap.chart.slots.iter().find(|slot| slot.totals.responses == 3).unwrap();
         assert_eq!(slot.value(Metric::Cost), Some(0.0));
+    }
+
+    #[test]
+    fn codex_app_r2_model_total_keeps_a_known_claude_zero_with_unpriced_calls() {
+        use agent_session_core::model::{CodexHourly, CodexTotals, CostCoverage};
+        use agent_session_core::usage::CodexSessionUsage;
+
+        let hour = ms("2026-11-16T09:00:00+08:00").div_euclid(3_600_000);
+        let mut claude = UsageData::default();
+        claude.replace_all(vec![SessionUsage {
+            session: LedgerSession { id: "claude".into(), ..Default::default() },
+            hours: vec![
+                HourlyUsage { hour, model: OPUS.into(), responses: 1, ..Default::default() },
+                HourlyUsage { hour, model: "claude-unknown-9".into(), responses: 1, tokens: times(1), ..Default::default() },
+            ],
+        }]);
+        let mut codex = CodexUsageData::default();
+        codex.replace_all(vec![CodexSessionUsage {
+            id: "codex".into(),
+            hours: vec![CodexHourly { hour: hour - 24, model: "unknown".into(), totals: CodexTotals {
+                responses: 1, cost: CostCoverage { unknown: 1, ..Default::default() }, ..Default::default()
+            }, ..Default::default() }],
+            ..Default::default()
+        }]);
+        let q = query(UsageRange::Today);
+        let claude_only = build(&claude, &q);
+        let with_codex = |q: &UsageQuery| UsageSnapshot::build_mixed(&claude, &codex, Some(true), q, now(), day("2026-11-16"), &tz());
+        let outside_range = with_codex(&q);
+        let mut days = q;
+        days.range = UsageRange::Days7;
+        let mixed = with_codex(&days);
+        let snapshots = [&claude_only, &outside_range, &mixed];
+        for snap in &snapshots[..2] {
+            let coverage = snap.totals.coverage();
+            assert_eq!((coverage.estimated_usd, coverage.complete, coverage.unknown), (Some(0.0), 1, 1));
+            assert_eq!(snap.models.iter().find(|m| m.name == "Unknown 9").unwrap().cost, "—");
+        }
+        assert_eq!(mixed.totals.codex.responses, 1);
+        let model_totals = snapshots.map(|snap| snap.models.last().unwrap().cost.as_ref());
+        assert_eq!(model_totals, ["$0.00", "$0.00", "—"]);
+        for snap in &snapshots[..2] {
+            assert_eq!(snap.cards[0].value, "$0.00");
+            assert_eq!(snap.cards[3].sub_text(), "$0.00 per call");
+            assert!(snap.parts.iter().all(|part| part.cost == "$0.00" && part.missing_prices == 0));
+            let ix = snap.chart.slots.iter().position(|slot| slot.totals.responses == 2).unwrap();
+            let tip = crate::usage_chart::tip(&snap.chart, ix, &tz()).unwrap();
+            assert_eq!(tip.lines.iter().find(|(label, _)| *label == "Total").unwrap().1, "$0.00");
+            assert!(tip.lines.iter().all(|(label, _)| *label != "Estimate"));
+        }
+        assert_eq!(mixed.cards[0].value, "—");
     }
 
     #[test]
