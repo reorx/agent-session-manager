@@ -413,7 +413,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 归属（owner）：沿关系往上走，上一级是已知线程才继续。已知是指索引里有它的 Codex 行，或 Codex 账本 `threads` 里有它。遇到环就停。关系指向不认识的线程时，用量独立，owner 是自己。
 - owner 存在 `sessions.usage_owner`（行键，自己是 owner 时为空），变了才发给账本的 `owners`。父线程晚到只改归属和受影响的小时汇总，调用行不动。
 - 已有归属的子线程追加或重读调用时，同时重算子行和当前 owner 行。改归属时还会重算原 owner。增量的 `Db::codex_ledger_usage(Some(ids))` 应收新旧 owner。无小时和标量的请求键也返回空条目，`CodexUsageData::apply` 用它移除内存中的旧桶。
-- 会话行汇总自己和 `usage_owner` 指向自己的子线程，子线程行也保留自己的调用。跨会话按时间合计使用 `CodexLedger::usage`，每次调用只归到一个 owner。计价用执行线程的 `model_provider`，父线程的供应方只用于父线程自己的调用。
+- 会话行汇总自己和 `usage_owner` 指向自己的子线程，子线程行也保留自己的调用。子行消失后，仍有会话行的 owner 从账本补回该子线程的响应。跨会话按时间合计使用 `CodexLedger::usage`，每次调用只归到一个 owner。计价用执行线程的 `model_provider`。
 
 ### 10.3 增量（`index/codex_usage.rs::plan`）
 
@@ -448,6 +448,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 从索引抢救（`Record::Missing`）补响应、缺失证据和缺失归属。已有归属、位置、计数、同级模型证据保留。
 - 归属的变化、受影响 owner 的小时汇总（先删，再按 `responses` 现算）在同一个事务里。所以两次扫描交错，或提交一半后重试，每次调用都只算一次。
 - 只增不删：删原件、重建索引、收藏、压缩、归档都不会少掉账本的行。
+- 供应方沿用最近一次明确观测：状态行优先用当前状态库的非空值，其次用可读 rollout 的首行。两处都没有供应方时沿用账本或旧索引的已知值，账本也保留已有值。从未观测到的供应方继续为空。
 
 和索引的先后：`Db::transaction` 提交时，先写 Claude 账本，再写 Codex 账本（`flush_codex_usage`），最后提交索引。Codex 账本写不进（包括被锁），整次扫描回滚，Claude 部分也不提交：app 发 `ScanSkipped`，`asm` 报忙。这和 §5 里元数据「账本这次不记、Claude 照常提交」的做法不同。原因是调用按增量读，索引已经提交、账本却没记上的调用，下次扫描不会再读到。真正的错误带「Codex ledger」的来源说明，不会被当成索引损坏去删索引。
 
@@ -461,6 +462,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 ### 10.5 索引里的用量
 
 - `codex_calls`：主键 `(session_id, response_id)`，`session_id` 是行键。列与账本的 `responses` 相同（记录里的 `session_id` 叫 `record_session`），行随会话删除。
+- `codex_retained_children`：只有子行消失且 owner 仍有会话行时，才保存账本里该子线程的响应和执行供应方。owner 的费用和 `Db::codex_counted_calls` 都读这份索引快照，子行重新出现时使用子行的调用。子线程自己的查询 `Db::codex_calls` 仍只读 `codex_calls`。
 - `codex_rollouts`：§10.3 的读进度。
 - `sessions.usage_owner`：§10.2。
 - `Db::refresh_codex_usage` 统一重算 Codex 会话行的用量和 Ctx：
@@ -468,7 +470,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
   - `cost_usd` 是有依据的已估金额，完全未知时为空。`codex_usage` 保存完整、部分、未知的调用数和按执行供应方、原始模型、价格档分组的用量。已知金额最高的模型为主模型，金额全未知时仍可显示实际使用过的模型。
   - `context_tokens` / `context_model` 取自己最后一次调用（按 `seq`）的整个 input 和模型，`context_peak` 取自己调用里最大的 input。`codex_context_window` 优先取该调用配对 `token_count` 的正窗口值；缺值时按原始模型查 `models_cache.json`，取 `context_window × effective_context_window_percent / 100` 的整数部分。有效百分比须在 1 到 100。分子或分母未知时 `context_ratio` 返回空，其余已知值仍保留。父线程的 Ctx 排除子线程；`session_meta.context_window` 是窗口身份字段。
   - 与 Claude 一样，最后一次调用的输入和峰值存进会话行。Codex 多存来自调用的分母，避免读表时查询逐调用数据。扫描时也检查用到目录回退的行，目录变化可更新窗口而无需重读 rollout。写会话行或更改归属后，同一索引事务内重算相关行。
-- 重建（`clear_all`）清空 `codex_calls` 和 `codex_rollouts`，保留 `usage_owner`。重建后的扫描从头读 rollout；原件已不在的，从账本恢复。
+- 重建（`clear_all`）清空 `codex_calls`、`codex_rollouts` 和 `codex_retained_children`，保留 `usage_owner`。重建后的扫描从头读 rollout，原件已不在的，从账本恢复。
 
 ### 10.6 估价与换模型
 

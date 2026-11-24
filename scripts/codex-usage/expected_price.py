@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.14"
 # ///
-"""Compare Codex rollout estimates and context against an isolated ASM index.
+"""Compare Codex threads, rollout estimates and context against an isolated ASM index.
 
 Run from the repository root. The Codex home and candidate index are read-only.
   uv run --python 3.14 python -B scripts/codex-usage/expected_price.py \
@@ -121,10 +121,29 @@ def catalog(home):
     return windows
 
 
+def history_ids(home):
+    path = home / 'history.jsonl'
+    if not path.is_file():
+        return set()
+    ids = set()
+    with path.open('rb') as file:
+        for line in file:
+            try:
+                row = json.loads(line.decode('utf-8'))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(row, dict) or not isinstance(row.get('text', ''), str):
+                continue
+            thread = row.get('session_id')
+            if isinstance(thread, str) and thread:
+                ids.add(thread)
+    return ids
+
+
 def reference_rows(home):
     threads, _ = read_home(home)
     providers, parents = state_facts(home)
-    known = set(providers) | set(threads)
+    known = set(providers) | set(threads) | history_ids(home)
     windows = catalog(home)
     charges = {}
     for thread_id, thread in threads.items():
@@ -167,6 +186,8 @@ def compare(expected, indexed):
         rows.append((thread, *want, *actual))
         if thread not in indexed:
             differences.append((thread, 'missing indexed thread', 'present', 'absent'))
+        elif thread not in expected:
+            differences.append((thread, 'unexpected indexed thread', 'absent', 'present'))
         for label, ref, got in zip(FIELDS, want, actual, strict=True):
             same = (
                 isclose(ref, got, rel_tol=1e-12, abs_tol=1e-12)

@@ -33,7 +33,8 @@ use crate::model::{
 // 17: Codex usage: codex_calls, codex_rollouts, sessions.usage_owner (index::codex_usage).
 // 18: restart failed rollout resumes and exclude usage records belonging to another thread.
 // 19: Codex API-equivalent pricing, usage groups and effective context windows.
-pub const SCHEMA_VERSION: i32 = 19;
+// 20: Retained Codex subagent calls for visible owners.
+pub const SCHEMA_VERSION: i32 = 20;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -429,7 +430,8 @@ impl Db {
             "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
              DELETE FROM sessions WHERE provider <> 'codex'; UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
-             DELETE FROM index_state; DELETE FROM api_usage; DELETE FROM codex_calls; DELETE FROM codex_rollouts;
+             DELETE FROM index_state; DELETE FROM api_usage; DELETE FROM codex_calls;
+             DELETE FROM codex_retained_children; DELETE FROM codex_rollouts;
              INSERT OR REPLACE INTO meta (key, value) SELECT '{CODEX_ROOT_BEFORE_REBUILD}', value FROM meta WHERE key = 'codex_root';
              INSERT INTO meta (key, value) VALUES ('{CODEX_VERSION}', '1')
                  ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);

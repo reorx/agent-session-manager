@@ -422,6 +422,59 @@ fn a_child_append_refreshes_its_existing_parent() {
 }
 
 #[test]
+fn a_deleted_child_still_counts_once_in_its_parent_cost_and_comparison() {
+    let h = Home::new();
+    let mut db = h.open();
+    let parent = SessionId::codex(u_parent());
+    let child = SessionId::codex(u_child());
+    h.scan(&mut db);
+    let before = db.codex_counted_calls(&parent).unwrap();
+    assert_eq!(before.len(), 4);
+    assert_eq!(before.iter().filter(|call| call.thread_id == child.native()).count(), 2);
+    let expected = agent_session_core::cost::compare_codex(&before, "gpt-6.2-astra").unwrap();
+    let check = |db: &Db, stage| {
+        assert!(db.session(&child).unwrap().is_none(), "{stage}");
+        let row = db.session(&parent).unwrap().unwrap();
+        let calls = db.codex_counted_calls(&parent).unwrap();
+        assert_eq!(calls, before, "{stage}: compare sees the same unique calls and providers");
+        assert_eq!(agent_session_core::cost::compare_codex(&calls, "gpt-6.2-astra").unwrap(), expected, "{stage}");
+        let ledger = db.codex_ledger_usage(Some(std::slice::from_ref(&parent))).unwrap().unwrap();
+        let cost = row.codex_usage.unwrap().cost;
+        let mut totals = agent_session_core::model::CodexTotals::default();
+        for hour in &ledger[0].hours {
+            totals.add(hour.totals);
+        }
+        assert_eq!((cost.complete, cost.partial, cost.unknown), (4, 0, 0), "{stage}");
+        assert_eq!(cost.complete, totals.responses, "{stage}");
+        assert!((row.cost_usd.unwrap() - totals.cost.complete_usd().unwrap()).abs() < 1e-12, "{stage}");
+        assert_eq!((row.context_tokens, row.context_peak), (Some(1200), Some(1200)), "{stage}");
+    };
+
+    let state = h.state();
+    state.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id = ?1", [child.native()]).unwrap();
+    state.execute("DELETE FROM threads WHERE id = ?1", [child.native()]).unwrap();
+    let path = h.rollout(child.native());
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    h.scan(&mut db);
+    check(&db, "incremental");
+    let read_only = Db::open_read_only(&h.sb.db_path()).unwrap();
+    assert_eq!(read_only.codex_counted_calls(&parent).unwrap(), before);
+    assert_eq!(h.scan(&mut db).usage.retained_updated, 0, "unchanged scan");
+    let mut second = h.open_at("second.sqlite");
+    h.scan(&mut second);
+    check(&second, "second index");
+    h.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    check(&db, "rebuild");
+
+    std::fs::write(path, original).unwrap();
+    h.add_to_state(child.native(), parent.native());
+    h.scan(&mut db);
+    assert!(db.session(&child).unwrap().is_some());
+    assert_eq!(db.codex_counted_calls(&parent).unwrap(), before, "the restored child counts once");
+}
+
+#[test]
 fn an_incremental_usage_update_removes_an_owner_that_lost_its_last_hour() {
     let h = Home::new();
     let mut db = h.open();
@@ -789,6 +842,59 @@ fn codex_uses_rollout_provider_across_scans_when_state_has_no_provider() {
         assert!(!parent_hours.is_empty());
         assert!(parent_hours.iter().all(|hour| hour.model_provider.as_deref() == Some(actual)));
     }
+}
+
+#[test]
+fn a_rollout_provider_survives_deletion_without_pricing_unknown_or_third_party_providers() {
+    let h = Home::new();
+    let mut db = h.open();
+    let known = SessionId::codex(u_parent());
+    let unknown = SessionId::codex(u_state());
+    let third_party = SessionId::codex(u_main());
+    let state = h.state();
+    for (id, provider) in [(&known, ""), (&unknown, ""), (&third_party, "third-party")] {
+        state.execute("UPDATE threads SET model_provider = ?1 WHERE id = ?2", [provider, id.native()]).unwrap();
+    }
+    let unknown_path = h.rollout(unknown.native());
+    let bytes = std::fs::read_to_string(&unknown_path).unwrap();
+    let redacted = bytes.replacen(r#""model_provider":"openai","#, "", 1);
+    assert_ne!(bytes, redacted);
+    std::fs::write(unknown_path, redacted).unwrap();
+    h.scan(&mut db);
+    let before = db.session(&known).unwrap().unwrap().codex_usage.unwrap().cost;
+    assert_eq!((before.complete, before.partial, before.unknown), (4, 0, 0));
+    let check = |db: &Db, stage| {
+        for (id, provider, complete, unknown) in [(&known, Some("openai"), 4, 0), (&unknown, None, 0, 2), (&third_party, Some("third-party"), 0, 8)] {
+            let row = db.session(id).unwrap().unwrap();
+            assert_eq!(row.codex.unwrap().model_provider.as_deref(), provider, "{stage}: {id:?}");
+            let calls = db.codex_calls(id).unwrap();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|call| call.model_provider.as_deref() == provider), "{stage}: {id:?}");
+            let cost = row.codex_usage.unwrap().cost;
+            assert_eq!((cost.complete, cost.partial, cost.unknown), (complete, 0, unknown), "{stage}: {id:?}");
+            let ledger = db.codex_ledger_usage(Some(std::slice::from_ref(id))).unwrap().unwrap();
+            let mut hours = agent_session_core::model::CodexTotals::default();
+            for hour in &ledger[0].hours {
+                hours.add(hour.totals);
+            }
+            assert_eq!((hours.cost.complete, hours.cost.unknown), (complete, unknown), "{stage}: {id:?}");
+            if id == &known {
+                assert_eq!(cost, before, "{stage}");
+                assert!((cost.complete_usd().unwrap() - hours.cost.complete_usd().unwrap()).abs() < 1e-12, "{stage}");
+            } else {
+                assert_eq!((cost.estimated_usd, hours.cost.estimated_usd), (None, None), "{stage}: {id:?}");
+            }
+        }
+    };
+    check(&db, "rollout readable");
+    std::fs::remove_file(h.rollout(known.native())).unwrap();
+    h.scan(&mut db);
+    check(&db, "rollout deleted");
+    h.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    check(&db, "rebuilt");
+    let mut second = h.open_at("provider-second.sqlite");
+    h.scan(&mut second);
+    check(&second, "second index");
 }
 
 #[test]

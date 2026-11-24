@@ -225,8 +225,8 @@ impl CodexLedger {
     /// index and `asm`'s share this file): returns `false` and writes nothing when one did, as its
     /// read may be the later one, whether it wrote rows or found them as they were. Otherwise
     /// counts this observation, rows or none, so that a scan which read before it writes nothing
-    /// either. A row the state database told replaces any; one a rollout told (the state database
-    /// could not be read) is only added.
+    /// either. A row the state database told replaces any, preserving a known provider when the
+    /// observation lacks one; one a rollout told (the state database could not be read) is only added.
     pub fn write(&self, rows: &[LedgerThread], read_before: i64) -> Result<bool> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if self.observed()? != read_before {
@@ -607,7 +607,13 @@ const UPSERT: &str = "INSERT INTO threads (id, project_path, cwd, title, first_p
         git_branch, facts, facts_from, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
     ON CONFLICT (id) DO UPDATE SET project_path = excluded.project_path, cwd = excluded.cwd, title = excluded.title,
         first_prompt = excluded.first_prompt, started_at = excluded.started_at, updated_at = excluded.updated_at,
-        model = excluded.model, cli_version = excluded.cli_version, git_branch = excluded.git_branch, facts = excluded.facts,
+        model = excluded.model, cli_version = excluded.cli_version, git_branch = excluded.git_branch,
+        facts = CASE
+            WHEN nullif(trim(json_extract(excluded.facts, '$.model_provider')), '') IS NULL
+             AND nullif(trim(json_extract(threads.facts, '$.model_provider')), '') IS NOT NULL
+            THEN json_set(excluded.facts, '$.model_provider', json_extract(threads.facts, '$.model_provider'))
+            ELSE excluded.facts
+        END,
         facts_from = excluded.facts_from, seen_at = excluded.seen_at
     WHERE excluded.facts_from = 'state'";
 
@@ -650,6 +656,20 @@ mod tests {
         assert_eq!(rows["a"].title.as_deref(), Some("from state"), "over a rollout's");
         assert_eq!(rows["b"].title.as_deref(), Some("b1"));
         assert_eq!(rows["a"].facts.facts_from, CodexSource::State);
+    }
+
+    #[test]
+    fn missing_provider_does_not_overwrite_an_observed_provider() {
+        let ledger = CodexLedger::open_in_memory().unwrap();
+        let mut row = thread("a", CodexSource::State, "old title");
+        row.facts.model_provider = Some("openai".to_owned());
+        assert!(ledger.write(&[row.clone()], ledger.observed().unwrap()).unwrap());
+        row.title = Some("new title".to_owned());
+        row.facts.model_provider = Some(" ".to_owned());
+        assert!(ledger.write(&[row], ledger.observed().unwrap()).unwrap());
+        let threads = ledger.threads().unwrap();
+        assert_eq!(threads["a"].title.as_deref(), Some("new title"));
+        assert_eq!(threads["a"].facts.model_provider.as_deref(), Some("openai"));
     }
 
     /// Two scans read the ledger's count before reading Codex; the first to record stands, and

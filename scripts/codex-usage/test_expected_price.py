@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from expected_price import context, estimate, owner_of, summarize
+from expected_price import compare, context, estimate, owner_of, reference_rows, summarize
 from expected_usage import read_rollout
 from test_expected_usage import THREAD, context as turn_context, record, usage, write
 
@@ -35,6 +35,31 @@ class Pricing(unittest.TestCase):
         self.assertEqual(owner_of('sub', parents, {'sub', 'parent', 'root'}), 'root')
         self.assertEqual(owner_of('sub', parents, {'sub', 'parent'}), 'parent')
         self.assertEqual(owner_of('sub', {'sub': 'parent', 'parent': 'sub'}, {'sub', 'parent'}), 'parent')
+
+    def test_history_only_threads_and_unexpected_index_rows_are_checked_in_both_directions(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            history = home / 'history.jsonl'
+            history.write_text(
+                '{"session_id":"history-only","text":"prompt","ts":1}\n'
+                '{"session_id":"history-only","text":"another prompt","ts":"unknown"}\n'
+                '{"session_id":"bad-text","text":null}\n'
+                '{"session_id":"","text":"no id"}\n'
+                'damaged line\n'
+            )
+            expected = reference_rows(home)
+
+        empty = (None, 0, 0, 0, None, None, None, None)
+        self.assertEqual(expected, {'history-only': empty})
+        self.assertEqual(compare(expected, {'history-only': empty})[1], [])
+        differences = compare(expected, {'extra-index-row': empty})[1]
+        self.assertEqual(
+            differences,
+            [
+                ('extra-index-row', 'unexpected indexed thread', 'absent', 'present'),
+                ('history-only', 'missing indexed thread', 'present', 'absent'),
+            ],
+        )
 
     def test_last_call_uses_its_direct_window_then_effective_catalog_with_own_peak(self):
         directory = TemporaryDirectory()

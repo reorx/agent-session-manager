@@ -17,6 +17,7 @@
 //! - a subagent's usage counts under the session its records name (their `session_id`), else the
 //!   one its thread's facts name, once ASM knows that session (it is a row, or the Codex ledger
 //!   has it): `sessions.usage_owner`. Its row keeps its own totals; the owner's hold its calls too.
+//!   When the subagent row disappears, the owner still counts its responses from the ledger.
 //!   Every Codex row's token columns are summed by `Db::refresh_codex_usage` alone.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -50,6 +51,8 @@ pub struct UsageScan {
     pub restored: usize,
     /// Rows whose usage now counts under another session, or under itself again.
     pub regrouped: usize,
+    /// Children without a row whose retained calls or owner changed in the index.
+    pub retained_updated: usize,
     /// Effective context windows changed by the client's model catalog.
     pub context_updated: usize,
     /// Rollouts that could not be read now, and why: each keeps what it had.
@@ -58,7 +61,7 @@ pub struct UsageScan {
 
 impl UsageScan {
     pub fn changed(&self) -> bool {
-        self.full + self.appended + self.restored + self.regrouped + self.context_updated > 0
+        self.full + self.appended + self.restored + self.regrouped + self.retained_updated + self.context_updated > 0
     }
 }
 
@@ -222,7 +225,7 @@ pub(super) fn write(
     plan: UsagePlan,
     mut changed: BTreeSet<String>,
     relatives: &[Relative],
-    ledger: &HashMap<String, LedgerThread>,
+    ledger: Option<&HashMap<String, LedgerThread>>,
     emit: &mut dyn FnMut(ScanEvent),
 ) -> Result<UsageScan> {
     let mut report = UsageScan::default();
@@ -282,7 +285,7 @@ pub(super) fn write(
             (r.id.as_str(), found)
         })
         .collect();
-    let known = |id: &str| facts.contains_key(id) || ledger.contains_key(id);
+    let known = |id: &str| facts.contains_key(id) || ledger.is_some_and(|ledger| ledger.contains_key(id));
     for r in relatives {
         let Some(f) = facts.get(&r.id) else { continue };
         let owner = owner_of(&r.id, &relation, &facts, &known);
@@ -298,6 +301,9 @@ pub(super) fn write(
         batch.owners.push(OwnerEdge { thread_id: r.id.clone(), owner_id: owner.clone(), parent_id: parent.map(str::to_string), relation_from: from });
         report.regrouped += 1;
         changed.extend([r.id.clone(), owner, stored]);
+    }
+    if let Some(threads) = ledger {
+        report.retained_updated = db.refresh_retained_children(&facts, threads, &mut changed)?;
     }
     for id in &changed {
         if facts.contains_key(id) {
@@ -370,6 +376,56 @@ fn indexed_call(row: &rusqlite::Row) -> rusqlite::Result<CodexCall> {
 }
 
 impl Db {
+    /// Mirror only ledger children without an index row. The changes and their owners' totals
+    /// become visible together at index commit.
+    fn refresh_retained_children(
+        &self,
+        facts: &HashMap<String, OwnerFacts>,
+        threads: &HashMap<String, LedgerThread>,
+        changed: &mut BTreeSet<String>,
+    ) -> Result<usize> {
+        let Some(retained) = self.with_codex_ledger(|ledger| {
+            let owners = ledger.owners()?;
+            let children = owners.iter()
+                .filter(|(child, owner)| !facts.contains_key(*child) && facts.contains_key(*owner))
+                .map(|(child, _)| child.clone())
+                .collect::<Vec<_>>();
+            let mut retained: HashMap<String, (String, Vec<CodexCall>)> = HashMap::new();
+            for mut call in ledger.calls(&children)? {
+                let child = &call.thread_id;
+                call.model_provider = threads.get(child).and_then(|row| row.facts.model_provider.clone());
+                retained.entry(child.clone()).or_insert_with(|| (owners[child].clone(), Vec::new())).1.push(call);
+            }
+            Ok(retained)
+        })? else { return Ok(0) };
+        let mut stmt = self.conn.prepare_cached("SELECT thread_id, owner_id, calls FROM codex_retained_children")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?;
+        let mut previous = rows.collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let mut updated = 0;
+        for (thread, (owner, calls)) in retained {
+            let owner_key = SessionId::codex(&owner).row_key().to_owned();
+            let data = serde_json::to_string(&calls)?;
+            if let Some((old_key, old_data)) = previous.remove(&thread) {
+                if old_key == owner_key && old_data == data {
+                    continue;
+                }
+                changed.insert(SessionId::from_row_key(&old_key).native().to_owned());
+            }
+            self.conn.prepare_cached(
+                "INSERT INTO codex_retained_children (thread_id, owner_id, calls) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (thread_id) DO UPDATE SET owner_id = excluded.owner_id, calls = excluded.calls",
+            )?.execute(params![thread, owner_key, data])?;
+            changed.insert(owner);
+            updated += 1;
+        }
+        for (thread, (owner, _)) in previous {
+            self.conn.prepare_cached("DELETE FROM codex_retained_children WHERE thread_id = ?1")?.execute([thread])?;
+            changed.insert(SessionId::from_row_key(&owner).native().to_owned());
+            updated += 1;
+        }
+        Ok(updated)
+    }
+
     /// Every Codex row's record of its rollout read, by thread.
     fn codex_rollout_marks(&self) -> Result<HashMap<String, RolloutMark>> {
         let mut stmt = self.conn.prepare_cached(
@@ -668,14 +724,28 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The calls a Codex row counts (its own and its subagents'), by time.
+    /// The calls a Codex row counts (its own and its subagents', including deleted children), by time.
     pub fn codex_counted_calls(&self, id: &SessionId) -> Result<Vec<CodexCall>> {
+        // The live and retained sides must be read from the same snapshot if a scan commits.
+        let read = self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
         let mut stmt = self.conn.prepare_cached(&format!(
-            "{CALLS_SELECT} WHERE c.session_id = ?1 OR c.session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1)
-             ORDER BY ts, c.session_id, seq"
+            "{CALLS_SELECT} WHERE c.session_id = ?1 OR c.session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1)"
         ))?;
         let rows = stmt.query_map([id.row_key()], indexed_call)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut calls = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT calls FROM codex_retained_children c WHERE owner_id = ?1 AND NOT EXISTS (
+                SELECT 1 FROM sessions s WHERE s.native_id = c.thread_id AND s.provider = 'codex'
+             )",
+        )?;
+        for row in stmt.query_map([id.row_key()], |r| r.get::<_, String>(0))? {
+            calls.extend(serde_json::from_str::<Vec<CodexCall>>(&row?)?);
+        }
+        if let Some(read) = read {
+            read.commit()?;
+        }
+        calls.sort_unstable_by(|a, b| (a.ts, &a.thread_id, a.seq, &a.response_id).cmp(&(b.ts, &b.thread_id, b.seq, &b.response_id)));
+        Ok(calls)
     }
 
     /// What each Codex thread's rollout says of the calls read from it (its own totals, the

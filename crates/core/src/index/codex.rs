@@ -657,7 +657,10 @@ fn state_row(
         named_in_index: false,
         resume_blocker: None,
         facts_from: CodexSource::State,
-        model_provider: non_empty(&t.model_provider).or(meta.model_provider),
+        model_provider: non_empty(&t.model_provider)
+            .or_else(|| non_empty(&meta.model_provider))
+            .or_else(|| inputs.ledger.get(&t.id).and_then(|row| non_empty(&row.facts.model_provider)))
+            .or_else(|| inputs.stored.get(&t.id).and_then(|row| non_empty(&row.thread.model_provider))),
         reasoning_effort: t.reasoning_effort.clone(),
         agent_nickname: nickname.clone(),
         agent_role: pick("agent_role", &t.agent_role, meta.agent_role.clone()),
@@ -1004,7 +1007,8 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
     if report.written + report.removed > 0 || reset {
         db.drop_empty_projects()?;
     }
-    report.usage = codex_usage::write(db, p.usage, changed_usage, &relatives, &p.ledger, emit)?;
+    let ledger = counts.ledger.map(|_| &p.ledger);
+    report.usage = codex_usage::write(db, p.usage, changed_usage, &relatives, ledger, emit)?;
     db.set_meta(CODEX_VERSION, &(counts.index + 1).to_string())?;
     if let Some(read_before) = counts.ledger {
         match db.record_codex_threads(&ledger_rows, read_before) {

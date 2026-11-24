@@ -117,6 +117,16 @@ CREATE TABLE codex_calls (
 ) WITHOUT ROWID;
 CREATE INDEX codex_calls_recent ON codex_calls(session_id, seq DESC);
 
+-- Ledger responses (model::CodexCall as JSON) of a child that no longer has a session row.
+-- A scan copies them only while their usage owner has a session row. Comparison and row cost
+-- use the same index snapshot, including when opened read-only.
+CREATE TABLE codex_retained_children (
+  thread_id TEXT PRIMARY KEY,             -- native ID of the child that made the calls
+  owner_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  calls TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX codex_retained_children_owner ON codex_retained_children(owner_id);
+
 -- How far a Codex thread's rollout was read for its calls (index::codex_usage): the file as it
 -- was then, the bytes read (of its text, decompressed) at a line's end, the hashes that tell
 -- whether a file still starts with what was read, and what reading on needs (codex::usage::Carry
