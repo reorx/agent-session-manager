@@ -167,3 +167,11 @@
 - 记录：2026-11-18（asm P2 决定 37，探索报告 T10：`tmp/2026-11-14-asm-skill-cli/asmcli-p2-explore/report.md`）
 - 服务端 compaction 会在 `usage.iterations` 里先记一个 `compaction` 项再记 `message` 项，最后一项才是压缩后的实际 context（`kb/refs/claude-api-compaction-threshold.md`）。缓存判定已经只取最后一个 `message` 项（`parse.rs::prompt_of`），但 `UsageRow::prompt_tokens` 仍取各项之和：Ctx 列、Context 峰值、`asm cost` 的 context，以及 Haiku 5.5 超过 `LONG_PROMPT` 的加价判断都用它。有 compaction 项的调用上，Ctx 和峰值会偏大，Haiku 的调用可能被按长 prompt 多算钱。两者只在有 compaction 项时不同；本机真实数据目前没有，所以现在不影响任何数字，这个简化只在 Claude Code 不写 compaction 项时成立。
 - 处理方向：context 与长 prompt 判断改取最后一个 `message` 项，计费 token 仍取各项之和；要同时改 `pricing.rs`、`SessionSummary` 与 `session_model_usage` 的分组、账本的分组和旧 schema 的 salvage，提升 `SCHEMA_VERSION`。出现第一份带 compaction 项的真实记录时就该做。
+
+## 项目：目录名和路径对不上时，账本独有的会话和旧状态的项目过滤会归错
+
+- 记录：2026-11-24（Codex P0 审阅的 R3、N3 与协调者取舍：`tmp/2026-11-23-codex-integration/cdx-p0-review/review-r1.md`、`kb/sessions/2026-11-23-cdx-p0-dev.md`「返工第 1 轮」「返工第 2 轮」的交给协调者；P1 界面复核的 A10：`tmp/2026-11-23-codex-integration/cdx-p1-review/review-app-r2.md`）
+- P0 起项目按真实路径区分，但账本和 `state.json` 仍按 Claude 的目录名（`encoded_dir`）存项目。两个工作目录只差被编码成 `-` 的字符（如 `/a/b_c` 和 `/a/b.c`）时：只剩在账本里的会话（记录文件已被清理或索引重建过）的用量，在 Usage 里都记到这个目录名最后写入的路径下；在其中一条路径上设的项目过滤或隐藏，存进 `state.json` 后重开会同时作用于两条路径。索引里还在的会话按自己的路径归属，不受影响。
+- P1 起 Codex 行没有目录名，按所在项目在表格里出现过的目录名（别名）认 `state.json` 里的项目过滤。某个旧目录名下最后一份 transcript 被挪到别的目录后，表格里再没有行带这个名字，按它隐藏的项目里的 Codex 行会重新出现（Claude 行照旧隐藏）。
+- 本机真实数据里有路径的项目和目录名一一对应，目录名也都等于路径编码，以上目前都不会出现。
+- 处理方向：账本按会话存工作目录路径（改账本 schema，放在 Codex P3 改账本时一起做）；`state.json` 改存路径要等不再需要和旧版互读。别名也可以改由 store 从索引的项目别名随 `Loaded` 带给界面，不依赖表格里还有哪些行。

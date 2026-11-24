@@ -61,7 +61,7 @@ tags:
 - 定位器给 UI 的能力标志：明文 rollout、压缩 rollout、归档 rollout、历史库条目、收藏快照、仅输入历史、仅元数据。扫描时识别子线程和 fork 两种关系（fork 的 `session_meta` 带 `forked_from_id` 和 `history_base`，`source` 是普通字符串；子线程的 `source` 是结构化的 `subagent`），保留可读线程身份，费用归属在 P3 确定。
 - 项目按 `threads.cwd` 的绝对路径归并到 P0 的项目键；先精确匹配路径，再考虑能解析到同一路径的符号链接。目录已删时保留记录中的完整路径；同 basename、未知路径不强行合并。
 - Kind 保留 Claude 的 CLI / SDK / BG / History。Codex 的 Kind 不能只看 `source`：本机 `source = vscode` 的 262 条里，221 条的 `originator` 是 `codex-tui`、`thread_source` 是 `user`，是终端里的交互会话。判定顺序：
-  1. `thread_source = subagent` 或 `source` 是结构化的 `subagent`：子线程。`thread_source` 可以为空（本机 41 条，都是 `originator = vibench_dispatcher`），空值不算匹配，继续往下判定。子线程和 fork 两种关系可以同时成立（本机 18 个文件），不互斥建模。
+  1. `thread_source = subagent` 或 `source` 是结构化的 `subagent`：子线程。`thread_source` 可以为空（本机 41 条，都是 `originator = vibench_dispatcher`），空值不算匹配，继续往下判定。子线程和 fork 两种关系可以同时成立（本机 3 个文件），不互斥建模。
   2. `originator = codex_exec` 或 `source = exec`：非交互执行。
   3. `originator = codex-tui`：CLI。
   4. 其他 `originator`（本机有 `vibench_dispatcher`、`probe`）：经 app-server 接入的客户端，单列一种 Kind，原始值进 Metadata。
@@ -78,10 +78,10 @@ tags:
 
 ### 实施与验证
 
-- [ ] 先扩展 fixture 生成器：构造状态库、历史库和 rollout 目录，覆盖相同原始 ID 的双来源、同项目、同名不同路径、仅一来源、缺表列、明文与压缩、归档换位、状态库里已删但有输入历史、子线程与 fork、几种 `source` × `originator` 组合。写失败的索引、项目、Kind 和可用性测试（S1–S3、S5）。
-- [ ] 接入发现、重扫和表格过滤。对两次扫描、状态库 WAL 追加、暂时锁住和恢复、目录不可写、状态库不可读时降级扫目录执行比对（S2、S4）。
-- [ ] 建 Codex 持久库并写会话元数据；用「先扫描、再从状态库删掉线程、再扫描、再重建索引」的顺序验证 S5。
-- [ ] 用 `keyboard_tests.rs` 检查右键、快捷键、详情来源一致；真实目录的冻结副本按状态库 ID 逐条对账。用带空格与单引号的 cwd 验证恢复到目标 ID；在隔离的 Codex 根里用 `codex archive` 造归档样本。保留屏幕或 CLI 验收证据（S1、S3、S4）。
+- [x] 先扩展 fixture 生成器：构造状态库、历史库和 rollout 目录，覆盖相同原始 ID 的双来源、同项目、同名不同路径、仅一来源、缺表列、明文与压缩、归档换位、状态库里已删但有输入历史、子线程与 fork、几种 `source` × `originator` 组合。写失败的索引、项目、Kind 和可用性测试（S1–S3、S5）。
+- [x] 接入发现、重扫和表格过滤。对两次扫描、状态库 WAL 追加、暂时锁住和恢复、目录不可写、状态库不可读时降级扫目录执行比对（S2、S4）。
+- [x] 建 Codex 持久库并写会话元数据；用「先扫描、再从状态库删掉线程、再扫描、再重建索引」的顺序验证 S5。
+- [x] 用 `keyboard_tests.rs` 检查右键、快捷键、详情来源一致；真实目录的冻结副本按状态库 ID 逐条对账。用带空格与单引号的 cwd 验证恢复到目标 ID；在隔离的 Codex 根里用 `codex archive` 造归档样本。保留屏幕或 CLI 验收证据（S1、S3、S4）。
 
 ### 风险与待定
 

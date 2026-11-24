@@ -79,14 +79,14 @@ SELECT thread_id, next_rollout_byte_offset FROM thread_history_projection_state;
 | 每种事实只取一种载体 | Codex 的会话列表和元数据取状态库，对话正文取历史库，逐响应用量取 rollout（明文或压缩）。被否决的做法是让历史库、rollout 的完成事件和 `response_item` 三种表示互相对齐去重：本机 687 条线程都在历史库里且投影无滞后，对齐解决的是没有观测到的问题。某个载体读不到时才降级到下一个，降级后的行说明少了什么。 |
 | 内容定位独立于身份 | 一条线程可同时有历史库条目、rollout、收藏、自带输入历史。每个消费者询问定位器能否读对话、导出、定位原件或恢复，避免在各入口重复按「有没有文件」猜。可读性与可恢复性分别验收。 |
 | 改可重建索引，保留持久账本 | 升级 `SCHEMA_VERSION`、`SESSION_COLUMNS`、`row_to_session`，解析结果变化同步升版本。默认双源 app/CLI 索引各自使用新文件名（拟 `index-multi.sqlite`、`index-cli-multi.sqlite`），与已安装的 1.0 交错启动时不会互拆。沿用同一父目录的 state、收藏配置和 Claude 账本；首次建新索引前按现有 salvage 逻辑从旧索引只读抢救尚未入账的 Claude 用量，原件已删也能留住。显式 ASM_DB / --db 仍指指定文件，原地重建前按旧 schema 做 salvage。旧的 `index.sqlite`、`index-cli.sqlite` 在开发期间保留（已安装的版本还在用），随双来源版本发布时由新版在首次建好新索引后删除。Codex 持久账本的隔离方式见 [P3](usage-cache.md)。 |
-| 读 Codex 的库不改它的内容 | 只开只读连接、只跑短事务。历史库是 WAL 模式，Codex 空闲时没有 `-shm` / `-wal`；这时只读连接会在 Codex 目录里创建这两个文件，关闭后留下（实测，标准 SQLite 3.50）。接受这个副作用，Codex 下次打开会照常使用它们。目录不可写时改用 `immutable=1`，且只在没有 `-wal` 文件时才这样做；有 `-wal` 又不可写，就报告该来源不可读。 |
+| 读 Codex 的库不改它的内容 | 只开只读连接、只跑短事务。历史库是 WAL 模式，Codex 空闲时没有 `-shm` / `-wal`；这时只读连接会在 Codex 目录里创建这两个文件，关闭后留下（实测，标准 SQLite 3.50）。接受这个副作用，Codex 下次打开会照常使用它们。目录不可写时先试普通只读连接（已有可读的 `-wal` / `-shm` 时它能工作）；它失败且没有 `-wal` 文件时才改用 `immutable=1`；有 `-wal` 又打不开，就报告该来源不可读（`kb/sessions/2026-11-23-cdx-p1-probe.md` 规则清单）。 |
 | 保留原有工作线程 | store 负责写索引，search 用独立的只读连接，reader 读选中会话并用 ReadLane/seq 淘汰过时请求。来源库的只读连接在线程内创建，查询窗口尽量短；UI 线程只接收已整理的结果。对话正文、工具输出和聚合均按需读取，首屏先显示既有索引。 |
 | 各阶段可单独交付 | P0 只做重构，行为不变；P1 交付列表、元数据与恢复，尚未接入的动作按能力显示；P2 做对话及收藏并为 P4 留出 core 接口；P3 做用量可信度与持久化；P4 完成对外 CLI、skill 与整体验收。各期先写数据行为测试，再改实现。涉及已公开 CLI 契约时当期先改规范，P4 汇总验证。 |
 
 ### 实施顺序与文档
 
 - [x] [P0 来源身份与项目键](provider-identity.md)。只在 Claude 数据上引入来源身份、项目真实路径键、新索引文件名和按来源隔离的账本批次；用现有测试、`make parity` 和真实索引前后对比把关。同步 `kb/docs/app-architecture.md`。
-- [ ] [P1 发现与恢复](sessions.md)。完成 Codex 根配置、扫描与 UI 表格；补双来源数据说明。
+- [x] [P1 发现与恢复](sessions.md)。完成 Codex 根配置、扫描与 UI 表格；补双来源数据说明。
 - [ ] [P2 搜索与阅读](conversation-search.md)。接通历史库对话及自包含收藏。更新搜索和导出说明、GPUI 验收入口。
 - [ ] [P3 用量与缓存](usage-cache.md)。按响应对账，通过新旧账本共存验证。更新费用、缓存与 Usage 口径。入账验证通过后恢复 `mac-dev-cleanup` 的 codex 删除（`kb/next-up.md`）。
 - [ ] [P4 CLI 与整体验收](cli-parity.md)。更新 CLI 规范、skill 和 README，按矩阵核对双来源结果与 Claude 回归。每期通过后更新产品状态表与 AGENTS.md。
