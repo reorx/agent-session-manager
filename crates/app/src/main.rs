@@ -55,7 +55,7 @@ use agent_session_core::format::{fmt_change, fmt_usd, human_size};
 use agent_session_core::pricing::display_name;
 use agent_session_core::codex::CodexDir;
 use agent_session_core::index::{CodexState, ScanReport};
-use agent_session_core::model::Reader;
+use agent_session_core::model::{ItemAddress, Reader};
 use agent_session_core::search::Matcher;
 use agent_session_core::usage::{Totals, UsageData, UsageRange, day_start_ms};
 
@@ -69,7 +69,7 @@ use gpui_kit::*;
 
 use crate::actions::{CopyResume, CopySessionId, ExportTranscript, HideProject, OpenProjectFolder, RevealTranscript};
 use crate::conversation::{Card, ConversationView};
-use crate::detail::{DETAIL_W, DetailState, DetailTab, Load};
+use crate::detail::{DETAIL_W, DetailState, DetailTab};
 use crate::model::{DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, SessionRow, Source, kind_counts, model_entries, project_entries, saved_project_name, source_counts, split_hidden, today_at};
 use crate::resident::{Resident, ResidentCommand, ResidentView, ScanRecord};
 use crate::search::{RowHit, SearchMode, SearchOptions, SearchSummary, Searcher};
@@ -209,9 +209,15 @@ pub struct AppRoot {
     detail: DetailState,
     /// `Conversation` events of any other read are stale.
     conversation_seq: u64,
+    conversation_pending: bool,
     /// `Matcher::pattern()` the last read of the selected session was asked to mark; the same
     /// search run again (a filter change, a reload) does not read the transcript again.
     conversation_pattern: Option<String>,
+    conversation_codex_options: Option<SearchOptions>,
+    /// First and current hit before a scan refreshed the same query.
+    codex_refresh_cursor: Option<(ItemAddress, ItemAddress)>,
+    /// At most one reread of this selected thread for each result set.
+    codex_hit_retry: Option<u64>,
     detail_timing: Option<DetailTiming>,
     detail_visible: bool,
     /// Where the last TXT export of this run went: the save dialog starts there next time.
@@ -503,7 +509,11 @@ impl AppRoot {
             wanted_id: saved.selected_id.clone().map(Into::into),
             detail: DetailState::default(),
             conversation_seq: 0,
+            conversation_pending: false,
             conversation_pattern: None,
+            conversation_codex_options: None,
+            codex_refresh_cursor: None,
+            codex_hit_retry: None,
             detail_timing: None,
             detail_visible: saved.detail_visible,
             last_export_dir: None,
@@ -690,6 +700,7 @@ impl AppRoot {
                 MainView::Usage => self.search_went_stale(StaleSearch::Refresh),
             }
         }
+        self.align_codex_hit(cx);
         self.sync_resident(cx);
         cx.notify();
     }
@@ -754,13 +765,17 @@ impl AppRoot {
         });
         if let Some(row) = row {
             let same_session = self.selected.as_ref().is_some_and(|old| old.id == row.id);
-            if !same_session {
+            let reader_changed = same_session && self.selected.as_ref().is_some_and(|old| {
+                row.is_codex() && (row.reader != old.reader || row.codex_history_view() != old.codex_history_view())
+            });
+            if !same_session || reader_changed {
                 self.open_conversation(&row);
             }
             // a few stats; the row may also have changed (favorited, the transcript cleaned up)
             self.detail.actions = actions::check(&row, &self.claude, &self.codex);
             self.wanted_id = None;
             self.selected = Some(row);
+            self.align_codex_hit(cx);
             self.persist(cx);
         }
         cx.notify();
@@ -771,16 +786,16 @@ impl AppRoot {
         self.selected = None;
         self.wanted_id = None;
         self.detail.clear();
+        self.conversation_pending = false;
         self.detail_timing = None;
     }
 
     /// A session was selected: nothing of the last one stays in the detail panel while the
     /// reader thread reads its transcript, or the prompts of a history-only session.
     fn open_conversation(&mut self, row: &SessionRow) {
+        self.codex_hit_retry = None;
         if row.reader == Reader::Unsupported {
-            // nothing to wait for: the note says when it comes (the read below is refused, and
-            // keeps the reads of the panel in order)
-            self.detail.unsupported();
+            self.detail.unreadable(row.unreadable_reason());
             self.detail_timing = None;
         } else {
             self.detail.begin_loading();
@@ -789,17 +804,38 @@ impl AppRoot {
         self.read_conversation(row);
     }
 
-    /// Ask the reader thread for `row`'s conversation, marked for the current search: its
-    /// transcript, or once Claude Code cleaned that up, its prompts in `history.jsonl`; a session
-    /// of a source no reader here can read is answered with a refusal (`Store::read_row`).
+    /// Ask the reader thread for `row`'s conversation, marked for the current search.
     pub(crate) fn read_conversation(&mut self, row: &SessionRow) {
+        self.codex_refresh_cursor = None;
         self.conversation_pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
-        self.conversation_seq = self.store.read_row(ReadLane::Table, row, self.matcher.clone());
+        self.conversation_codex_options = (row.reader == Reader::CodexHistory && self.matcher.is_some()).then(|| self.search_opts.clone());
+        let scope = self.conversation_codex_options.as_ref().map(|opts| opts.codex_scope(&self.query));
+        self.conversation_seq = self.store.read_row(ReadLane::Table, row, self.matcher.clone(), scope);
+        self.conversation_pending = true;
+    }
+
+    /// Search and reading finish independently. Once both correspond to the current selection
+    /// and query, resolve the result's logical address in the cards. A scan may have moved it.
+    fn align_codex_hit(&mut self, cx: &App) {
+        if self.conversation_pending || self.search_pending {
+            return;
+        }
+        let Some(row) = self.selected.clone().filter(|r| r.reader == Reader::CodexHistory) else { return };
+        let Some((address, count)) = self.table.read(cx).delegate().hit(&row.id)
+            .and_then(|hit| Some((hit.at.clone()?, hit.count as usize))) else { return };
+        let aligned = self.detail.pattern() == self.conversation_pattern.as_deref()
+            && self.detail.align_codex_hit(&address, count);
+        if !aligned && self.codex_hit_retry != Some(self.search_seq) {
+            self.codex_hit_retry = Some(self.search_seq);
+            self.read_conversation(&row);
+        }
     }
 
     /// The selected session's conversation arrived. Read again for another search, it keeps
     /// what the user opened.
     fn show_conversation(&mut self, conversation: Result<Arc<ConversationView>, String>, read: Duration, build: Duration) {
+        self.conversation_pending = false;
+        let cursor = self.codex_refresh_cursor.take();
         match conversation {
             Ok(view) => {
                 if let Some(timing) = self.detail_timing.as_mut().filter(|t| t.loaded.is_none()) {
@@ -807,11 +843,13 @@ impl AppRoot {
                 }
                 let keep_open = self.detail.has_conversation();
                 self.detail.set_conversation(view, keep_open);
+                if let Some((first, current)) = cursor {
+                    self.detail.restore_codex_cursor(first, &current);
+                }
             }
-            // a source no reader here reads yet: not a failure
-            Err(_) if self.selected.as_ref().is_some_and(|row| row.reader == Reader::Unsupported) => {
+            Err(reason) if self.selected.as_ref().is_some_and(|row| row.reader == Reader::Unsupported) => {
                 self.detail_timing = None;
-                self.detail.unsupported();
+                self.detail.unreadable(reason);
             }
             Err(message) => {
                 eprintln!("detail: {message}");
@@ -1475,11 +1513,7 @@ impl AppRoot {
     /// No search or conversation read is under way.
     fn detail_settled(&self) -> bool {
         let searching = self.searching() && self.search_summary.is_none() && self.search_error.is_none();
-        let reading = match self.detail.load {
-            Load::Loading => true,
-            Load::Ready => self.detail.pattern() != self.conversation_pattern.as_deref(),
-            Load::Idle | Load::Failed(_) | Load::Unsupported => false,
-        };
+        let reading = self.conversation_pending;
         !searching && !reading
     }
 

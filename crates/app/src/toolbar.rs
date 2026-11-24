@@ -315,7 +315,11 @@ impl AppRoot {
         // the conversation is marked when it is read: read it again only for another search
         // (this runs on filter changes and reloads too, with the same one)
         let pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
-        if pattern != self.conversation_pattern && let Some(row) = self.selected.clone() {
+        if let Some(row) = self.selected.clone()
+            && (pattern != self.conversation_pattern
+                || (row.reader == agent_session_core::model::Reader::CodexHistory
+                    && self.matcher.is_some() && self.conversation_codex_options.as_ref() != Some(&self.search_opts)))
+        {
             self.read_conversation(&row);
         }
         self.search_summary = None;
@@ -425,9 +429,21 @@ impl AppRoot {
             return;
         }
         let hits = self.search_refresh.take().unwrap_or_default();
-        self.search_pending = false;
+        let read = self.conversation_seq;
         self.table.update(cx, |table, _| table.delegate_mut().replace_hits(hits));
         self.relocate_selection(false, cx);
+        self.search_pending = false;
+        // The first address and count can stay the same across edits. Refresh the matching
+        // Codex text as well, keeping the cursor when its address is still in the results.
+        if self.conversation_seq == read
+            && let Some(row) = self.selected.clone().filter(|row| row.reader == agent_session_core::model::Reader::CodexHistory)
+            && self.table.read(cx).delegate().hit(&row.id).is_some()
+        {
+            let cursor = self.detail.codex_cursor();
+            self.read_conversation(&row);
+            self.codex_refresh_cursor = cursor;
+        }
+        self.align_codex_hit(cx);
         cx.notify();
     }
 

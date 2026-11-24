@@ -3139,7 +3139,7 @@ fn a_codex_twin_of_a_listed_session_stays_apart_in_the_app(cx: &mut TestAppConte
     std::thread::sleep(Duration::from_millis(50));
     cx.run_until_parked();
     h.app.read_with(cx, |app, _| {
-        assert_eq!(app.detail.load, Load::Unsupported, "not S2's conversation, and no failure");
+        assert_eq!(app.detail.load, Load::Unreadable(UNSUPPORTED.into()), "not S2's conversation, and no failure");
         let a = &app.detail.actions;
         let no = || Err::<(), gpui_kit::SharedString>(UNSUPPORTED.into());
         assert_eq!([a.favorite.clone(), a.copy_resume.clone(), a.reveal.clone(), a.export.clone()], [no(), no(), no(), no()]);
@@ -3163,7 +3163,7 @@ fn a_codex_twin_of_a_listed_session_stays_apart_in_the_app(cx: &mut TestAppConte
     wait_until(cx, &h, "the twin in the drawer", |app, _| not_loading(&app.usage_drawer.detail.load));
     std::thread::sleep(Duration::from_millis(50));
     cx.run_until_parked();
-    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Unsupported);
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Unreadable(UNSUPPORTED.into()));
     open_in_drawer(cx, &h, S1);
     wait_until(cx, &h, "S1 in the drawer", drawer_ready);
 
@@ -3347,7 +3347,7 @@ fn picking_a_source_runs_the_search_again(cx: &mut TestAppContext) {
 
 /// The core's Codex fixture `codex_history` (threads read from Codex's thread history database)
 /// as the harness's Codex home.
-fn copy_codex_history(dir: &std::path::Path) {
+pub(crate) fn copy_codex_history(dir: &std::path::Path) {
     let root = dir.join("codex");
     copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/codex_history")), &root);
     for db in ["state_5.sqlite", "thread_history_1.sqlite"] {
@@ -3356,6 +3356,138 @@ fn copy_codex_history(dir: &std::path::Path) {
             conn.execute("UPDATE threads SET rollout_path = replace(rollout_path, '/CODEX_HOME', ?1)", [root.to_string_lossy()]).unwrap();
         }
         let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+    }
+}
+
+fn reading_thread(n: u32) -> String {
+    codex_key(&format!("019a{n:04x}-c0de-7000-8000-{n:012x}"))
+}
+
+#[gpui_kit::test]
+fn codex_matches_highlight_and_navigate_each_in_scope_segment(cx: &mut TestAppContext) {
+    use agent_session_core::model::{HitPlace, Part};
+    use crate::model::ScopeSet;
+    use crate::search::SearchMode;
+    use crate::conversation::{Card, Tail};
+    let h = launch_with(cx, copy_codex_history);
+    let main = reading_thread(0x41);
+    h.app.update(cx, |app, _| app.search_opts.scope = ScopeSet { user: false, assistant: true, tools: false });
+    for mode in [SearchMode::Text, SearchMode::Regex] {
+        in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+            app.search_opts.mode = mode;
+            app.set_query("解析器", window, cx);
+        }));
+        wait_until(cx, &h, "the search", search_done);
+        select(cx, &h, &main);
+        wait_until(cx, &h, "the scoped reply", |app, _| app.detail.current_place() == Some(&HitPlace { item: 0, part: Part::Reply }));
+        h.app.read_with(cx, |app, cx| {
+            let view = app.detail.view.as_ref().unwrap();
+            let Card::Turn(turn) = &view.cards[0] else { panic!("first turn") };
+            let Tail::Reply { text, .. } = &turn.tail else { panic!("first reply") };
+            assert!(turn.prompt.hits.is_empty());
+            assert!(!text.hits.is_empty());
+            let table = app.table.read(cx);
+            let hit = table.delegate().hit(&main).unwrap();
+            assert_eq!(view.place_of(hit.at.as_ref().unwrap()), Some(Some(HitPlace { item: 0, part: Part::Reply })));
+            assert_eq!(app.detail.hit_position(), Some((1, hit.count as usize)));
+        });
+    }
+
+    // The reply has one word, but only the prompt has both words in the same text.
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+        app.search_opts.mode = SearchMode::Text;
+        app.search_opts.scope = ScopeSet::default();
+        app.set_query("parser.rs 解析器", window, cx);
+    }));
+    wait_until(cx, &h, "both text terms", search_done);
+    select(cx, &h, &main);
+    wait_until(cx, &h, "the text segment with both terms", |app, _| app.detail.hit_position() == Some((1, 1)));
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail.current_place().cloned()), Some(HitPlace { item: 0, part: Part::Prompt }));
+
+    // The rg invocation's command, cwd and output all match; these are separate positions.
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+        app.search_opts.mode = SearchMode::Regex;
+        app.search_opts.scope = ScopeSet { user: false, assistant: false, tools: true };
+        app.set_query("rg -n|/Users/me/Code/alpha|fn parse", window, cx);
+    }));
+    wait_until(cx, &h, "the tool search", search_done);
+    select(cx, &h, &main);
+    wait_until(cx, &h, "the tool input", |app, _| app.detail.current_tool_part() == Some(0));
+    h.app.read_with(cx, |app, cx| {
+        let table = app.table.read(cx);
+        let hit = table.delegate().hit(&main).unwrap();
+        assert_eq!(hit.at.as_ref().unwrap().part, 0);
+        assert_eq!(app.detail.hit_position(), Some((1, hit.count as usize)));
+    });
+    let place = h.app.read_with(cx, |app, _| app.detail.current_place().cloned());
+    for part in [1, 2] {
+        press(cx, &h, "n");
+        assert_eq!(h.app.read_with(cx, |app, _| (app.detail.current_place().cloned(), app.detail.current_tool_part())), (place.clone(), Some(part)));
+    }
+    press(cx, &h, "shift-n");
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail.current_tool_part()), Some(1));
+
+    // Changing Labels with the same matcher restricts both the result and the card's marks.
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+        app.search_opts.labels = vec!["tool_result".into()];
+        app.set_query("rg -n|/Users/me/Code/alpha|fn parse", window, cx);
+    }));
+    wait_until(cx, &h, "the output under the narrower label", |app, cx| search_done(app, cx) && app.detail.current_tool_part() == Some(2));
+}
+
+#[gpui_kit::test]
+fn codex_details_show_turn_states_fork_gaps_and_unreadable_reasons(cx: &mut TestAppContext) {
+    use crate::conversation::{Card, Status};
+    use crate::detail::Load;
+    use agent_session_core::model::Unreadable;
+    let h = launch_with(cx, copy_codex_history);
+    let main = reading_thread(0x41);
+    select(cx, &h, &main);
+    open_in_drawer(cx, &h, &main);
+    wait_until(cx, &h, "both conversations", |app, cx| table_detail_ready(app, cx) && drawer_ready(app, cx));
+    h.app.read_with(cx, |app, _| {
+        for detail in [&app.detail, &app.usage_drawer.detail] {
+            let view = detail.view.as_ref().unwrap();
+            assert!(view.cards.iter().any(|c| matches!(c, Card::Turn(t) if t.auto)));
+            assert!(view.cards.iter().any(|c| matches!(c, Card::Compact(_))));
+            assert!(view.cards.iter().any(|c| matches!(c, Card::Turn(t) if t.label.as_ref() == "TURN 6" && t.status == Status::Failed && t.end_note.as_ref() == "failed")));
+            assert!(view.cards.iter().any(|c| matches!(c, Card::Turn(t) if t.label.as_ref() == "TURN 8" && t.end_note.as_ref() == "running")));
+        }
+    });
+
+    for (n, note) in [(0x42, "first 3 cards"), (0x44, "missing"), (0x45, "cycle")] {
+        select(cx, &h, &reading_thread(n));
+        wait_until(cx, &h, "the fork cards", table_detail_ready);
+        assert!(h.app.read_with(cx, |app, _| app.detail.view.as_ref().unwrap().notes.iter().any(|s| s.contains(note))), "{n:x}: {note}");
+    }
+    let no_history = reading_thread(0x48);
+    select(cx, &h, &no_history);
+    open_in_drawer(cx, &h, &no_history);
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail.load.clone()), Load::Unreadable(Unreadable::NotInHistory.reason().into()));
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Unreadable(Unreadable::NotInHistory.reason().into()));
+}
+
+#[gpui_kit::test]
+fn a_deleted_codex_thread_shows_its_inputs_and_stays_out_of_search(cx: &mut TestAppContext) {
+    let h = launch_codex(cx);
+    let id = codex_key(&h_gone());
+    select(cx, &h, &id);
+    wait_until(cx, &h, "the History cards", table_detail_ready);
+    let prompt = h.app.read_with(cx, |app, _| {
+        let view = app.detail.view.as_ref().unwrap();
+        assert!(view.history);
+        assert_eq!(view.notes[0], crate::conversation::CODEX_HISTORY_NOTE);
+        let crate::conversation::Card::Turn(turn) = &view.cards[0] else { panic!("history card") };
+        assert!(turn.prompt_only);
+        turn.prompt.text.clone()
+    });
+    for mode in [crate::search::SearchMode::Text, crate::search::SearchMode::Regex] {
+        in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+            app.search_opts.mode = mode;
+            app.set_query(&prompt, window, cx);
+        }));
+        wait_until(cx, &h, "the search", search_done);
+        assert!(!h.app.read_with(cx, listed).contains(&id));
     }
 }
 
@@ -3393,6 +3525,89 @@ fn codex_items_added_after_a_scan_show_up_when_the_search_runs_again(cx: &mut Te
     h.app.update(cx, |app, cx| app.toggle_regex(cx));
     wait_until(cx, &h, "the regex search", |app, _| app.search_seq > seq && app.search_summary.is_some());
     assert_eq!(h.app.read_with(cx, listed_sources), [(live.clone(), true)]);
+    wait_until(cx, &h, "the appended text in the selected conversation", |app, _| {
+        app.detail.current_place().is_some_and(|at| at.item == 1 && at.part == agent_session_core::model::Part::Step(1))
+    });
+}
+
+#[gpui_kit::test]
+fn codex_search_realigns_after_a_scan_replaces_the_first_address(cx: &mut TestAppContext) {
+    use agent_session_core::model::{HitPlace, Part};
+    let h = launch_with(cx, copy_codex_history);
+    let live = reading_thread(0x49);
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("working", window, cx)));
+    wait_until(cx, &h, "the old hit", search_done);
+    select(cx, &h, &live);
+    wait_until(cx, &h, "the first read", table_detail_ready);
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail.current_place().cloned()), Some(HitPlace { item: 1, part: Part::Step(0) }));
+
+    let native = SessionId::from_row_key(&live).native().to_string();
+    let mut conn = rusqlite::Connection::open(h._dir.path().join("codex/thread_history_1.sqlite")).unwrap();
+    let tx = conn.transaction().unwrap();
+    let next: i64 = tx.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = ?1", [&native], |r| r.get(0)).unwrap();
+    tx.execute("UPDATE thread_items SET item_json = replace(item_json, 'working on two', 'finished two'), updated_at_ordinal = ?2 WHERE thread_id = ?1 AND item_id = 'l2-progress'", rusqlite::params![native, next]).unwrap();
+    tx.execute(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+         VALUES (?1, 'l2', 'l2-new', ?2, 1790000009000, '{\"type\":\"agentMessage\",\"id\":\"l2-new\",\"text\":\"still working\",\"phase\":\"commentary\"}', 'agentMessage', ?2)",
+        rusqlite::params![native, next + 1],
+    ).unwrap();
+    tx.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?2 WHERE thread_id = ?1", rusqlite::params![native, next + 2]).unwrap();
+    tx.commit().unwrap();
+
+    let scans = h.app.read_with(cx, |app, _| app.scans_done);
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "the new address and re-read", |app, cx| {
+        app.scans_done > scans
+            && app.table.read(cx).delegate().hit(&live).and_then(|h| h.at.as_ref()).is_some_and(|at| at.item_id == "l2-new")
+            && app.detail.current_place() == Some(&HitPlace { item: 1, part: Part::Step(1) })
+    });
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(live.as_str()));
+
+    // The first address and count can also stay the same while the content of a match changes.
+    let conn = rusqlite::Connection::open(h._dir.path().join("codex/thread_history_1.sqlite")).unwrap();
+    conn.execute("UPDATE thread_items SET item_json = replace(item_json, 'still working', 'back to working'), updated_at_ordinal = ?2 WHERE thread_id = ?1 AND item_id = 'l2-new'", rusqlite::params![native, next + 2]).unwrap();
+    conn.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?2 WHERE thread_id = ?1", rusqlite::params![native, next + 3]).unwrap();
+    let scans = h.app.read_with(cx, |app, _| app.scans_done);
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "the changed text at the same hit", |app, _| {
+        app.scans_done > scans && app.detail.view.as_ref().is_some_and(|view| {
+            let crate::conversation::Card::Turn(turn) = &view.cards[1] else { return false };
+            matches!(&turn.steps[1].body, crate::conversation::StepBody::Text(text) if text.text.contains("back to working"))
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn changing_the_selected_codex_thread_and_query_during_a_scan_keeps_the_new_jump(cx: &mut TestAppContext) {
+    use agent_session_core::model::{HitPlace, Part};
+    let h = launch_with(cx, copy_codex_history);
+    let live = reading_thread(0x49);
+    let main = reading_thread(0x41);
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("working", window, cx)));
+    wait_until(cx, &h, "the live thread's hit", search_done);
+    assert_eq!(selected_id(cx, &h).as_deref(), Some(live.as_str()));
+    let writer = rusqlite::Connection::open(h._dir.path().join("index.sqlite")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let scans = h.app.read_with(cx, |app, _| app.scans_done);
+    h.app.update(cx, |app, cx| app.rescan(false, cx));
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+        app.set_query("解析器", window, cx);
+    }));
+    wait_until(cx, &h, "the new results during the scan", search_done);
+    select(cx, &h, &main);
+    wait_until(cx, &h, "the new conversation during the scan", table_detail_ready);
+    assert!(h.app.read_with(cx, |app, _| app.scan_in_flight));
+    writer.execute_batch("ROLLBACK").unwrap();
+    wait_until(cx, &h, "the scan and current conversation", |app, _| app.scans_done > scans && app.detail_settled());
+
+    h.app.read_with(cx, |app, cx| {
+        assert_eq!(app.selected.as_ref().map(|row| row.id.as_ref()), Some(main.as_str()));
+        let table = app.table.read(cx);
+        let hit = table.delegate().hit(&main).unwrap();
+        assert_eq!(app.detail.current_place(), Some(&HitPlace { item: 0, part: Part::Prompt }));
+        assert_eq!(app.detail.hit_position(), Some((1, hit.count as usize)));
+    });
 }
 
 /// A `state.json` from before the Source filter restores as All, the rest as it was; a saved
@@ -3447,7 +3662,7 @@ fn the_header_the_context_menu_and_the_drawer_agree_on_every_row(cx: &mut TestAp
 #[gpui_kit::test]
 fn a_codex_thread_that_cannot_be_resumed_says_why_and_its_other_actions_still_work(cx: &mut TestAppContext) {
     use agent_session_core::model::ResumeBlocker;
-    use crate::actions::{CODEX_DELETED, CODEX_NO_CWD, CODEX_NO_EXPORT, CODEX_NO_FAVORITE, CODEX_NO_ROLLOUT, NO_FOLDER};
+    use crate::actions::{CODEX_DELETED, CODEX_NO_CWD, CODEX_NO_FAVORITE, CODEX_NO_ROLLOUT, NO_FOLDER};
     let h = launch_codex(cx);
     shows_empty(cx, &h);
     let actions = |cx: &mut TestAppContext, native: &str| {
@@ -3460,7 +3675,7 @@ fn a_codex_thread_that_cannot_be_resumed_says_why_and_its_other_actions_still_wo
     assert_eq!(cli.copy_resume, no(ResumeBlocker::DirectoryGone.reason()));
     assert_eq!((cli.copy_id.clone(), cli.reveal.clone()), (Ok(()), Ok(())), "its id and its rollout are still there");
     assert_eq!(cli.open_folder, no(NO_FOLDER.into()));
-    assert_eq!((cli.export, cli.favorite), (no(CODEX_NO_EXPORT.into()), no(CODEX_NO_FAVORITE.into())));
+    assert_eq!((cli.export, cli.favorite), (Ok(()), no(CODEX_NO_FAVORITE.into())));
 
     let nofile = actions(cx, &c_nofile());
     assert_eq!((nofile.copy_resume, nofile.reveal), (no(ResumeBlocker::NoRecord.reason()), no(CODEX_NO_ROLLOUT.into())));
@@ -3580,24 +3795,6 @@ fn codex_threads_show_no_zeros_for_usage_they_do_not_have(cx: &mut TestAppContex
         let first_missing = costs.iter().position(Option::is_none).unwrap();
         assert!(costs[first_missing..].iter().all(Option::is_none), "missing costs sort last: {costs:?}");
     });
-}
-
-/// R5: a Codex thread's Conversation tab says its text comes later, not that a read failed;
-/// in the drawer too.
-#[gpui_kit::test]
-fn a_codex_conversation_says_it_comes_later(cx: &mut TestAppContext) {
-    use crate::detail::Load;
-    let h = launch_codex(cx);
-    select(cx, &h, &codex_key(&c_cli()));
-    assert_eq!(h.app.read_with(cx, |app, _| app.detail.load.clone()), Load::Unsupported);
-    // the refused read comes back: still the note
-    std::thread::sleep(Duration::from_millis(50));
-    cx.run_until_parked();
-    assert_eq!(h.app.read_with(cx, |app, _| app.detail.load.clone()), Load::Unsupported);
-    open_in_drawer(cx, &h, &codex_key(&c_cli()));
-    std::thread::sleep(Duration::from_millis(50));
-    cx.run_until_parked();
-    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Unsupported);
 }
 
 /// S1 (coordinator's decision: Usage follows the Source pick): Source = Codex empties Usage with a note that Codex's usage is not read yet; the

@@ -10,19 +10,26 @@
 //! reason, and the reason Copy resume gives), `cost` (its Cost tab note), `codex-only` (Source =
 //! Codex), `usage-codex` (the Usage view with Source = Codex). `ASM_AUTOPLAY_SESSION` (a native
 //! id prefix) picks the thread of the first two steps.
+//! `ASM_CODEX_AUTOPLAY=read` exercises reading, search, a fork gap, history and TXT export.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
+use agent_session_core::model::Reader;
 use gpui_kit::*;
 
 use crate::detail::DetailTab;
 use crate::model::{MainView, Source};
-use crate::{AppRoot, IndexStatus, actions};
+use crate::{AppRoot, IndexStatus, actions, autoplay_wait};
+
+type Step = Box<dyn FnOnce(&mut AppRoot, &mut Window, &mut Context<AppRoot>) -> bool>;
 
 impl AppRoot {
     pub(crate) fn codex_autoplay(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        if std::env::var("ASM_CODEX_AUTOPLAY").as_deref() == Ok("read") {
+            return self.codex_read_autoplay(window, cx);
+        }
         let session = std::env::var("ASM_AUTOPLAY_SESSION").ok().filter(|v| !v.is_empty());
-        type Step = Box<dyn FnOnce(&mut AppRoot, &mut Window, &mut Context<AppRoot>) -> bool>;
         let steps: Vec<(&str, Step)> = vec![
             // as it starts: with Claude's data only, what the app was plus the Source filter
             ("start", Box::new(|_, _, _| true)),
@@ -88,6 +95,75 @@ impl AppRoot {
         })
     }
 
+    fn codex_read_autoplay(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        let session = std::env::var("ASM_AUTOPLAY_SESSION").unwrap_or_default();
+        let query = std::env::var("ASM_AUTOPLAY_QUERY").unwrap_or_default();
+        let fork = std::env::var("ASM_AUTOPLAY_FORK").unwrap_or_default();
+        let history = std::env::var("ASM_AUTOPLAY_HISTORY").unwrap_or_default();
+        let export = std::env::var_os("ASM_AUTOPLAY_EXPORT").map(PathBuf::from);
+        let destination = export.clone();
+        let steps: Vec<(&str, Step)> = vec![
+            ("conversation", Box::new(move |this, _, cx| {
+                this.set_detail_tab(DetailTab::Conversation, cx);
+                this.tour_select(|row, _| row.reader == Reader::CodexHistory && row.session_id.native().starts_with(&session), cx)
+            })),
+            ("search-hit", Box::new(move |this, window, cx| {
+                this.set_query(&query, window, cx);
+                !query.is_empty()
+            })),
+            ("next-hit", Box::new(|this, _, cx| {
+                this.step_hit(true, cx);
+                true
+            })),
+            ("export", Box::new(move |this, window, cx| {
+                if destination.as_ref().is_none_or(|dest| dest.exists()) {
+                    return false;
+                }
+                this.export_transcript_to(None, destination, window, cx);
+                true
+            })),
+            ("fork-gap", Box::new(move |this, window, cx| {
+                this.set_query("", window, cx);
+                this.tour_select(|row, _| row.session_id.native().starts_with(&fork) && row.codex_history_view().is_some_and(|view| view.gap.is_some()), cx)
+            })),
+            ("history", Box::new(move |this, _, cx| {
+                this.tour_select(|row, _| row.reader == Reader::History && row.session_id.native().starts_with(&history), cx)
+            })),
+        ];
+        cx.spawn_in(window, async move |this, cx| {
+            if !autoplay_wait(&this, cx, 6000, |this, _| !matches!(this.index_status, IndexStatus::Loading | IndexStatus::Scanning { .. }) && !this.scan_in_flight).await {
+                println!("autoplay-codex: failed waiting for the index");
+                return;
+            }
+            for (name, step) in steps {
+                let Ok(ran) = this.update_in(cx, |this, window, cx| step(this, window, cx)) else { return };
+                let settled = ran && autoplay_wait(&this, cx, 200, |this, _| {
+                    this.detail_settled() && !this.search_pending && match name {
+                        "search-hit" => this.detail.hit_position().is_some_and(|(pos, total)| pos == 1 && total > 1),
+                        "next-hit" => this.detail.hit_position().is_some_and(|(pos, _)| pos == 2),
+                        "export" => export.as_ref().and_then(|p| p.metadata().ok()).is_some_and(|m| m.len() > 0),
+                        "fork-gap" => this.detail.view.as_ref().is_some_and(|v| v.notes.iter().any(|n| n.starts_with("Earlier conversation"))),
+                        "history" => this.detail.view.as_ref().is_some_and(|v| v.history && !v.cards.is_empty()),
+                        _ => this.detail.has_conversation(),
+                    }
+                }).await;
+                if !settled {
+                    println!("autoplay-codex: failed {name}");
+                    return;
+                }
+                this.update(cx, |this, _| {
+                    if let Some(row) = &this.selected {
+                        println!("codex-tour: {name} {} hits={:?}", row.id, this.detail.hit_position());
+                    }
+                }).ok();
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                println!("autoplay-codex: {name}");
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+            }
+            println!("autoplay-codex: done");
+        })
+    }
+
     /// Select the first listed row `pick` takes, given what it allows; false when none does.
     fn tour_select(&mut self, pick: impl Fn(&crate::model::SessionRow, &actions::SessionActions) -> bool, cx: &mut Context<Self>) -> bool {
         let delegate = self.table.read(cx).delegate();
@@ -97,6 +173,7 @@ impl AppRoot {
         });
         match found {
             Some(ix) => {
+                self.table.update(cx, |table, cx| table.scroll_to_row(ix, cx));
                 self.select_row(ix, cx);
                 true
             }

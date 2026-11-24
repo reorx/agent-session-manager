@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use agent_session_core::model::{HitPlace, Part};
+use agent_session_core::model::{HitPlace, ItemAddress, Part};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -59,14 +59,10 @@ pub enum Load {
     Loading,
     Failed(SharedString),
     Ready,
-    /// A session of a source this version has no reader for (Codex until P2): not a failure,
-    /// the note says when it comes.
-    Unsupported,
+    /// This row only has metadata; explain why the source has no conversation for it.
+    Unreadable(SharedString),
 }
 
-/// The Conversation tab of a Codex thread.
-pub const CODEX_CONVERSATION_LATER: &str =
-    "Reading Codex conversations comes in a later version. The first and last prompts are in the Metadata tab.";
 /// The Cost tab of a Codex thread.
 pub const CODEX_USAGE_LATER: &str = "Codex usage is not read yet; costs and tokens of Codex sessions come in a later version. Codex's own token total is in the Metadata tab.";
 
@@ -90,6 +86,8 @@ pub struct DetailState {
     pub(crate) pointed: Option<(usize, usize)>,
     /// The hit place the view is parked on (index into `view.hits`).
     current_hit: Option<usize>,
+    /// Table hit that already parked this reading; keyboard navigation can move away from it.
+    aligned_hit: Option<ItemAddress>,
     /// Set by a park, taken by the first frame that lays out the hit: that frame scrolls the hit
     /// itself into view (see `turn_cards::reveal_marker`).
     pub(crate) reveal: Rc<Cell<bool>>,
@@ -114,6 +112,7 @@ impl Default for DetailState {
             hover_tick: None,
             pointed: None,
             current_hit: None,
+            aligned_hit: None,
             reveal: Rc::default(),
             actions: SessionActions::default(),
             files_open: false,
@@ -138,10 +137,9 @@ impl DetailState {
         self.load = Load::Failed(message.into());
     }
 
-    /// The session's source has no reader here yet.
-    pub fn unsupported(&mut self) {
+    pub fn unreadable(&mut self, reason: impl Into<SharedString>) {
         self.forget();
-        self.load = Load::Unsupported;
+        self.load = Load::Unreadable(reason.into());
     }
 
     fn forget(&mut self) {
@@ -154,6 +152,7 @@ impl DetailState {
         self.hover_tick = None;
         self.pointed = None;
         self.current_hit = None;
+        self.aligned_hit = None;
         self.reveal.set(false);
         self.files_open = false;
     }
@@ -169,6 +168,7 @@ impl DetailState {
             self.pointed = None;
         }
         self.hover_tick = None;
+        self.aligned_hit = None;
         self.current_hit = (!view.hits.is_empty()).then_some(0);
         self.rows = rows(&view, &self.open_turns);
         self.view = Some(view);
@@ -267,6 +267,38 @@ impl DetailState {
 
     pub fn current_place(&self) -> Option<&HitPlace> {
         self.view.as_ref()?.hits.get(self.current_hit?)
+    }
+
+    pub fn current_tool_part(&self) -> Option<usize> {
+        self.view.as_ref()?.tool_part(self.current_hit?)
+    }
+
+    /// The result anchor and the hit the user has reached, for a refresh of the same query.
+    pub fn codex_cursor(&self) -> Option<(ItemAddress, ItemAddress)> {
+        Some((self.aligned_hit.clone()?, self.view.as_ref()?.address_of_hit(self.current_hit?)?))
+    }
+
+    pub fn restore_codex_cursor(&mut self, first: ItemAddress, current: &ItemAddress) {
+        if let Some(index) = self.view.as_ref().and_then(|view| view.index_of_hit(current)) {
+            self.aligned_hit = Some(first);
+            self.current_hit = Some(index);
+            self.park();
+        }
+    }
+
+    /// Follow the first result's address once, when this read also covers its matched texts.
+    /// False asks the caller to reread for an out-of-date spot or count.
+    pub fn align_codex_hit(&mut self, address: &ItemAddress, count: usize) -> bool {
+        let Some(view) = &self.view else { return true };
+        let Some(ix) = view.index_of_hit(address).filter(|_| view.hits.len() == count) else { return false };
+        if self.aligned_hit.as_ref() != Some(address) {
+            self.aligned_hit = Some(address.clone());
+            if self.current_hit != Some(ix) {
+                self.current_hit = Some(ix);
+                self.park();
+            }
+        }
+        true
     }
 
     /// `]` / `[`: scroll the head of the next card (a turn or an AUTO card) to the top, or of the

@@ -23,7 +23,7 @@ tags:
 | 主线程 | 全部行、过滤排序后的顺序、选中、视图状态、内存里的用量（`UsageData`）、菜单栏项（`resident::Resident`，GPUI 全局） | 渲染；过滤与排序；应用后台事件；算今天的费用；定时发起自动扫描；更新菜单栏项、执行它的菜单命令 |
 | `asm-store` | 索引的读写连接（`Db` 自带用量账本的连接）、模型目录 | 读索引、扫描并写索引（同时记账）、读账本、读取模型窗口、收藏与目录迁移 |
 | `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件；Codex 线程不带 Tools 时读本索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页读 Codex 的历史库（每次扫描在 rayon 线程上各开一组只读连接：历史库和索引，扫完即关） |
-| `asm-reader` | 无（不碰索引） | 给详情面板直接读一个 session 的记录文件（或 History session 在 `history.jsonl` 里的 prompt），转换成回合卡；写导出的 TXT |
+| `asm-reader` | 读取 Codex 详情或导出时开的历史库只读连接 | 读 Claude 记录文件、Codex 历史库或相应来源的 `history.jsonl`，转换成回合卡；写导出的 TXT |
 | rayon 线程池 | 无 | 扫描时并行解析文件，正则搜索时并行扫文件和 Codex 线程 |
 
 界面向后台线程发请求，后台线程用事件回应。两个方向都是无界队列，发送方不等待接收方。主线程给每条后台线程配一个接收任务。
@@ -32,7 +32,7 @@ tags:
 
 - **一个连接只在一条线程上用，写索引的只有 store 线程。** 写者唯一就不需要锁，也不会出现两个写者互相等待。解析是并行的，写库在 store 线程的单个事务里完成。
 - **搜索有自己的线程和连接。** store 线程一次只做一件事，一次冷扫描要 3–4 秒，搜索排在它后面的话输入时会卡住。索引是 WAL 模式，读和写可以同时进行。
-- **读记录文件也有自己的线程。** 理由同上：冷启动或 Rebuild 期间选中一行，对话不能等扫描结束。它只读文件、不开连接，store 线程在写库也不受影响。线程由 `Store::spawn` 一起启动，事件走 store 的同一条通道。
+- **读详情也有自己的线程。** 冷启动或 Rebuild 期间选中一行，对话可以立即读取。Codex 历史库在一次读取或导出期间单独只读打开，读取线程不依赖 ASM 的索引。线程由 `Store::spawn` 一起启动，事件走 store 的同一条通道。
 - **两个来源在同一张表里。** Claude 的 session 和 Codex 的线程（行键 `codex:<uuid>`）都来自同一个索引，store 线程的 `Indexer` 带着 `CodexDir::from_env()`（`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`）。Source 过滤（All / Claude / Codex）是 `Filter.source`，两个视图共用；工具栏的 Source 下拉带三个计数（`AppRoot.source_counts`，不受 Source 本身影响），Kind 的计数只算选中的来源。Kind 下拉总是列出 Claude 的四种，Codex 的四种（Subagent / Exec / App server / Other）只在有这种线程或它被关掉时列出，所以只有 Claude 数据时界面和以前一样，只多一个 Source 下拉。Codex 的 `history.jsonl` 只记 TUI 的 prompt，exec / app-server / subagent 的 prompt 数常是 0：「没有 prompt」按 `SessionRow.has_input`（prompt 数 > 0，或 Codex 线程有首条 prompt）算，Codex 行 prompt 数为 0 时显示 `—`；最近活动时间未知（core 记成 `updated_at = 0`）时，表格的 Updated 和详情都显示 `—`，不显示 1970 年，排序仍把它当最旧的。没有工作目录的线程和 history-only 的行归进 `(unknown project)`，显示名是 `Unknown project`，不隐藏
 - **过滤和排序留在主线程。** 5488 行过滤加排序 0–1ms，10k 行排序 7ms，送到后台再传回来更慢，还多出一套同步问题。后台只做 SQLite 查询和文件扫描。
 
@@ -196,31 +196,36 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 
 ## 详情的读取
 
-`Store::read_conversation(session_id, 记录文件路径, 项目目录, matcher)` 把请求交给 `asm-reader` 线程，返回这次请求的 `seq`。线程读文件（core 的 `read_conversation`，给了 matcher 就顺便标出命中），再在同一条线程上转换成回合卡（app 的 `conversation::build`），发出 `Conversation` 事件。`session_id` 是 core 的 `SessionId`（来源 + 原始 ID），事件带回同一个值，主线程用它和行的 `SessionRow.session_id` 比较，不比行的字符串 id。
+`Store::read_row(lane, row, matcher, codex_scope)` 按行的定位器向 `asm-reader` 发请求，返回 `seq`。线程调用对应来源的 core 读取器，按 matcher 标记命中，转换成回合卡（app 的 `conversation::build`），发出 `Conversation` 事件。主线程用带来源与原始 ID 的 `SessionId` 和 `seq` 核对所选行。
 
-读取线程的队列里是 `ReadRequest`，三种：
+读取线程处理这些请求：
 
 | 请求 | 入口 | 做什么 | 回应 |
 |---|---|---|---|
-| `Conversation` | `Store::read_conversation(lane, …)` | 读记录文件 | `Conversation` |
-| `History` | `Store::read_history(lane, session_id, encoded_dir, matcher)`（`session_id` 是带来源的 `SessionId`，`encoded_dir` 是 `history.jsonl` 分组用的目录名） | 读 `history.jsonl` 里这个 History session 的 prompt（core `history_prompts`，分组和表格一致），每个 prompt 一张卡（`conversation_from_history`） | `Conversation`，和记录文件的同一种事件 |
-| `Export` | `Store::export(记录文件, 目标路径)` | core `read_transcript` 得到和 `asm transcript` 逐字相同的 TXT，写到目标路径 | `Exported { dest, result }`：成功是跳过的坏行数，失败是说明。不走 `Failed`，那个事件会把状态栏改成索引出错 |
+| `Conversation` | Claude 有记录文件 | 读 Claude transcript | `Conversation` |
+| `History` / `CodexPrompts` | 行只剩输入历史 | 按来源与原始 ID 读各自的 `history.jsonl`，Claude 还按 `encoded_dir` 分组 | `Conversation` |
+| `Codex` | 行有 `HistoryView` | 调用 `codex::conversation::read_conversation` 或带范围的版本，读线程和可用的 fork 前缀 | `Conversation` |
+| `Refused` | 定位器给出不可读的原因 | 回传 core 的原因 | `Conversation` |
+| `Export` | `Store::export(session_id, ExportSource, dest)` | 各自的 core `read_transcript` 写 TXT，Claude 输出与 `asm transcript` 逐字相同 | `Exported { dest, result }`，成功带跳过的坏行或条目数，失败带说明 |
 
-- **新请求取代旧请求，做法照搬搜索，只对 `Conversation` / `History` 生效，按通道（`ReadLane`）分开取代。** 会话表的详情面板（`Table`）和 Usage 的抽屉（`Usage`）各有一条通道：`seq` 仍由一个全局计数器分配、全局唯一，`Newest` 按通道记各自最新的 `seq`。线程每次醒来先把队列里积压的请求取完，其中的导出按到达顺序全部执行，`Conversation` / `History` 每条通道只读它最后一个；开始读之前和读完之后各看一次这条通道最新的 `seq`，过期就不发。所以快速换行时只有最后选中的那个 session 被读，界面收到的同一通道的 `Conversation` 事件序号只增不减；界面仍要按 `seq` 和对应面板的 session 核对再用（`conversation_seq` 属于会话表，`usage_drawer.seq` 属于抽屉）。分通道的原因：在 Usage 里改 Project / Kind / Model 会让会话表重新选中一行（`relocate_selection` → `open_conversation`），这时马上在抽屉里开一个 session，单通道的话会话表那次读取被丢掉，详情面板停在 Loading；`reads_of_the_two_panels_do_not_supersede_each_other` 和 `the_drawer_and_the_detail_panel_keep_their_own_sessions` 守着这一点。导出没有 `seq`，换行再快也不会被丢掉（`store.rs` 的 `an_export_is_not_superseded_by_a_conversation_request`）
-- **History session 走同一条路。** 选中它（`SessionRow.transcript_path` 为 `None`）时 `AppRoot::read_conversation` 发的是 `read_history`，返回同一种 `Conversation` 事件，取代、核对、搜索重读都一样。`ConversationView.history` 为 true，每张卡是 `prompt_only`：只有卡头（`TURN n`、时间、prompt），行表里一张卡就是一行 `Row::Head`，没有状态灯、刻度和卡尾；顶栏写 `N prompts from history.jsonl`，顶栏下面一块虚线框说明记录文件已被清理。搜索模式不读 history（和 Python 脚本一致），所以搜索时表格不会列出 History session，它的卡片在界面上碰不到命中标记；读取线程照样会标（`store.rs` 的测试）
+- **详情请求按通道取代。** 会话表的详情面板（`Table`）和 Usage 的抽屉（`Usage`）各有一条 `ReadLane`，`seq` 从同一个全局计数器分配。读取线程在读前、读后各核对所在通道的 `seq`，只返回当时最新的结果。主线程再核对对应面板的 `seq` 和会话身份。导出没有 `seq`，按到达顺序执行。
+- **History session 走同一条通道。** `ConversationView.history` 为 true，每条输入一张 `prompt_only` 卡，只有卡头和输入。日期缺失时省略时间。顶栏写 `N prompts from history.jsonl`，下方说明只剩输入。表格搜索排除两种来源的纯历史行。
 - **转换也在读取线程上做。** 卡片上的全部字符串（时间、用时、统计行、结果摘要、折叠位置）都在转换时算好，主线程只拿 `Arc<ConversationView>` 生成行表（`conversation::rows`）和绘制。记录文件读完就在读取线程上释放，内存里只留截断后的文本。release 下 70MB 的 `5f6eea99` 读取约 18ms、转换 0.2ms；465 次工具调用的 `4e5802b6` 读取 21ms、转换 1.1ms
-- **`ConversationView.pattern` 记着读取时用的 `Matcher::pattern()`**（带大小写标记）。搜索词变了要重读才能重新标记（详情里没有全文的缓存）；pattern 相同就不必重读
+- **`ConversationView.pattern` 记着读取时用的 `Matcher::pattern()`**（带大小写标记）。匹配式改变时重读。Codex 还按当前模式、Scope 和 Labels 选中能匹配的文本段。筛选在 core 选显示窗口前生效，工具的命令、字段和输出各自占一个命中位置。Claude 详情沿用 M4 的页内匹配。
 - **读不了文件不会带走线程。** 文件被删、没有权限时，事件里是 `Err(说明)`，下一个请求照常处理
 
 界面这一侧（`main.rs`、`toolbar.rs`）：
 
 | 时机 | 做什么 |
 |---|---|
-| 选中换了 session | 详情清空成骨架（`DetailState::begin_loading`，上一个 session 的内容不留在屏幕上，Metadata 的文件列表也收起），带当前搜索的 `Matcher` 发请求（有记录文件的 `read_conversation`，History session 的 `read_history`），记下返回的 `seq` 和这次请求的 pattern |
-| 收到 `Conversation` | `seq` 等于最新一次请求、`session_id` 是当前选中的才用。屏幕上已经有这个 session 的对话（为新搜索重读）就保留展开状态，否则全部折叠；都停在第一个命中位置，没有搜索时回到顶部 |
-| 搜索重跑（`run_search`；扫描后的 `refresh_search` 不改查询，不读） | 新 `Matcher::pattern()` 和最近一次请求的 pattern 不同才重读；过滤变化、扫描后整表重读引起的重搜 pattern 不变，不读文件（`keyboard_tests.rs` 有测试）。重读期间旧内容留在屏幕上 |
-| 读取失败 | 对话区显示事件里的说明 |
-| 这一行读不了（core 的 `reader()` 是 `Reader::Unsupported`：Codex 的线程，P2 才读正文） | 不进骨架，直接 `DetailState::unsupported()`（`Load::Unsupported`），对话区写「comes in a later version」那句（`CODEX_CONVERSATION_LATER`），不当成失败；请求照常发，store 拒绝后回来的 `Err` 在这一行上仍落成 `Unsupported`。Usage 抽屉相同。Cost tab 对 Codex 行也只写一句说明（`CODEX_USAGE_LATER`） |
+| 选中换了 session 或 Codex 的阅读位置变了 | 清空详情，按新行的定位器发读取请求并记录 `seq` |
+| 收到 `Conversation` | 当前面板核对 `seq` 和 `SessionId`。同一个 session 重读时保留展开状态。没有搜索则在顶部 |
+| 搜索与阅读都就绪 | 用 Codex 结果的 `RowHit.at`（回合 ID、条目 ID、段序号）解析到回合卡并对齐首处命中。定位失效或命中数不符时，同一轮结果最多再读一次 |
+| 搜索重跑（`run_search`） | 匹配式改变时重读。Codex 的模式、Scope、Labels 有变化时也重读。重读期间旧内容留在屏幕上 |
+| 扫描刷新了当前搜索 | 重读仍被选中的 Codex 命中行，同一首处命中下优先保留用户跳到的地址 |
+| 定位器判为不可读，或实际读取失败 | 对话区展示具体原因。已知不可读立即显示，读取时失败随事件返回。Usage 抽屉同样处理 |
+
+Codex 卡片上方可显示 fork 前缀、缺段和运行中的提示。Cost tab 继续显示用量尚未接入。状态栏的消息总数包含两种来源已经索引的消息。
 
 每次换 session，第一帧画出对话时 stdout 打一行 `detail: <短 id> <大小> read <ms> build <ms> first frame <ms>`，起点是 `select_row`，终点是这一帧的 paint（列表后面的一个 `canvas` 在 paint 阶段打这行）。debug 下 70MB 的 `5f6eea99` 约 read 21ms、build 0.7ms、first frame 50–70ms。
 
@@ -232,9 +237,9 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 - **`⌘C` 优先复制 Conversation 的文字选区。** 在会话表里没有文字选区时复制 session ID。Usage 抽屉走组件库的 Copy action，由应用写入选区以保留代码的空白。搜索框处理自己的复制，复制 ID 按钮和行右键继续执行指定的会话操作
 - **能不能做由纯函数 `actions::available(row, 原记录在不在, 项目目录在不在)` 决定**，每项是 `Ok` 或带英文原因的 `Err`。不能做时标题行按钮置灰、悬停提示写原因，菜单项置灰，快捷键弹通知说明原因、什么也不复制
 - **可用性要碰文件系统（`is_dir`、收藏的原记录 `is_file`），只在需要时由 `actions::check` 做**：选中一行时（`select_row`，结果存在 `DetailState::actions`，标题行和 Metadata 的 Resume 一行读它）、打开右键菜单时、执行 action 时各做一次，每次两三个 stat。不放进 `SessionRow::from_summary`：那是整表加载的路径，几千行逐个 stat 不值得。`SessionTableDelegate` 创建时带着 `ClaudeDir`，菜单才能查收藏的原记录
-- **Codex 的行另算**（`actions::available_codex`，`SessionRow.codex` 带着 core 的 `SessionSummary`，直接交给 core 判断）：复制 ID 复制原始 UUID（不带 `codex:`）；复制 resume 用 core `codex_resume_command`（`CODEX_HOME` 不是默认值时带上它，`-C '<cwd>'` 照样单引号），不能恢复时置灰，原因就是 `ResumeBlocker::reason()`；在 Finder 中显示用 `CodexDir::locate_rollout` 现找 rollout（Codex 会把它挪进 `archived_sessions/`、压缩成 `.jsonl.zst`），找不到时置灰并说明是被删了（`CODEX_DELETED`，只剩 history）还是没找到（`CODEX_NO_ROLLOUT`）。同一次检查发现 rollout 已经不在时，core 原本给出的恢复命令也作废，置灰的原因是 `NoRecord`；core 自己给出的原因（Deleted、fork 缺祖先等）更具体，照旧保留（返工 r1 的 A3）。只在扫描找到过 rollout 时才现找：扫描没找到的（被删的、从没写过的）每次选中都要走一遍两个目录树，等下一次扫描就行（A6）；打开项目目录用 `cwd`；导出和收藏置灰（`CODEX_NO_EXPORT` / `CODEX_NO_FAVORITE`，P2 再做）。`check` 对 Codex 行做的 stat 是 cwd 和 rollout 两处。`SessionTableDelegate` 也带着 `CodexDir`，右键菜单和标题栏算出的是同一份（`menu_actions`，测试逐行比对两者和抽屉）。Claude 的行不变
+- **Codex 的行由 `actions::available_codex` 计算。** 复制 ID 用原始 UUID，恢复命令和不可恢复的原因由 core 提供。Finder 用 `CodexDir::locate_rollout` 复查扫描发现的 rollout，支持归档和压缩。rollout 消失时，原先可用的恢复命令也置灰。用 `cwd` 打开项目目录。TXT 可用性来自历史库定位器，收藏仍置灰。`menu_actions`、标题栏和 Usage 抽屉使用同样的判定。
 - **恢复命令**：项目目录在时 `cd '<项目目录>' && claude --resume <id>`（路径总是单引号，里面的单引号写成 `'\''`），目录不在时 `claude --resume <id>`（Claude Code 2.1.223 起按 id 在所有项目里找）；只剩收藏副本时不提供。依据见 `kb/sessions/2026-10-27-asm-m4b-resume.md`
-- **导出**：保存对话框的默认目录是这次运行里上一次导出的目录（`AppRoot::last_export_dir`，不持久化），第一次是"下载"；默认文件名 `<项目名>-<id 前 8 位>.txt`。选好路径后交给读取线程写，`Exported` 到了再弹通知
+- **导出**：保存对话框默认打开本次运行上一次导出的目录，第一次是「下载」。默认文件名 `<项目名>-<id 前 8 位>.txt`。读得到 Codex 历史库对话的行可用 TXT 导出，Finder 仍按各行实际的 rollout 定位。选好路径后交给读取线程，收到 `Exported` 后弹通知。
 
 ## 收藏与目录切换
 

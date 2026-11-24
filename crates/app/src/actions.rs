@@ -9,7 +9,7 @@
 //!
 //! A Codex thread has rules of its own (`available_codex`): its resume command and the reason it
 //! has none come from core (`session::codex_resume_command`), Finder shows its rollout where it
-//! is now (Codex compresses and moves it), and export and favorites come with its reader.
+//! is now (Codex compresses and moves it), and export reads its history view.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use gpui_kit::*;
 
 use crate::AppRoot;
 use crate::model::SessionRow;
+use crate::store::ExportSource;
 
 pub const TRANSCRIPT_GONE: &str = "The transcript is gone";
 pub const NO_ID: &str = "This session has no ID";
@@ -32,9 +33,8 @@ pub const NO_ID: &str = "This session has no ID";
 /// (kb/sessions/2026-10-27-asm-m4b-resume.md §4), so it is not offered yet.
 pub const FAVORITE_ONLY: &str = "Only the favorite copy is left; restoring from a favorite is not supported here yet";
 pub const NO_FOLDER: &str = "The project folder no longer exists";
-/// What the reader thread answers for a session of a source it cannot read yet (Codex until P2).
+/// What the reader thread answers for a mismatched session identity and content source.
 pub const UNSUPPORTED: &str = "Sessions of this source cannot be read or exported here yet";
-pub const CODEX_NO_EXPORT: &str = "Exporting Codex sessions comes in a later version";
 pub const CODEX_NO_FAVORITE: &str = "Favoriting Codex sessions comes in a later version";
 /// Finder: Codex deleted the thread, only its prompts are left.
 pub const CODEX_DELETED: &str = "Codex deleted this thread; its record file is gone";
@@ -104,8 +104,8 @@ pub fn available(row: &SessionRow, original_exists: bool, dir_exists: bool) -> S
 /// its rollout is now (`CodexDir::locate_rollout`), `None` when it is nowhere. Resume is
 /// core's command or core's reason; a command for a thread whose rollout this check found gone
 /// since the scan is `NoRecord` (Codex cannot resume it; Finder is greyed out by the same
-/// finding), core's own reasons staying the more precise ones. Export and favorites wait for
-/// its reader (P2).
+/// finding), core's own reasons staying the more precise ones. TXT can be exported whenever
+/// the locator provides the history database view.
 pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<PathBuf>, codex: &CodexDir) -> SessionActions {
     let command = codex_resume_command(s, dir_exists, codex).and_then(|command| if rollout.is_some() { Ok(command) } else { Err(ResumeBlocker::NoRecord) });
     let cwd = s.cwd.as_deref().filter(|c| !c.is_empty());
@@ -126,7 +126,7 @@ pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<Pat
         reveal,
         folder: open_folder.is_ok().then(|| cwd.map(PathBuf::from)).flatten(),
         open_folder,
-        export: reason(CODEX_NO_EXPORT),
+        export: s.locator().unreadable().map_or(Ok(()), |why| Err(why.reason().into())),
         resume: command.ok(),
         reveal_path: rollout,
     }
@@ -280,9 +280,17 @@ impl AppRoot {
     /// Ask where to save (in the folder of the last export of this run, at first Downloads), then
     /// have the reader thread write it; `exported` reports back.
     pub(crate) fn export_transcript(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_transcript_to(id, None, window, cx);
+    }
+
+    pub(crate) fn export_transcript_to(&mut self, id: Option<&str>, destination: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.run_action(id, |a| &a.export, window, cx, |this, row, _, window, cx| {
-            let Some(src) = row.transcript_path.clone() else { return };
+            let Some(src) = export_source(row) else { return };
             let session_id = row.session_id.clone();
+            if let Some(dest) = destination {
+                this.store.export(session_id, src, dest);
+                return;
+            }
             let dir = this.last_export_dir.clone().unwrap_or_else(default_export_dir);
             let answer = cx.prompt_for_new_path(&dir, Some(&export_name(row)));
             cx.spawn_in(window, async move |this, cx| {
@@ -319,6 +327,14 @@ impl AppRoot {
         if let Some((row, _)) = self.action_target(id, cx) {
             self.hide_project(row.project_key.clone(), cx);
         }
+    }
+}
+
+pub(crate) fn export_source(row: &SessionRow) -> Option<ExportSource> {
+    match row.reader {
+        Reader::Transcript => row.transcript_path.clone().map(ExportSource::Transcript),
+        Reader::CodexHistory => row.codex_history_view().map(ExportSource::Codex),
+        Reader::History | Reader::Unsupported => None,
     }
 }
 
@@ -402,19 +418,30 @@ mod tests {
     }
 
     /// A Codex thread that can be resumed: its working directory there, its rollout found. The
-    /// command names the thread by its own id in its own directory, quoted; Codex's export and
-    /// favorites wait for its reader.
+    /// command names the thread by its own id in its own directory, quoted.
     #[test]
     fn a_codex_thread_resumes_in_its_working_directory_quoted() {
         let a = available_codex(&thread(), true, Some(ROLLOUT.into()), &codex_dir());
-        assert_eq!(enabled(&a), [false, true, true, true, true, false]);
+        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
         assert_eq!(a.resume.as_deref(), Some(r"codex resume -C '/Users/me/My Code/O'\''Brien' 019a0001-c0de-7000-8000-000000000001"));
         assert_eq!(a.reveal_path.as_deref(), Some(Path::new(ROLLOUT)), "Finder shows the rollout where it is now");
         assert_eq!(a.folder.as_deref(), Some(Path::new("/Users/me/My Code/O'Brien")), "the project folder is the working directory");
-        assert_eq!((a.export, a.favorite), (no(CODEX_NO_EXPORT), no(CODEX_NO_FAVORITE)));
+        assert_eq!((a.export, a.favorite), (Ok(()), no(CODEX_NO_FAVORITE)));
         // a Codex home of its own is named on the command line
         let other = available_codex(&thread(), true, Some(ROLLOUT.into()), &CodexDir::new("/tmp/codex home").with_home(Path::new("/Users/me")));
         assert!(other.resume.unwrap().starts_with("CODEX_HOME='/tmp/codex home' codex resume -C "));
+    }
+
+    #[test]
+    fn a_codex_history_view_can_export_without_a_rollout_to_reveal() {
+        let mut thread = thread();
+        let a = available_codex(&thread, true, None, &codex_dir());
+        assert_eq!(a.export, Ok(()));
+        assert_eq!(a.reveal, no(CODEX_NO_ROLLOUT));
+        assert!(a.reveal_path.is_none());
+        thread.codex.as_mut().unwrap().in_history_db = false;
+        let a = available_codex(&thread, true, None, &codex_dir());
+        assert_eq!(a.export, no(&agent_session_core::model::Unreadable::NotInHistory.reason()));
     }
 
     /// Each reason a Codex thread cannot be resumed greys Copy resume out with core's reason;
@@ -426,7 +453,7 @@ mod tests {
         let gone = available_codex(&thread(), false, Some(ROLLOUT.into()), &dir);
         assert_eq!(gone.copy_resume, no(&ResumeBlocker::DirectoryGone.reason()));
         assert_eq!(gone.open_folder, no(NO_FOLDER));
-        assert_eq!(enabled(&gone), [false, false, true, true, false, false]);
+        assert_eq!(enabled(&gone), [false, false, true, true, false, true]);
 
         let mut no_cwd = thread();
         no_cwd.cwd = None;
@@ -438,7 +465,7 @@ mod tests {
         fork.codex.as_mut().unwrap().resume_blocker = Some(ResumeBlocker::ForkAncestorMissing { ancestor: ancestor.clone() });
         let a = available_codex(&fork, true, Some(ROLLOUT.into()), &dir);
         assert_eq!(a.copy_resume, no(&ResumeBlocker::ForkAncestorMissing { ancestor }.reason()));
-        assert_eq!(enabled(&a), [false, false, true, true, true, false], "Finder and the folder still work");
+        assert_eq!(enabled(&a), [false, false, true, true, true, true], "Finder, the folder and export still work");
 
         let mut no_record = thread();
         no_record.codex.as_mut().unwrap().resume_blocker = Some(ResumeBlocker::NoRecord);
@@ -482,7 +509,7 @@ mod tests {
         let codex = CodexDir::new(&home);
 
         let a = check(&row, &claude, &codex);
-        assert_eq!(enabled(&a), [false, true, true, true, true, false]);
+        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
         assert_eq!(a.reveal_path, Some(compressed.clone()));
         assert!(a.resume.unwrap().contains(&format!("-C '{}'", cwd.display().to_string().replace('\'', r"'\''"))));
 

@@ -1690,7 +1690,7 @@ impl AppRoot {
             crate::detail::Load::Loading => "loading",
             crate::detail::Load::Failed(_) => "failed",
             crate::detail::Load::Ready => "ready",
-            crate::detail::Load::Unsupported => "unsupported",
+            crate::detail::Load::Unreadable(_) => "unreadable",
         };
         let usage_sessions = snap.cards.iter().find(|c| c.label == "Sessions").map_or(String::from("-"), |c| c.value.replace(',', ""));
         format!(

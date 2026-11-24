@@ -23,7 +23,7 @@ use agent_session_core::index::Db;
 use agent_session_core::model::{HistoryView, ItemAddress, MessageAt, Provider, SessionId};
 use agent_session_core::search::codex::CodexSearch;
 use agent_session_core::search::fts::{self, FtsQuery, FtsRoles};
-use agent_session_core::search::regex::{FileMatches, Match, RegexOptions, RoleSet, ScanTarget, Snippet, ToolLineKind, scan_targets};
+use agent_session_core::search::regex::{FileMatches, Match, MatchRole, RegexOptions, RoleSet, ScanTarget, Snippet, ToolLineKind, scan_targets};
 use agent_session_core::search::{Highlighted, Matcher};
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
@@ -114,6 +114,55 @@ impl SearchOptions {
         match self.mode {
             SearchMode::Text => Matcher::words(query),
             SearchMode::Regex => Some(Matcher::regex(query.trim(), self.case_sensitive)).filter(|_| !query.trim().is_empty()),
+        }
+    }
+
+    /// Which decoded parts of a Codex conversation are searched. Text search requires all
+    /// words in one message, while its display matcher marks each of those words.
+    pub(crate) fn codex_scope(&self, query: &str) -> CodexScope {
+        match self.mode {
+            SearchMode::Text => CodexScope::Text {
+                roles: self.fts_roles(),
+                terms: if fts::needs_like(query) {
+                    TextTerms::Like(query.split_whitespace().map(str::to_ascii_lowercase).collect())
+                } else {
+                    TextTerms::Trigram(query.split_whitespace().filter_map(Matcher::words).collect())
+                },
+            },
+            SearchMode::Regex => CodexScope::Regex(self.regex_options()),
+        }
+    }
+}
+
+pub(crate) enum CodexScope {
+    Text { roles: FtsRoles, terms: TextTerms },
+    Regex(RegexOptions),
+}
+
+pub(crate) enum TextTerms {
+    Like(Vec<String>),
+    Trigram(Vec<Matcher>),
+}
+
+impl CodexScope {
+    pub(crate) fn accepts(&self, role: MatchRole, label: &str, text: &str) -> bool {
+        match self {
+            Self::Text { roles, terms } => {
+                let in_scope = match role {
+                    MatchRole::User => roles.user,
+                    MatchRole::Assistant => roles.assistant && label.is_empty(),
+                    MatchRole::Tool => false,
+                };
+                in_scope && match terms {
+                    TextTerms::Like(words) => {
+                        let text = text.to_ascii_lowercase();
+                        words.iter().all(|word| text.contains(word))
+                    }
+                    TextTerms::Trigram(words) => words.iter().all(|word| word.is_match(text)),
+                }
+            }
+            Self::Regex(opts) => opts.roles.contains(role)
+                && (opts.labels.is_empty() || opts.labels.iter().any(|needle| label.to_lowercase().contains(&needle.to_lowercase()))),
         }
     }
 }

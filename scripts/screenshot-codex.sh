@@ -10,6 +10,9 @@
 # ASM_CODEX_DIR; ASM_CLAUDE_DIR may be the real one or a copy. The view state is always a
 # throwaway one in the output directory. Usage: screenshot-codex.sh <binary> <out-dir>.
 # ASM_AUTOPLAY_SESSION=<native id prefix> picks the thread of the first two steps.
+# ASM_CODEX_AUTOPLAY=read needs a readable thread, ASM_AUTOPLAY_QUERY (at least two hits),
+# a fork with a gap and a history-only row. ASM_AUTOPLAY_FORK and ASM_AUTOPLAY_HISTORY can pick
+# the last two by native id prefix. The export goes to the output directory.
 set -euo pipefail
 
 BIN=$1
@@ -18,7 +21,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 # shellcheck source=shot-lib.sh
 . "$HERE/shot-lib.sh"
-STEPS=(start table metadata cannot-resume cost codex-only usage-codex)
+MODE=${ASM_CODEX_AUTOPLAY:-1}
+case "$MODE" in
+  1) STEPS=(start table metadata cannot-resume cost codex-only usage-codex) ;;
+  read) STEPS=(conversation search-hit next-hit export fork-gap history) ;;
+  *) echo "ASM_CODEX_AUTOPLAY must be 1 or read" >&2; exit 2 ;;
+esac
 
 require_db_copy "a new build must not open the real index"
 if [ -z "${ASM_CODEX_DIR:-}" ]; then
@@ -29,11 +37,11 @@ mkdir -p "$OUT"
 build_winid
 wake-screen
 
-export ASM_STATE="$OUT/state.json"
-rm -f "$ASM_STATE" "$OUT"/*.png
-ASM_CODEX_AUTOPLAY=1 "$BIN" > "$OUT/app.log" 2>&1 &
+export ASM_STATE="$OUT/state-$$.json"
+export ASM_AUTOPLAY_EXPORT="$OUT/codex-$$.txt"
+ASM_CODEX_AUTOPLAY="$MODE" "$BIN" > "$OUT/app.log" 2>&1 &
 PID=$!
-trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null || true' EXIT
+trap 'kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EXIT
 caffeinate -d -w "$PID" &
 WID=
 for _ in $(seq 1 50); do
@@ -49,6 +57,10 @@ for step in "${STEPS[@]}"; do
   n=$((n + 1))
   for _ in $(seq 1 6000); do
     grep -Eq "^autoplay-codex: $step( skipped)?\$" "$OUT/app.log" && break
+    if ! kill -0 "$PID" 2>/dev/null || grep -q '^autoplay-codex: failed ' "$OUT/app.log"; then
+      echo "the Codex tour failed; see $OUT/app.log" >&2
+      exit 1
+    fi
     sleep 0.1
   done
   if grep -q "^autoplay-codex: $step skipped\$" "$OUT/app.log"; then

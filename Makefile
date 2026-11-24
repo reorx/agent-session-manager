@@ -76,7 +76,7 @@ test-screenshot-resident: ## Behaviour tests for screenshot-resident.sh's verdic
 screenshot-cost: build ## Tour the Cost tab (Opus 5.5 by context as Fable 5.2 and Sonnet 5.5, a session with other models as Haiku 5.5, sorted by In, then by Hit% from the lowest, a lost cache in ASM_AUTOPLAY_CACHE_SESSION, columns hidden) and capture up to 9 screenshots; types and clicks nothing
 	scripts/screenshot-cost.sh "$(BIN)" "$(SHOT_DIR)"
 
-screenshot-codex: build ## Tour Codex's threads (needs ASM_DB outside the real data directory and ASM_CODEX_DIR): the table as it starts, the mixed table, a thread's Metadata, one that cannot be resumed and why, its Cost note, Source = Codex, Usage with Source = Codex; up to 7 screenshots; types and clicks nothing
+screenshot-codex: build ## Tour the Codex table, or set ASM_CODEX_AUTOPLAY=read to exercise conversation, hits, fork gaps, history and TXT export; needs isolated ASM_DB and ASM_CODEX_DIR
 	scripts/screenshot-codex.sh "$(BIN)" "$(SHOT_DIR)"
 
 bin: ## Print the path of the debug binary

@@ -66,10 +66,6 @@ impl AppRoot {
         };
         let same = self.usage_drawer.shows(id) && !matches!(self.usage_drawer.detail.load, crate::detail::Load::Failed(_));
         if !same {
-            match row.reader {
-                Reader::Unsupported => self.usage_drawer.detail.unsupported(),
-                _ => self.usage_drawer.detail.begin_loading(),
-            }
             self.read_for_drawer(&row);
         }
         self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
@@ -81,9 +77,13 @@ impl AppRoot {
     }
 
     /// Ask the reader thread for the drawer session's conversation, with nothing marked (Usage
-    /// has no search): its transcript, or once Claude Code cleaned that up, its history prompts.
+    /// has no search).
     fn read_for_drawer(&mut self, row: &SessionRow) {
-        self.usage_drawer.seq = self.store.read_row(ReadLane::Usage, row, None);
+        match row.reader {
+            Reader::Unsupported => self.usage_drawer.detail.unreadable(row.unreadable_reason()),
+            _ => self.usage_drawer.detail.begin_loading(),
+        }
+        self.usage_drawer.seq = self.store.read_row(ReadLane::Usage, row, None, None);
     }
 
     /// The drawer's conversation arrived (`StoreEvent::Conversation` of its lane).
@@ -94,7 +94,7 @@ impl AppRoot {
         let unsupported = self.usage_drawer.session.as_ref().is_some_and(|row| row.reader == Reader::Unsupported);
         match conversation {
             Ok(view) => self.usage_drawer.detail.set_conversation(view, false),
-            Err(_) if unsupported => self.usage_drawer.detail.unsupported(),
+            Err(reason) if unsupported => self.usage_drawer.detail.unreadable(reason),
             Err(message) => {
                 eprintln!("drawer: {message}");
                 self.usage_drawer.detail.fail(message);
@@ -104,11 +104,13 @@ impl AppRoot {
     }
 
     /// New rows came in (a scan, a favorite): the drawer's session as the table has it now, and
-    /// what its buttons allow. Its conversation is not read again; a row that is gone stays as
-    /// it was.
+    /// what its buttons allow. Read again if a Codex row changed carriers or history views.
     pub(crate) fn refresh_drawer_row(&mut self, cx: &App) {
-        let Some(id) = self.usage_drawer.session.as_ref().map(|row| row.id.clone()) else { return };
-        let Some(row) = self.table.read(cx).delegate().row_by_id(&id).cloned() else { return };
+        let Some(old) = self.usage_drawer.session.as_ref() else { return };
+        let Some(row) = self.table.read(cx).delegate().row_by_id(&old.id).cloned() else { return };
+        if row.is_codex() && (row.reader != old.reader || row.codex_history_view() != old.codex_history_view()) {
+            self.read_for_drawer(&row);
+        }
         self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
         self.usage_drawer.session = Some(row);
     }

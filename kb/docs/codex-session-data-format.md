@@ -11,7 +11,7 @@ tags:
 
 本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行、对话从哪里读。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）、`cdx-p2-reader` 的读取器与消息索引（`../sessions/2026-11-24-cdx-p2-reader.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`、`conversation-search.md`。代码在 core `codex/`（读取）、`index/codex.rs`（建行、增量）和 `index/codex_history.rs`（消息行），行为测试是 `crates/core/tests/codex_sessions.rs`、`codex_history.rs`。
 
-P1 做了发现与恢复：列出线程、归项目、判 Kind、给恢复命令。P2 的第一步（cdx-p2-reader）在 core 里从历史库读对话、建消息行、导出（§7）；第二步（cdx-p2-search）接上搜索：文本模式查索引里的 Codex 行，正则模式不带 Tools 时也读索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页扫历史库（§8）。app 的详情面板和导出按钮还没接，Codex 行在详情里仍是 `Unsupported`。rollout 正文和用量都不读（P3）。
+P1 接入线程发现和恢复。P2 的 core 从历史库读对话、建消息行和生成 TXT（§7）。文本搜索查索引，正则搜索不带 Tools 时读索引和之后投影的新条目，带 Tools 时按页读历史库（§8）。app 详情和 TXT 导出读历史库，只有输入历史的行从 `history.jsonl` 读卡片。rollout 正文和用量将在 P3 使用。
 
 ## 1. 数据源
 

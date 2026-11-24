@@ -33,8 +33,6 @@ const STEP_ROW_H: f32 = 22.;
 const TOOL_NAME_W: f32 = 56.;
 const TOOL_NAME_MAX_W: f32 = 168.;
 
-const HISTORY_NOTE: &str = "Claude Code cleaned up this session's transcript. Only its prompts in history.jsonl are left: no replies, tool calls or cost.";
-
 /// Ids of elements inside rows: unique per card and step, whatever row the list puts them in.
 fn element_id(name: &'static str, card: usize, ix: usize) -> ElementId {
     ElementId::NamedInteger(name.into(), ((card as u64) << 32) | ix as u64)
@@ -236,8 +234,8 @@ fn turn_keys_hint(cx: &App) -> Div {
     h_flex().flex_none().items_center().gap(px(3.)).text_color(style::muted()).child(key("[")).child(key("]")).child(div().ml(px(1.)).child("jump between turns"))
 }
 
-/// Above the cards of a history-only session (mockup 5's `.note`): where its replies went.
-fn history_note() -> Div {
+/// Above the cards: what the reader knows about their history.
+fn history_note(note: SharedString) -> Div {
     div().flex_none().bg(style::conversation_bg()).px(px(CARD_X)).pt(px(8.)).child(
         div()
             .px(px(10.))
@@ -250,7 +248,7 @@ fn history_note() -> Div {
             .text_size(px(11.))
             .line_height(px(15.))
             .text_color(style::head_fg())
-            .child(HISTORY_NOTE),
+            .child(note),
     )
 }
 
@@ -339,13 +337,13 @@ impl AppRoot {
     pub(crate) fn render_conversation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let body = match (&self.shown_detail().load, &self.shown_detail().view) {
             (Load::Failed(message), _) => conversation_note(message.clone(), style::error_text()).into_any_element(),
-            (Load::Unsupported, _) => conversation_note(crate::detail::CODEX_CONVERSATION_LATER.into(), style::text_secondary()).into_any_element(),
+            (Load::Unreadable(reason), _) => conversation_note(format!("{reason}. The first and last prompts are in the Metadata tab.").into(), style::text_secondary()).into_any_element(),
             (Load::Ready, Some(view)) if view.cards.is_empty() => conversation_note("No messages in this session".into(), style::muted_light()).into_any_element(),
             (Load::Ready, Some(_)) => self.render_list(cx).into_any_element(),
             _ => skeleton().into_any_element(),
         };
-        let note = self.shown_detail().view.as_ref().is_some_and(|v| v.history).then(history_note);
-        v_flex().flex_1().min_h_0().child(self.render_conversation_bar(cx)).children(note).child(body)
+        let notes = self.shown_detail().view.iter().flat_map(|view| view.notes.iter().cloned().map(history_note));
+        v_flex().flex_1().min_h_0().child(self.render_conversation_bar(cx)).children(notes).child(body)
     }
 
     /// `9 turns · 214 tool calls`, the `[ ]` hint or `▲ 3 / 9 hits ▼`, Expand all.
@@ -467,11 +465,6 @@ impl AppRoot {
         }
     }
 
-    /// Highlight style of the hits in `part` of card `card`: the current hit place is orange.
-    fn marks(&self, card: usize, part: Part) -> HighlightStyle {
-        if self.is_current(card, part) { style::hit_current_highlight() } else { style::hit_highlight() }
-    }
-
     fn is_current(&self, card: usize, part: Part) -> bool {
         self.shown_detail().current_place() == Some(&HitPlace { item: card, part })
     }
@@ -479,11 +472,16 @@ impl AppRoot {
     /// A folded text of `part`, its hits marked. A prompt, process text or reply shows in
     /// segments: code blocks in a box, inline code in mono on gray.
     fn marked(&self, text: &Folded, open: bool, card: usize, part: Part, cx: &App) -> Div {
+        self.marked_as(text, open, card, part, self.is_current(card, part), cx)
+    }
+
+    fn marked_as(&self, text: &Folded, open: bool, card: usize, part: Part, current: bool, cx: &App) -> Div {
         let (shown, hits, segments) = if open { (&text.text, &text.hits, &text.segments) } else { (&text.short, &text.short_hits, &text.short_segments) };
-        let (marks, current) = (self.marks(card, part), self.is_current(card, part));
+        let marks = if current { style::hit_current_highlight() } else { style::hit_highlight() };
+        let tool_part = matches!(part, Part::Step(_)) && self.shown_detail().current_tool_part().is_some();
         let order = text_order(card, part);
         if is_plain(segments, shown.len()) {
-            return self.revealing(ConversationText::highlighted(order, shown, hits, marks), hits.first().map(|hit| hit.start), current)
+            return self.revealing(ConversationText::highlighted(order, shown, hits, marks), hits.first().map(|hit| hit.start), current, tool_part)
                 .debug_selector(|| format!("conversation-text-{card}-{}", part_ix(part)));
         }
         let mono = style::mono(cx);
@@ -517,7 +515,9 @@ impl AppRoot {
             pieces.push(piece.debug_selector(|| format!("conversation-text-{card}-{}-{ix}", part_ix(part))));
         }
         let marker = match layouts {
-            Some((top, Some((layout, at)))) if current && self.shown_detail().reveal.get() => Some(reveal_marker(self.shown_detail().reveal.clone(), top, layout, at)),
+            Some((top, Some((layout, at)))) if current && self.shown_detail().reveal.get() => {
+                Some(reveal_marker(self.shown_detail().reveal.clone(), (!tool_part).then_some(top), layout, at))
+            }
             _ => None,
         };
         v_flex().relative().children(pieces).children(marker)
@@ -526,9 +526,10 @@ impl AppRoot {
     /// `text` in a block. Parking scrolls to the top of the row with the hit, which a long
     /// prompt or output can leave far below; so while a park is still to be shown, a block of
     /// the current hit place gets a marker that asks the list to bring the hit near the top.
-    fn revealing(&self, text: ConversationText, first_hit: Option<usize>, current: bool) -> Div {
+    fn revealing(&self, text: ConversationText, first_hit: Option<usize>, current: bool, tool_part: bool) -> Div {
         let layout = text.styled.layout();
-        let marker = first_hit.filter(|_| current && self.shown_detail().reveal.get()).map(|at| reveal_marker(self.shown_detail().reveal.clone(), layout.clone(), layout.clone(), at));
+        let marker = first_hit.filter(|_| current && self.shown_detail().reveal.get())
+            .map(|at| reveal_marker(self.shown_detail().reveal.clone(), (!tool_part).then(|| layout.clone()), layout.clone(), at));
         div().relative().child(text).children(marker)
     }
 
@@ -836,7 +837,8 @@ impl AppRoot {
 
     /// Under an open step: `input` and `output` boxes, or the whole thinking.
     fn render_step_box(&self, c: usize, s: usize, step: &StepView, lit: bool, cx: &mut Context<Self>) -> Div {
-        let (marks, current) = (self.marks(c, Part::Step(s)), self.is_current(c, Part::Step(s)));
+        let current = self.is_current(c, Part::Step(s));
+        let current_part = self.shown_detail().current_tool_part();
         let code_box = |cx: &App| {
             v_flex()
                 .font_family(style::mono(cx))
@@ -861,17 +863,19 @@ impl AppRoot {
                     })
                     .when(!input.is_empty(), |el| {
                         el.child(v_flex().child(caption("input")).child(code_box(cx).children(input.iter().enumerate().map(|(ix, line)| {
+                            let current = current && current_part.is_none_or(|part| part == ix);
+                            let marks = if current { style::hit_current_highlight() } else { style::hit_highlight() };
                             div()
                                 .debug_selector(|| format!("conversation-input-{c}-{s}-{ix}"))
                                 .text_color(if line.kind == InputKind::Description { style::muted() } else { style::asst_text() })
-                                .child(self.revealing(ConversationText::highlighted(input_order + ix as u64, &line.text, &line.hits, marks), line.hits.first().map(|hit| hit.start), current))
+                                .child(self.revealing(ConversationText::highlighted(input_order + ix as u64, &line.text, &line.hits, marks), line.hits.first().map(|hit| hit.start), current, current_part.is_some()))
                                 .when(!line.cut.is_empty(), |el| el.child(cut_line(line.cut.clone())))
                         }))))
                     })
                     .children(output.as_ref().filter(|out| !out.text.is_empty()).map(|out| {
                         v_flex()
                             .child(caption("output"))
-                            .child(code_box(cx).text_color(if step.error { style::error_text() } else { style::asst_text() }).child(self.marked(out, output_open, c, Part::Step(s), cx)).children(cut_note(out, output_open)))
+                            .child(code_box(cx).text_color(if step.error { style::error_text() } else { style::asst_text() }).child(self.marked_as(out, output_open, c, Part::Step(s), current && current_part.is_none_or(|part| part == input.len()), cx)).children(cut_note(out, output_open)))
                             .when(out.fold.is_some(), |el| {
                                 el.child(
                                     div()
@@ -1049,9 +1053,9 @@ const LIST_CHROME_H: f32 = 300.;
 
 /// Zero-size marker after a text holding the current hit: on the first prepaint after a park
 /// (the text before it is laid out by then) it asks the list to scroll the hit near the top.
-/// `top` is the layout of the text's first piece (where the text starts), `layout` that of the
-/// piece with the hit, `at` the hit's place in it; a text shown whole is one piece.
-fn reveal_marker(pending: std::rc::Rc<std::cell::Cell<bool>>, top: TextLayout, layout: TextLayout, at: usize) -> impl IntoElement {
+/// `top` is the layout of the text's first piece. For a Codex tool field, scroll to the
+/// match even at the start of the field, since earlier fields can put it further down the row.
+fn reveal_marker(pending: std::rc::Rc<std::cell::Cell<bool>>, top: Option<TextLayout>, layout: TextLayout, at: usize) -> impl IntoElement {
     canvas(
         move |_, window, _| {
             if !pending.replace(false) {
@@ -1059,7 +1063,7 @@ fn reveal_marker(pending: std::rc::Rc<std::cell::Cell<bool>>, top: TextLayout, l
             }
             let Some(hit) = layout.position_for_index(at) else { return };
             let line = layout.line_height();
-            if hit.y - top.bounds().top() < px(REVEAL_BELOW) {
+            if top.is_some_and(|top| hit.y - top.bounds().top() < px(REVEAL_BELOW)) {
                 return;
             }
             // as tall as the list, so the list puts the hit near its top whichever way it scrolls

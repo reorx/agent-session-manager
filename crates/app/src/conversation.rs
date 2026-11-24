@@ -9,11 +9,13 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use agent_session_core::claude::conversation::INPUT_FIELD_CHARS;
+use agent_session_core::claude::conversation::{ENTRY_CHARS, INPUT_FIELD_CHARS};
 use agent_session_core::claude::paths::home_dir;
+use agent_session_core::codex::side::Prompt;
 use agent_session_core::format::{fmt_tokens, fmt_usd};
-use agent_session_core::model::{CacheBreak, CacheBreakCause, Compaction, ConvItem, Conversation, HitPlace, Marked, Part, Step, StepKind, ToolCall, ToolResult, Turn, TurnEnd};
+use agent_session_core::model::{CacheBreak, CacheBreakCause, Compaction, ConvItem, Conversation, HistoryGap, HistoryView, HitPlace, ItemAddress, ItemAnchor, Marked, Part, Step, StepKind, ToolCall, ToolResult, Turn, TurnEnd};
 use agent_session_core::pricing::display_name;
+use agent_session_core::search::Matcher;
 use agent_session_core::search::regex::{ToolLine, ToolLineKind};
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use gpui_kit::SharedString;
@@ -35,6 +37,9 @@ const OPENING_CHARS: usize = 120;
 /// Tool outputs at least this big show their size next to the line count.
 const SIZE_SHOWN_BYTES: usize = 512;
 
+const HISTORY_NOTE: &str = "Claude Code cleaned up this session's transcript. Only its prompts in history.jsonl are left: no replies, tool calls or cost.";
+pub const CODEX_HISTORY_NOTE: &str = "Codex deleted this thread. Only its prompts in history.jsonl are left.";
+
 /// A session's conversation, ready to render.
 #[derive(Debug, Default)]
 pub struct ConversationView {
@@ -50,6 +55,53 @@ pub struct ConversationView {
     pub bytes: u64,
     /// The prompts of a history-only session (`history.jsonl`): prompt-only cards, no replies.
     pub history: bool,
+    pub notes: Vec<SharedString>,
+    anchors: Vec<ItemAnchor>,
+    /// For Codex only, parallel to `hits`: the field index in a tool input or the index just
+    /// after the fields for its output. Claude continues to park once per whole tool step.
+    tool_parts: Vec<Option<usize>>,
+}
+
+impl ConversationView {
+    /// Absent from this read, present but hidden, or present and shown.
+    pub fn place_of(&self, at: &ItemAddress) -> Option<Option<HitPlace>> {
+        self.anchors.iter().find(|anchor| anchor.turn_id == at.turn_id && anchor.item_id == at.item_id).map(|a| a.place.clone())
+    }
+
+    pub fn index_of_hit(&self, at: &ItemAddress) -> Option<usize> {
+        let place = self.place_of(at)??;
+        self.hits.iter().enumerate().position(|(i, hit)| {
+            hit == &place && self.tool_part(i).unwrap_or(0) == at.part as usize
+        })
+    }
+
+    pub fn address_of_hit(&self, index: usize) -> Option<ItemAddress> {
+        let place = self.hits.get(index)?;
+        let anchor = self.anchors.iter().find(|anchor| anchor.place.as_ref() == Some(place))?;
+        Some(ItemAddress { turn_id: anchor.turn_id.clone(), item_id: anchor.item_id.clone(), part: self.tool_part(index).unwrap_or(0) as u32 })
+    }
+
+    pub fn tool_part(&self, hit: usize) -> Option<usize> {
+        self.tool_parts.get(hit).copied().flatten()
+    }
+
+    pub fn add_codex_notes(&mut self, conv: &Conversation, view: &HistoryView) {
+        let Some(reading) = &conv.codex else { return };
+        let short = |id: &str| id.chars().take(8).collect::<String>();
+        if let Some(gap) = &reading.gap {
+            self.notes.push(match gap {
+                HistoryGap::Missing { thread } => format!("Earlier conversation is missing. Codex's history database has no turns for ancestor {}.", short(thread)).into(),
+                HistoryGap::Cycle { thread } => format!("Earlier conversation is incomplete because the fork history contains a cycle at {}.", short(thread)).into(),
+            });
+        }
+        if let Some(parent) = view.prefix.last().filter(|_| reading.own_from > 0) {
+            let n = reading.own_from;
+            self.notes.push(format!("Forked from {}: the first {} are its conversation up to the fork.", short(&parent.thread), count(n, "card", "cards")).into());
+        }
+        if conv.items[reading.own_from..].iter().any(|item| matches!(item, ConvItem::Turn(t) if matches!(t.end, TurnEnd::InProgress))) {
+            self.notes.push("This thread is still running. Its latest messages may take a moment to appear in Codex's history.".into());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -418,7 +470,10 @@ impl Row {
 }
 
 pub fn build(conv: &Conversation, project_path: &str, today: NaiveDate) -> ConversationView {
-    let hits = conv.hit_places();
+    let (hits, tool_parts) = match &conv.codex {
+        Some(_) => codex_hit_places(conv),
+        None => (conv.hit_places(), Vec::new()),
+    };
     let mut places = vec![0; conv.items.len()];
     for place in &hits {
         places[place.item] += 1;
@@ -440,12 +495,58 @@ pub fn build(conv: &Conversation, project_path: &str, today: NaiveDate) -> Conve
             day = date_of(ts).unwrap_or(day);
             match item {
                 ConvItem::Turn(t) if conv.history_only => Card::Turn(prompt_card(t, time, hits)),
-                ConvItem::Turn(t) => Card::Turn(turn_card(t, time, day, hits, &paths)),
+                ConvItem::Turn(t) => Card::Turn(turn_card(t, time, day, hits, &paths, conv.codex.is_some())),
                 ConvItem::Compact(c) => Card::Compact(compact_card(c, time, hits)),
             }
         })
         .collect();
-    ConversationView { summary: summary(conv).into(), cards, hits, pattern: None, bytes: conv.bytes, history: conv.history_only }
+    ConversationView {
+        summary: summary(conv).into(),
+        cards, hits, pattern: None, bytes: conv.bytes, history: conv.history_only, tool_parts,
+        notes: if conv.history_only { vec![HISTORY_NOTE.into()] } else { Vec::new() },
+        anchors: conv.codex.as_ref().map_or_else(Vec::new, |reading| reading.anchors.clone()),
+    }
+}
+
+/// Codex counts one match per text, including each tool field and output separately.
+fn codex_hit_places(conv: &Conversation) -> (Vec<HitPlace>, Vec<Option<usize>>) {
+    let mut hits = Vec::new();
+    let mut parts = Vec::new();
+    for place in conv.hit_places() {
+        let tool = match (&conv.items[place.item], place.part) {
+            (ConvItem::Turn(turn), Part::Step(step)) => match &turn.steps[step].kind {
+                StepKind::Tool(call) => Some(call),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(call) = tool {
+            let mut push = |ix| {
+                hits.push(place.clone());
+                parts.push(Some(ix));
+            };
+            for (ix, _) in call.input.iter().enumerate().filter(|(_, l)| !l.text.ranges.is_empty()) {
+                push(ix);
+            }
+            if call.result.as_ref().is_some_and(|r| !r.output.hits.is_empty()) {
+                push(call.input.len());
+            }
+        } else {
+            hits.push(place);
+            parts.push(None);
+        }
+    }
+    (hits, parts)
+}
+
+pub fn from_codex_prompts(prompts: &[Prompt], matcher: Option<&Matcher>) -> Conversation {
+    let items = prompts.iter().enumerate().map(|(i, p)| ConvItem::Turn(Turn {
+        number: Some(i as u32 + 1), origin: None, ts: p.ts,
+        prompt: Marked::new(&p.text, ENTRY_CHARS, matcher),
+        attachments: Vec::new(), steps: Vec::new(), reply: None,
+        end: TurnEnd::NoReply, duration_ms: None, last_ts: p.ts, cache_breaks: Vec::new(),
+    })).collect();
+    Conversation { history_only: true, items, bytes: 0, skipped_lines: 0, codex: None }
 }
 
 /// The row table: every card's rows in order, open turns with their steps between head and tail.
@@ -589,7 +690,7 @@ fn summary(conv: &Conversation) -> String {
     parts.join(" · ")
 }
 
-fn turn_card(t: &Turn, time: SharedString, day: NaiveDate, hits: usize, paths: &Paths) -> TurnCard {
+fn turn_card(t: &Turn, time: SharedString, day: NaiveDate, hits: usize, paths: &Paths, codex: bool) -> TurnCard {
     let steps: Vec<StepView> = t.steps.iter().map(|step| step_view(step, day, paths)).collect();
     let ticks = steps.iter().map(|s| Tick { kind: s.kind, error: s.error, hit: s.hits > 0 }).collect();
     let mut meta = Vec::new();
@@ -601,9 +702,9 @@ fn turn_card(t: &Turn, time: SharedString, day: NaiveDate, hits: usize, paths: &
     let (status, end_note) = match t.end {
         TurnEnd::Completed => (Status::Ok, ""),
         TurnEnd::Interrupted { .. } => (Status::Failed, "interrupted"),
-        TurnEnd::ApiError { .. } => (Status::Failed, "API error"),
-        // a Codex turn still running (no Codex card reaches here yet)
-        TurnEnd::NoReply | TurnEnd::InProgress => (Status::Off, "no reply"),
+        TurnEnd::ApiError { .. } => (Status::Failed, if codex { "failed" } else { "API error" }),
+        TurnEnd::InProgress => (Status::Off, "running"),
+        TurnEnd::NoReply => (Status::Off, "no reply"),
     };
     let tail = match (&t.end, &t.reply) {
         (TurnEnd::Interrupted { ts }, _) => Tail::Interrupted { time: time_label(*ts, day) },

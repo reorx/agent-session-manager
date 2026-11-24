@@ -8,7 +8,7 @@ use std::sync::Arc;
 use agent_session_core::format::{fmt_datetime, fmt_time, fmt_tokens, fmt_usd};
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::cost::primary_model;
-use agent_session_core::model::{CodexSource, ModelUsage, Provider, Reader, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT};
+use agent_session_core::model::{Carrier, CodexSource, HistoryView, ModelUsage, Provider, Reader, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT};
 use agent_session_core::pricing::{context_window, display_name, normalize};
 use agent_session_core::session::{SessionKind, project_name};
 use agent_session_core::usage::{day_start_ms, usage_day};
@@ -136,8 +136,7 @@ pub struct SessionRow {
     /// The transcript a regex search scans; `None` once Claude Code cleaned it up, and for a
     /// session of another source (`reader`).
     pub transcript_path: Option<PathBuf>,
-    /// What reads the conversation (`Locator::reader`): the transcript, `history.jsonl`, or
-    /// nothing yet for another source.
+    /// What reads the conversation: a transcript, input history, or Codex's history database.
     pub reader: Reader,
     pub title: SharedString,
     pub first_prompt: SharedString,
@@ -406,6 +405,14 @@ impl SessionRow {
         self.provider() == Provider::Codex
     }
 
+    pub(crate) fn codex_history_view(&self) -> Option<HistoryView> {
+        self.codex.as_deref().and_then(SessionSummary::history_view)
+    }
+
+    pub(crate) fn unreadable_reason(&self) -> String {
+        self.codex.as_ref().and_then(|s| s.locator().unreadable()).map_or_else(|| crate::actions::UNSUPPORTED.to_string(), |why| why.reason())
+    }
+
     /// The row belongs to `project` as a filter names it: by project key, or by the directory
     /// name the saved state keeps (`dir_name`), Claude's and Codex's rows alike. A directory name
     /// behind two paths covers both.
@@ -442,11 +449,9 @@ impl SessionRow {
             project: project.into(),
             project_path: or_none(s.project_path.as_deref().or(s.cwd.as_deref())),
             transcript_path: s.locator().record_file().map(Path::to_path_buf),
-            // Codex conversations are read by core already; the detail panel shows them from P2's
-            // app task on, and until then keeps saying a later version will
-            reader: match s.locator().reader() {
-                Reader::CodexHistory => Reader::Unsupported,
-                reader => reader,
+            reader: match (s.locator().reader(), s.locator().carrier, s.locator().codex_holdings()) {
+                (Reader::Unsupported, Carrier::History, Some(facts)) if facts.input_history => Reader::History,
+                (reader, _, _) => reader,
             },
             title: single_line(s.display_title()),
             first_prompt: single_line(&s.first_prompt),

@@ -22,11 +22,19 @@ use crate::model::{
 };
 use crate::search::Highlighted;
 use crate::search::Matcher;
-use crate::search::regex::ToolLine;
+use crate::search::regex::{MatchRole, ToolLine};
 
 /// Read the conversation of `view`, its hits of `matcher` marked.
 pub fn read_conversation(dir: &CodexDir, view: &HistoryView, matcher: Option<&Matcher>) -> Result<Conversation, Unreadable> {
     Ok(conversation_of(&read_all(dir, view)?, matcher))
+}
+
+/// Read the same cards, restricting marks to text accepted by the caller's search options.
+/// The predicate sees the whole decoded text before the display window is picked.
+pub fn read_conversation_scoped(
+    dir: &CodexDir, view: &HistoryView, matcher: &Matcher, accepts: &dyn Fn(MatchRole, &str, &str) -> bool,
+) -> Result<Conversation, Unreadable> {
+    Ok(build_conversation(&read_all(dir, view)?, Marks { matcher: Some(matcher), accepts: Some(accepts) }))
 }
 
 /// The compact export of `view` (`transcript::read_transcript`'s format).
@@ -60,8 +68,25 @@ pub(crate) fn unavailable(e: anyhow::Error) -> Unreadable {
 
 /// The cards of a read, its hits of `matcher` marked.
 pub fn conversation_of(read: &ThreadRead, matcher: Option<&Matcher>) -> Conversation {
+    build_conversation(read, Marks { matcher, accepts: None })
+}
+
+#[derive(Clone, Copy)]
+struct Marks<'a> {
+    matcher: Option<&'a Matcher>,
+    accepts: Option<&'a dyn Fn(MatchRole, &str, &str) -> bool>,
+}
+
+impl Marks<'_> {
+    fn text(self, text: &str, cap: usize, role: MatchRole, label: &str) -> Marked {
+        let matcher = self.matcher.filter(|_| self.accepts.is_none_or(|accepts| accepts(role, label, text)));
+        Marked::new(text, cap, matcher)
+    }
+}
+
+fn build_conversation(read: &ThreadRead, marks: Marks<'_>) -> Conversation {
     let assembled = assemble(read);
-    let items = assembled.entries.iter().map(|e| card_item(e, matcher)).collect();
+    let items = assembled.entries.iter().map(|e| card_item(e, marks)).collect();
     let anchors = assembled
         .anchors
         .into_iter()
@@ -321,7 +346,7 @@ impl Builder {
     }
 }
 
-fn card_item(entry: &Entry, matcher: Option<&Matcher>) -> ConvItem {
+fn card_item(entry: &Entry, marks: Marks<'_>) -> ConvItem {
     let card = match entry {
         Entry::Compact(ts) => return ConvItem::Compact(Compaction { ts: *ts, summary: None }),
         Entry::Card(card) => card,
@@ -332,9 +357,9 @@ fn card_item(entry: &Entry, matcher: Option<&Matcher>) -> ConvItem {
         .map(|s| Step {
             ts: s.ts,
             kind: match &s.kind {
-                CardStepKind::Text(t) => StepKind::Text(Marked::new(t, ENTRY_CHARS, matcher)),
-                CardStepKind::Thinking(t) => StepKind::Thinking(Marked::new(t, ENTRY_CHARS, matcher)),
-                CardStepKind::Tool(tool) => StepKind::Tool(tool_call(tool, matcher)),
+                CardStepKind::Text(t) => StepKind::Text(marks.text(t, ENTRY_CHARS, MatchRole::Assistant, "")),
+                CardStepKind::Thinking(t) => StepKind::Thinking(marks.text(t, ENTRY_CHARS, MatchRole::Assistant, "thinking")),
+                CardStepKind::Tool(tool) => StepKind::Tool(tool_call(tool, marks)),
             },
         })
         .collect();
@@ -343,16 +368,16 @@ fn card_item(entry: &Entry, matcher: Option<&Matcher>) -> ConvItem {
         TurnEnd::NoReply => TurnEnd::NoReply,
         TurnEnd::InProgress => TurnEnd::InProgress,
         TurnEnd::Interrupted { ts } => TurnEnd::Interrupted { ts: *ts },
-        TurnEnd::ApiError { ts, text } => TurnEnd::ApiError { ts: *ts, text: Marked::new(text, ENTRY_CHARS, matcher).text },
+        TurnEnd::ApiError { ts, text } => TurnEnd::ApiError { ts: *ts, text: Marked::new(text, ENTRY_CHARS, marks.matcher).text },
     };
     ConvItem::Turn(Turn {
         number: card.number,
         origin: card.origin.map(str::to_string),
         ts: card.ts,
-        prompt: Marked::new(&card.prompt, ENTRY_CHARS, matcher),
+        prompt: marks.text(&card.prompt, ENTRY_CHARS, MatchRole::User, ""),
         attachments: card.attachments.iter().map(|kind| Attachment { kind: kind.clone(), bytes: 0 }).collect(),
         steps,
-        reply: card.reply.as_ref().map(|(ts, text)| Reply { ts: *ts, text: Marked::new(text, ENTRY_CHARS, matcher) }),
+        reply: card.reply.as_ref().map(|(ts, text)| Reply { ts: *ts, text: marks.text(text, ENTRY_CHARS, MatchRole::Assistant, "") }),
         end,
         duration_ms: card.duration_ms,
         last_ts: card.last_ts,
@@ -360,17 +385,18 @@ fn card_item(entry: &Entry, matcher: Option<&Matcher>) -> ConvItem {
     })
 }
 
-fn tool_call(tool: &Tool, matcher: Option<&Matcher>) -> ToolCall {
+fn tool_call(tool: &Tool, marks: Marks<'_>) -> ToolCall {
+    let label = format!("tool_use:{}", tool.name);
     let input = tool
         .fields
         .iter()
         .map(|(kind, value)| {
-            let m = Marked::new(value, INPUT_FIELD_CHARS, matcher);
+            let m = marks.text(value, INPUT_FIELD_CHARS, MatchRole::Tool, &label);
             ToolLine { kind: kind.clone(), text: Highlighted { text: m.text, ranges: m.hits } }
         })
         .collect();
     let result = tool.output.as_ref().map(|output| {
-        let shown = Marked::new(output, RESULT_CHARS, matcher);
+        let shown = marks.text(output, RESULT_CHARS, MatchRole::Tool, "tool_result");
         ToolResult { bytes: output.len(), lines: shown.lines, output: shown, is_error: tool.failed }
     });
     ToolCall { name: tool.name.clone(), arg: tool.arg.clone(), input, result }

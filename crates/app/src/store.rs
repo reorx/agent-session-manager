@@ -13,8 +13,8 @@
 //! finds the index or the usage ledger locked by another process ends in `ScanSkipped` alone
 //! instead of `Failed`.
 //!
-//! A second thread, `asm-reader`, reads transcripts for the detail panel straight from the file
-//! (no `Db`), so a conversation shows up while a scan holds the store thread. It also reads the
+//! A second thread, `asm-reader`, reads directly from Claude's files or Codex's history database.
+//! It never needs the ASM index, so a conversation shows up while a scan holds the store thread. It also reads the
 //! prompts of a history-only session from `history.jsonl`, and writes TXT exports. Conversation
 //! and history requests supersede each other like searches do (`seq`, see `search.rs`), but only
 //! within their `ReadLane`: the session table's detail panel and the Usage view's drawer each
@@ -30,9 +30,9 @@ use agent_session_core::claude::conversation::{conversation_from_history, read_c
 use agent_session_core::claude::history::history_prompts;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::claude::model_catalog::ModelCatalog;
-use agent_session_core::codex::CodexDir;
+use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side};
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
-use agent_session_core::model::{Conversation, Provider, Reader, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::model::{Conversation, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
 use anyhow::{Result, anyhow, ensure};
@@ -43,6 +43,7 @@ use chrono::Local;
 use crate::actions::UNSUPPORTED;
 use crate::conversation::{self, ConversationView};
 use crate::model::SessionRow;
+use crate::search::CodexScope;
 
 pub enum StoreRequest {
     Favorite(SessionId),
@@ -138,13 +139,19 @@ impl Newest {
     }
 }
 
+pub enum ExportSource {
+    Transcript(PathBuf),
+    Codex(HistoryView),
+}
+
 enum ReadRequest {
     Conversation { lane: ReadLane, seq: u64, session_id: SessionId, path: PathBuf, project_path: String, matcher: Option<Matcher> },
     /// A session only `history.jsonl` has: its prompts, in its group `encoded_dir`.
     History { lane: ReadLane, seq: u64, session_id: SessionId, encoded_dir: String, matcher: Option<Matcher> },
-    /// A session no reader here can read (`Reader::Unsupported`): answered with a refusal.
-    Refused { lane: ReadLane, seq: u64, session_id: SessionId },
-    Export { session_id: SessionId, src: PathBuf, dest: PathBuf },
+    Codex { lane: ReadLane, seq: u64, session_id: SessionId, view: HistoryView, project_path: String, matcher: Option<Matcher>, scope: Option<CodexScope> },
+    CodexPrompts { lane: ReadLane, seq: u64, session_id: SessionId, matcher: Option<Matcher> },
+    Refused { lane: ReadLane, seq: u64, session_id: SessionId, reason: String },
+    Export { session_id: SessionId, src: ExportSource, dest: PathBuf },
 }
 
 impl ReadRequest {
@@ -152,9 +159,11 @@ impl ReadRequest {
     /// them. Exports have none.
     fn lane_and_seq(&self) -> Option<(ReadLane, u64)> {
         match self {
-            ReadRequest::Conversation { lane, seq, .. } | ReadRequest::History { lane, seq, .. } | ReadRequest::Refused { lane, seq, .. } => {
-                Some((*lane, *seq))
-            }
+            ReadRequest::Conversation { lane, seq, .. }
+            | ReadRequest::History { lane, seq, .. }
+            | ReadRequest::Codex { lane, seq, .. }
+            | ReadRequest::CodexPrompts { lane, seq, .. }
+            | ReadRequest::Refused { lane, seq, .. } => Some((*lane, *seq)),
             ReadRequest::Export { .. } => None,
         }
     }
@@ -166,14 +175,14 @@ impl Store {
         let (event_tx, events) = async_channel::unbounded();
         let (reads, read_rx) = mpsc::channel();
         let newest = Arc::new(Newest::default());
-        let (reader_newest, reader_events, reader_claude) = (newest.clone(), event_tx.clone(), claude.clone());
+        let (reader_newest, reader_events, reader_claude, reader_codex) = (newest.clone(), event_tx.clone(), claude.clone(), codex.clone());
         std::thread::Builder::new()
             .name("asm-store".into())
             .spawn(move || run(claude, codex, db_path, favorites, request_rx, event_tx))
             .expect("failed to spawn the store thread");
         std::thread::Builder::new()
             .name("asm-reader".into())
-            .spawn(move || serve_reads(read_rx, reader_newest, reader_events, reader_claude))
+            .spawn(move || serve_reads(read_rx, reader_newest, reader_events, reader_claude, reader_codex))
             .expect("failed to spawn the reader thread");
         (Store { requests, reads, newest }, events)
     }
@@ -201,25 +210,40 @@ impl Store {
         seq
     }
 
-    /// The conversation of `row`, read the way its source and carrier allow (`SessionRow::reader`):
-    /// its transcript, its prompts in `history.jsonl`, or a refusal for a source no reader here
-    /// can read. Answered like `read_conversation`.
-    pub fn read_row(&self, lane: ReadLane, row: &SessionRow, matcher: Option<Matcher>) -> u64 {
+    fn read_codex(&self, lane: ReadLane, session_id: SessionId, view: HistoryView, project_path: String, matcher: Option<Matcher>, scope: Option<CodexScope>) -> u64 {
+        let seq = self.newest.issue(lane);
+        self.reads.send(ReadRequest::Codex { lane, seq, session_id, view, project_path, matcher, scope }).ok();
+        seq
+    }
+
+    fn read_codex_prompts(&self, lane: ReadLane, session_id: SessionId, matcher: Option<Matcher>) -> u64 {
+        let seq = self.newest.issue(lane);
+        self.reads.send(ReadRequest::CodexPrompts { lane, seq, session_id, matcher }).ok();
+        seq
+    }
+
+    /// Resolve the row's locator once, before handing the work to the reader thread.
+    pub fn read_row(&self, lane: ReadLane, row: &SessionRow, matcher: Option<Matcher>, scope: Option<CodexScope>) -> u64 {
         let session_id = row.session_id.clone();
-        match (row.reader, &row.transcript_path) {
-            (Reader::Transcript, Some(path)) => self.read_conversation(lane, session_id, path.clone(), row.project_path.to_string(), matcher),
-            (Reader::Unsupported, _) => {
+        match row.reader {
+            Reader::Transcript if let Some(path) = &row.transcript_path => {
+                self.read_conversation(lane, session_id, path.clone(), row.project_path.to_string(), matcher)
+            }
+            Reader::CodexHistory if let Some(view) = row.codex_history_view() => {
+                self.read_codex(lane, session_id, view, row.project_path.to_string(), matcher, scope)
+            }
+            Reader::History if row.is_codex() => self.read_codex_prompts(lane, session_id, matcher),
+            Reader::History => self.read_history(lane, session_id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), matcher),
+            _ => {
                 let seq = self.newest.issue(lane);
-                self.reads.send(ReadRequest::Refused { lane, seq, session_id }).ok();
+                self.reads.send(ReadRequest::Refused { lane, seq, session_id, reason: row.unreadable_reason() }).ok();
                 seq
             }
-            _ => self.read_history(lane, session_id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), matcher),
         }
     }
 
-    /// Write the TXT export of session `session_id`'s transcript at `src` to `dest` on the reader
-    /// thread; answered by `Exported`. Never superseded. Only Claude's transcripts are exported.
-    pub fn export(&self, session_id: SessionId, src: PathBuf, dest: PathBuf) {
+    /// Write the TXT export of `session_id` to `dest` on the reader thread. Never superseded.
+    pub fn export(&self, session_id: SessionId, src: ExportSource, dest: PathBuf) {
         self.reads.send(ReadRequest::Export { session_id, src, dest }).ok();
     }
 }
@@ -227,7 +251,7 @@ impl Store {
 /// Reader thread body: of the conversation and history requests only the newest of each lane is
 /// read; whatever queued up before it, or was superseded while being read, is dropped. Every
 /// export runs, in order. Never touches the index, so a scan never delays it.
-fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, events: Sender<StoreEvent>, claude: ClaudeDir) {
+fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, events: Sender<StoreEvent>, claude: ClaudeDir, codex: CodexDir) {
     while let Ok(first) = requests.recv() {
         let mut queued = vec![first];
         queued.extend(requests.try_iter());
@@ -235,11 +259,11 @@ fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, event
         for (ix, request) in queued.into_iter().enumerate() {
             let event = match request.lane_and_seq() {
                 None => match request {
-                    ReadRequest::Export { session_id, src, dest } => export(&session_id, src, dest),
+                    ReadRequest::Export { session_id, src, dest } => export(&session_id, src, dest, &codex),
                     _ => continue,
                 },
                 Some((lane, seq)) if last_of[lane.ix()] != Some(ix) || newest.is_stale(lane, seq) => continue,
-                Some(_) => read(request, &claude),
+                Some(_) => read(request, &claude, &codex),
             };
             if !event_is_stale(&event, &newest) {
                 events.send_blocking(event).ok();
@@ -252,18 +276,19 @@ fn event_is_stale(event: &StoreEvent, newest: &Newest) -> bool {
     matches!(event, StoreEvent::Conversation { seq, .. } if !newest.is_current(*seq))
 }
 
-fn read(request: ReadRequest, claude: &ClaudeDir) -> StoreEvent {
+fn read(request: ReadRequest, claude: &ClaudeDir, codex: &CodexDir) -> StoreEvent {
     let started = Instant::now();
+    let mut codex_view = None;
+    let mut codex_prompts = false;
     let (seq, session_id, project_path, matcher, conversation) = match request {
         // the Claude readers below never read another source's session, whatever path it names
-        ReadRequest::Refused { seq, session_id, .. }
-        | ReadRequest::Conversation { seq, session_id, .. }
+        ReadRequest::Conversation { seq, session_id, .. }
         | ReadRequest::History { seq, session_id, .. }
             if session_id.provider() != Provider::Claude =>
         {
             (seq, session_id, String::new(), None, Err(anyhow!(UNSUPPORTED)))
         }
-        ReadRequest::Refused { seq, session_id, .. } => (seq, session_id, String::new(), None, Err(anyhow!(UNSUPPORTED))),
+        ReadRequest::Refused { seq, session_id, reason, .. } => (seq, session_id, String::new(), None, Err(anyhow!(reason))),
         ReadRequest::Conversation { seq, session_id, path, project_path, matcher, .. } => {
             let conversation = read_conversation(&path, matcher.as_ref());
             (seq, session_id, project_path, matcher, conversation)
@@ -272,10 +297,41 @@ fn read(request: ReadRequest, claude: &ClaudeDir) -> StoreEvent {
             let conversation = history_prompts(claude, &encoded_dir, &session_id).map(|prompts| conversation_from_history(&prompts, matcher.as_ref()));
             (seq, session_id, String::new(), matcher, conversation)
         }
+        ReadRequest::Codex { seq, session_id, view, project_path, matcher, scope, .. } => {
+            let conversation = if session_id.provider() != Provider::Codex || session_id.native() != view.thread {
+                Err(anyhow!(UNSUPPORTED))
+            } else if let (Some(matcher), Some(scope)) = (&matcher, scope) {
+                codex_conversation::read_conversation_scoped(codex, &view, matcher, &|role, label, text| scope.accepts(role, label, text)).map_err(Into::into)
+            } else {
+                codex_conversation::read_conversation(codex, &view, matcher.as_ref()).map_err(Into::into)
+            };
+            codex_view = Some(view);
+            (seq, session_id, project_path, matcher, conversation)
+        }
+        ReadRequest::CodexPrompts { seq, session_id, matcher, .. } => {
+            let conversation = if session_id.provider() == Provider::Codex {
+                side::read_history(&codex.history_file()).map(|prompts| {
+                    let prompts = prompts.and_then(|mut prompts| prompts.remove(session_id.native())).unwrap_or_default();
+                    conversation::from_codex_prompts(&prompts, matcher.as_ref())
+                })
+            } else {
+                Err(anyhow!(UNSUPPORTED))
+            };
+            codex_prompts = true;
+            (seq, session_id, String::new(), matcher, conversation)
+        }
         ReadRequest::Export { .. } => unreachable!("exports are not read for the detail panel"),
     };
     let read = started.elapsed();
-    let conversation = conversation.map(|conv| Arc::new(view_of(&conv, &project_path, matcher.as_ref()))).map_err(|e| format!("{e:#}"));
+    let conversation = conversation.map(|conv| {
+        let mut view = view_of(&conv, &project_path, matcher.as_ref());
+        if let Some(history_view) = &codex_view {
+            view.add_codex_notes(&conv, history_view);
+        } else if codex_prompts {
+            view.notes = vec![conversation::CODEX_HISTORY_NOTE.into()];
+        }
+        Arc::new(view)
+    }).map_err(|e| format!("{e:#}"));
     StoreEvent::Conversation { seq, session_id, conversation, read, build: started.elapsed() - read }
 }
 
@@ -285,11 +341,15 @@ fn view_of(conv: &Conversation, project_path: &str, matcher: Option<&Matcher>) -
     view
 }
 
-fn export(session_id: &SessionId, src: PathBuf, dest: PathBuf) -> StoreEvent {
-    if session_id.provider() != Provider::Claude {
-        return StoreEvent::Exported { dest, result: Err(UNSUPPORTED.to_string()) };
-    }
-    let result = read_transcript(&src).and_then(|export| {
+fn export(session_id: &SessionId, src: ExportSource, dest: PathBuf, codex: &CodexDir) -> StoreEvent {
+    let transcript = match src {
+        ExportSource::Transcript(src) if session_id.provider() == Provider::Claude => read_transcript(&src),
+        ExportSource::Codex(view) if session_id.provider() == Provider::Codex && session_id.native() == view.thread => {
+            codex_conversation::read_transcript(codex, &view).map_err(Into::into)
+        }
+        _ => Err(anyhow!(UNSUPPORTED)),
+    };
+    let result = transcript.and_then(|export| {
         std::fs::write(&dest, export.text).map_err(|e| anyhow!("write {}: {e}", dest.display()))?;
         Ok(export.skipped_lines)
     });
@@ -457,9 +517,8 @@ impl Worker {
         // the reload runs the search on screen again (`refresh_search`)
         let codex_changed = report.codex.as_ref().is_some_and(|c| c.changed());
         let changed = report.files_seen != report.files_unchanged || report.files_missing > 0 || report.history_sessions > 0 || codex_changed;
-        // the status bar's message count stays Claude's until Codex conversations are shown
-        // (P2's app task): their rows are indexed, not yet readable here
-        self.events.send_blocking(StoreEvent::ScanDone { report, stats: self.db.stats_for(Some(Provider::Claude))?, quiet })?;
+        // The status bar counts the indexed messages of both sources.
+        self.events.send_blocking(StoreEvent::ScanDone { report, stats: self.db.stats_for(None)?, quiet })?;
         let started = Instant::now();
         let catalog = Arc::new(ModelCatalog::load(&self.claude));
         let catalog_changed = catalog.windows() != self.catalog.windows();
@@ -700,7 +759,7 @@ mod tests {
             requests.send(ReadRequest::Conversation { lane: ReadLane::Table, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 0), event_tx, fixture_claude());
+        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex());
         let served: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| conversation_of(&e).0).collect();
         assert_eq!(served, [3]);
 
@@ -721,6 +780,11 @@ mod tests {
         Arc::new(Newest { counter: AtomicU64::new(table.max(usage)), lanes: [AtomicU64::new(table), AtomicU64::new(usage)] })
     }
 
+    /// A Codex home no machine has.
+    fn no_codex() -> CodexDir {
+        CodexDir::new("/nonexistent/asm-tests/codex")
+    }
+
     #[test]
     fn reads_of_the_two_panels_do_not_supersede_each_other() {
         // queued: the session table's #1, the Usage drawer's #2, the table's #3. A newer read
@@ -731,7 +795,7 @@ mod tests {
             requests.send(ReadRequest::Conversation { lane, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 2), event_tx, fixture_claude());
+        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), no_codex());
         let served: Vec<(u64, String)> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| { let (seq, id, _) = conversation_of(&e); (seq, id.to_string()) }).collect();
         assert_eq!(served, [(2, S2.to_string()), (3, S1.to_string())]);
 
@@ -740,7 +804,7 @@ mod tests {
         let (event_tx, events) = async_channel::unbounded();
         requests.send(ReadRequest::Conversation { lane: ReadLane::Usage, seq: 4, session_id: SessionId::claude(S2), path: transcript(S2), project_path: ALPHA.into(), matcher: None }).unwrap();
         drop(requests);
-        serve_reads(queue, newest(3, 5), event_tx, fixture_claude());
+        serve_reads(queue, newest(3, 5), event_tx, fixture_claude(), no_codex());
         assert!(events.try_recv().is_err(), "the drawer asked again since");
 
         // through the store: each panel's read is answered although the other asked in between
@@ -804,41 +868,212 @@ mod tests {
 
         let dest = dir.path().join("out").join("alpha-11111111.txt");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        store.export(SessionId::claude(S1), src.clone(), dest.clone());
+        store.export(SessionId::claude(S1), ExportSource::Transcript(src.clone()), dest.clone());
         let expected = agent_session_core::transcript::read_transcript(&src).unwrap();
         assert!(expected.skipped_lines >= 1);
         assert_eq!(until_exported(&events), (dest.clone(), Ok(expected.skipped_lines)));
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected.text, "what asm transcript writes");
 
-        store.export(SessionId::claude(S1), dir.path().join("gone.jsonl"), dir.path().join("gone.txt"));
+        store.export(SessionId::claude(S1), ExportSource::Transcript(dir.path().join("gone.jsonl")), dir.path().join("gone.txt"));
         let (_, result) = until_exported(&events);
         assert!(result.is_err_and(|e| e.contains("gone.jsonl")));
     }
 
-    /// R5: the reader thread reads Claude's records only. A request for another source's session
-    /// is answered with a refusal, even when its path leads to a Claude transcript; an export of
-    /// one writes nothing.
+    /// R5: each reader reads its own source's records only. A Claude reader asked for another
+    /// source's session answers with a refusal, even when its path leads to a Claude transcript,
+    /// and the Codex reader refuses Claude's sessions; an export of either writes nothing.
     #[test]
     fn a_session_of_another_source_is_refused_not_read_as_claude_s() {
         const S4: &str = "44444444-aaaa-4bbb-8ccc-000000000004";
         let dir = tempfile::tempdir().unwrap();
-        let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
+        let (store, events, _) = spawn_codex(dir.path());
         let codex = SessionId::codex(S1);
+        let refused = |events: &Receiver<StoreEvent>, seq| {
+            let seen = until_conversation(events, seq);
+            conversation_of(seen.last().unwrap()).2.as_ref().err().cloned()
+        };
 
         let seq = store.read_conversation(ReadLane::Table, codex.clone(), transcript(S1), ALPHA.into(), None);
         let seen = until_conversation(&events, seq);
         let (_, id, view) = conversation_of(seen.last().unwrap());
         assert_eq!(id, codex.row_key());
         assert_eq!(view.as_ref().err().map(String::as_str), Some(crate::actions::UNSUPPORTED));
-
         let seq = store.read_history(ReadLane::Usage, SessionId::codex(S4), "-Users-me-Code-alpha".into(), None);
-        let seen = until_conversation(&events, seq);
-        assert_eq!(conversation_of(seen.last().unwrap()).2.as_ref().err().map(String::as_str), Some(crate::actions::UNSUPPORTED));
+        assert_eq!(refused(&events, seq).as_deref(), Some(crate::actions::UNSUPPORTED));
+
+        // Claude's S1 under a Codex thread's view, and as a deleted thread: not read
+        let main = HistoryView { thread: rid(0x41), ..Default::default() };
+        let seq = store.read_codex(ReadLane::Table, SessionId::claude(rid(0x41)), main.clone(), ALPHA.into(), None, None);
+        assert_eq!(refused(&events, seq).as_deref(), Some(crate::actions::UNSUPPORTED));
+        let seq = store.read_codex_prompts(ReadLane::Table, SessionId::claude(rid(0x48)), None);
+        assert_eq!(refused(&events, seq).as_deref(), Some(crate::actions::UNSUPPORTED));
 
         let dest = dir.path().join("codex.txt");
-        store.export(codex, transcript(S1), dest.clone());
+        store.export(codex, ExportSource::Transcript(transcript(S1)), dest.clone());
+        assert_eq!(until_exported(&events), (dest.clone(), Err(crate::actions::UNSUPPORTED.to_string())));
+        store.export(SessionId::claude(rid(0x41)), ExportSource::Codex(main), dest.clone());
         assert_eq!(until_exported(&events), (dest.clone(), Err(crate::actions::UNSUPPORTED.to_string())));
         assert!(!dest.exists());
+    }
+
+    // ---- Codex threads (cdx-p2-app) -------------------------------------------------------
+
+    /// Threads of core's Codex fixture `codex_history` (`gen_fixtures.py`, `history_threads`):
+    /// 0x41 the main thread, 0x42 a fork of it, 0x44 a fork of a thread the history database does
+    /// not have, 0x48 one only in the state database (two prompts in `history.jsonl`), 0x49 one
+    /// still running.
+    fn rid(n: u32) -> String {
+        format!("019a{n:04x}-c0de-7000-8000-{n:012x}")
+    }
+
+    /// The store on the fixture's Claude data and a copy of `codex_history` as its Codex home
+    /// (`<dir>/codex`, where `spawn` looks).
+    fn spawn_codex(dir: &std::path::Path) -> (Store, Receiver<StoreEvent>, CodexDir) {
+        crate::keyboard_tests::copy_codex_history(dir);
+        let (store, events) = spawn(fixture_claude(), dir.join("index.sqlite"));
+        (store, events, CodexDir::new(dir.join("codex")))
+    }
+
+    /// The sessions of the last `Loaded` among `events`.
+    fn last_loaded(events: &[StoreEvent]) -> &[SessionSummary] {
+        events.iter().rev().find_map(|e| if let StoreEvent::Loaded { sessions, .. } = e { Some(sessions.as_slice()) } else { None }).expect("a Loaded")
+    }
+
+    fn thread<'a>(sessions: &'a [SessionSummary], n: u32) -> &'a SessionSummary {
+        sessions.iter().find(|s| s.id == SessionId::codex(rid(n))).unwrap_or_else(|| panic!("thread {n:#x} is listed"))
+    }
+
+    fn ok_view(ev: &StoreEvent) -> &ConversationView {
+        conversation_of(ev).2.as_ref().unwrap_or_else(|e| panic!("not read: {e}"))
+    }
+
+    /// A Codex thread is read through its history view from Codex's thread history database, on
+    /// either lane: the cards are core's reading of it, marked for the search; the view knows
+    /// where each item is shown (what a search hit's address goes to) and says what the reading
+    /// adds above the cards (a fork's part of its parent, missing history). A thread the history
+    /// database does not have says core's reason.
+    #[test]
+    fn a_codex_thread_is_read_from_codex_s_history_database_on_either_lane() {
+        use agent_session_core::model::{HitPlace, ItemAddress, Part, Unreadable};
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, codex) = spawn_codex(dir.path());
+        let settled = until_settled(&events);
+        let sessions = last_loaded(&settled);
+        let main = thread(sessions, 0x41);
+        let view = main.history_view().expect("its turns are in the history database");
+        let matcher = Matcher::words("解析器").unwrap();
+
+        let seq = store.read_codex(ReadLane::Table, main.id.clone(), view.clone(), ALPHA.into(), Some(matcher.clone()), None);
+        let seen = until_conversation(&events, seq);
+        assert_eq!(conversation_of(seen.last().unwrap()).1, main.id.row_key());
+        let got = ok_view(seen.last().unwrap());
+        let expected = agent_session_core::codex::conversation::read_conversation(&codex, &view, Some(&matcher)).unwrap();
+        assert_eq!((got.cards.len(), &got.hits), (expected.items.len(), &expected.hit_places()), "core's cards and hit places");
+        assert_eq!(got.pattern.as_deref(), Some(matcher.pattern()));
+        assert_eq!(got.summary.as_ref(), "8 turns · 3 auto · 18 tool calls");
+        let at = |turn: &str, item: &str| ItemAddress { turn_id: turn.into(), item_id: item.into(), part: 0 };
+        assert_eq!(got.place_of(&at("t1", "a1")), Some(Some(HitPlace { item: 0, part: Part::Reply })), "the reply's item is the first card's reply");
+        assert_eq!(got.place_of(&at("t1", "r1-empty")), Some(None), "read, shown nowhere");
+        assert_eq!(got.place_of(&at("t9", "added-since")), None, "not in this reading");
+        assert!(got.notes.iter().any(|n| n.contains("still running")), "its last turn is in progress: {:?}", got.notes);
+
+        // the drawer's lane: a fork, its first cards its parent's
+        let fork = thread(sessions, 0x42);
+        let seq = store.read_codex(ReadLane::Usage, fork.id.clone(), fork.history_view().unwrap(), ALPHA.into(), None, None);
+        let seen = until_conversation(&events, seq);
+        let got = ok_view(seen.last().unwrap());
+        assert_eq!(got.cards.len(), 4);
+        assert_eq!(got.notes.iter().map(|n| n.to_string()).collect::<Vec<_>>(), [format!("Forked from {}: the first 3 cards are its conversation up to the fork.", &rid(0x41)[..8])]);
+
+        // a parent the history database does not have
+        let orphan = thread(sessions, 0x44);
+        let seq = store.read_codex(ReadLane::Table, orphan.id.clone(), orphan.history_view().unwrap(), ALPHA.into(), None, None);
+        let seen = until_conversation(&events, seq);
+        let notes = &ok_view(seen.last().unwrap()).notes;
+        assert!(notes.len() == 1 && notes[0].contains("missing") && notes[0].contains(&rid(0x98)[..8]), "{notes:?}");
+
+        let gone = HistoryView { thread: rid(0x77), ..Default::default() };
+        let seq = store.read_codex(ReadLane::Table, SessionId::codex(rid(0x77)), gone, ALPHA.into(), None, None);
+        let seen = until_conversation(&events, seq);
+        assert_eq!(conversation_of(seen.last().unwrap()).2.as_ref().err().cloned(), Some(Unreadable::Gone.reason()));
+    }
+
+    /// Queued Codex reads supersede the older ones of their own lane only, as Claude's do.
+    #[test]
+    fn codex_reads_of_the_two_panels_supersede_only_their_own_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::keyboard_tests::copy_codex_history(dir.path());
+        let codex = CodexDir::new(dir.path().join("codex"));
+        let (requests, queue) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        for (lane, seq, n) in [(ReadLane::Table, 1, 0x41), (ReadLane::Usage, 2, 0x49), (ReadLane::Table, 3, 0x44)] {
+            let view = HistoryView { thread: rid(n), ..Default::default() };
+            requests.send(ReadRequest::Codex { lane, seq, session_id: SessionId::codex(rid(n)), view, project_path: ALPHA.into(), matcher: None, scope: None }).unwrap();
+        }
+        drop(requests);
+        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), codex);
+        let served: Vec<(u64, String)> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| { let (seq, id, view) = conversation_of(&e); assert!(view.is_ok()); (seq, id.to_string()) }).collect();
+        assert_eq!(served, [(2, format!("codex:{}", rid(0x49))), (3, format!("codex:{}", rid(0x44)))]);
+    }
+
+    /// A thread Codex deleted: its prompts in Codex's `history.jsonl`, one History card each,
+    /// marked like a transcript, under a note of what is left.
+    #[test]
+    fn the_prompts_of_a_codex_thread_are_read_from_codex_s_history_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, _) = spawn_codex(dir.path());
+        let matcher = Matcher::words("jsonl").unwrap();
+        let seq = store.read_codex_prompts(ReadLane::Usage, SessionId::codex(rid(0x48)), Some(matcher));
+        let seen = until_conversation(&events, seq);
+        let view = ok_view(seen.last().unwrap());
+        assert!(view.history);
+        assert_eq!(view.summary.as_ref(), "2 prompts from history.jsonl");
+        let prompts: Vec<&str> = view.cards.iter().map(|c| match c { Card::Turn(t) => t.prompt.text.as_ref(), Card::Compact(_) => "" }).collect();
+        assert_eq!(prompts, ["only in the state database", "a prompt history.jsonl has"]);
+        assert_eq!(view.hits.len(), 1);
+        assert_eq!(view.notes.iter().map(|n| n.as_ref()).collect::<Vec<_>>(), [crate::conversation::CODEX_HISTORY_NOTE]);
+
+        // a thread with no prompts there: no cards, not a failure
+        let seq = store.read_codex_prompts(ReadLane::Usage, SessionId::codex(rid(0x77)), None);
+        let seen = until_conversation(&events, seq);
+        assert!(ok_view(seen.last().unwrap()).cards.is_empty());
+    }
+
+    /// A Codex thread's TXT export is what core writes for its history view; one the history
+    /// database does not have says why and writes nothing.
+    #[test]
+    fn a_codex_export_is_core_s_text_of_the_thread() {
+        use agent_session_core::model::Unreadable;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, codex) = spawn_codex(dir.path());
+        let settled = until_settled(&events);
+        let fork = thread(last_loaded(&settled), 0x42);
+        let view = fork.history_view().unwrap();
+        let dest = dir.path().join("fork.txt");
+        store.export(fork.id.clone(), ExportSource::Codex(view.clone()), dest.clone());
+        assert_eq!(until_exported(&events), (dest.clone(), Ok(0)));
+        let expected = agent_session_core::codex::conversation::read_transcript(&codex, &view).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected.text);
+        assert!(expected.text.contains("fork: try another approach") && expected.text.contains("run the tests"), "its parent's part too");
+
+        let gone = dir.path().join("gone.txt");
+        store.export(SessionId::codex(rid(0x77)), ExportSource::Codex(HistoryView { thread: rid(0x77), ..Default::default() }), gone.clone());
+        assert_eq!(until_exported(&events), (gone.clone(), Err(Unreadable::Gone.reason())));
+        assert!(!gone.exists());
+    }
+
+    /// The status bar's message count is of both sources now that Codex's conversations are read
+    /// and searched; with Claude's data only it is what it was.
+    #[test]
+    fn the_message_count_is_of_both_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, events, _) = spawn_codex(dir.path());
+        let settled = until_settled(&events);
+        let Some(StoreEvent::ScanDone { stats, .. }) = settled.iter().find(|e| matches!(e, StoreEvent::ScanDone { .. })) else { panic!("no ScanDone") };
+        let db = Db::open_read_only(&dir.path().join("index.sqlite")).unwrap();
+        let claude = db.stats_for(Some(Provider::Claude)).unwrap().messages;
+        assert!(stats.messages > claude, "{} > {claude}", stats.messages);
+        assert_eq!(stats.messages, db.stats_for(None).unwrap().messages);
     }
 
     #[test]
@@ -849,11 +1084,11 @@ mod tests {
         let (event_tx, events) = async_channel::unbounded();
         let conversation = |seq, id| ReadRequest::Conversation { lane: ReadLane::Table, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None };
         requests.send(conversation(1, S1)).unwrap();
-        requests.send(ReadRequest::Export { session_id: SessionId::claude(S1), src: transcript(S1), dest: dest.clone() }).unwrap();
+        requests.send(ReadRequest::Export { session_id: SessionId::claude(S1), src: ExportSource::Transcript(transcript(S1)), dest: dest.clone() }).unwrap();
         requests.send(conversation(2, S2)).unwrap();
         requests.send(conversation(3, S1)).unwrap();
         drop(requests);
-        serve_reads(queue, newest(3, 0), event_tx, fixture_claude());
+        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex());
 
         let served: Vec<StoreEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(matches!(&served[..], [StoreEvent::Exported { result: Ok(_), .. }, StoreEvent::Conversation { seq: 3, .. }]), "{served:?}");
