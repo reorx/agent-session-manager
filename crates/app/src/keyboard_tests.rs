@@ -3605,3 +3605,177 @@ fn with_claude_data_only_the_app_only_gains_the_source_filter(cx: &mut TestAppCo
     window.run_until_parked();
     assert!(window.debug_bounds("toolbar-source").is_some());
 }
+
+// ---- Codex P1 rework r1 (cdx-p1-app-r1) ----------------------------------------------------
+
+/// Codex threads only: delta's three.
+const DELTA_PATH: &str = "/Users/me/Code/delta";
+const DELTA: &str = "-Users-me-Code-delta";
+/// A second path whose directory name is alpha's (`/` and `.` both encode to `-`): one delta
+/// thread moved there by `copy_codex_with_a_second_alpha`.
+const ALPHA_DOT_PATH: &str = "/Users/me/Code.alpha";
+
+fn copy_codex_with_a_second_alpha(dir: &std::path::Path) {
+    copy_codex(dir);
+    let conn = rusqlite::Connection::open(dir.join("codex/state_5.sqlite")).unwrap();
+    conn.execute("UPDATE threads SET cwd = ?1 WHERE id = ?2", [ALPHA_DOT_PATH.to_string(), cid(0xa)]).unwrap();
+}
+
+/// The app restarted on a saved state that may list nothing (a pick no row answers to): waits
+/// for the start-up scan and the Codex rows, listed or not.
+fn restart_codex(cx: &mut TestAppContext, state: &crate::settings::ViewState) -> Harness {
+    let h = start(
+        cx,
+        |dir| {
+            copy_codex_with_a_second_alpha(dir);
+            state.save(&dir.join("state.json")).unwrap();
+        },
+        |dir| dir.join("index.sqlite"),
+    );
+    wait_until(cx, &h, "the start-up scan", |app, cx| {
+        matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().rows.iter().any(|r| r.is_codex())
+    });
+    h
+}
+
+/// The listed rows by project path: (project key, is a Codex thread).
+fn listed_projects(app: &AppRoot, cx: &App) -> Vec<(String, bool)> {
+    let delegate = app.table.read(cx).delegate();
+    (0..delegate.ix.len()).map(|i| (delegate.row(i).project_key.to_string(), delegate.row(i).is_codex())).collect()
+}
+
+/// A1 (S1), two launches: the first hides alpha (Claude and Codex) and delta (Codex only) from
+/// the dropdown and writes `state.json` by directory name, as 1.0 reads it; the second reads it
+/// and hides the Codex threads of both as it hides Claude's, under Source = Codex too, along with
+/// the second path the name alpha is saved by covers. The dropdown lists them as hidden.
+#[gpui_kit::test]
+fn hidden_projects_hide_their_codex_threads_after_a_restart(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let first = launch_codex_with(cx, copy_codex_with_a_second_alpha);
+    shows_empty(cx, &first);
+    first.app.update(cx, |app, cx| {
+        app.hide_project(ALPHA_PATH.into(), cx);
+        app.hide_project(DELTA_PATH.into(), cx);
+    });
+    cx.run_until_parked();
+    let state = saved_state(&first);
+    assert_eq!(state.hidden_projects, [ALPHA, DELTA], "by directory name");
+
+    let second = restart_codex(cx, &state);
+    for source in [Source::All, Source::Codex] {
+        set_source(cx, &second, source);
+        let shown = second.app.read_with(cx, listed_projects);
+        assert!(!shown.is_empty(), "{source:?}");
+        let leaked: Vec<_> = shown.iter().filter(|(p, _)| [ALPHA_PATH, DELTA_PATH, ALPHA_DOT_PATH].contains(&p.as_str())).collect();
+        assert!(leaked.is_empty(), "{source:?}: {leaked:?}");
+    }
+    second.app.read_with(cx, |app, _| {
+        let hidden: Vec<&str> = app.hidden_projects.iter().map(|e| e.key.as_ref()).collect();
+        for path in [ALPHA_PATH, DELTA_PATH, ALPHA_DOT_PATH] {
+            assert!(hidden.contains(&path), "{path} in {hidden:?}");
+        }
+    });
+}
+
+/// The state file cdx-p1-verify started the app on (F1, `cdx-p1-verify/ui-state-hidden.json`),
+/// as 1.0 writes it: `kinds` without Codex's four, `hidden_projects` one directory name, given
+/// here as `{HIDDEN}`.
+const STATE_1_0: &str = r#"{
+  "mode": "FirstPrompt", "sort": null, "project_key": null, "range": "Any", "custom_range": null,
+  "show_empty": false,
+  "kinds": { "cli": true, "sdk": true, "bg": false, "history": false },
+  "model": null, "compare_model": "claude-fable-5-2", "favorites_only": false,
+  "hidden_projects": [{HIDDEN}],
+  "hidden_columns": [], "detail_visible": true, "selected_id": null,
+  "search": { "mode": "Text", "case_sensitive": false, "scope": { "user": true, "assistant": true, "tools": false }, "labels": [] },
+  "resident_notice_shown": true, "view": "Sessions", "usage_range": "Today", "usage_custom_range": null, "usage_metric": "Cost",
+  "source": "All"
+}"#;
+
+/// A1 as cdx-p1-verify met it on real data (F1): the app started on a state file written as
+/// 1.0 writes it, hiding a project by its directory name, where that project's path holds both
+/// Claude sessions and Codex threads (alpha). Its Codex threads go with its Claude sessions,
+/// under Source = Codex too, where the count drops by them. Against the same file hiding
+/// nothing, so the hidden rows are there to hide.
+#[gpui_kit::test]
+fn a_1_0_state_hiding_a_project_by_directory_name_hides_its_codex_threads(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let launch = |cx: &mut TestAppContext, hidden: &str| {
+        let state = STATE_1_0.replace("{HIDDEN}", hidden);
+        launch_codex_with(cx, move |dir| std::fs::write(dir.join("state.json"), state).unwrap())
+    };
+    let alpha = |shown: &[(String, bool)], codex: bool| shown.iter().filter(|(p, c)| p == ALPHA_PATH && *c == codex).count();
+
+    let open = launch(cx, "");
+    let all = open.app.read_with(cx, listed_projects);
+    let (claude_alpha, codex_alpha) = (alpha(&all, false), alpha(&all, true));
+    assert!(claude_alpha > 0 && codex_alpha > 0, "alpha lists both sources: {all:?}");
+    set_source(cx, &open, Source::Codex);
+    let codex_all = open.app.read_with(cx, listed_projects).len();
+
+    let hidden = launch(cx, &format!("\"{ALPHA}\""));
+    let shown = hidden.app.read_with(cx, listed_projects);
+    assert_eq!((alpha(&shown, false), alpha(&shown, true)), (0, 0), "{shown:?}");
+    assert_eq!(shown.len(), all.len() - claude_alpha - codex_alpha);
+    set_source(cx, &hidden, Source::Codex);
+    let codex_shown = hidden.app.read_with(cx, listed_projects);
+    assert_eq!(codex_shown.len(), codex_all - codex_alpha, "Source = Codex: {codex_shown:?}");
+}
+
+/// A1 (S1), two launches: a project picked in the first (delta, Codex only; then alpha, both
+/// sources) is saved by directory name; the second picks its Codex threads too, under Source =
+/// Codex as under All, and the dropdown checks the project.
+#[gpui_kit::test]
+fn a_picked_project_keeps_its_codex_threads_after_a_restart(cx: &mut TestAppContext) {
+    use crate::model::{Source, entry_for};
+    for (path, name, sources) in [(DELTA_PATH, DELTA, vec![true]), (ALPHA_PATH, ALPHA, vec![false, true])] {
+        let first = launch_codex_with(cx, copy_codex_with_a_second_alpha);
+        shows_empty(cx, &first);
+        first.app.update(cx, |app, cx| app.set_project(Some(path.into()), cx));
+        cx.run_until_parked();
+        let state = saved_state(&first);
+        assert_eq!(state.project_key.as_deref(), Some(name));
+
+        let second = restart_codex(cx, &state);
+        let all = second.app.read_with(cx, listed_projects);
+        let mut kinds: Vec<bool> = all.iter().map(|(_, codex)| *codex).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert_eq!(kinds, sources, "{name}: {all:?}");
+        assert!(all.iter().all(|(p, _)| p == path || (name == ALPHA && p == ALPHA_DOT_PATH)), "{name}: {all:?}");
+        set_source(cx, &second, Source::Codex);
+        let codex = second.app.read_with(cx, listed_projects);
+        assert_eq!(codex.len(), all.iter().filter(|(_, c)| *c).count(), "{name} under Codex");
+        second.app.read_with(cx, |app, cx| {
+            let picked = app.current_filter(cx).project.clone().unwrap();
+            assert!(entry_for(&app.projects, &picked).is_some_and(|e| e.key.as_ref() == path || e.covers(&picked)), "{name}: checked in the dropdown");
+        });
+    }
+}
+
+/// A2: Codex records each thread's model; with no usage to rank models by, that is its main
+/// model. The Model dropdown counts the Codex threads under it, picking it lists them (and only
+/// them), and Usage, which has no Codex usage yet, says so as before: no calls of it under All,
+/// not read yet under Source = Codex.
+#[gpui_kit::test]
+fn the_model_filter_finds_codex_threads_by_the_model_codex_recorded(cx: &mut TestAppContext) {
+    use crate::model::{MainView, Source};
+    use crate::usage_view::Empty;
+    let h = launch_codex(cx);
+    shows_empty(cx, &h);
+    let codex = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().rows.iter().filter(|r| r.is_codex() && r.models.as_ref() == "gpt-5.5").count());
+    assert!(codex > 0);
+    let count = h.app.read_with(cx, |app, _| app.models.iter().find(|m| m.model.as_ref() == "gpt-5.5").map(|m| m.count));
+    assert_eq!(count, Some(codex), "the dropdown counts them");
+    h.app.update(cx, |app, cx| app.set_model_filter(Some("gpt-5.5".into()), cx));
+    cx.run_until_parked();
+    let shown = h.app.read_with(cx, listed_sources);
+    assert_eq!(shown.len(), codex);
+    assert!(shown.iter().all(|(_, is_codex)| *is_codex));
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_view(MainView::Usage, window, cx)));
+    cx.run_until_parked();
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.empty.clone()), Empty::NoCalls);
+    set_source(cx, &h, Source::Codex);
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.empty.clone()), Empty::CodexUsage);
+}

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use agent_session_core::claude::paths::{ClaudeDir, home_dir};
 use agent_session_core::codex::CodexDir;
 use agent_session_core::favorites;
-use agent_session_core::model::{Carrier, Reader, SessionSummary};
+use agent_session_core::model::{Carrier, Reader, ResumeBlocker, SessionSummary};
 pub use agent_session_core::session::resume_command;
 use agent_session_core::session::codex_resume_command;
 use gpui_kit::component::WindowExt;
@@ -102,9 +102,12 @@ pub fn available(row: &SessionRow, original_exists: bool, dir_exists: bool) -> S
 
 /// What Codex thread `s` allows. `dir_exists`: its working directory is there; `rollout`: where
 /// its rollout is now (`CodexDir::locate_rollout`), `None` when it is nowhere. Resume is
-/// core's command or core's reason; export and favorites wait for its reader (P2).
+/// core's command or core's reason; a command for a thread whose rollout this check found gone
+/// since the scan is `NoRecord` (Codex cannot resume it; Finder is greyed out by the same
+/// finding), core's own reasons staying the more precise ones. Export and favorites wait for
+/// its reader (P2).
 pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<PathBuf>, codex: &CodexDir) -> SessionActions {
-    let command = codex_resume_command(s, dir_exists, codex);
+    let command = codex_resume_command(s, dir_exists, codex).and_then(|command| if rollout.is_some() { Ok(command) } else { Err(ResumeBlocker::NoRecord) });
     let cwd = s.cwd.as_deref().filter(|c| !c.is_empty());
     let reveal = match (&rollout, s.locator().carrier) {
         (Some(_), _) => Ok(()),
@@ -133,7 +136,11 @@ pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<Pat
 pub fn check(row: &SessionRow, claude: &ClaudeDir, codex: &CodexDir) -> SessionActions {
     if let Some(s) = &row.codex {
         let dir_exists = s.cwd.as_deref().map(Path::new).is_some_and(|d| d.is_absolute() && d.is_dir());
-        let rollout = codex.locate_rollout(s.id.native(), s.codex.as_ref().and_then(|t| t.rollout.as_deref())).map(|(path, _)| path);
+        // looked for again only when the scan had one: a thread it found none for (deleted, or
+        // never written) would walk both rollout trees on every selection; the next scan
+        // finds a rollout that turns up
+        let recorded = s.codex.as_ref().and_then(|t| t.rollout.as_deref());
+        let rollout = recorded.and_then(|recorded| codex.locate_rollout(s.id.native(), Some(recorded))).map(|(path, _)| path);
         return available_codex(s, dir_exists, rollout, codex);
     }
     let dir = Path::new(row.project_path.as_ref());
@@ -406,7 +413,7 @@ mod tests {
         assert_eq!(a.folder.as_deref(), Some(Path::new("/Users/me/My Code/O'Brien")), "the project folder is the working directory");
         assert_eq!((a.export, a.favorite), (no(CODEX_NO_EXPORT), no(CODEX_NO_FAVORITE)));
         // a Codex home of its own is named on the command line
-        let other = available_codex(&thread(), true, None, &CodexDir::new("/tmp/codex home").with_home(Path::new("/Users/me")));
+        let other = available_codex(&thread(), true, Some(ROLLOUT.into()), &CodexDir::new("/tmp/codex home").with_home(Path::new("/Users/me")));
         assert!(other.resume.unwrap().starts_with("CODEX_HOME='/tmp/codex home' codex resume -C "));
     }
 
@@ -485,6 +492,50 @@ mod tests {
         assert_eq!(a.reveal, no(CODEX_NO_ROLLOUT));
         assert_eq!(a.copy_resume, no(&agent_session_core::model::ResumeBlocker::DirectoryGone.reason()));
         assert_eq!(a.open_folder, no(NO_FOLDER));
+    }
+
+    /// A3: the check that finds the rollout gone (the scan still had it) greys Copy resume out
+    /// with `NoRecord`, as it greys Finder out: no command for a thread Codex cannot resume.
+    /// A reason core gave stays (Deleted, a missing fork ancestor); a rollout Codex archived or
+    /// compressed is found again and the thread still resumes.
+    #[test]
+    fn a_rollout_gone_since_the_scan_takes_the_resume_command_away() {
+        use agent_session_core::model::ResumeBlocker;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        let cwd = dir.path().join("My Code").join("O'Brien");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let recorded = home.join("sessions/2026/11/20").join(format!("rollout-2026-11-20T10-00-00-{THREAD}.jsonl"));
+        std::fs::create_dir_all(recorded.parent().unwrap()).unwrap();
+        std::fs::write(&recorded, b"").unwrap();
+        let mut s = codex_summary(THREAD, cwd.to_str(), 5000);
+        s.codex.as_mut().unwrap().rollout = Some(recorded.clone());
+        let row = builtin_row(&s);
+        let (claude, codex) = (ClaudeDir::new(dir.path().join("claude")), CodexDir::new(&home));
+        assert!(check(&row, &claude, &codex).resume.is_some());
+
+        // archived, then compressed there: found, still resumable
+        let archived = home.join("archived_sessions").join(recorded.file_name().unwrap());
+        std::fs::create_dir_all(archived.parent().unwrap()).unwrap();
+        std::fs::rename(&recorded, &archived).unwrap();
+        let a = check(&row, &claude, &codex);
+        assert_eq!((a.reveal_path.as_ref(), a.copy_resume.is_ok()), (Some(&archived), true));
+        let zst = PathBuf::from(format!("{}.zst", archived.display()));
+        std::fs::rename(&archived, &zst).unwrap();
+        assert_eq!(check(&row, &claude, &codex).copy_resume, Ok(()));
+
+        std::fs::remove_file(&zst).unwrap();
+        let a = check(&row, &claude, &codex);
+        assert_eq!((a.reveal.clone(), a.copy_resume.clone()), (no(CODEX_NO_ROLLOUT), no(&ResumeBlocker::NoRecord.reason())));
+        assert_eq!((a.resume, a.open_folder), (None, Ok(())), "its folder is still there");
+
+        // core's own reasons are the more precise ones and stay
+        let mut fork = s.clone();
+        let ancestor = "019a0009-c0de-7000-8000-000000000009".to_string();
+        fork.codex.as_mut().unwrap().resume_blocker = Some(ResumeBlocker::ForkAncestorMissing { ancestor: ancestor.clone() });
+        assert_eq!(check(&builtin_row(&fork), &claude, &codex).copy_resume, no(&ResumeBlocker::ForkAncestorMissing { ancestor }.reason()));
+        let gone = builtin_row(&codex_history_summary(THREAD, 5000));
+        assert_eq!(check(&gone, &claude, &codex).copy_resume, no(&ResumeBlocker::Deleted.reason()));
     }
 
     #[test]

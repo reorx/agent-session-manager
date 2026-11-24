@@ -20,14 +20,24 @@ pub struct Prompt {
 #[derive(Deserialize)]
 struct HistoryLine {
     session_id: String,
-    /// Unix seconds. Taken as JSON of any type: one that is no i64 (wider, a fraction, a string,
-    /// none) is a time not known, not a line to drop.
-    #[serde(default)]
-    ts: serde_json::Value,
+    /// Unix seconds. Whatever its value (wider than any JSON reader holds, a fraction, a string,
+    /// another type, none) it is at most a time not known, never a line to drop: `time_field`.
+    #[serde(default, deserialize_with = "time_field")]
+    ts: Option<i64>,
     #[serde(default)]
     text: String,
 }
 
+/// A time field degrades on its own, like `transcript.rs::cache_field`: its JSON is taken whole
+/// as raw text (a number is not converted, so 310 digits or `1e400` cannot fail the line), then
+/// read as an i64 apart; anything else is a time not known.
+fn time_field<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<i64>, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str(raw.get()).ok())
+}
+
+/// `updated_at` is not read: an unknown field is skipped without converting its value, so no
+/// value of it can fail the line (`a_time_field_of_any_value_is_only_a_time_not_known`).
 #[derive(Deserialize)]
 struct IndexLine {
     id: String,
@@ -47,7 +57,7 @@ pub fn read_history(path: &Path) -> Result<Option<HashMap<String, Vec<Prompt>>>>
         if row.session_id.is_empty() {
             continue;
         }
-        let ts = row.ts.as_i64().and_then(super::date_ms_of_secs);
+        let ts = row.ts.and_then(super::date_ms_of_secs);
         out.entry(row.session_id).or_default().push(Prompt { ts, text: row.text });
     }
     for prompts in out.values_mut() {
@@ -122,16 +132,25 @@ mod tests {
                 r#"{"session_id":"d","ts":1789900200.5,"text":"a fraction"}"#, "\n",
                 r#"{"session_id":"d","ts":"1789900200","text":"a string"}"#, "\n",
                 r#"{"session_id":"d","text":"no time"}"#, "\n",
+                r#"{"session_id":"d","ts":1e400,"text":"past f64"}"#, "\n",
+                r#"{"session_id":"d","ts":{"s":1},"text":"an object"}"#, "\n",
                 r#"{"ts":10,"text":"no thread"}"#, "\n"
             ),
         )
         .unwrap();
+        // a whole number no JSON reader holds
+        let wide = format!(r#"{{"session_id":"d","ts":{},"text":"310 digits"}}"#, "9".repeat(310));
+        std::fs::write(&path, [std::fs::read_to_string(&path).unwrap(), wide, "\n".into()].concat()).unwrap();
         let by = read_history(&path).unwrap().unwrap();
         assert_eq!(by["a"].iter().map(|p| (p.ts, p.text.as_str())).collect::<Vec<_>>(), [(Some(10_000), "first"), (Some(20_000), "second")]);
         let c: Vec<_> = by["c"].iter().map(|p| (p.ts, p.text.as_str())).collect();
         assert_eq!(c, [(None, "no date"), (None, "no date either")], "a time out of range is not known; the prompt counts");
         let d: Vec<_> = by["d"].iter().map(|p| (p.ts, p.text.as_str())).collect();
-        assert_eq!(d, [(None, "wider than i64"), (None, "a fraction"), (None, "a string"), (None, "no time")], "nor is a time of another type");
+        assert_eq!(
+            d,
+            [(None, "wider than i64"), (None, "a fraction"), (None, "a string"), (None, "no time"), (None, "past f64"), (None, "an object"), (None, "310 digits")],
+            "nor is a time of another type"
+        );
         assert_eq!(by.len(), 4, "{by:?}");
         assert_eq!(read_history(&tmp.path().join("none")).unwrap(), None);
     }

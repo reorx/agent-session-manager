@@ -6,7 +6,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::model::RolloutForm;
 
@@ -54,37 +56,99 @@ fn first_line(reader: impl Read) -> Result<Vec<u8>> {
     Ok(line)
 }
 
+/// The line read field by field (C22): each field's JSON is taken whole as raw text, then read
+/// apart (`text`), so a value of another type, or a number no JSON reader holds (310 digits,
+/// `1e400`), is that one field not known; fields not named here are skipped without their
+/// numbers being converted. Read as one `Value`, such a number anywhere lost the whole line.
+#[derive(Deserialize)]
+struct Line<'a> {
+    #[serde(rename = "type", default, deserialize_with = "text")]
+    kind: Option<String>,
+    #[serde(borrow, default)]
+    payload: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize, Default)]
+struct Payload<'a> {
+    #[serde(default, deserialize_with = "text")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    timestamp: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    cwd: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    originator: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    cli_version: Option<String>,
+    #[serde(borrow, default)]
+    source: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "text")]
+    model_provider: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    thread_source: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    parent_thread_id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    agent_nickname: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    agent_role: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    agent_path: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    forked_from_id: Option<String>,
+    #[serde(borrow, default)]
+    git: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize, Default)]
+struct Git {
+    #[serde(default, deserialize_with = "text")]
+    branch: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    commit_hash: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    repository_url: Option<String>,
+}
+
+/// A string field; any other value is not known.
+fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<String>, D::Error> {
+    let raw = <&RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str(raw.get()).ok())
+}
+
 fn parse_session_meta(line: &[u8]) -> Option<SessionMeta> {
-    let record: Value = serde_json::from_slice(line).ok()?;
-    if record.get("type")?.as_str()? != "session_meta" {
+    let line: Line = serde_json::from_slice(line).ok()?;
+    if line.kind.as_deref() != Some("session_meta") {
         return None;
     }
-    let p = record.get("payload")?;
-    let s = |key: &str| p.get(key).and_then(Value::as_str).map(str::to_string);
-    let git = |key: &str| p.get("git").and_then(|g| g.get(key)).and_then(Value::as_str).map(str::to_string);
-    let source = match p.get("source") {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Null) | None => None,
-        Some(other) => Some(other.to_string()),
-    };
-    let parent = s("parent_thread_id").or_else(|| source.as_deref().and_then(structured_parent));
+    // a payload that is no object is a line that says nothing
+    let p: Payload = line.payload.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default();
+    let git: Git = p.git.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default();
+    // a word, or JSON as the state database keeps it: re-serialized when it reads as JSON, as
+    // written when it holds a number no reader holds
+    let source = p.source.filter(|raw| raw.get() != "null").map(|raw| match serde_json::from_str::<Value>(raw.get()) {
+        Ok(Value::String(s)) => s,
+        Ok(other) => other.to_string(),
+        Err(_) => raw.get().to_string(),
+    });
+    let parent = p.parent_thread_id.or_else(|| source.as_deref().and_then(structured_parent));
     Some(SessionMeta {
-        id: s("id"),
-        created_ms: s("timestamp").as_deref().and_then(crate::format::parse_ts),
-        cwd: s("cwd"),
-        originator: s("originator").filter(|o| !o.is_empty()),
-        cli_version: s("cli_version"),
+        id: p.id,
+        created_ms: p.timestamp.as_deref().and_then(crate::format::parse_ts),
+        cwd: p.cwd,
+        originator: p.originator.filter(|o| !o.is_empty()),
+        cli_version: p.cli_version,
         source,
-        model_provider: s("model_provider"),
-        thread_source: s("thread_source"),
+        model_provider: p.model_provider,
+        thread_source: p.thread_source,
         parent_thread_id: parent,
-        agent_nickname: s("agent_nickname"),
-        agent_role: s("agent_role"),
-        agent_path: s("agent_path"),
-        forked_from: s("forked_from_id"),
-        git_branch: git("branch"),
-        git_sha: git("commit_hash"),
-        git_origin_url: git("repository_url"),
+        agent_nickname: p.agent_nickname,
+        agent_role: p.agent_role,
+        agent_path: p.agent_path,
+        forked_from: p.forked_from_id,
+        git_branch: git.branch,
+        git_sha: git.commit_hash,
+        git_origin_url: git.repository_url,
     })
 }
 
@@ -125,5 +189,27 @@ mod tests {
         assert_eq!(meta.created_ms, Some(1_789_898_400_000));
         assert_eq!(parse_session_meta(br#"{"type":"turn_context","payload":{}}"#), None);
         assert_eq!(parse_session_meta(b"not json"), None);
+    }
+
+    /// C22's class here: a value no JSON reader holds (310 digits, `1e400`) in the time field or
+    /// in any other one is that field not known, never the whole `session_meta` lost; a field of
+    /// another type than Codex writes is not known either. The source is kept as Codex wrote it.
+    #[test]
+    fn a_field_of_any_value_loses_only_itself() {
+        let wide = "9".repeat(310);
+        for (timestamp, extra) in [(wide.as_str(), "1"), ("1e400", "1e400"), (r#"{"s":1}"#, wide.as_str()), ("null", "[1e400]")] {
+            let line = format!(
+                r#"{{"type":"session_meta","payload":{{"id":"t","timestamp":{timestamp},"cwd":"/p","originator":7,"source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"p","depth":1}}}}}},"forked_from_id":"f","base_instructions":{{"size":{extra}}},"git":{{"branch":"main","commit_hash":{extra}}}}}}}"#
+            );
+            let meta = parse_session_meta(line.as_bytes()).unwrap_or_else(|| panic!("{timestamp:.12} / {extra:.12}: the line is lost"));
+            assert_eq!((meta.id.as_deref(), meta.cwd.as_deref(), meta.created_ms, meta.originator), (Some("t"), Some("/p"), None, None), "{timestamp:.12}");
+            assert_eq!((meta.parent_thread_id.as_deref(), meta.forked_from.as_deref()), (Some("p"), Some("f")), "{timestamp:.12}");
+            assert_eq!((meta.git_branch.as_deref(), meta.git_sha), (Some("main"), None), "{timestamp:.12}");
+            assert_eq!(meta.source.as_deref(), Some(r#"{"subagent":{"thread_spawn":{"parent_thread_id":"p","depth":1}}}"#));
+        }
+        // a source holding a number no reader holds: kept as written, its parent not known
+        let line = format!(r#"{{"type":"session_meta","payload":{{"id":"t","source":{{"custom":{wide}}}}}}}"#);
+        let meta = parse_session_meta(line.as_bytes()).unwrap();
+        assert_eq!((meta.id.as_deref(), meta.source, meta.parent_thread_id), (Some("t"), Some(format!(r#"{{"custom":{wide}}}"#)), None));
     }
 }

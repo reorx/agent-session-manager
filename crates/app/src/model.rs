@@ -125,6 +125,11 @@ pub struct SessionRow {
     /// Claude's encoded project directory: where its files and its `history.jsonl` group are, and
     /// what the saved state names projects by. `None` for other providers.
     pub encoded_dir: Option<SharedString>,
+    /// The directory name the saved state names this row's project by: `encoded_dir`, else (a
+    /// Codex thread) its path encoded the way Claude encodes one. A project picked or hidden by
+    /// name before a restart covers the Codex threads of its path(s) too, and a project of Codex
+    /// threads only comes back by the name it was saved by (`saved_project_name`).
+    pub dir_name: Option<SharedString>,
     /// Last segment of the project path.
     pub project: SharedString,
     pub project_path: SharedString,
@@ -401,11 +406,11 @@ impl SessionRow {
         self.provider() == Provider::Codex
     }
 
-    /// The row belongs to `project` as a filter names it: by project key, or by Claude's
-    /// directory name, as a saved state from before projects were keyed by path names it. A
-    /// directory name behind two paths covers both.
+    /// The row belongs to `project` as a filter names it: by project key, or by the directory
+    /// name the saved state keeps (`dir_name`), Claude's and Codex's rows alike. A directory name
+    /// behind two paths covers both.
     pub fn in_project(&self, project: &str) -> bool {
-        self.project_key.as_ref() == project || self.encoded_dir.as_deref() == Some(project)
+        self.project_key.as_ref() == project || self.dir_name.as_deref() == Some(project)
     }
 
     pub fn from_summary(s: &SessionSummary, catalog: &ModelCatalog) -> SessionRow {
@@ -429,6 +434,11 @@ impl SessionRow {
             short_id: short_id.into(),
             project_key: s.project_key.clone().into(),
             encoded_dir: s.encoded_dir.clone().map(Into::into),
+            dir_name: s
+                .encoded_dir
+                .clone()
+                .or_else(|| s.project_key.starts_with('/').then(|| agent_session_core::claude::paths::encode_project_path(&s.project_key)))
+                .map(Into::into),
             project: project.into(),
             project_path: or_none(s.project_path.as_deref().or(s.cwd.as_deref())),
             transcript_path: s.locator().record_file().map(Path::to_path_buf),
@@ -440,9 +450,11 @@ impl SessionRow {
             started_at: s.started_at.unwrap_or(i64::MIN),
             updated_at: s.updated_at,
             started_fmt: s.started_at.map_or(NONE.into(), |ms| fmt_time(Some(ms)).into()),
-            updated_fmt: fmt_time(Some(s.updated_at)).into(),
+            // 0 is core's word for a Codex thread's activity not known (no 1970 date); it still
+            // sorts as the oldest
+            updated_fmt: if codex && s.updated_at == 0 { NONE.into() } else { fmt_time(Some(s.updated_at)).into() },
             started_full: s.started_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)).into()),
-            updated_full: fmt_datetime(Some(s.updated_at)).into(),
+            updated_full: if codex && s.updated_at == 0 { NONE.into() } else { fmt_datetime(Some(s.updated_at)).into() },
             prompts: s.user_msg_count,
             // a Codex count is of history.jsonl's prompts only, which may have none of them
             prompts_fmt: if codex && s.user_msg_count == 0 { NONE.into() } else { s.user_msg_count.to_string().into() },
@@ -463,7 +475,11 @@ impl SessionRow {
             cache_read_fmt: format_tokens(s.tokens_cache_read, s),
             cache_hit: s.cache_hit_ratio().map(|r| r as f32),
             cache_hit_fmt: format_hit(s),
-            primary_model: primary_model(&s.model_usage).map(|m| SharedString::from(normalize(m).to_string())),
+            // Codex's usage is not read (P1): no cost to rank by, so the model Codex recorded for
+            // the thread; Claude's stays the costliest one
+            primary_model: primary_model(&s.model_usage)
+                .or_else(|| if codex { s.models.iter().next().map(String::as_str) } else { None })
+                .map(|m| SharedString::from(normalize(m).to_string())),
             model_usage: s.model_usage.clone(),
             unpriced: s.unpriced_models.iter().cloned().collect::<Vec<_>>().join(", ").into(),
             branch: or_none(s.git_branch.as_deref()),
@@ -860,10 +876,10 @@ impl Filter {
         self.project.as_ref().is_none_or(|p| row.in_project(p))
     }
 
-    /// `row`'s project is hidden: by its key, or by its Claude directory name when a saved state
-    /// from before projects were keyed by path hid that.
+    /// `row`'s project is hidden: by its key, or by its directory name (`SessionRow::dir_name`) as
+    /// the saved state keeps it, Codex's rows as Claude's.
     pub fn hides(&self, row: &SessionRow) -> bool {
-        self.hidden_projects.contains(&row.project_key) || row.encoded_dir.as_ref().is_some_and(|dir| self.hidden_projects.contains(dir))
+        self.hidden_projects.contains(&row.project_key) || row.dir_name.as_ref().is_some_and(|dir| self.hidden_projects.contains(dir))
     }
 
     fn updated_ok(&self, row: &SessionRow) -> bool {
@@ -953,23 +969,24 @@ impl Filter {
         let covering: Vec<SharedString> = self
             .hidden_projects
             .iter()
-            .filter(|name| rows.clone().any(|r| r.project_key.as_ref() == key && r.encoded_dir.as_ref() == Some(*name)))
+            .filter(|name| rows.clone().any(|r| r.project_key.as_ref() == key && r.dir_name.as_ref() == Some(*name)))
             .cloned()
             .collect();
         for name in covering {
             self.hidden_projects.remove(&name);
             let others: Vec<SharedString> =
-                rows.clone().filter(|r| r.encoded_dir.as_ref() == Some(&name) && r.project_key.as_ref() != key).map(|r| r.project_key.clone()).collect();
+                rows.clone().filter(|r| r.dir_name.as_ref() == Some(&name) && r.project_key.as_ref() != key).map(|r| r.project_key.clone()).collect();
             self.hidden_projects.extend(others);
         }
     }
 }
 
 /// How the saved state names project `key`: by Claude's encoded directory, as it always has (an
-/// older version reading the same `state.json` finds it), from a row of the project, else
-/// encoded from the path. A key that is a directory name already stays as it is.
+/// older version reading the same `state.json` finds it), from a Claude row of the project, else
+/// encoded from the path, which is what its Codex rows answer to (`SessionRow::dir_name`). A key
+/// that is a directory name already stays as it is.
 pub fn saved_project_name<'a>(key: &str, mut rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> String {
-    match rows.find(|r| r.project_key.as_ref() == key).and_then(|r| r.encoded_dir.clone()) {
+    match rows.find_map(|r| (r.project_key.as_ref() == key).then(|| r.encoded_dir.clone()).flatten()) {
         Some(name) => name.to_string(),
         None if key.starts_with('/') => agent_session_core::claude::paths::encode_project_path(key),
         None => key.to_string(),
@@ -983,8 +1000,8 @@ pub struct ProjectEntry {
     pub name: SharedString,
     pub count: usize,
     pub last_updated: i64,
-    /// Claude directory names of the project's sessions: what a saved state from before
-    /// projects were keyed by path names it by.
+    /// Directory names of the project's sessions (`SessionRow::dir_name`): what the saved state
+    /// names it by.
     pub aliases: BTreeSet<SharedString>,
 }
 
@@ -1019,7 +1036,7 @@ pub fn project_entries<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> V
             // path names the project
             entry.name = row.project.clone();
         }
-        entry.aliases.extend(row.encoded_dir.clone());
+        entry.aliases.extend(row.dir_name.clone());
     }
     let mut out: Vec<ProjectEntry> = by_key.into_values().collect();
     out.sort_by(|a, b| b.last_updated.cmp(&a.last_updated).then_with(|| a.name.cmp(&b.name)));
@@ -1368,6 +1385,66 @@ pub mod tests {
         filter.hide_project("/p/alpha".into(), [&claude, &codex].into_iter());
         assert!(!filter.matches(&claude) && !filter.matches(&codex));
         assert!(!Filter { source: Source::Codex, ..filter.clone() }.matches(&codex));
+    }
+
+    /// A1: a project picked or hidden by the directory name `state.json` keeps (as 1.0 reads it)
+    /// covers every row whose path encodes to that name, Codex threads too, which have no Claude
+    /// directory of their own: a mixed project, a project of Codex threads only, and the second
+    /// path of a name two paths share. The dropdown's entry of each is covered by the name.
+    #[test]
+    fn a_project_saved_by_directory_name_covers_its_codex_threads() {
+        let claude = row("c", "/Users/me/Code/alpha", 10_000);
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some("/Users/me/Code/alpha"), 10_000)));
+        let codex_only = Arc::new(builtin_row(&codex_summary("d", Some("/Users/me/Code/delta"), 10_000)));
+        let second_path = Arc::new(builtin_row(&codex_summary("s", Some("/Users/me/Code.alpha"), 10_000)));
+        let rows = [&claude, &codex, &codex_only, &second_path];
+        for (picked, covered) in [("-Users-me-Code-alpha", vec![&claude, &codex, &second_path]), ("-Users-me-Code-delta", vec![&codex_only])] {
+            let pick = Filter { project: Some(picked.into()), ..Default::default() };
+            let hide = Filter { hidden_projects: [SharedString::from(picked)].into(), ..Default::default() };
+            for r in rows {
+                let inside = covered.iter().any(|c| Arc::ptr_eq(c, r));
+                assert_eq!((pick.matches(r), hide.hides(r)), (inside, inside), "{picked}: {}", r.id);
+                assert_eq!(Filter { source: Source::Codex, ..hide.clone() }.matches(r), !inside && r.is_codex(), "{picked} under Codex: {}", r.id);
+            }
+            let entries = project_entries(rows.into_iter());
+            let covering: Vec<&str> = entries.iter().filter(|e| e.covers(picked)).map(|e| e.key.as_ref()).collect();
+            assert_eq!(covering.len(), if picked.ends_with("alpha") { 2 } else { 1 }, "{covering:?}");
+        }
+        // a project of Codex threads only is saved by the name its rows answer to
+        assert_eq!(saved_project_name("/Users/me/Code/delta", rows.into_iter()), "-Users-me-Code-delta");
+        // showing the second path again keeps the others of the name hidden, Codex's included
+        let mut hide = Filter { hidden_projects: [SharedString::from("-Users-me-Code-alpha")].into(), ..Default::default() };
+        hide.show_project("/Users/me/Code.alpha", rows.into_iter());
+        assert!(!hide.hides(&second_path) && hide.hides(&codex) && hide.hides(&claude));
+    }
+
+    /// A2: a Codex thread has no usage to rank its models by; its main model is the one Codex
+    /// recorded for it, so the Model dropdown counts it and the Model pick finds it. A Claude
+    /// session's main model is still the costliest one: none without usage.
+    #[test]
+    fn a_codex_thread_s_main_model_is_the_one_codex_recorded() {
+        let mut s = codex_summary("x", Some("/p"), 5000);
+        s.models.insert("gpt-5.5".into());
+        let r = Arc::new(builtin_row(&s));
+        assert_eq!(r.primary_model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(model_entries(std::iter::once(&r)).iter().map(|e| (e.model.as_ref(), e.count)).collect::<Vec<_>>(), [("gpt-5.5", 1)]);
+        assert!(Filter { model: Some("gpt-5.5".into()), ..Default::default() }.matches(&r));
+        assert!(!Filter { model: Some("claude-opus-5-5".into()), ..Default::default() }.matches(&r));
+        assert_eq!(builtin_row(&codex_summary("y", Some("/p"), 5000)).primary_model, None, "none recorded");
+        let mut c = summary("c", "/p", 5000);
+        c.models.insert("claude-opus-5-5".into());
+        assert_eq!(builtin_row(&c).primary_model, None, "Claude's: by cost only");
+    }
+
+    /// A5: a Codex thread whose last activity is not known (`updated_at` 0, core's word for it)
+    /// shows `—` in the table and the detail, not 1970; it still sorts as the oldest.
+    #[test]
+    fn a_codex_thread_with_no_known_activity_shows_a_dash_not_1970() {
+        let r = builtin_row(&codex_history_summary("x", 0));
+        assert_eq!((r.updated_fmt.as_ref(), r.updated_full.as_ref()), ("—", "—"));
+        assert_eq!(r.updated_at, 0);
+        let known = builtin_row(&codex_summary("y", Some("/p"), 1_789_898_400_000));
+        assert_ne!(known.updated_fmt.as_ref(), "—");
     }
 
     #[test]

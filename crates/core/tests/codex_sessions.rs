@@ -1445,6 +1445,56 @@ fn a_prompt_time_of_another_type_or_too_wide_is_not_known_and_the_prompt_counts(
     }
 }
 
+/// Each `session_index.jsonl` line with its `updated_at` replaced by `raw`, written as it is.
+fn set_index_times(b: &Both, raw: &str) {
+    let path = b.root().join("session_index.jsonl");
+    let lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (id, name) = (serde_json::to_string(&v["id"]).unwrap(), serde_json::to_string(&v["thread_name"]).unwrap());
+            format!(r#"{{"id":{id},"thread_name":{name},"updated_at":{raw}}}"#)
+        })
+        .collect();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
+/// C22: a time field of `history.jsonl` (`ts`) or `session_index.jsonl` (`updated_at`) whatever
+/// its value (a whole number no JSON reader holds, a fraction past f64, one in range, a negative,
+/// a string, true, null, an array, an object) is only a time not known: the line's thread id,
+/// text and name are taken as ever. The thread whose prompts carry it keeps its row, both
+/// prompts and their count, with no time; every other input of the two files is still there (all
+/// other Codex rows as they were); in a scan after one that read the times and in a first scan.
+#[test]
+fn a_time_field_of_any_value_is_only_a_time_not_known() {
+    let wide = "9".repeat(310);
+    let negative = format!("-{wide}");
+    for raw in [wide.as_str(), negative.as_str(), "1e400", "1.5e3", r#""2026-09-20""#, "true", "null", "[1]", r#"{"s":1}"#] {
+        let b = Both::new();
+        let mut db = b.open();
+        b.scan(&mut db);
+        let before = row(&db, &h_gone());
+        let others = |db: &Db| rows_of(db, Provider::Codex).into_iter().filter(|s| s.id.native() != h_gone()).collect::<Vec<_>>();
+        let unchanged = others(&db);
+        set_prompt_times(&b, &h_gone(), Some(raw));
+        set_index_times(&b, raw);
+        let report = b.scan(&mut db).codex.unwrap();
+        assert_eq!((report.state, report.removed), (CodexState::Read, 0), "{raw:.20}");
+        let mut first = Db::open(&b.sb.tmp.path().join("first-scan.sqlite")).unwrap();
+        b.indexer().scan(&mut first, &mut |_| {}).unwrap();
+        for (scan, db) in [("after one that read the times", &db), ("first", &first)] {
+            let s = db.session(&SessionId::codex(h_gone())).unwrap().unwrap_or_else(|| panic!("{raw:.20}, {scan} scan: the row is gone"));
+            assert_eq!(
+                (s.origin, s.first_prompt.as_str(), s.last_prompt.as_deref(), s.user_msg_count, s.started_at, s.updated_at),
+                (Origin::History, before.first_prompt.as_str(), before.last_prompt.as_deref(), 2, None, 0),
+                "{raw:.20}, {scan} scan"
+            );
+            assert_eq!(others(db), unchanged, "{raw:.20}, {scan} scan: the other prompts and names");
+        }
+    }
+}
+
 // ---- ASM's Codex ledger held locked by another process ------------------------------------------
 
 /// Another connection holding ASM's Codex ledger beside `index` (made if need be) in a

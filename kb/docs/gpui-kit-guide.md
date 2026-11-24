@@ -138,7 +138,7 @@ Root
 
 - **徽章**集中在 `style.rs`：`kind_badge`（Claude 的 SDK / BG / HIST，Codex 的 SUB / EXEC / APP / OTH）、`codex_badge`（实底黑色 `CODEX`）、`archived_badge`（描边 `ARCHIVED`），都经私有的 `badge(label, bg, fg, outlined, cx)` 画。Preview 列由 `table.rs::title_line` 画：★、`CODEX`、`ARCHIVED`、标题；详情标题行的徽章顺序是 Kind、`CODEX`、`ARCHIVED`
 - **Source 下拉**是 `trigger("source", …)` / `trigger("usage-source", …)`，测试按 `toolbar-source` / `toolbar-usage-source` 查位置。Kind 下拉列哪几项由 `model::offered_kinds` 算：只有 Claude 数据时就是原来的四项
-- **缺的数据画 `—` 不画 0**：Codex 行的费用、token、Ctx、Hit 在 `SessionRow::from_summary` 里就格式化成 `—`，排序值是 `None`（`cmp_missing_low`，和没有用量的 Claude 行排在一起）
+- **缺的数据画 `—` 不画 0**：Codex 行的费用、token、Ctx、Hit 在 `SessionRow::from_summary` 里就格式化成 `—`，排序值是 `None`（`cmp_missing_low`，和没有用量的 Claude 行排在一起）。时间也一样：最近活动未知的 Codex 行（`updated_at = 0`）的 Updated 是 `—`，不是 1970 年
 - **Codex 的 Metadata** 由 `detail.rs::render_codex_metadata` 画，键值对来自 `SessionRow.codex_meta`（`model.rs::codex_meta` 预先格式化）。它的标签比 Claude 的长（`thread_source`、`State updated`），标签列用 `CODEX_LABEL_W`（96px），而且标签 `truncate()`：64px 时会换行，`meta_pair` 的行高固定 22px，换出来的第二行压在下一行上
 - **说明文字要放进自己的全宽盒子**：`flex().items_center().justify_center()` 的盒子里直接放一段长文字，文字这个 flex 项按一行的宽度排，不换行，伸出面板两边（Codex 的 Cost tab 踩过）。写成外层 `flex().items_center()`，里面 `div().w_full().text_center().child(文字)`
 
