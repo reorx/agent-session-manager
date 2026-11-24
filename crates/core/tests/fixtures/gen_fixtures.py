@@ -2222,11 +2222,39 @@ def codex_usage_main():
     print(f'wrote {CODEX_USAGE_OUT}')
 
 
+def codex_cache_fixture():
+    main = next(t for t in usage_threads() if t['id'] == U_MAIN)
+    rollout = UsageRollout(main)
+    ts = at(10, '09:00:00')
+    model = 'gpt-6.2-sol'
+    rollout.context(ts, 't1', model)
+    rollout.call(ts, 't1', 'start', tokens(50000, 40000, 0, 1, 0))
+    rollout.call(ts, 't1', 'below-threshold', tokens(50000, 30001, 0, 1, 0))
+    rollout.context(ts, 't2', model)
+    rollout.call(ts, 't2', 'drop', tokens(50000, 20001, 0, 1, 0))
+    rollout.context(ts, 't2', 'gpt-6-astra')
+    rollout.call(ts, 't2', 'switch', tokens(50000, 1000, 0, 1, 0))
+    rollout.call(ts, 't2', 'gain', tokens(50000, 40000, 0, 1, 0))
+    rollout.add(ts, 'compacted', {'message': 'summary', 'replacement_history': None})
+    rollout.call(ts, 't2', 'compact', tokens(50000, 20000, 0, 1, 0))
+    rollout.call(ts, 't2', 'missing-write', tokens(50000, 1000, 0, 1, 0, drop=('cache_write_input_tokens',)))
+    rollout.call(ts, 't2', 'after-missing', tokens(50000, 0, 0, 1, 0))
+    rollout.call(ts, 't2', 'new-high', tokens(50000, 40000, 0, 1, 0))
+    rollout.call(ts, 't2', 'contradictory', tokens(50000, 4000, 49000, 1, 0))
+    rollout.call(ts, 't2', 'after-contradiction', tokens(50000, 0, 0, 1, 0))
+    rollout.call(ts, 't2', 'another-high', tokens(50000, 40000, 0, 1, 0))
+    rollout.context(ts, 't2', model)
+    rollout.context(ts, 't2', 'gpt-6-astra')
+    rollout.call(ts, 't2', 'switched-back', tokens(50000, 1000, 0, 1, 0))
+    write_jsonl(CODEX_USAGE_OUT.parent / 'codex_cache.jsonl', rollout.records)
+
+
 if __name__ == '__main__':
     main()
     codex_main()
     codex_history_main()
     codex_usage_main()
+    codex_cache_fixture()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

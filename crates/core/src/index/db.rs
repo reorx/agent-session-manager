@@ -34,7 +34,8 @@ use crate::model::{
 // 18: restart failed rollout resumes and exclude usage records belonging to another thread.
 // 19: Codex API-equivalent pricing, usage groups and effective context windows.
 // 20: Retained Codex subagent calls for visible owners.
-pub const SCHEMA_VERSION: i32 = 20;
+// 21: Codex cache context boundaries in the rollout carry.
+pub const SCHEMA_VERSION: i32 = 21;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";

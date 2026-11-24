@@ -11,6 +11,7 @@
 //! Codex), `usage-codex` (the Usage view with Source = Codex). `ASM_AUTOPLAY_SESSION` (a native
 //! id prefix) picks the thread of the first two steps.
 //! `ASM_CODEX_AUTOPLAY=read` exercises reading, search, a fork gap, history and TXT export.
+//! `ASM_CODEX_AUTOPLAY=cache` shows a cache read drop and a hit with no observed drop.
 //! `favorite-save` saves a selected thread. `favorite-open` reads its snapshot.
 
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use std::time::Duration;
 use agent_session_core::model::Reader;
 use gpui_kit::*;
 
+use crate::conversation::Card;
 use crate::detail::DetailTab;
 use crate::model::{MainView, Source};
 use crate::{AppRoot, IndexStatus, actions, autoplay_wait};
@@ -29,6 +31,7 @@ impl AppRoot {
     pub(crate) fn codex_autoplay(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
         match std::env::var("ASM_CODEX_AUTOPLAY").as_deref() {
             Ok("read") => return self.codex_read_autoplay(window, cx),
+            Ok("cache") => return self.codex_cache_autoplay(window, cx),
             Ok("favorite-save") => return self.codex_favorite_autoplay(true, window, cx),
             Ok("favorite-open") => return self.codex_favorite_autoplay(false, window, cx),
             _ => {}
@@ -160,6 +163,61 @@ impl AppRoot {
                         println!("codex-tour: {name} {} hits={:?}", row.id, this.detail.hit_position());
                     }
                 }).ok();
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                println!("autoplay-codex: {name}");
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+            }
+            println!("autoplay-codex: done");
+        })
+    }
+
+    fn codex_cache_autoplay(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        let steps = [
+            ("cache-drop", std::env::var("ASM_AUTOPLAY_SESSION").unwrap_or_default()),
+            ("cache-hit", std::env::var("ASM_AUTOPLAY_CACHE_HIT").unwrap_or_default()),
+        ];
+        cx.spawn_in(window, async move |this, cx| {
+            if !autoplay_wait(&this, cx, 6000, |this, _| matches!(this.index_status, IndexStatus::Idle(_)) && !this.scan_in_flight).await {
+                println!("autoplay-codex: failed waiting for the index");
+                return;
+            }
+            for (name, session) in steps {
+                let selected = this.update(cx, |this, cx| {
+                    this.set_detail_tab(DetailTab::Conversation, cx);
+                    !session.is_empty() && this.tour_select(|row, _| {
+                        row.reader == Reader::CodexHistory && row.session_id.native().starts_with(&session)
+                    }, cx)
+                });
+                if !matches!(selected, Ok(true)) || !autoplay_wait(&this, cx, 200, |this, _| this.detail.has_conversation()).await {
+                    println!("autoplay-codex: failed opening {name} {session}");
+                    return;
+                }
+                let shown = this.update(cx, |this, cx| {
+                    let Some(view) = &this.detail.view else { return false };
+                    let no_drop = view.notes.iter().find(|note| note.starts_with("No cache read drops"));
+                    let target = view.cards.iter().enumerate().find_map(|(ix, card)| {
+                        let Card::Turn(turn) = card else { return None };
+                        let stats = turn.codex_cache_stats.as_ref()?;
+                        let drop = turn.codex_cache_notes.iter().find(|note| note.starts_with("Cache read drop"));
+                        let evidence = if name == "cache-drop" {
+                            drop
+                        } else if stats.starts_with("Cache hit 0.0%") || stats.starts_with("Cache hit —") {
+                            None
+                        } else {
+                            no_drop
+                        };
+                        evidence.map(|note| (ix, stats, note))
+                    });
+                    let Some((ix, stats, note)) = target else { return false };
+                    println!("codex-tour: {name} {session} card={} {stats} | {note}", ix + 1);
+                    this.detail.scroll_to_card(ix);
+                    cx.notify();
+                    true
+                });
+                if !matches!(shown, Ok(true)) {
+                    println!("autoplay-codex: failed finding a card for {name} {session}");
+                    return;
+                }
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 println!("autoplay-codex: {name}");
                 cx.background_executor().timer(Duration::from_millis(1500)).await;

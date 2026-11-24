@@ -24,6 +24,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use super::cache::CacheContext;
 use super::rollout::{Members, int, members, text};
 use crate::model::{CodexCall, CodexTokens, ModelSource, RolloutForm};
 
@@ -87,6 +88,12 @@ pub struct Carry {
     /// subagent of.
     pub claimed: Option<String>,
     pub check: UsageCheck,
+    /// Context boundaries, keyed by the sequence of the first response after each boundary.
+    #[serde(default)]
+    cache_context: BTreeMap<u32, CacheContext>,
+    /// An observation can be appended before the call it belongs to.
+    #[serde(default)]
+    pending_cache_context: CacheContext,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,12 +251,13 @@ fn chain(prefix: u64, line: u64) -> u64 {
     (prefix.rotate_left(17) ^ line).wrapping_mul(K)
 }
 
+const USAGE_PATTERNS: [&str; 4] = [r#""token_usage_record""#, r#""turn_context""#, r#""token_count""#, r#""task_started""#];
+
 /// The lines worth reading: any other is no record of ours, whatever its key order.
 fn wanted() -> &'static AhoCorasick {
     static WANTED: OnceLock<AhoCorasick> = OnceLock::new();
     WANTED.get_or_init(|| {
-        AhoCorasick::new([r#""token_usage_record""#, r#""turn_context""#, r#""token_count""#, r#""task_started""#])
-            .expect("fixed patterns")
+        AhoCorasick::new(USAGE_PATTERNS.into_iter().chain([r#""compacted""#])).expect("fixed patterns")
     })
 }
 
@@ -293,8 +301,10 @@ impl<'a> Scan<'a> {
             self.at.tail_hash = hash;
             self.at.tail_start = self.at.offset;
             self.at.offset += line.len() as u64;
-            if wanted().is_match(&line) {
-                self.line(&line);
+            let mut hits = wanted().find_iter(&line);
+            if let Some(first) = hits.next() {
+                let is_cache_pattern = |hit: aho_corasick::Match| hit.pattern().as_usize() == USAGE_PATTERNS.len();
+                self.line(&line, is_cache_pattern(first) && hits.all(is_cache_pattern));
             }
         }
     }
@@ -304,12 +314,19 @@ impl<'a> Scan<'a> {
         ReadOut { calls: self.calls, updates: self.updates, end: self.at, continued, records: self.records }
     }
 
-    fn line(&mut self, line: &[u8]) {
+    fn line(&mut self, line: &[u8], cache_only: bool) {
         let Some(record) = std::str::from_utf8(line).ok().and_then(members) else {
-            self.at.carry.check.damaged += 1;
+            self.at.carry.check.damaged += u32::from(!cache_only);
             return;
         };
         let kind = text(&record, "type");
+        if kind.as_deref() == Some("compacted") {
+            self.at.carry.pending_cache_context.compacted = true;
+        }
+        // Lines selected solely for cache observations leave the usage timestamp and counts alone.
+        if cache_only {
+            return;
+        }
         let payload = record.get("payload").and_then(|raw| members(raw.get())).unwrap_or_default();
         if kind.as_deref() == Some("token_usage_record") && text(&payload, "thread_id").is_some_and(|t| t != self.thread) {
             self.records += 1;
@@ -340,6 +357,9 @@ impl<'a> Scan<'a> {
     fn turn_context(&mut self, p: &Members) {
         let carry = &mut self.at.carry;
         if let Some(model) = text(p, "model").filter(|m| !m.is_empty()) {
+            if carry.last_model.as_ref().is_some_and(|last| last != &model) {
+                carry.pending_cache_context.model_changed = true;
+            }
             if let Some(turn) = text(p, "turn_id") {
                 carry.turn_models.insert(turn, model.clone());
             }
@@ -357,6 +377,10 @@ impl<'a> Scan<'a> {
         if self.known.contains(&response_id) || !self.seen.insert(response_id.clone()) {
             carry.check.repeated += 1;
             return;
+        }
+        let context = std::mem::take(&mut carry.pending_cache_context);
+        if carry.calls > 0 && context.changed() {
+            carry.cache_context.insert(carry.calls, context);
         }
         let session_id = text(p, "session_id");
         if let Some(session) = session_id.as_ref().filter(|s| s.as_str() != self.thread) {

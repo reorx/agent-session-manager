@@ -6,11 +6,12 @@
 //! Every string a card shows is made here, once, on the reader thread (`store.rs`); rendering
 //! only picks them up, like `render_td` does for the table.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use agent_session_core::claude::conversation::{ENTRY_CHARS, INPUT_FIELD_CHARS};
 use agent_session_core::claude::paths::home_dir;
+use agent_session_core::codex::cache::CacheCall;
 use agent_session_core::codex::side::Prompt;
 use agent_session_core::format::{fmt_tokens, fmt_usd};
 use agent_session_core::model::{CacheBreak, CacheBreakCause, Compaction, ConvItem, Conversation, HistoryGap, HistoryView, HitPlace, ItemAddress, ItemAnchor, Marked, Part, Step, StepKind, ToolCall, ToolResult, Turn, TurnEnd};
@@ -106,6 +107,45 @@ impl ConversationView {
             }.into());
         }
     }
+
+    pub fn add_codex_cache(&mut self, conv: &Conversation, calls: &[CacheCall]) {
+        let Some(reading) = &conv.codex else { return };
+        if calls.is_empty() {
+            self.notes.push("Cache diagnostics unavailable: no indexed calls for this thread.".into());
+            return;
+        }
+
+        let compared = calls.iter().filter(|entry| entry.comparable).count();
+        let dropped = calls.iter().filter(|entry| entry.dropped.is_some()).count();
+        if dropped == 0 {
+            self.notes.push(if compared == 0 {
+                "Cache diagnostics unavailable: no comparable main-thread calls.".into()
+            } else {
+                format!("No cache read drops of 10k tokens or more across {compared} comparable call pairs. Cache causes and lifetimes are unknown.").into()
+            });
+        }
+
+        let mut by_card: BTreeMap<usize, Vec<&CacheCall>> = BTreeMap::new();
+        let mut unplaced = 0;
+        for entry in calls {
+            if let Some(item) = reading.card_for_call(&entry.call) {
+                by_card.entry(item).or_default().push(entry);
+            } else {
+                unplaced += 1;
+                let turn = entry.call.turn_id.as_deref().unwrap_or("unknown");
+                self.notes.extend(codex_cache_notes(entry).map(|note| format!("Turn {turn} · {note}").into()));
+            }
+        }
+        if unplaced > 0 {
+            self.notes.push(format!("{} could not be placed on a turn card.", count(unplaced, "indexed call", "indexed calls")).into());
+        }
+        for (item, calls) in by_card {
+            if let Some(Card::Turn(card)) = self.cards.get_mut(item) {
+                card.codex_cache_stats = Some(codex_cache_stats(&calls));
+                card.codex_cache_notes = calls.into_iter().flat_map(codex_cache_notes).collect();
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -160,6 +200,8 @@ pub struct TurnCard {
     /// `cache rebuilt · 135k written · $1.08 · idle 2h 10m, cache lasts 1h`, one per call of the
     /// turn that lost the prompt cache.
     pub cache_notes: Vec<SharedString>,
+    pub codex_cache_stats: Option<SharedString>,
+    pub codex_cache_notes: Vec<SharedString>,
 }
 
 #[derive(Debug)]
@@ -735,6 +777,8 @@ fn turn_card(t: &Turn, time: SharedString, day: NaiveDate, hits: usize, paths: &
         hits_fmt: hits_fmt(hits),
         prompt_only: false,
         cache_notes: t.cache_breaks.iter().map(cache_note).collect(),
+        codex_cache_stats: None,
+        codex_cache_notes: Vec::new(),
     }
 }
 
@@ -759,7 +803,47 @@ fn prompt_card(t: &Turn, time: SharedString, hits: usize) -> TurnCard {
         hits_fmt: hits_fmt(hits),
         prompt_only: true,
         cache_notes: Vec::new(),
+        codex_cache_stats: None,
+        codex_cache_notes: Vec::new(),
     }
+}
+
+fn codex_cache_stats(calls: &[&CacheCall]) -> SharedString {
+    let (mut input, mut cached, mut written, mut covered) = (0u64, 0u64, 0u64, 0);
+    for entry in calls {
+        let tokens = &entry.call.tokens;
+        cached += tokens.cache_read_tokens().unwrap_or(0);
+        if tokens.input_splits() {
+            input += tokens.input.unwrap_or(0);
+            written += tokens.cache_write.unwrap_or(0);
+            covered += 1;
+        }
+    }
+    if covered == calls.len() {
+        let rate = if input == 0 { "—".into() } else { format!("{:.1}%", cached as f64 * 100. / input as f64) };
+        format!("Cache hit {rate} · {} read / {} input · {} written", fmt_tokens(cached), fmt_tokens(input), fmt_tokens(written)).into()
+    } else {
+        let read = if cached == 0 { "— read".into() } else { format!("≥{} read", fmt_tokens(cached)) };
+        format!("Cache hit — · {read} · {covered}/{} calls with complete input", calls.len()).into()
+    }
+}
+
+fn codex_cache_notes(entry: &CacheCall) -> impl Iterator<Item = SharedString> {
+    let position = entry.call.turn_seq.map_or_else(
+        || format!("thread call {}", u64::from(entry.call.seq) + 1),
+        |seq| format!("call {}", u64::from(seq) + 1),
+    );
+    let drop = entry.dropped.map(|n| format!("Cache read drop · {position} · {n} fewer tokens · cause unknown").into());
+    let context = if entry.context.compacted && entry.context.model_changed {
+        Some("context compacted and model changed")
+    } else if entry.context.compacted {
+        Some("context compacted")
+    } else if entry.context.model_changed {
+        Some("model changed")
+    } else {
+        None
+    };
+    drop.into_iter().chain(context.map(|context| format!("Before {position} · {context}").into()))
 }
 
 fn cache_note(b: &CacheBreak) -> SharedString {

@@ -589,12 +589,22 @@ pub(crate) fn call_at(r: &Row, at: usize, thread: Option<String>) -> rusqlite::R
 
 /// The index's Codex calls (`codex_calls`, rows keyed `codex:<thread>`), of `threads` or all.
 fn index_calls(source: &Connection, threads: Option<&BTreeSet<String>>) -> Result<Vec<CodexCall>> {
-    let mut stmt = source.prepare(&format!("SELECT session_id, {INDEX_CALL_COLUMNS} FROM codex_calls ORDER BY session_id, seq, response_id"))?;
+    let (provider, join) = if has_index_table(source, "codex_threads")? {
+        ("json_extract(t.data, '$.model_provider')", "LEFT JOIN codex_threads t ON t.session_id = c.session_id")
+    } else {
+        ("NULL", "")
+    };
+    let mut stmt = source.prepare(&format!(
+        "SELECT c.session_id, {INDEX_CALL_COLUMNS}, {provider}
+         FROM codex_calls c {join} ORDER BY c.session_id, seq, response_id"
+    ))?;
     let mut out = Vec::new();
     for row in stmt.query_map([], |r| {
         let key: String = r.get(0)?;
         let thread = key.strip_prefix("codex:").unwrap_or(&key).to_string();
-        call_at(r, 1, Some(thread))
+        let mut call = call_at(r, 1, Some(thread))?;
+        call.model_provider = r.get(20)?;
+        Ok(call)
     })? {
         let call = row?;
         if threads.is_none_or(|t| t.contains(&call.thread_id)) {

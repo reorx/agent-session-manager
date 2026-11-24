@@ -31,7 +31,8 @@ use rusqlite::{OptionalExtension, params};
 
 use super::db::{Db, is_busy};
 use super::indexer::{ScanEvent, emit_session};
-use crate::codex::ledger::{self, CodexLedger, LedgerThread, OwnerEdge, Record, Relation, UsageBatch, call_at};
+use crate::codex::cache::{self, CacheCall};
+use crate::codex::ledger::{self, LedgerThread, OwnerEdge, Record, Relation, UsageBatch, call_at};
 use crate::codex::model_catalog::ModelCatalog;
 use crate::codex::usage::{Carry, Check, ReadOut, Resume, UsageCheck, WindowUpdate, read_calls};
 use crate::cost::codex_session_cost;
@@ -690,8 +691,30 @@ impl Db {
     }
 
     fn reconcile_codex_ledger(&self) -> Result<()> {
-        let Some(counts) = self.with_codex_ledger(CodexLedger::response_counts)? else { return Ok(()) };
         let read = self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
+        // The ledger helper can replay this on a replacement file. Count and build the batch
+        // against that file too. Index errors travel separately so they cannot quarantine a ledger.
+        let reconciled = self.with_codex_ledger(|ledger| {
+            let counts = ledger.response_counts()?;
+            let batch = match self.codex_recovery_batch(&counts) {
+                Ok(batch) => batch,
+                Err(error) => return Ok(Err(error)),
+            };
+            if !batch.is_empty() {
+                ledger.record_usage(&batch, Record::Missing)?;
+            }
+            Ok(Ok(()))
+        })?;
+        let Some(reconciled) = reconciled else { return Ok(()) };
+        reconciled?;
+        if let Some(read) = read {
+            read.commit()?;
+        }
+        self.codex_reconciled.set(true);
+        Ok(())
+    }
+
+    fn codex_recovery_batch(&self, counts: &HashMap<String, u64>) -> Result<UsageBatch> {
         let mut stmt = self.conn.prepare("SELECT session_id, count(*) FROM codex_calls GROUP BY session_id")?;
         let mut missing = BTreeSet::new();
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))? {
@@ -701,15 +724,7 @@ impl Db {
                 missing.insert(id.native().to_string());
             }
         }
-        let batch = ledger::index_recovery_batch(&self.conn, Some(&missing))?;
-        if !batch.is_empty() {
-            self.with_codex_ledger(|l| l.record_usage(&batch, Record::Missing))?;
-        }
-        if let Some(read) = read {
-            read.commit()?;
-        }
-        self.codex_reconciled.set(true);
-        Ok(())
+        ledger::index_recovery_batch(&self.conn, Some(&missing))
     }
 
     /// Before any rebuild: give the Codex ledger the response evidence it lacks. The caller holds
@@ -731,6 +746,43 @@ impl Db {
         let mut stmt = self.conn.prepare_cached(&format!("{CALLS_SELECT} WHERE c.session_id = ?1 ORDER BY seq, response_id"))?;
         let rows = stmt.query_map([id.row_key()], indexed_call)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Indexed usage for this execution thread. Drops and neighboring observations are diagnosed
+    /// only for main threads with recorded context boundaries, from the same index snapshot.
+    pub fn codex_cache(&self, id: &SessionId) -> Result<Vec<CacheCall>> {
+        use crate::session::{SessionKind, codex_kind};
+
+        if id.provider() != Provider::Codex {
+            return Ok(Vec::new());
+        }
+        let read = self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
+        let calls = self.codex_calls(id)?;
+        let trace = if calls.is_empty() {
+            None
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT s.usage_owner IS NOT NULL, json_extract(t.data, '$.source'),
+                    json_extract(t.data, '$.thread_source'), json_extract(r.carry, '$.cache_context')
+                 FROM sessions s JOIN codex_rollouts r ON r.session_id = s.id
+                 LEFT JOIN codex_threads t ON t.session_id = s.id
+                 WHERE s.id = ?1 AND r.path IS NOT NULL",
+            )?;
+            let context = stmt.query_row([id.row_key()], |row| {
+                let owned: bool = row.get(0)?;
+                let source: Option<String> = row.get(1)?;
+                let kind: Option<String> = row.get(2)?;
+                if owned || codex_kind(source.as_deref(), None, kind.as_deref()) == SessionKind::Subagent {
+                    return Ok(None);
+                }
+                row.get::<_, Option<String>>(3)
+            }).optional()?.flatten();
+            context.map(|context| serde_json::from_str(&context)).transpose()?
+        };
+        if let Some(read) = read {
+            read.commit()?;
+        }
+        Ok(cache::diagnose(calls, trace.as_ref()))
     }
 
     /// The calls a Codex row counts (its own and its subagents', including deleted children), by time.

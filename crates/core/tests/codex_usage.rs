@@ -170,6 +170,107 @@ fn calls(db: &Db, native: &str) -> Vec<CodexCall> {
     db.codex_calls(&SessionId::codex(native)).unwrap()
 }
 
+const CACHE_ROLLOUT: &str = include_str!("fixtures/codex_cache.jsonl");
+
+#[test]
+fn codex_cache_compares_only_continuous_same_model_calls_with_split_input() {
+    let home = Home::new();
+    std::fs::write(home.rollout(&u_main()), CACHE_ROLLOUT).unwrap();
+    let mut db = home.open();
+    home.scan(&mut db);
+
+    let cache = db.codex_cache(&SessionId::codex(u_main())).unwrap();
+    let drops: Vec<_> = cache.iter().filter_map(|entry| {
+        Some((entry.call.turn_id.as_deref()?, entry.call.turn_seq?, entry.call.seq, entry.dropped?))
+    }).collect();
+    assert_eq!(drops, [("t2", 0, 2, 10_000)]);
+    let compared: Vec<_> = cache.iter().filter(|entry| entry.comparable)
+        .map(|entry| entry.call.response_id.as_str()).collect();
+    assert_eq!(compared, ["below-threshold", "drop", "gain", "new-high", "another-high"]);
+    let observations: Vec<_> = cache.iter().filter(|entry| entry.context.compacted || entry.context.model_changed)
+        .map(|entry| (entry.call.response_id.as_str(), entry.context.compacted, entry.context.model_changed)).collect();
+    assert_eq!(observations, [("switch", false, true), ("compact", true, false), ("switched-back", false, true)]);
+
+    assert!(db.codex_cache(&SessionId::claude(u_main())).unwrap().is_empty());
+    let state_only = db.codex_cache(&SessionId::codex(u_state())).unwrap();
+    assert_eq!(state_only.len(), 2);
+    assert!(state_only.iter().all(|entry| !entry.comparable));
+}
+
+#[test]
+fn codex_cache_observations_leave_usage_timestamp_fallback_unchanged() {
+    let home = Home::new();
+    let native = u_main();
+    let path = home.rollout(&native);
+    let (head, _) = CACHE_ROLLOUT.split_once('\n').unwrap();
+    let timestamp = "2026-10-10T04:00:01Z";
+    let context = serde_json::json!({"timestamp": timestamp, "type": "turn_context", "payload": {"model": "model-a"}});
+    let nested = serde_json::json!({"timestamp": "2026-10-10T05:00:01Z", "type": "event_msg", "payload": {"type": "compacted"}});
+    let compact = serde_json::json!({"timestamp": "2026-10-10T06:00:01Z", "type": "compacted"});
+    let usage = serde_json::json!({"type": "token_usage_record", "payload": {"thread_id": native, "response_id": "no-ts"}});
+    std::fs::write(&path, format!("{head}\n{context}\n{nested}\n{compact}\n{usage}\n")).unwrap();
+    let mut db = home.open();
+    home.scan(&mut db);
+    assert_eq!(calls(&db, &native)[0].ts, ms(timestamp));
+}
+
+#[test]
+fn codex_cache_matches_a_full_scan_at_every_byte_cut_between_records() {
+    let whole = Home::new();
+    std::fs::write(whole.rollout(&u_main()), CACHE_ROLLOUT).unwrap();
+    let mut db = whole.open();
+    whole.scan(&mut db);
+    let id = SessionId::codex(u_main());
+    let expected = db.codex_cache(&id).unwrap();
+    assert_eq!(expected.iter().filter(|entry| entry.dropped.is_some()).count(), 1);
+
+    for (cut, _) in CACHE_ROLLOUT.match_indices('\n').filter(|(cut, _)| cut + 1 < CACHE_ROLLOUT.len()) {
+        // Include the beginning of the next JSON record, which must wait for its newline.
+        let cut = cut + 2;
+        let split = Home::new();
+        let path = split.rollout(id.native());
+        std::fs::write(&path, &CACHE_ROLLOUT[..cut]).unwrap();
+        let mut db = split.open();
+        split.scan(&mut db);
+        append(&path, &CACHE_ROLLOUT[cut..]);
+        split.scan(&mut db);
+        let read = Db::open_read_only(&split.sb.db_path()).unwrap();
+        assert_eq!(read.codex_cache(&id).unwrap(), expected, "cut at byte {cut}");
+    }
+}
+
+#[test]
+fn codex_cache_parent_stays_the_same_when_a_child_moves_or_is_deleted() {
+    let home = Home::new();
+    let parent = SessionId::codex(u_main());
+    let child = SessionId::codex(u_edgeless());
+    std::fs::write(home.rollout(parent.native()), CACHE_ROLLOUT).unwrap();
+    let path = home.rollout(child.native());
+    std::fs::write(&path, CACHE_ROLLOUT.replace(parent.native(), child.native())).unwrap();
+    let mut db = home.open();
+    home.scan(&mut db);
+    let expected = db.codex_cache(&parent).unwrap();
+    assert_eq!(expected.iter().filter(|entry| entry.dropped.is_some()).count(), 1);
+    assert!(db.codex_cache(&child).unwrap().iter().any(|entry| entry.dropped.is_some()));
+
+    let state = home.state();
+    state.execute("INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'open')", [parent.native(), child.native()]).unwrap();
+    home.scan(&mut db);
+    assert_eq!(db.codex_cache(&parent).unwrap(), expected);
+    let child_cache = db.codex_cache(&child).unwrap();
+    assert_eq!(child_cache.len(), expected.len());
+    assert!(child_cache.iter().all(|entry| !entry.comparable && entry.dropped.is_none()));
+    assert_eq!(db.codex_counted_calls(&parent).unwrap().len(), expected.len() * 2);
+
+    state.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id = ?1", [child.native()]).unwrap();
+    state.execute("DELETE FROM threads WHERE id = ?1", [child.native()]).unwrap();
+    std::fs::remove_file(path).unwrap();
+    home.scan(&mut db);
+    assert_eq!(db.codex_cache(&parent).unwrap(), expected);
+    assert_eq!(db.codex_counted_calls(&parent).unwrap().len(), expected.len() * 2);
+    assert!(db.codex_cache(&child).unwrap().is_empty());
+}
+
 fn call<'a>(all: &'a [CodexCall], response: &str) -> &'a CodexCall {
     all.iter().find(|c| c.response_id == response).unwrap_or_else(|| panic!("no call {response}"))
 }
@@ -1392,6 +1493,52 @@ fn deleted_child_ledger_recovery_after_quarantine() {
 }
 
 #[test]
+fn deleted_child_ledger_recovery_rechecks_counts_after_write_time_quarantine() {
+    use std::os::unix::fs::FileExt;
+
+    let home = Home::new();
+    let parent = SessionId::codex(u_parent());
+    let child = u_child();
+    let ledger_path = codex_ledger_path(&home.sb.db_path());
+    let mut db = home.open();
+    let expected_calls = delete_child(&home, &mut db);
+    let expected_hours = db.codex_ledger_usage(Some(std::slice::from_ref(&parent))).unwrap().unwrap().remove(0).hours;
+    let expected_child: Vec<_> = ledger_calls(&home.ledger()).into_iter().filter(|call| call.0 == child).collect();
+    assert_eq!(expected_calls.len(), 4);
+    assert_eq!(expected_child.len(), 2);
+    drop(db);
+
+    // Leave the response and owner tables readable. The first recovery write is the
+    // one that touches the damaged hourly table.
+    let ledger = home.ledger();
+    let page: i64 = ledger.query_row("SELECT rootpage FROM sqlite_master WHERE name = 'usage_hourly'", [], |r| r.get(0)).unwrap();
+    let page_size: i64 = ledger.pragma_query_value(None, "page_size", |r| r.get(0)).unwrap();
+    drop(ledger);
+    std::fs::OpenOptions::new().write(true).open(&ledger_path).unwrap()
+        .write_all_at(&[0], ((page - 1) * page_size) as u64).unwrap();
+    let damaged = CodexLedger::open(&ledger_path).unwrap();
+    assert_eq!(damaged.response_counts().unwrap()[parent.native()], 2);
+    assert_eq!(damaged.response_counts().unwrap()[&child], 2);
+    drop(damaged);
+
+    let mut db = home.open();
+    for stage in ["first scan", "same connection"] {
+        home.scan(&mut db);
+        assert_eq!(db.codex_counted_calls(&parent).unwrap(), expected_calls, "{stage}");
+        let hours = db.codex_ledger_usage(Some(std::slice::from_ref(&parent))).unwrap().unwrap().remove(0).hours;
+        assert_eq!(hours, expected_hours, "{stage}: all calls and their costs must be back");
+        let responses: Vec<_> = ledger_calls(&home.ledger()).into_iter().filter(|call| call.0 == child).collect();
+        assert_eq!(responses, expected_child, "{stage}");
+        let ledger = CodexLedger::open(&ledger_path).unwrap();
+        assert_eq!(ledger.owners().unwrap()[&child], parent.native(), "{stage}");
+        assert_eq!(ledger.threads().unwrap()[&child].facts.model_provider.as_deref(), Some("openai"), "{stage}");
+    }
+    assert!(std::fs::read_dir(home.sb.tmp.path()).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with("usage-ledger-codex.corrupt-")
+    }));
+}
+
+#[test]
 fn deleted_child_ledger_recovery_with_only_retained_calls() {
     check_deleted_child_recovery(true, false, true);
 }
@@ -1571,6 +1718,31 @@ fn asm_answers_usage_and_cost_from_claude_alone() {
 }
 
 // ---- real data (ignored) ---------------------------------------------------------------------
+
+/// Export diagnostics through the same read-only API as the app, for expected_cache.py.
+#[test]
+#[ignore = "exports a populated frozen Codex index; see scripts/codex-usage/expected_cache.py"]
+fn real_codex_cache() {
+    use std::io::{BufWriter, Write};
+
+    let db = Db::open_read_only(Path::new(&std::env::var("ASM_CACHE_CODEX_DB").unwrap())).unwrap();
+    let mut out = BufWriter::new(std::fs::File::create_new(std::env::var_os("ASM_CACHE_CODEX_OUT").unwrap()).unwrap());
+    let mut sessions = db.conn().prepare("SELECT DISTINCT session_id FROM codex_calls ORDER BY session_id").unwrap();
+    let blank = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_default();
+    writeln!(out, "thread\tturn\tturn_call\tseq\tresponse\tcomparable\tdropped\tcompacted\tmodel_changed").unwrap();
+    for key in sessions.query_map([], |row| row.get::<_, String>(0)).unwrap() {
+        let id = SessionId::from_row_key(&key.unwrap());
+        for observation in db.codex_cache(&id).unwrap() {
+            let c = observation.call;
+            writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                c.thread_id, c.turn_id.as_deref().unwrap_or_default(), blank(c.turn_seq.map(u64::from)), c.seq, c.response_id,
+                u8::from(observation.comparable), blank(observation.dropped),
+                u8::from(observation.context.compacted), u8::from(observation.context.model_changed),
+            ).unwrap();
+        }
+    }
+    out.flush().unwrap();
+}
 
 /// A real Codex home (a frozen copy): a cold scan of it alone and three rescans with nothing
 /// changed, timed; the index's and the Codex ledger's sizes; and the calls per thread, with how

@@ -176,13 +176,14 @@ impl Store {
         let (reads, read_rx) = mpsc::channel();
         let newest = Arc::new(Newest::default());
         let (reader_newest, reader_events, reader_claude, reader_codex) = (newest.clone(), event_tx.clone(), claude.clone(), codex.clone());
+        let reader_db = db_path.clone();
         std::thread::Builder::new()
             .name("asm-store".into())
             .spawn(move || run(claude, codex, db_path, favorites, request_rx, event_tx))
             .expect("failed to spawn the store thread");
         std::thread::Builder::new()
             .name("asm-reader".into())
-            .spawn(move || serve_reads(read_rx, reader_newest, reader_events, reader_claude, reader_codex))
+            .spawn(move || serve_reads(read_rx, reader_newest, reader_events, reader_claude, reader_codex, Some(&reader_db)))
             .expect("failed to spawn the reader thread");
         (Store { requests, reads, newest }, events)
     }
@@ -250,8 +251,11 @@ impl Store {
 
 /// Reader thread body: of the conversation and history requests only the newest of each lane is
 /// read; whatever queued up before it, or was superseded while being read, is dropped. Every
-/// export runs, in order. Never touches the index, so a scan never delays it.
-fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, events: Sender<StoreEvent>, claude: ClaudeDir, codex: CodexDir) {
+/// export runs in order. Codex conversation requests also read the latest committed cache facts.
+fn serve_reads(
+    requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, events: Sender<StoreEvent>,
+    claude: ClaudeDir, codex: CodexDir, index: Option<&std::path::Path>,
+) {
     while let Ok(first) = requests.recv() {
         let mut queued = vec![first];
         queued.extend(requests.try_iter());
@@ -263,7 +267,7 @@ fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, event
                     _ => continue,
                 },
                 Some((lane, seq)) if last_of[lane.ix()] != Some(ix) || newest.is_stale(lane, seq) => continue,
-                Some(_) => read(request, &claude, &codex),
+                Some(_) => read(request, &claude, &codex, index),
             };
             if !event_is_stale(&event, &newest) {
                 events.send_blocking(event).ok();
@@ -276,7 +280,7 @@ fn event_is_stale(event: &StoreEvent, newest: &Newest) -> bool {
     matches!(event, StoreEvent::Conversation { seq, .. } if !newest.is_current(*seq))
 }
 
-fn read(request: ReadRequest, claude: &ClaudeDir, codex: &CodexDir) -> StoreEvent {
+fn read(request: ReadRequest, claude: &ClaudeDir, codex: &CodexDir, index: Option<&std::path::Path>) -> StoreEvent {
     let started = Instant::now();
     let mut codex_view = None;
     let mut codex_prompts = false;
@@ -327,6 +331,15 @@ fn read(request: ReadRequest, claude: &ClaudeDir, codex: &CodexDir) -> StoreEven
         let mut view = view_of(&conv, &project_path, matcher.as_ref());
         if let Some(history_view) = &codex_view {
             view.add_codex_notes(&conv, history_view);
+            if let Some(index) = index {
+                match Db::open_read_only(index).and_then(|db| db.codex_cache(&session_id)) {
+                    Ok(calls) => view.add_codex_cache(&conv, &calls),
+                    Err(error) => {
+                        eprintln!("codex cache: {session_id}: {error:#}");
+                        view.notes.push("Cache diagnostics unavailable: the index could not be read.".into());
+                    }
+                }
+            }
         } else if codex_prompts {
             view.notes = vec![conversation::CODEX_HISTORY_NOTE.into()];
         }
@@ -809,7 +822,7 @@ mod tests {
             requests.send(ReadRequest::Conversation { lane: ReadLane::Table, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex());
+        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex(), None);
         let served: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| conversation_of(&e).0).collect();
         assert_eq!(served, [3]);
 
@@ -845,7 +858,7 @@ mod tests {
             requests.send(ReadRequest::Conversation { lane, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), no_codex());
+        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), no_codex(), None);
         let served: Vec<(u64, String)> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| { let (seq, id, _) = conversation_of(&e); (seq, id.to_string()) }).collect();
         assert_eq!(served, [(2, S2.to_string()), (3, S1.to_string())]);
 
@@ -854,7 +867,7 @@ mod tests {
         let (event_tx, events) = async_channel::unbounded();
         requests.send(ReadRequest::Conversation { lane: ReadLane::Usage, seq: 4, session_id: SessionId::claude(S2), path: transcript(S2), project_path: ALPHA.into(), matcher: None }).unwrap();
         drop(requests);
-        serve_reads(queue, newest(3, 5), event_tx, fixture_claude(), no_codex());
+        serve_reads(queue, newest(3, 5), event_tx, fixture_claude(), no_codex(), None);
         assert!(events.try_recv().is_err(), "the drawer asked again since");
 
         // through the store: each panel's read is answered although the other asked in between
@@ -997,6 +1010,46 @@ mod tests {
         conversation_of(ev).2.as_ref().unwrap_or_else(|e| panic!("not read: {e}"))
     }
 
+    #[test]
+    fn codex_cache_is_shown_on_the_matching_turn_on_both_read_lanes() {
+        use crate::conversation::Card;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::keyboard_tests::copy_codex_history(dir.path());
+        let native = rid(0x41);
+        let path = dir.path().join(format!("codex/sessions/2026/10/01/rollout-2026-10-01T09-00-00-{native}.jsonl"));
+        let usage = include_str!("../../core/tests/fixtures/codex_cache.jsonl");
+        let (_, calls) = usage.split_once('\n').unwrap();
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str(&calls.replace(&rid(0x61), &native));
+        std::fs::write(&path, body).unwrap();
+        let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
+        let settled = until_settled(&events);
+        let main = thread(last_loaded(&settled), 0x41);
+        for lane in ReadLane::ALL {
+            let seq = store.read_codex(lane, main.id.clone(), main.history_view().unwrap(), ALPHA.into(), None, None);
+            let seen = until_conversation(&events, seq);
+            let got = ok_view(seen.last().unwrap());
+            let by_turn = |label: &str| got.cards.iter().find_map(|card| match card {
+                Card::Turn(turn) if turn.label.as_ref() == label => Some(turn),
+                _ => None,
+            }).unwrap();
+            let first = by_turn("TURN 1");
+            assert!(first.cache_notes.is_empty());
+            assert!(first.codex_cache_stats.as_ref().unwrap().contains("70k read / 100k input"));
+            assert!(first.codex_cache_notes.is_empty());
+            let second = by_turn("TURN 2");
+            assert!(second.cache_notes.is_empty());
+            assert_eq!(second.codex_cache_notes[0].as_ref(), "Cache read drop · call 1 · 10000 fewer tokens · cause unknown");
+            let notes: Vec<_> = got.cards.iter().filter_map(|card| match card {
+                Card::Turn(turn) => Some(turn.codex_cache_notes.iter().map(|note| note.as_ref())),
+                _ => None,
+            }).flatten().collect();
+            assert!(notes.iter().any(|note| note.contains("context compacted")));
+            assert!(notes.iter().any(|note| note.contains("model changed")));
+        }
+    }
+
     /// A Codex thread is read through its history view from Codex's thread history database, on
     /// either lane: the cards are core's reading of it, marked for the search; the view knows
     /// where each item is shown (what a search hit's address goes to) and says what the reading
@@ -1033,14 +1086,20 @@ mod tests {
         let seen = until_conversation(&events, seq);
         let got = ok_view(seen.last().unwrap());
         assert_eq!(got.cards.len(), 4);
-        assert_eq!(got.notes.iter().map(|n| n.to_string()).collect::<Vec<_>>(), [format!("Forked from {}: the first 3 cards are its conversation up to the fork.", &rid(0x41)[..8])]);
+        let no_cache = "Cache diagnostics unavailable: no indexed calls for this thread.";
+        assert_eq!(got.notes.iter().map(|n| n.to_string()).collect::<Vec<_>>(), [
+            format!("Forked from {}: the first 3 cards are its conversation up to the fork.", &rid(0x41)[..8]),
+            no_cache.to_string(),
+        ]);
 
         // a parent the history database does not have
         let orphan = thread(sessions, 0x44);
         let seq = store.read_codex(ReadLane::Table, orphan.id.clone(), orphan.history_view().unwrap(), ALPHA.into(), None, None);
         let seen = until_conversation(&events, seq);
         let notes = &ok_view(seen.last().unwrap()).notes;
-        assert!(notes.len() == 1 && notes[0].contains("missing") && notes[0].contains(&rid(0x98)[..8]), "{notes:?}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("missing") && notes[0].contains(&rid(0x98)[..8]), "{notes:?}");
+        assert_eq!(notes[1].as_ref(), no_cache);
 
         let gone = HistoryView { thread: rid(0x77), ..Default::default() };
         let seq = store.read_codex(ReadLane::Table, SessionId::codex(rid(0x77)), gone, ALPHA.into(), None, None);
@@ -1061,7 +1120,7 @@ mod tests {
             requests.send(ReadRequest::Codex { lane, seq, session_id: SessionId::codex(rid(n)), view, project_path: ALPHA.into(), matcher: None, scope: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), codex);
+        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), codex, None);
         let served: Vec<(u64, String)> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| { let (seq, id, view) = conversation_of(&e); assert!(view.is_ok()); (seq, id.to_string()) }).collect();
         assert_eq!(served, [(2, format!("codex:{}", rid(0x49))), (3, format!("codex:{}", rid(0x44)))]);
     }
@@ -1138,7 +1197,7 @@ mod tests {
         requests.send(conversation(2, S2)).unwrap();
         requests.send(conversation(3, S1)).unwrap();
         drop(requests);
-        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex());
+        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex(), None);
 
         let served: Vec<StoreEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(matches!(&served[..], [StoreEvent::Exported { result: Ok(_), .. }, StoreEvent::Conversation { seq: 3, .. }]), "{served:?}");

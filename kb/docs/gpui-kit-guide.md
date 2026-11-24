@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-11-20
+updated: 2026-11-25
 tags:
   - gpui
   - gpui-kit
@@ -138,7 +138,8 @@ Root
 
 - **徽章**集中在 `style.rs`：`kind_badge`（Claude 的 SDK / BG / HIST，Codex 的 SUB / EXEC / APP / OTH）、`codex_badge`（实底黑色 `CODEX`）、`archived_badge`（描边 `ARCHIVED`），都经私有的 `badge(label, bg, fg, outlined, cx)` 画。Preview 列由 `table.rs::title_line` 画：★、`CODEX`、`ARCHIVED`、标题；详情标题行的徽章顺序是 Kind、`CODEX`、`ARCHIVED`
 - **Source 下拉**是 `trigger("source", …)` / `trigger("usage-source", …)`，测试按 `toolbar-source` / `toolbar-usage-source` 查位置。Kind 下拉列哪几项由 `model::offered_kinds` 算：只有 Claude 数据时就是原来的四项
-- **缺的数据画 `—` 不画 0**：Codex 行的费用、token、Ctx、Hit 在 `SessionRow::from_summary` 里就格式化成 `—`，排序值是 `None`（`cmp_missing_low`，和没有用量的 Claude 行排在一起）。时间也一样：最近活动未知的 Codex 行（`updated_at = 0`）的 Updated 是 `—`，不是 1970 年
+- **缺的数据画 `—`**：Codex 行缺少可显示的费用、token、Ctx 或 Hit 时，由 `SessionRow::from_summary` 格式化为 `—`，缺失排序值由 `cmp_missing_low` 处理。最近活动未知的 Codex 行（`updated_at = 0`）的 Updated 也显示 `—`。
+- **Codex 回合卡缓存说明**用 `turn_cards.rs` 的收尾行渲染。在读取线程预先生成命中统计、按调用定位的读量下降和观察行。顶部补充无下降的比较范围、诊断不可用、或调用没有对应卡片的提示。
 - **Codex 的 Metadata** 由 `detail.rs::render_codex_metadata` 画，键值对来自 `SessionRow.codex_meta`（`model.rs::codex_meta` 预先格式化）。它的标签比 Claude 的长（`thread_source`、`State updated`），标签列用 `CODEX_LABEL_W`（96px），而且标签 `truncate()`：64px 时会换行，`meta_pair` 的行高固定 22px，换出来的第二行压在下一行上
 - **说明文字要放进自己的全宽盒子**：`flex().items_center().justify_center()` 的盒子里直接放一段长文字，文字这个 flex 项按一行的宽度排，不换行，伸出面板两边（Codex 的 Cost tab 踩过）。写成外层 `flex().items_center()`，里面 `div().w_full().text_center().child(文字)`
 
@@ -319,6 +320,7 @@ use core::prelude::v1::test;
 | `make screenshot-usage-view` | `ASM_USAGE_VIEW_AUTOPLAY=<gate 目录>` | 19 张：Today 按小时、钉住最贵一小时的提示框、Yesterday、30 天（Cost / In / Hit rate）、最贵一天的提示框、点进那一天、回到 30 天、选最贵的项目、This month、900px 窄窗口、切回 Sessions（项目过滤保留）、从 Usage 点这个项目的 `↗`（会话表带 `Active …` 标签）、回 Usage 点费用最高且会话表里有的 session（`drawer`：在右侧抽屉里打开，Usage 堆叠布局、那一行高亮、抽屉头部 Copy resume 只有图标和 ✕）、再走抽屉标题的路径（`jump-session`：会话表选中它、详情、焦点在表格）、会话表 700px 窄窗口（工具栏换行，`Active …` 标签还在）、没有调用的范围（抽屉先关上）；再用空数据目录启动一次截「No usage recorded yet」。每步都有判定，不过退出码是 1 | 必须设 `ASM_DB`（不能在真实数据目录，账本是它旁边的 `usage-ledger.sqlite`）；`ASM_CLAUDE_DIR` 可以是真实的（只读）或副本；`ASM_USAGE_VIEW_STEPS=a,b` 只跑其中几步（名字见脚本头）；`USAGE_VIEW_FRESH=0` 不做第二次启动 |
 | `make screenshot-codex` | `ASM_CODEX_AUTOPLAY=1`（默认，`codex_tour.rs`） | 最多 7 张，包含启动后的表格、混排中的 Codex 行、Metadata、恢复不可用的原因、Cost 说明、Source = Codex 及 Usage 视图 | 必须设隔离的 `ASM_DB` 和 `ASM_CODEX_DIR`。`ASM_AUTOPLAY_SESSION` 用原始 ID 前缀指定会话。可以让 `ASM_CODEX_DIR` 指向不存在的目录，查看只有 Claude 数据时的界面 |
 | `make screenshot-codex` | `ASM_CODEX_AUTOPLAY=read` | 6 张，依次是 Codex 回合卡、第一次命中、下一次命中、导出、fork 缺段提示、仅剩输入的 History 卡。TXT 和日志写到 `SHOT_DIR`，指定的步骤没跑成则退出码为 1 | 必须设隔离的 `ASM_DB` 和 `ASM_CODEX_DIR`。设 `ASM_AUTOPLAY_QUERY` 为同一线程中至少命中两段的词，可用 `ASM_AUTOPLAY_SESSION`、`ASM_AUTOPLAY_FORK`、`ASM_AUTOPLAY_HISTORY` 的原始 ID 前缀选行 |
+| `make screenshot-codex` | `ASM_CODEX_AUTOPLAY=cache` | 2 张，依次是有缓存读取下降的回合卡、命中率大于 0 且诊断无下降的回合卡。日志记录对应的统计和诊断文字 | 必须设隔离的 `ASM_DB` 和 `ASM_CODEX_DIR`。`ASM_AUTOPLAY_SESSION` 指定有下降的线程，`ASM_AUTOPLAY_CACHE_HIT` 指定有可比较调用且无下降的线程，两者都用原始 ID 或其前缀 |
 
 收藏的 autoplay 直接启动 app 二进制，设 `ASM_CODEX_AUTOPLAY=favorite-save` 或 `favorite-open` 和 `ASM_AUTOPLAY_SESSION=<完整原始 ID>`。保存与重开共用隔离的 `ASM_FAVORITES_DIR`。删除克隆库中的原件后，为重开换一个新的 `ASM_DB`。可选 `ASM_AUTOPLAY_QUERY` 和 `ASM_AUTOPLAY_EXPORT` 检查搜索与 TXT 导出。日志出现 `autoplay-codex-favorite: done` 后，可按该进程的窗口 ID 截图。
 | `make screenshot-clicks` | cliclick 真点击，启动三次 | 22 张：1–11 是下拉菜单、过滤、Preview 模式、选中行和 Metadata tab，12–15 是自定义区间与日期选择器，16–20 是回合卡（第二次启动，预选 `5f6eea99`），21–22 是普通行和 History 行的右键菜单（第三次启动） | 坐标写在脚本里；换机器要换一个不再变化的 session 并重量坐标 |

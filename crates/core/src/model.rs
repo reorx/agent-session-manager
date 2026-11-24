@@ -1042,9 +1042,20 @@ pub struct CodexReading {
     /// `items[..own_from]` are its ancestors' (`HistoryView::prefix`), the thread's own begin
     /// there.
     pub own_from: usize,
+    /// Start ordinals and item indices of this thread's cards, by native turn ID.
+    pub turn_cards: BTreeMap<String, Vec<(i64, usize)>>,
     /// The history before the first card is missing (`HistoryView::gap`, or an ancestor the
     /// history database no longer has).
     pub gap: Option<HistoryGap>,
+}
+
+impl CodexReading {
+    /// A turn can have several cards after interruptions in its content, such as compaction.
+    pub fn card_for_call(&self, call: &CodexCall) -> Option<usize> {
+        let cards = self.turn_cards.get(call.turn_id.as_deref()?)?;
+        let positioned = call.ordinal.and_then(|ordinal| cards.iter().rev().find(|(start, _)| *start <= ordinal));
+        positioned.or_else(|| cards.first()).map(|(_, item)| *item)
+    }
 }
 
 /// Where an item of the history database is shown; `place` is `None` for one shown nowhere (a

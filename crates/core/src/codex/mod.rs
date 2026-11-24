@@ -13,10 +13,12 @@
 //! - `conversation`: a thread's cards and its compact export, from one assembly of its items
 //! - `usage`: the per-response usage of a rollout (`token_usage_record`), read on from where the
 //!   last read stopped
+//! - `cache`: cache-read changes and their neighboring rollout observations
 //!
 //! What a scan makes of them is in `index::codex` (rows, and with `index::codex_usage` their
 //! usage) and `index::codex_history` (messages). Nothing here writes to the Codex home.
 
+pub mod cache;
 pub mod conversation;
 pub mod history;
 pub mod items;

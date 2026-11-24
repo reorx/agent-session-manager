@@ -115,7 +115,7 @@ fn build_conversation(read: &ThreadRead, marks: Marks<'_>) -> Conversation {
         items,
         bytes: assembled.bytes,
         skipped_lines: assembled.skipped,
-        codex: Some(CodexReading { anchors, own_from: assembled.own_from, gap: read.gap.clone() }),
+        codex: Some(CodexReading { anchors, own_from: assembled.own_from, turn_cards: assembled.turn_cards, gap: read.gap.clone() }),
     }
 }
 
@@ -156,6 +156,7 @@ struct Assembled {
     anchors: Vec<Anchor>,
     /// `entries[..own_from]` are of the ancestors' parts.
     own_from: usize,
+    turn_cards: BTreeMap<String, Vec<(i64, usize)>>,
     skipped: usize,
     bytes: u64,
 }
@@ -172,6 +173,7 @@ enum Entry {
 }
 
 struct Card {
+    ordinal: i64,
     number: Option<u32>,
     origin: Option<&'static str>,
     ts: Option<i64>,
@@ -206,14 +208,30 @@ struct Builder {
 }
 
 fn assemble(read: &ThreadRead) -> Assembled {
-    let mut b = Builder { out: Assembled { entries: Vec::new(), anchors: Vec::new(), own_from: 0, skipped: 0, bytes: 0 }, current: None, number: 0 };
+    let mut b = Builder {
+        out: Assembled { entries: Vec::new(), anchors: Vec::new(), own_from: 0, turn_cards: BTreeMap::new(), skipped: 0, bytes: 0 },
+        current: None,
+        number: 0,
+    };
     let own = read.parts.len().saturating_sub(1);
     for (i, part) in read.parts.iter().enumerate() {
         if i == own {
             b.out.own_from = b.out.entries.len();
         }
         for (turn, items) in turns_of(&part.turns, &part.items) {
+            let start = b.out.entries.len();
             b.turn(&turn, &items);
+            if i == own {
+                let cards: Vec<_> = b.out.entries[start..].iter().enumerate().filter_map(|(offset, entry)| {
+                    match entry {
+                        Entry::Card(card) => Some((card.ordinal, start + offset)),
+                        Entry::Compact(_) => None,
+                    }
+                }).collect();
+                if !cards.is_empty() {
+                    b.out.turn_cards.insert(turn.turn_id, cards);
+                }
+            }
         }
     }
     b.out
@@ -252,7 +270,7 @@ impl Builder {
     fn turn(&mut self, turn: &HistoryTurn, items: &[&HistoryItem]) {
         self.close(None);
         let mut opened = false;
-        let mut compacted = false;
+        let mut compacted = None;
         for item in items {
             self.out.bytes += item.json.len() as u64;
             let ts = item.created_ms;
@@ -261,22 +279,22 @@ impl Builder {
                 Item::User { text, attachments } => {
                     self.close(None);
                     self.number += 1;
-                    self.open(Some(self.number), None, ts, text, attachments);
+                    self.open(Some(self.number), None, ts, text, attachments, item.ordinal);
                     opened = true;
                     Some((self.current.unwrap(), Part::Prompt))
                 }
                 Item::Compaction => {
                     self.close(None);
                     self.out.entries.push(Entry::Compact(ts));
-                    compacted = true;
+                    compacted = Some(item.ordinal);
                     Some((self.out.entries.len() - 1, Part::Summary))
                 }
                 Item::Reasoning { summary } if summary.is_empty() => None,
                 Item::Agent { text, .. } if text.is_empty() => None,
                 other => {
                     if self.current.is_none() {
-                        let origin = if compacted { "continued" } else { "automatic" };
-                        self.open(None, Some(origin), ts, String::new(), Vec::new());
+                        let origin = if compacted.is_some() { "continued" } else { "automatic" };
+                        self.open(None, Some(origin), ts, String::new(), Vec::new(), compacted.unwrap_or(item.ordinal));
                         opened = true;
                     }
                     Some(self.step(other, ts))
@@ -286,10 +304,10 @@ impl Builder {
         }
         // a turn that showed nothing, or a status with no card after a compaction to carry it; a
         // turn that only compacted is its marker
-        let shown = opened || compacted;
+        let shown = opened || compacted.is_some();
         if !shown || (self.current.is_none() && !matches!(turn.status, TurnStatus::Completed | TurnStatus::Other(_))) {
-            let origin = if compacted { "continued" } else { "automatic" };
-            self.open(None, Some(origin), turn.started_ms, String::new(), Vec::new());
+            let origin = if compacted.is_some() { "continued" } else { "automatic" };
+            self.open(None, Some(origin), turn.started_ms, String::new(), Vec::new(), compacted.unwrap_or(turn.ordinal));
         }
         if let Some(card) = self.card() {
             card.duration_ms = turn.duration_ms;
@@ -297,10 +315,11 @@ impl Builder {
         self.close(Some(turn));
     }
 
-    fn open(&mut self, number: Option<u32>, origin: Option<&'static str>, ts: Option<i64>, prompt: String, attachments: Vec<String>) {
+    fn open(&mut self, number: Option<u32>, origin: Option<&'static str>, ts: Option<i64>, prompt: String, attachments: Vec<String>, ordinal: i64) {
         self.out.entries.push(Entry::Card(Card {
             number,
             origin,
+            ordinal,
             ts,
             prompt,
             attachments,

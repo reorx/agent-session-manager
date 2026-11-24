@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-11-23
+updated: 2026-11-25
 tags:
   - architecture
   - threads
@@ -23,7 +23,7 @@ tags:
 | 主线程 | 全部行、过滤排序后的顺序、选中、视图状态、内存里的用量（`UsageData`）、菜单栏项（`resident::Resident`，GPUI 全局） | 渲染；过滤与排序；应用后台事件；算今天的费用；定时发起自动扫描；更新菜单栏项、执行它的菜单命令 |
 | `asm-store` | 索引的读写连接（`Db` 自带用量账本的连接）、模型目录 | 读索引、扫描并写索引（同时记账）、读账本、读取模型窗口、收藏与目录迁移 |
 | `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件；Codex 线程不带 Tools 时读本索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页读 Codex 的历史库（每次扫描在 rayon 线程上各开一组只读连接：历史库和索引，扫完即关） |
-| `asm-reader` | 读取 Codex 原线程详情或导出时开的历史库只读连接 | 读 Claude 记录文件、Codex 历史库或收藏包，以及相应来源的 `history.jsonl`，转换成回合卡并写导出的 TXT |
+| `asm-reader` | 读取 Codex 原线程详情或导出时开的历史库只读连接，构建 Codex 回合卡时开的索引只读连接 | 读 Claude 记录文件、Codex 历史库或收藏包，以及相应来源的 `history.jsonl`，转换成回合卡并写导出的 TXT |
 | rayon 线程池 | 无 | 扫描时并行解析文件，正则搜索时并行扫文件和 Codex 线程 |
 
 界面向后台线程发请求，后台线程用事件回应。两个方向都是无界队列，发送方不等待接收方。主线程给每条后台线程配一个接收任务。
@@ -210,7 +210,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 |---|---|---|---|
 | `Conversation` | Claude 有记录文件 | 读 Claude transcript | `Conversation` |
 | `History` / `CodexPrompts` | 行只剩输入历史 | 按来源与原始 ID 读各自的 `history.jsonl`，Claude 还按 `encoded_dir` 分组 | `Conversation` |
-| `Codex` | 行有 `HistoryView` | 调用 `codex::conversation::read_conversation` 或带范围的版本，读线程和可用的 fork 前缀 | `Conversation` |
+| `Codex` | 行有 `HistoryView` | 调用 `codex::conversation::read_conversation` 或带范围的版本读取对话，再查询本线程已索引的调用与缓存诊断。查询失败时保留可读对话并提示 | `Conversation` |
 | `Refused` | 定位器给出不可读的原因 | 回传 core 的原因 | `Conversation` |
 | `Export` | `Store::export(session_id, ExportSource, dest)` | 各自的 core `read_transcript` 写 TXT，Claude 输出与 `asm transcript` 逐字相同 | `Exported { dest, result }`，成功带跳过的坏行或条目数，失败带说明 |
 
@@ -231,7 +231,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 | 扫描刷新了当前搜索 | 重读仍被选中的 Codex 命中行，同一首处命中下优先保留用户跳到的地址 |
 | 定位器判为不可读，或实际读取失败 | 对话区展示具体原因。已知不可读立即显示，读取时失败随事件返回。Usage 抽屉同样处理 |
 
-Codex 卡片上方可显示 fork 前缀、缺段和运行中的提示。Cost tab 继续显示用量尚未接入。状态栏的消息总数包含两种来源已经索引的消息。
+Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存诊断能覆盖的范围。匹配到当前线程回合的诊断与用量显示在卡片上，会话表和 Usage 抽屉共用这套渲染。Cost tab 使用索引中归到该线程的调用估价。状态栏的消息总数包含两种来源已经索引的消息。
 
 每次换 session，第一帧画出对话时 stdout 打一行 `detail: <短 id> <大小> read <ms> build <ms> first frame <ms>`，起点是 `select_row`，终点是这一帧的 paint（列表后面的一个 `canvas` 在 paint 阶段打这行）。debug 下 70MB 的 `5f6eea99` 约 read 21ms、build 0.7ms、first frame 50–70ms。
 

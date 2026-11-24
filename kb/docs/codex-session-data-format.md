@@ -269,7 +269,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 扫描时同样的情况不删任何行，原因写进 `CodexScanReport::conversations.unread`：打不开（被锁、不是数据库）时是 `HistoryDb::open` 的错误链（含库的路径），缺列时是「路径 lacks 列」，读的过程中 SQLite 出错时是那条错误。
 
-`Locator::reader()` 只对历史库里有的 Codex 行（`in_history_db`，非历史行）给 `Reader::CodexHistory`，其余的 Codex 行仍是 `Unsupported`，原因由 `Locator::unreadable()` 给出。app 暂时把 `CodexHistory` 当作 `Unsupported`。
+`Locator::reader()` 为有历史库条目的 Codex 行（`in_history_db`）或可读收藏快照给出 `Reader::CodexHistory`。只有输入历史的行使用 `Reader::History`。无法读取对话的行由 `Locator::unreadable()` 给出原因。
 
 ### 7.6 消息行与逻辑地址
 
@@ -454,7 +454,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 和索引的先后：`Db::transaction` 提交时，先写 Claude 账本，再写 Codex 账本（`flush_codex_usage`），最后提交索引。Codex 账本写不进（包括被锁），整次扫描回滚，Claude 部分也不提交：app 发 `ScanSkipped`，`asm` 报忙。这和 §5 里元数据「账本这次不记、Claude 照常提交」的做法不同。原因是调用按增量读，索引已经提交、账本却没记上的调用，下次扫描不会再读到。真正的错误带「Codex ledger」的来源说明，不会被当成索引损坏去删索引。
 
 恢复：
-- 对账：每个打开的索引第一次扫描 Codex 时执行，账本损坏隔离后再执行。`codex_calls` 的线程在索引有更多调用时补进账本。`codex_retained_children` 按响应键补齐，即使账本的调用总数一样，也会恢复缺失的响应、归属或供应方。抢救完成后才刷新子线程投影。
+- 对账在每个索引连接首次扫描 Codex 时执行。`codex_calls` 的线程在索引有更多调用时补进账本，供应方一起从索引恢复。`codex_retained_children` 按响应键补齐，即使账本的调用总数一样，也会恢复缺失的响应、归属或供应方。若写入期间发现账本损坏，隔离后用新账本重新比较调用数，然后重算恢复批次。对当前账本成功恢复后才标记对账完成并刷新子线程投影。
 - 显式重建（`clear_all`）和 schema 换版（`build_schema`）都在持有索引写锁时从 `codex_calls` 和 `codex_retained_children` 抢救，再清空索引。只有保留子线程调用时也会抢救，同时补回 `sessions.usage_owner` 中的归属，让重读仍有会话行的子线程时，小时桶接着算到原 owner。账本写入失败时保留原索引。
 - 原件已删、索引里也没有调用的线程，从账本恢复调用，`codex_rollouts.path` 置空，归属照常算。
 - 账本损坏时按 §6 隔离改名再新建，新建后对账，把索引的调用补回去。
@@ -495,4 +495,11 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 ### 10.8 计价实测（`codex-fz`，release）
 
 独立 Python 用 `Decimal` 从冻结 rollout 重算费用和 Ctx，和索引按线程比较。1,079 个线程全部一致，其中 687 个有调用及 Ctx 比例。61,743 次原始调用都可完整估价。各会话行按自身归属合计 62,260 次调用，含子线程在自身行和 owner 行各出现一次的 517 次调用。冻结样本没有超长档或正缓存写入，这两类边界由行为测试覆盖。 [核对记录](../sessions/2026-11-25-cdx-p3-price.md)
+
+### 10.9 缓存诊断
+
+- `Db::codex_cache` 按 `seq` 取当前线程自己的调用，相邻两条都有完整输入拆分、模型由 rollout 明确给出或承接、模型名称相同、调用位置连续且中间没有已知上下文断点时才比较。读缓存比前次少至少 10,000 token 时记录准确的下降量，原因显示为未知。首条调用、输入拆分不全的相邻调用和子线程调用不参与比较。
+- 顶层 `compacted` 和 `turn_context.model` 的明确变化是独立观察，记在其后的调用处，并断开该相邻调用对的比较。时间差和请求设置不用于推断原因或缓存时长。
+- 用量扫描沿用原来的 rollout 读进度。`codex_rollouts.carry` 仅保存等待后续调用的观察和有上下文变化的调用序号，索引版本为 21。查询时在同一 SQLite 快照中组合这些观察与已有调用数据，避免重复读 rollout 或为每次调用另存诊断。若重建后只有账本恢复的调用，仍可显示有证据的命中统计，缺少 rollout 观察时无法核对上下文连续性。
+- 详情用对话历史的回合 ID 与记录位置把调用放到当前线程的回合卡，压缩后的同一回合可能有多张卡。卡片列读、总输入、写入和命中率。若输入拆分有缺失，显示已知读取量下界、完整调用数和未知百分比。无法定位到卡片的调用在详情顶部提示。父线程的 fork 前缀和子线程用量均不加入本线程的卡片统计。
 
