@@ -1,4 +1,4 @@
-//! List prices of Claude models, used to price every API response in a transcript.
+//! API token prices for Claude transcripts and Codex rollouts.
 //!
 //! Checked against https://platform.claude.com/docs/en/about-claude/pricing on 2026-10-23;
 //! Fable 5.2 / Mythos 5.2 added from Anthropic's model list on 2026-11-10; every row re-checked
@@ -12,7 +12,7 @@
 //! the old 1M-context beta premium of Sonnet 4 / 4.5.
 
 use crate::claude::model_catalog::ModelCatalog;
-use crate::model::{Tokens, UsageRow};
+use crate::model::{CodexTokens, Tokens, UsageRow};
 
 /// Prices in USD per million tokens.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,4 +181,119 @@ pub fn builtin_window(model: &str) -> Option<u64> {
 
 pub fn context_window(catalog: &ModelCatalog, model: &str) -> Option<u64> {
     catalog.window(model).or_else(|| builtin_window(model))
+}
+
+/// Models with verified OpenAI Standard API prices. Codex keeps the exact model id.
+pub const OPENAI_MODELS: &[&str] = &["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"];
+
+/// Standard USD rates per million tokens, verified 2026-11-25 (kb/refs/openai-api-pricing.md).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenAiPrice {
+    pub input: f64,
+    pub cache_read: f64,
+    pub cache_write_30m: f64,
+    pub cache_write_12h: f64,
+    pub output: f64,
+    pub long_prompt: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum PromptTier {
+    #[default]
+    Unknown,
+    Standard,
+    Long,
+}
+
+impl OpenAiPrice {
+    pub fn tier(self, input: Option<u64>) -> PromptTier {
+        match input {
+            Some(input) if input > self.long_prompt => PromptTier::Long,
+            Some(_) => PromptTier::Standard,
+            None => PromptTier::Unknown,
+        }
+    }
+}
+
+/// Resolve the exact published OpenAI id under the recorded model provider. A Claude-style
+/// suffix normalization could treat an unpublished OpenAI id as a verified one.
+pub fn openai_price(provider: Option<&str>, model: &str) -> Option<OpenAiPrice> {
+    if provider != Some("openai") {
+        return None;
+    }
+    let (input, cache_read, cache_write_30m, cache_write_12h, output, long_prompt) = match model {
+        "gpt-6-astra" => (10.0, 1.0, 12.5, 25.0, 50.0, 272_000),
+        "gpt-6.1-sol" => (2.0, 0.10, 2.50, 5.0, 10.0, 272_000),
+        "gpt-6.2-astra" => (8.0, 0.40, 10.0, 20.0, 40.0, 272_000),
+        "gpt-6.2-sol" => (2.0, 0.10, 2.50, 5.0, 10.0, 272_000),
+        "gpt-6.1-terra" => (1.0, 0.05, 1.25, 2.50, 5.0, 272_000),
+        _ => return None,
+    };
+    Some(OpenAiPrice { input, cache_read, cache_write_30m, cache_write_12h, output, long_prompt })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheRetention {
+    Minutes30,
+    Hours12,
+}
+
+/// Individual applicable costs, with unknown token counts or rates represented by `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CodexCostLines {
+    pub input: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub output: Option<f64>,
+}
+
+impl CodexCostLines {
+    pub fn complete(self) -> bool {
+        [self.input, self.cache_read, self.cache_write, self.output].into_iter().all(|usd| usd.is_some())
+    }
+
+    /// Amount covered by the estimate. Partial evidence of only zero charges does not establish
+    /// an amount. A fully observed, zero-token response does establish zero.
+    pub fn total(self) -> Option<f64> {
+        let total: f64 = [self.input, self.cache_read, self.cache_write, self.output].into_iter().flatten().sum();
+        (self.complete() || total > 0.0).then_some(total)
+    }
+}
+
+/// Price a Codex response at OpenAI Standard rates. Rollouts do not record cache retention.
+pub fn price_openai_tokens(price: OpenAiPrice, tokens: &CodexTokens, retention: Option<CacheRetention>) -> CodexCostLines {
+    let (input, output) = match price.tier(tokens.input) {
+        PromptTier::Unknown => return CodexCostLines::default(),
+        PromptTier::Standard => (1.0, 1.0),
+        PromptTier::Long => (2.0, 1.5),
+    };
+    let write = retention.map(|retention| match retention {
+        CacheRetention::Minutes30 => price.cache_write_30m * input,
+        CacheRetention::Hours12 => price.cache_write_12h * input,
+    });
+    price_codex_buckets(tokens, price.input * input, price.cache_read * input, write, price.output * output)
+}
+
+/// Compare the shared input, cache read and output quantities under Claude rates. Positive
+/// Codex cache writes have no equivalent Claude lifetime bucket.
+pub(crate) fn price_codex_as_claude(price: ModelPrice, tokens: &CodexTokens) -> CodexCostLines {
+    let Some(prompt) = tokens.input else { return CodexCostLines::default() };
+    let mult = if prompt > LONG_PROMPT { price.long_prompt.unwrap_or(1.0) } else { 1.0 };
+    price_codex_buckets(tokens, price.input * mult, price.cache_read * mult, None, price.output * mult)
+}
+
+fn price_codex_buckets(tokens: &CodexTokens, input: f64, read: f64, write: Option<f64>, output: f64) -> CodexCostLines {
+    let usd = |n: u64, rate: f64| n as f64 * rate / 1e6;
+    let split = tokens.normal_input();
+    let cached = tokens.cache_read_tokens();
+    let written = tokens.cache_write.filter(|_| split.is_some()).and_then(|n| match n {
+        0 => Some(0.0),
+        _ => write.map(|rate| usd(n, rate)),
+    });
+    CodexCostLines {
+        input: split.map(|n| usd(n, input)),
+        cache_read: cached.map(|n| usd(n, read)),
+        cache_write: written,
+        output: tokens.output.map(|n| usd(n, output)),
+    }
 }

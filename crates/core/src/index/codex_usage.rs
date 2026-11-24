@@ -31,7 +31,10 @@ use rusqlite::{OptionalExtension, params};
 use super::db::{Db, is_busy};
 use super::indexer::{ScanEvent, emit_session};
 use crate::codex::ledger::{self, CodexLedger, LedgerThread, OwnerEdge, Record, Relation, UsageBatch, call_at};
+use crate::codex::model_catalog::ModelCatalog;
 use crate::codex::usage::{Carry, Check, ReadOut, Resume, UsageCheck, WindowUpdate, read_calls};
+use crate::cost::codex_session_cost;
+use crate::model::CodexTotals;
 use crate::model::{CodexCall, Provider, RolloutForm, SessionId, SessionSummary};
 use crate::usage::CodexSessionUsage;
 
@@ -47,13 +50,15 @@ pub struct UsageScan {
     pub restored: usize,
     /// Rows whose usage now counts under another session, or under itself again.
     pub regrouped: usize,
+    /// Effective context windows changed by the client's model catalog.
+    pub context_updated: usize,
     /// Rollouts that could not be read now, and why: each keeps what it had.
     pub unread: Vec<(String, String)>,
 }
 
 impl UsageScan {
     pub fn changed(&self) -> bool {
-        self.full + self.appended + self.restored + self.regrouped > 0
+        self.full + self.appended + self.restored + self.regrouped + self.context_updated > 0
     }
 }
 
@@ -98,6 +103,7 @@ pub(super) struct UsagePlan {
     reads: Vec<(String, Outcome)>,
     /// The calls the Codex ledger keeps of rows with no rollout and none in the index.
     restore: Vec<(String, Vec<CodexCall>)>,
+    catalog: ModelCatalog,
 }
 
 /// How to read a rollout, from the file as it is and as the last read found it.
@@ -127,7 +133,7 @@ struct Target<'a> {
 
 /// Read the rollouts of `rows` (those `wanted`) as far as they need reading, and what the Codex
 /// ledger keeps of the rows with neither a rollout nor calls (outside the write transaction).
-pub(super) fn prepare(db: &Db, rows: &[SessionSummary], wanted: impl Fn(&str) -> bool) -> Result<UsagePlan> {
+pub(super) fn prepare(db: &Db, root: &Path, rows: &[SessionSummary], wanted: impl Fn(&str) -> bool) -> Result<UsagePlan> {
     let marks = db.codex_rollout_marks()?;
     let targets: Vec<Target> = rows
         .iter()
@@ -198,7 +204,7 @@ pub(super) fn prepare(db: &Db, rows: &[SessionSummary], wanted: impl Fn(&str) ->
             }
         },
     };
-    Ok(UsagePlan { reads, restore })
+    Ok(UsagePlan { reads, restore, catalog: ModelCatalog::load(root) })
 }
 
 /// Who a row's thread is a subagent of, and what says so.
@@ -214,13 +220,13 @@ pub(super) struct Relative {
 pub(super) fn write(
     db: &Db,
     plan: UsagePlan,
+    mut changed: BTreeSet<String>,
     relatives: &[Relative],
     ledger: &HashMap<String, LedgerThread>,
     emit: &mut dyn FnMut(ScanEvent),
 ) -> Result<UsageScan> {
     let mut report = UsageScan::default();
     let mut batch = UsageBatch::default();
-    let mut changed: BTreeSet<String> = BTreeSet::new();
     let facts = db.codex_owner_facts()?;
     for (id, outcome) in plan.reads {
         if !facts.contains_key(&id) {
@@ -240,7 +246,7 @@ pub(super) fn write(
                 db.add_codex_calls(&id, &out.calls)?;
                 db.update_codex_windows(&id, &out.updates)?;
                 db.set_codex_rollout(&id, Some((&path, form, stamp)), &out.end)?;
-                if !out.calls.is_empty() || !out.continued {
+                if !out.calls.is_empty() || !out.updates.is_empty() || !out.continued {
                     changed.insert(id.clone());
                 }
                 batch.calls.extend(out.calls);
@@ -296,9 +302,13 @@ pub(super) fn write(
     for id in &changed {
         if facts.contains_key(id) {
             let id = SessionId::codex(id.as_str());
-            db.refresh_codex_usage(&id)?;
+            db.refresh_codex_usage(&id, &plan.catalog)?;
             emit_session(db, &id, emit)?;
         }
+    }
+    for id in db.refresh_codex_catalog_windows(&plan.catalog)? {
+        report.context_updated += 1;
+        emit_session(db, &id, emit)?;
     }
     db.queue_codex_usage(batch);
     Ok(report)
@@ -348,8 +358,16 @@ fn form_of(s: &str) -> Option<RolloutForm> {
 }
 
 /// The columns of `codex_calls` in `ledger::CALL_COLUMNS`' order, the thread being the row key.
-const CALLS_SELECT: &str = "SELECT session_id, response_id, record_session, turn_id, root_turn_id, seq, turn_seq, ordinal, ts, model, \
-     model_from, input, cached, cache_write, output, reasoning, total, window, matched FROM codex_calls";
+const CALLS_SELECT: &str = "SELECT c.session_id, response_id, record_session, turn_id, root_turn_id, seq, turn_seq, ordinal,
+     ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched,
+     json_extract(t.data, '$.model_provider') FROM codex_calls c LEFT JOIN codex_threads t ON t.session_id = c.session_id";
+
+fn indexed_call(row: &rusqlite::Row) -> rusqlite::Result<CodexCall> {
+    let key: String = row.get(0)?;
+    let mut call = call_at(row, 0, Some(SessionId::from_row_key(&key).native().to_string()))?;
+    call.model_provider = row.get(19)?;
+    Ok(call)
+}
 
 impl Db {
     /// Every Codex row's record of its rollout read, by thread.
@@ -514,34 +532,62 @@ impl Db {
         Ok(())
     }
 
-    /// Sum a Codex row's token columns from the calls it counts: its own and those of the threads
-    /// counted under it. Its context is its own last call's input (the whole prompt, cache
-    /// included), its peak its largest. No cost: Codex has no price yet, so every model is one
-    /// without. The one place these columns of a Codex row are written.
-    pub fn refresh_codex_usage(&self, id: &SessionId) -> Result<()> {
-        if id.provider() != Provider::Codex {
-            return Ok(());
+    /// Sum the calls under this row. Only the row's own calls determine its context.
+    fn refresh_codex_usage(&self, id: &SessionId, catalog: &ModelCatalog) -> Result<()> {
+        let calls = self.codex_counted_calls(id)?;
+        let cost = codex_session_cost(&calls);
+        let mut usage = CodexTotals::default();
+        let mut unpriced = BTreeSet::new();
+        for model in &cost.models {
+            usage.add(model.totals);
+            if model.totals.cost.complete_usd().is_none() {
+                unpriced.extend(model.model.as_deref());
+            }
         }
+        let own = || calls.iter().filter(|c| c.thread_id == id.native());
+        let last = own().max_by_key(|c| c.seq);
+        let peak = own().filter_map(|c| c.tokens.input).max();
+        let model = last.and_then(|c| c.model.as_deref());
+        let window = last.and_then(|c| c.window.filter(|&n| n > 0 && c.matched.is_some())).or_else(|| catalog.window(model));
+        let grouped = (!calls.is_empty()).then(|| serde_json::to_string(&cost)).transpose()?;
+        let count = |n: Option<u64>| n.map(|n| n as i64);
         self.conn
             .prepare_cached(
-                "UPDATE sessions SET (cost_usd, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, unpriced_models) = (
-                    SELECT NULL,
-                        coalesce(sum(CASE WHEN splits THEN input - cached - cache_write ELSE coalesce(input, 0) END), 0),
-                        coalesce(sum(coalesce(output, 0)), 0),
-                        coalesce(sum(CASE WHEN splits THEN cached ELSE 0 END), 0),
-                        coalesce(sum(CASE WHEN splits THEN cache_write ELSE 0 END), 0),
-                        (SELECT json_group_array(model) FROM (SELECT DISTINCT c.model FROM codex_calls c
-                            WHERE (c.session_id = ?1 OR c.session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1))
-                                AND c.model IS NOT NULL ORDER BY c.model))
-                    FROM (SELECT *, coalesce(input IS NOT NULL AND cached IS NOT NULL AND cache_write IS NOT NULL
-                                AND cached + cache_write <= input, 0) AS splits
-                          FROM codex_calls WHERE session_id = ?1 OR session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1))),
-                 (context_tokens, context_model) = (SELECT input, model FROM codex_calls WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1),
-                 context_peak = (SELECT max(input) FROM codex_calls WHERE session_id = ?1)
+                "UPDATE sessions SET cost_usd = ?2, tokens_in = ?3, tokens_out = ?4, tokens_cache_read = ?5,
+                    tokens_cache_write = ?6, unpriced_models = ?7, context_tokens = ?8, context_peak = ?9,
+                    context_model = ?10, codex_context_window = ?11, codex_usage = ?12
                  WHERE id = ?1",
             )?
-            .execute([id.row_key()])?;
+            .execute(params![
+                id.row_key(), cost.cost.estimated_usd, usage.input as i64, usage.output as i64, usage.cache_read as i64,
+                usage.cache_write as i64, serde_json::to_string(&unpriced)?, count(last.and_then(|c| c.tokens.input)),
+                count(peak), model, count(window), grouped,
+            ])?;
         Ok(())
+    }
+
+    /// A catalog edit can change a fallback even when the rollout did not change.
+    fn refresh_codex_catalog_windows(&self, catalog: &ModelCatalog) -> Result<Vec<SessionId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.context_model, s.codex_context_window
+             FROM sessions s
+             JOIN codex_calls c ON c.session_id = s.id AND c.response_id = (
+                 SELECT response_id FROM codex_calls WHERE session_id = s.id ORDER BY seq DESC LIMIT 1
+             )
+             WHERE s.provider = 'codex' AND (c.window IS NULL OR c.window <= 0 OR c.matched IS NULL)",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
+        let mut update = self.conn.prepare_cached("UPDATE sessions SET codex_context_window = ?2 WHERE id = ?1")?;
+        let mut changed = Vec::new();
+        for row in rows {
+            let (key, model, stored) = row?;
+            let window = catalog.window(model.as_deref()).map(|n| n as i64);
+            if window != stored {
+                update.execute(params![key, window])?;
+                changed.push(SessionId::from_row_key(&key));
+            }
+        }
+        Ok(changed)
     }
 
     /// Hand the Codex ledger `batch` when the transaction commits (`Db::transaction`).
@@ -617,21 +663,18 @@ impl Db {
 
     /// A Codex thread's own calls in its order; none for other rows.
     pub fn codex_calls(&self, id: &SessionId) -> Result<Vec<CodexCall>> {
-        let mut stmt = self.conn.prepare_cached(&format!("{CALLS_SELECT} WHERE session_id = ?1 ORDER BY seq, response_id"))?;
-        let rows = stmt.query_map([id.row_key()], |r| call_at(r, 0, Some(id.native().to_string())))?;
+        let mut stmt = self.conn.prepare_cached(&format!("{CALLS_SELECT} WHERE c.session_id = ?1 ORDER BY seq, response_id"))?;
+        let rows = stmt.query_map([id.row_key()], indexed_call)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The calls a Codex row counts (its own and its subagents'), by time.
     pub fn codex_counted_calls(&self, id: &SessionId) -> Result<Vec<CodexCall>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "{CALLS_SELECT} WHERE session_id = ?1 OR session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1)
-             ORDER BY ts, session_id, seq"
+            "{CALLS_SELECT} WHERE c.session_id = ?1 OR c.session_id IN (SELECT id FROM sessions WHERE usage_owner = ?1)
+             ORDER BY ts, c.session_id, seq"
         ))?;
-        let rows = stmt.query_map([id.row_key()], |r| {
-            let key: String = r.get(0)?;
-            call_at(r, 0, Some(SessionId::from_row_key(&key).native().to_string()))
-        })?;
+        let rows = stmt.query_map([id.row_key()], indexed_call)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

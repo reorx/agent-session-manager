@@ -2,8 +2,10 @@
 //! session's grouped usage (`SessionSummary::model_usage`) is re-priced with the same token
 //! counts; only the main model's calls switch, every other model keeps its own price.
 
-use crate::model::{ModelUsage, Tokens};
-use crate::pricing::{CostLines, price, price_tokens};
+use std::collections::BTreeMap;
+
+use crate::model::{CodexCall, CodexModelUsage, CodexSessionCost, CostCoverage, ModelUsage, Tokens};
+use crate::pricing::{CodexCostLines, CostLines, PromptTier, openai_price, price, price_codex_as_claude, price_openai_tokens, price_tokens};
 
 /// A model of the session other than the main one, priced as it ran.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,4 +114,85 @@ fn add_other(c: &mut Comparison, group: &ModelUsage) {
         }
         None => c.others.push(OtherModel { model: group.model.clone(), responses: group.responses, cost_usd: usd }),
     }
+}
+
+/// The price and tier of one observed Codex call under its own model provider.
+pub fn codex_call_cost(call: &CodexCall) -> (PromptTier, CodexCostLines) {
+    let Some(price) = call.model.as_deref().and_then(|model| openai_price(call.model_provider.as_deref(), model)) else {
+        return (PromptTier::Unknown, CodexCostLines::default());
+    };
+    (price.tier(call.tokens.input), price_openai_tokens(price, &call.tokens, None))
+}
+
+pub(crate) fn codex_session_cost(calls: &[CodexCall]) -> CodexSessionCost {
+    let mut session = CodexSessionCost::default();
+    let mut models = BTreeMap::new();
+    for call in calls {
+        let key = (call.model.as_deref(), call.model_provider.as_deref());
+        let model = models.entry(key).or_insert_with(|| CodexModelUsage {
+            model: call.model.clone(),
+            model_provider: call.model_provider.clone(),
+            ..Default::default()
+        });
+        let (tier, lines) = codex_call_cost(call);
+        model.totals.record(&call.tokens, lines);
+        model.tiers.entry(tier).or_default().record(&call.tokens, lines);
+        session.cost.record(lines);
+    }
+    session.models = models.into_values().collect();
+    session
+}
+
+impl CodexSessionCost {
+    /// The model with the largest known cost, with response count breaking ties.
+    pub fn primary_model(&self) -> Option<&CodexModelUsage> {
+        self.models.iter().filter(|m| m.totals.cost.estimated_usd.is_some()).max_by(|a, b| {
+            a.totals.cost.estimated_usd.unwrap_or_default().total_cmp(&b.totals.cost.estimated_usd.unwrap_or_default())
+                .then(a.totals.responses.cmp(&b.totals.responses))
+        })
+    }
+
+    /// Also gives a named model to show when every cost is unknown.
+    pub fn display_model(&self) -> Option<&CodexModelUsage> {
+        self.primary_model().or_else(|| self.models.iter().filter(|m| m.model.is_some()).max_by_key(|m| m.totals.responses))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodexComparison {
+    pub source: String,
+    pub target: String,
+    pub switched_responses: u64,
+    pub actual: CostCoverage,
+    pub predicted: CostCoverage,
+}
+
+/// Reprice just the primary model's calls. Pass the counted calls (including the owner's
+/// subagents) so each prompt is classified against the target's threshold. An unknown target
+/// leaves the switched calls unpriced. Other calls keep their original known amount and coverage.
+pub fn compare_codex(calls: &[CodexCall], target: &str) -> Option<CodexComparison> {
+    let session = codex_session_cost(calls);
+    let main = session.primary_model()?;
+    let target_openai = openai_price(Some("openai"), target);
+    let target_claude = price(target);
+    let mut predicted = CostCoverage::default();
+    for call in calls {
+        let lines = if call.model == main.model && call.model_provider == main.model_provider {
+            match (target_openai, target_claude) {
+                (Some(rate), _) => price_openai_tokens(rate, &call.tokens, None),
+                (None, Some(rate)) => price_codex_as_claude(rate, &call.tokens),
+                _ => CodexCostLines::default(),
+            }
+        } else {
+            codex_call_cost(call).1
+        };
+        predicted.record(lines);
+    }
+    Some(CodexComparison {
+        source: main.model.clone()?,
+        target: target.to_string(),
+        switched_responses: main.totals.responses,
+        actual: session.cost,
+        predicted,
+    })
 }

@@ -21,6 +21,7 @@ pub mod conversation;
 pub mod history;
 pub mod items;
 pub mod ledger;
+pub(crate) mod model_catalog;
 pub mod paths;
 pub mod rollout;
 pub mod side;

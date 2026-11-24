@@ -32,7 +32,8 @@ use crate::model::{
 //     turn first), not by the turn's ordinal, so a turn's rows stay together.
 // 17: Codex usage: codex_calls, codex_rollouts, sessions.usage_owner (index::codex_usage).
 // 18: restart failed rollout resumes and exclude usage records belonging to another thread.
-pub const SCHEMA_VERSION: i32 = 18;
+// 19: Codex API-equivalent pricing, usage groups and effective context windows.
+pub const SCHEMA_VERSION: i32 = 19;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -194,7 +195,7 @@ const SESSION_COLUMNS: &str = "s.provider, s.native_id, s.id_known, p.key, s.enc
      s.user_msg_count, s.assistant_msg_count, s.tool_use_count, s.subagent_count, s.file_size, \
      s.total_cost_usd, s.duration_ms, s.lines_added, s.lines_removed, s.pr_url, s.models, \
      s.cost_usd, s.tokens_in, s.tokens_out, s.tokens_cache_read, s.tokens_cache_write, s.unpriced_models, \
-     s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data, s.usage_owner";
+     s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data, s.usage_owner, s.codex_usage, s.codex_context_window";
 /// The tables `SESSION_COLUMNS` are read from.
 const SESSION_FROM: &str = "sessions s JOIN projects p ON p.id = s.project_id LEFT JOIN codex_threads ct ON ct.session_id = s.id";
 
@@ -1550,6 +1551,8 @@ fn row_to_session(r: &Row) -> rusqlite::Result<SessionSummary> {
         model_usage: Vec::new(),
         codex: r.get::<_, Option<String>>(43)?.map(|data| serde_json::from_str(&data).unwrap_or_default()),
         usage_owner: r.get::<_, Option<String>>(44)?.map(|key| SessionId::from_row_key(&key)),
+        codex_usage: r.get::<_, Option<String>>(45)?.and_then(|data| serde_json::from_str(&data).ok()),
+        codex_context_window: tokens(46)?,
     })
 }
 

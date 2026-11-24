@@ -282,7 +282,7 @@ fn hour_totals(h: &crate::model::HourlyUsage, price: &impl Fn(&str) -> Option<Mo
 // ---- by source (plan 2026-11-23-codex-integration, P3) ------------------------------------------
 //
 // Codex's usage is kept apart from Claude's: its own ledger, its own hourly rows (not split by the
-// determinants of a Claude price), no price yet. What reads both gets each source's totals apart
+// determinants of a Claude price). What reads both gets each source's totals apart
 // (`source_totals`) and decides itself whether and how to show them together.
 
 /// Where a Codex thread's one client-kept total came from.
@@ -316,30 +316,7 @@ pub struct CodexUsageData {
     pub sessions: BTreeMap<String, CodexSessionUsage>,
 }
 
-/// Codex's usage in a span, summed as the hourly rows sum (`model::CodexHourly`). No cost: Codex
-/// has no price yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CodexTotals {
-    pub responses: u64,
-    pub input: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub output: u64,
-    pub reasoning: u64,
-    pub unsplit: u64,
-}
-
-impl CodexTotals {
-    fn add(&mut self, h: &crate::model::CodexHourly) {
-        self.responses += h.responses;
-        self.input += h.input;
-        self.cache_read += h.cache_read;
-        self.cache_write += h.cache_write;
-        self.output += h.output;
-        self.reasoning += h.reasoning;
-        self.unsplit += h.unsplit;
-    }
-}
+pub use crate::model::CodexTotals;
 
 impl CodexUsageData {
     pub fn replace_all(&mut self, sessions: Vec<CodexSessionUsage>) {
@@ -361,7 +338,7 @@ impl CodexUsageData {
     pub fn totals(&self, span: Span) -> CodexTotals {
         let mut total = CodexTotals::default();
         for hour in self.sessions.values().flat_map(|s| &s.hours).filter(|h| span.contains_hour(h.hour)) {
-            total.add(hour);
+            total.add(hour.totals);
         }
         total
     }

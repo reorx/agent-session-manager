@@ -68,6 +68,8 @@ CREATE TABLE sessions (
   -- a Codex subagent's: the row its usage counts under (its token columns then hold only its
   -- own calls, and the owner's hold them too); NULL: counted under itself. index::codex_usage
   usage_owner TEXT,
+  codex_usage TEXT,                     -- model/tier totals and pricing coverage, from refresh_codex_usage
+  codex_context_window INTEGER,        -- effective Codex window for context_tokens
   UNIQUE (provider, native_id)
 );
 CREATE INDEX sessions_updated ON sessions(updated_at DESC);
@@ -113,6 +115,7 @@ CREATE TABLE codex_calls (
   matched INTEGER,                      -- the token_count after it told the same usage
   PRIMARY KEY (session_id, response_id)
 ) WITHOUT ROWID;
+CREATE INDEX codex_calls_recent ON codex_calls(session_id, seq DESC);
 
 -- How far a Codex thread's rollout was read for its calls (index::codex_usage): the file as it
 -- was then, the bytes read (of its text, decompressed) at a line's end, the hashes that tell

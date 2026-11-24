@@ -88,6 +88,7 @@ class Call:
     model_from: str
     tokens: dict
     session: str | None
+    window: int | None = None
 
 
 @dataclass
@@ -100,6 +101,7 @@ class Thread:
     repeated: int = 0
     unkeyed: int = 0
     bad_lines: int = 0
+    model_provider: str | None = None
 
     def check(self):
         """None without Codex's totals; else whether reported - inherited == the sums."""
@@ -135,6 +137,8 @@ def read_rollout(path: Path, thread: str, state_model: str | None) -> Thread:
     t = Thread(thread, str(path))
     turn_models, last_model, seen = {}, None, set()
     last_ts = None
+    awaiting = None
+    foreign = False
     for raw in complete_lines(read_bytes(path)):
         try:
             rec = json.loads(raw)
@@ -147,10 +151,19 @@ def read_rollout(path: Path, thread: str, state_model: str | None) -> Thread:
         p = rec.get('payload') if isinstance(rec.get('payload'), dict) else {}
         kind = rec.get('type')
         if kind == 'token_usage_record' and text(p.get('thread_id')) not in (None, thread):
+            foreign = True
             continue
         if isinstance(rec.get('timestamp'), str):
             last_ts = rec['timestamp']
-        if kind == 'turn_context':
+        if kind == 'session_meta' and text(p.get('id')) == thread and not t.calls:
+            t.model_provider = text(p.get('model_provider'))
+        elif kind == 'event_msg' and p.get('type') == 'token_count' and isinstance(p.get('info'), dict):
+            if foreign:
+                foreign = False
+            elif awaiting is not None:
+                awaiting.window = count(p['info'].get('model_context_window')) or None
+                awaiting = None
+        elif kind == 'turn_context':
             model = text(p.get('model'))
             if model:
                 if text(p.get('turn_id')) is not None:
@@ -182,9 +195,11 @@ def read_rollout(path: Path, thread: str, state_model: str | None) -> Thread:
                 model, source = state_model, 'state'
             else:
                 model, source = None, 'unknown'
-            t.calls.append(
-                Call(thread, response, len(t.calls), turn, last_ts, model, source, usage, text(p.get('session_id')))
+            awaiting = Call(
+                thread, response, len(t.calls), turn, last_ts, model, source, usage, text(p.get('session_id'))
             )
+            t.calls.append(awaiting)
+            foreign = False
     return t
 
 

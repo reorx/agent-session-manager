@@ -39,7 +39,7 @@ use rayon::prelude::*;
 use super::codex_history::{self, HistoryMark, HistoryPlan, HistoryScan, HistoryUpdate};
 use super::codex_usage::{self, Relative, UsagePlan, UsageScan};
 use super::db::{CODEX_ROOT_BEFORE_REBUILD, CODEX_VERSION, CodexStored, Db, ListFilter, is_busy};
-use super::indexer::{ScanEvent, emit_session, root_key};
+use super::indexer::{ScanEvent, root_key};
 use crate::codex::{CodexDir, snapshot};
 use crate::codex::history::HistoryDb;
 use crate::codex::ledger::LedgerThread;
@@ -501,7 +501,7 @@ fn prepare_live(
     let unread = unopened.or(unread).or_else(|| history.report.unread.clone());
     let conversations = HistoryScan { unread, ..history.report.clone() };
     // the usage of the rows this scan writes: all of them, or the new ones of a degraded read
-    let usage = codex_usage::prepare(db, &built.rows, |id| state == CodexState::Read || !stored.contains_key(id))?;
+    let usage = codex_usage::prepare(db, dir.root(), &built.rows, |id| state == CodexState::Read || !stored.contains_key(id))?;
     Ok(Prepared {
         only_new: state != CodexState::Read,
         report: CodexScanReport { state, threads: built.threads, history_only: built.history_only, conversations, ..Default::default() },
@@ -549,7 +549,7 @@ fn rows_from_state(state: StateRead, inputs: &Inputs) -> Built {
     let located: Vec<Option<(PathBuf, RolloutForm)>> =
         state.threads.iter().map(|t| inputs.files.locate(&t.id, t.rollout_path.as_deref().map(Path::new))).collect();
     let metas: Vec<Option<(SessionMeta, PathBuf)>> =
-        state.threads.par_iter().zip(located.par_iter()).map(|(t, found)| meta_for(&t.id, found.as_ref(), inputs.stored)).collect();
+        state.threads.par_iter().zip(located.par_iter()).map(|(t, found)| meta_for(t, found.as_ref(), inputs.stored)).collect();
     let parents: HashMap<&str, &str> = state.edges.iter().map(|(parent, child)| (child.as_str(), parent.as_str())).collect();
     let mut meta_paths = HashMap::new();
     let mut rows = Vec::with_capacity(state.threads.len());
@@ -586,11 +586,18 @@ fn add_history_rows(rows: &mut Vec<SessionSummary>, inputs: &Inputs, wanted: imp
 /// fields of a column an older Codex lacks), with the rollout they came from: read again until
 /// that rollout's first line has been read (Codex may have only created the file, or it is
 /// damaged), else taken from the stored row.
-fn meta_for(id: &str, found: Option<&(PathBuf, RolloutForm)>, stored: &HashMap<String, CodexStored>) -> Option<(SessionMeta, PathBuf)> {
+fn meta_for(state: &StateThread, found: Option<&(PathBuf, RolloutForm)>, stored: &HashMap<String, CodexStored>) -> Option<(SessionMeta, PathBuf)> {
     let (path, form) = found?;
-    match stored.get(id) {
+    match stored.get(&state.id) {
         Some(s) if s.meta_path.as_deref() == Some(path.as_path()) => {
             let t = &s.thread;
+            // The stored provider may have come from state. When state has no provider now,
+            // read the first line for independent evidence.
+            let model_provider = if state.model_provider.as_deref().is_none_or(|provider| provider.trim().is_empty()) {
+                read_session_meta(path, *form).ok().flatten().and_then(|meta| meta.model_provider)
+            } else {
+                None
+            };
             let meta = SessionMeta {
                 source: t.source.clone(),
                 originator: t.originator.clone(),
@@ -601,6 +608,7 @@ fn meta_for(id: &str, found: Option<&(PathBuf, RolloutForm)>, stored: &HashMap<S
                 agent_path: t.agent_path.clone(),
                 forked_from: t.forked_from.clone(),
                 fork_base: t.fork_base,
+                model_provider,
                 ..Default::default()
             };
             Some((meta, path.clone()))
@@ -649,7 +657,7 @@ fn state_row(
         named_in_index: false,
         resume_blocker: None,
         facts_from: CodexSource::State,
-        model_provider: t.model_provider.clone(),
+        model_provider: non_empty(&t.model_provider).or(meta.model_provider),
         reasoning_effort: t.reasoning_effort.clone(),
         agent_nickname: nickname.clone(),
         agent_role: pick("agent_role", &t.agent_role, meta.agent_role.clone()),
@@ -922,6 +930,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
     let mut projects = ProjectResolver::default();
     let mut ledger_rows = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
+    let mut changed_usage = std::collections::BTreeSet::new();
     let mut relatives = Vec::new();
     for mut s in p.rows {
         let id = s.id.native().to_string();
@@ -950,14 +959,13 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
             if changed {
                 let project_id = db.codex_project(s.project_path.as_deref())?;
                 db.upsert_codex_session(&s, project_id, &fingerprint, meta_path.map(PathBuf::as_path))?;
-                // its totals are its calls', which the row as built does not carry
-                db.refresh_codex_usage(&s.id)?;
+                // Recompute after the calls and their owners are written, with current metadata.
+                changed_usage.insert(id.clone());
             }
             if let Some(update) = update {
                 codex_history::apply(db, &s.id, update)?;
             }
             if changed {
-                emit_session(db, &s.id, emit)?;
                 report.written += 1;
             }
         }
@@ -996,7 +1004,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
     if report.written + report.removed > 0 || reset {
         db.drop_empty_projects()?;
     }
-    report.usage = codex_usage::write(db, p.usage, &relatives, &p.ledger, emit)?;
+    report.usage = codex_usage::write(db, p.usage, changed_usage, &relatives, &p.ledger, emit)?;
     db.set_meta(CODEX_VERSION, &(counts.index + 1).to_string())?;
     if let Some(read_before) = counts.ledger {
         match db.record_codex_threads(&ledger_rows, read_before) {

@@ -1,6 +1,6 @@
 ---
 created: 2026-11-24
-updated: 2026-11-24
+updated: 2026-11-25
 tags:
   - codex
   - data-format
@@ -26,6 +26,7 @@ Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from
 | `<根>/archived_sessions/rollout-…` | 归档线程的 rollout，**平铺**，不按日期分目录 | 同上 |
 | `<根>/history.jsonl` | 输入历史，一行一条 `{session_id, ts（秒）, text}`；Codex 删线程时**不删**这里的行 | 每线程的首末输入与条数；状态库里没有的线程 = 被 Codex 删掉的线程 |
 | `<根>/session_index.jsonl` | `{id, thread_name, updated_at}`，用户给线程起的名字，同一 id 后写的为准，空名字等于清除 | 标题的第二来源 |
+| `<根>/models_cache.json` | 模型目录，包含 `slug`、`context_window`、`effective_context_window_percent` | 仅在最新调用没有窗口值时计算 Ctx 的有效窗口（§10.5） |
 | `<库目录>/state_5.sqlite_wal_migration_backup/` 等 | `codex migrate-nfs-db` 留下的整库备份 | 不读：库文件只认库目录**顶层**的普通文件 `state_<n>.sqlite` / `thread_history_<n>.sqlite`，`n` 最大的优先，不递归、不用前缀通配 |
 
 规模（冻结副本，2026-11-24 00:42）：状态库 689 个线程；rollout 686 个（明文 196、`.zst` 490），3 个线程没有 rollout；`history.jsonl` 涉及 1011 个线程，其中 625 个在状态库里，386 个只剩输入历史；没有归档线程。
@@ -34,7 +35,7 @@ Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from
 
 `id`、`rollout_path`、`created_at(_ms)`、`updated_at(_ms)`、`recency_at(_ms)`、`source`、`model_provider`、`cwd`、`title`、`tokens_used`、`archived`、`git_sha`、`git_branch`、`git_origin_url`、`cli_version`、`first_user_message`、`agent_nickname`、`agent_role`、`agent_path`、`model`、`reasoning_effort`、`thread_source`、`name`、`originator`。
 
-列按 `pragma_table_info('threads')` 探测，缺的列按 NULL 读（`codex/store.rs::read_state`），只有没有 `threads` 表或没有 `id` 列才算这个库不可用。毫秒列缺失时退回秒列。缺 `originator` / `thread_source` / `agent_*` 时从 rollout 首行补（这几项决定 Kind 和昵称）；其余缺的列不补，免得两次扫描在「补了 / 没补」之间来回变。
+列按 `pragma_table_info('threads')` 探测，缺的列按 NULL 读（`codex/store.rs::read_state`），只有没有 `threads` 表或没有 `id` 列才算这个库不可用。毫秒列缺失时退回秒列。缺 `originator` / `thread_source` / `agent_*` 时从 rollout 首行补，这几项决定 Kind 和昵称。`model_provider` 优先取状态库，缺值时也从首行补，用于计价和 Metadata 的 Provider。其余缺列按各字段的读取规则处理。
 
 实测取值：`source` 是字符串（`cli`、`vscode`、`exec`）或 JSON（子线程是 `{"subagent":{"thread_spawn":{parent_thread_id, agent_nickname, agent_path, agent_role, depth}}}`）；`originator` 有 `codex-tui`、`codex_exec`、`vibench_dispatcher`、`probe`；`thread_source` 有 `user`、`subagent` 和空值（41 个，都来自 `vibench_dispatcher`）。689 个线程的 `title` 全部等于 `first_user_message`，621 个有 `name`。
 
@@ -376,11 +377,11 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 无法枚举 `codex/` 时，扫描报告保存错误原因，Claude 扫描照常完成。增量扫描保留当前收藏根已有的 Codex 收藏行和消息索引。索引记录包所在收藏根解析后的路径。换收藏根时，旧根的快照退出索引，对应线程回到可读的原件或从索引移除。下一次成功枚举后，按当前目录里的实际包更新索引。
 
-## 10. 用量入账（P3）
+## 10. 用量与计价（P3）
 
-代码：`codex/usage.rs`（读 rollout）、`codex/ledger.rs` 与 `ledger_usage.sql`（账本 v2）、`index/codex_usage.rs`（读的计划、索引的两张表、归属、会话行的 token 列）、`usage.rs` 末尾（按来源分开的聚合）。行为测试 `crates/core/tests/codex_usage.rs`，fixture 由 `gen_fixtures.py` 的 `codex_usage` 段生成。独立的对账脚本 `scripts/codex-usage/expected_usage.py` 不共用生产解析器，用法见它的 docstring。
+`codex/usage.rs` 读 rollout，`codex/ledger.rs` 与 `ledger_usage.sql` 管理账本 v2，`index/codex_usage.rs` 处理增量、归属和会话行汇总。`pricing.rs` 按模型和供应方查价，`cost.rs` 算估价及换模型比较，`codex/model_catalog.rs` 读有效窗口，`usage.rs` 提供按来源的聚合。行为测试在 `crates/core/tests/codex_usage.rs` 和 `codex_pricing.rs`。`scripts/codex-usage/expected_usage.py` 和 `expected_price.py` 分别独立核对调用入账和计价、Ctx，用法见各自的 docstring。
 
-这一期只入账：界面的用量列仍是 `—`，Usage、Today、菜单栏只算 Claude，`asm` 的输出不变。价格、Ctx 比例、换模型计价在 cdx-p3-price，缓存诊断在 cdx-p3-cache。
+目前 core 提供 Codex 费用、覆盖情况、Ctx 比例和换模型比较。界面的 Codex 用量列仍是 `—`，Usage、Today、菜单栏只算 Claude，`asm` 仍读 Claude。界面接线见 cdx-p3-app，缓存诊断见 cdx-p3-cache。
 
 ### 10.1 读哪些记录
 
@@ -388,7 +389,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 |---|---|---|
 | `token_usage_record` | payload 的 `thread_id`、`response_id`、`turn_id`、`root_turn_id`、`session_id`、`usage`、`thread_token_usage`；记录顶层的 `ordinal`、`timestamp` | 一次调用，入账的唯一依据 |
 | `turn_context` | `turn_id`、`model` | 调用的模型 |
-| `event_msg` / `task_started` | `turn_id`、`model_context_window` | 回合的窗口（后面没有 `token_count` 时用） |
+| `event_msg` / `task_started` | 记录顶层的 `timestamp` | 给缺时间戳的 `token_usage_record` 提供前序时间 |
 | `event_msg` / `token_count` | `info.model_context_window`、`info.last_token_usage` | 前一次调用的窗口；核对它的 token，不入账 |
 
 - 一次调用 = 一个 `(thread_id, response_id)`。同一个 `response_id` 再出现只算一次（`repeated`）；token 完全相同、`response_id` 不同是两次。没有 `response_id` 的记录不算（`unkeyed`）。
@@ -402,7 +403,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 **位置**：`seq` 是调用在线程里的序号，`turn_seq` 是在回合里的序号，都从 0 开始；没有 `turn_id` 时 `turn_seq` 为空。`ordinal` 是记录自己的 `ordinal`，`ts` 是这一行的 `timestamp`（毫秒）。
 
-**窗口**：调用之后第一条 `token_count` 的 `info.model_context_window`，没有时取它回合 `task_started` 的，存 `window`。同一条 `token_count` 的 `last_token_usage` 与调用的 token 逐项相同时 `matched = 1`。冻结副本：61320 次相同，423 次不同，没有缺的。
+**窗口**取调用之后第一条带 `info` 的 `token_count` 中大于零的 `info.model_context_window`，存 `window`。同一条 `token_count` 的 `last_token_usage` 与调用的 token 逐项相同时 `matched = 1`。窗口值和 token 核对分别判断。冻结副本有 61320 次 token 相同，423 次不同，均有可核对的记录。
 
 **线程核对**（`codex::usage::UsageCheck`，存在 `codex_rollouts.carry` 里，`Db::codex_usage_checks` 读）：fork 和带上下文的子线程，`thread_token_usage` 从父线程的累计开始。所以继承值 = 第一条记录的 `thread_token_usage` − 它自己的 `usage`。核对条件：最后一条的 `thread_token_usage` − 继承值 = 各调用之和。冻结副本 687 个有调用的线程全部一致。另有 6 个线程只有状态库的 `tokens_used`（含 3 个显式零），单独作为 `ClientTotal` 给出，不并进调用的汇总。
 
@@ -412,7 +413,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 归属（owner）：沿关系往上走，上一级是已知线程才继续。已知是指索引里有它的 Codex 行，或 Codex 账本 `threads` 里有它。遇到环就停。关系指向不认识的线程时，用量独立，owner 是自己。
 - owner 存在 `sessions.usage_owner`（行键，自己是 owner 时为空），变了才发给账本的 `owners`。父线程晚到只改归属和受影响的小时汇总，调用行不动。
 - 已有归属的子线程追加或重读调用时，同时重算子行和当前 owner 行。改归属时还会重算原 owner。增量的 `Db::codex_ledger_usage(Some(ids))` 应收新旧 owner。无小时和标量的请求键也返回空条目，`CodexUsageData::apply` 用它移除内存中的旧桶。
-- 会话行的 token 列：父行 = 自己的调用 + `usage_owner` 指向它的行的调用，子行保留自己的。所以会话行的 token 列不能加总，否则子线程会算两次。按时间的汇总只用账本的 `usage_hourly`，它按 owner 记，每次调用只出现一次。
+- 会话行汇总自己和 `usage_owner` 指向自己的子线程，子线程行也保留自己的调用。跨会话按时间合计使用 `CodexLedger::usage`，每次调用只归到一个 owner。计价用执行线程的 `model_provider`，父线程的供应方只用于父线程自己的调用。
 
 ### 10.3 增量（`index/codex_usage.rs::plan`）
 
@@ -420,7 +421,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 读到哪：`read_to`，以及末行起点 `tail_start`；
 - 已读部分的前缀哈希和末行哈希；
 - 文件的大小、mtime、inode 和形态；
-- `carry`：调用计数、各回合的模型 / 窗口 / 调用数、待核对的调用和是否遇到外线程记录、累计核对。
+- `carry`：调用计数、各回合的模型和调用数、待核对的调用、是否遇到外线程记录、累计核对。
 
 | 情况 | 怎么读 |
 |---|---|
@@ -443,8 +444,8 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - `usage_hourly`：按 `(owner_id, hour, model, sub)` 汇总，`sub = 1` 是子线程的调用，模型不知道时 `model = ''`。列有 responses、input（含拆不开的整个 input）、cache_read、cache_write、output、reasoning、unsplit。
 
 写入（`CodexLedger::record_usage`）在一个 IMMEDIATE 事务里：
-- 同键重读（`Record::Read`）按字段合并。少了任何已有 token 字段的观测只补空位，覆盖范围相同或更全的观测可以更正计数。显式零是有效值。模型只在来源更可靠（`turn` → `previous` → `state` → `unknown`）或此前未知时更新。缺失的窗口和核对值保留旧值。
-- 从索引抢救（`Record::Missing`）补响应、缺失证据和缺失归属。已有归属、位置、计数不被旧索引覆盖。
+- 同键重读（`Record::Read`）按字段合并。少了任何已有 token 字段的观测只补空位，覆盖范围相同或更全的观测可以更正计数。显式零是有效值。模型按 `turn` → `previous` → `state` → `unknown` 的可信度更新，同为 `turn` 时以当前 rollout 的直接观测为准（G8）。窗口随本次读取结果更新，缺失的核对值保留旧值。
+- 从索引抢救（`Record::Missing`）补响应、缺失证据和缺失归属。已有归属、位置、计数、同级模型证据保留。
 - 归属的变化、受影响 owner 的小时汇总（先删，再按 `responses` 现算）在同一个事务里。所以两次扫描交错，或提交一半后重试，每次调用都只算一次。
 - 只增不删：删原件、重建索引、收藏、压缩、归档都不会少掉账本的行。
 
@@ -455,20 +456,28 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 显式重建（`clear_all`）和 schema 换版（`build_schema`）都在持有索引写锁时先抢救 `codex_calls`。账本写入失败时保留原索引。
 - 原件已删、索引里也没有调用的线程，从账本恢复调用，`codex_rollouts.path` 置空，归属照常算。
 - 账本损坏时按 §6 隔离改名再新建，新建后对账，把索引的调用补回去。
+- 账本维持 v2。`CodexLedger::usage` 从 `responses` 按 owner、UTC 小时、执行线程的供应方及原始模型、价格档、是否子线程分组，再计算金额和覆盖数。`usage_hourly` 继续随写入更新，保留原有按 token 汇总的口径。账本只存调用事实和 token，价格表更新后小时金额随查询重算。
 
 ### 10.5 索引里的用量
 
 - `codex_calls`：主键 `(session_id, response_id)`，`session_id` 是行键。列与账本的 `responses` 相同（记录里的 `session_id` 叫 `record_session`），行随会话删除。
 - `codex_rollouts`：§10.3 的读进度。
 - `sessions.usage_owner`：§10.2。
-- Codex 行的用量列只由 `Db::refresh_codex_usage` 写：
+- `Db::refresh_codex_usage` 统一重算 Codex 会话行的用量和 Ctx：
   - `tokens_in` = 普通输入，`tokens_cache_read` / `tokens_cache_write` 只算拆得开的调用，`tokens_out` = output（含 reasoning）；
-  - `cost_usd` 为 NULL（价格在 cdx-p3-price），`unpriced_models` 是出现过的模型；
-  - `context_tokens` / `context_model` 取自己最后一次调用（按 `seq`）的整个 input 和模型，`context_peak` 是自己调用里最大的 input。
-  - `upsert_session` 会覆盖 context 列，所以每次写 Codex 行后要紧跟着调它。
+  - `cost_usd` 是有依据的已估金额，完全未知时为空。`codex_usage` 保存完整、部分、未知的调用数和按执行供应方、原始模型、价格档分组的用量。已知金额最高的模型为主模型，金额全未知时仍可显示实际使用过的模型。
+  - `context_tokens` / `context_model` 取自己最后一次调用（按 `seq`）的整个 input 和模型，`context_peak` 取自己调用里最大的 input。`codex_context_window` 优先取该调用配对 `token_count` 的正窗口值；缺值时按原始模型查 `models_cache.json`，取 `context_window × effective_context_window_percent / 100` 的整数部分。有效百分比须在 1 到 100。分子或分母未知时 `context_ratio` 返回空，其余已知值仍保留。父线程的 Ctx 排除子线程；`session_meta.context_window` 是窗口身份字段。
+  - 与 Claude 一样，最后一次调用的输入和峰值存进会话行。Codex 多存来自调用的分母，避免读表时查询逐调用数据。扫描时也检查用到目录回退的行，目录变化可更新窗口而无需重读 rollout。写会话行或更改归属后，同一索引事务内重算相关行。
 - 重建（`clear_all`）清空 `codex_calls` 和 `codex_rollouts`，保留 `usage_owner`。重建后的扫描从头读 rollout；原件已不在的，从账本恢复。
 
-### 10.6 实测（`codex-fz`，release）
+### 10.6 估价与换模型
+
+- 以公开的 OpenAI Standard API 单价估算，仅为已核实的 `openai` 供应方及确切模型名计价。长档按每次调用的总输入判断，阈值由各模型记录。已核实的五个模型都在输入超过 272,000 时整请求的输入、缓存读写乘 2，输出乘 1.5。改价后提升索引 `SCHEMA_VERSION`。 [核实的单价和来源](../refs/openai-api-pricing.md)
+- 普通输入、读取缓存、写入缓存和输出分别估价。命中率的分母是包括缓存的总输入。推理是已计价输出的一部分。未拆开的输入只有可独立确认的缓存读量参与估价。Rollout 只给总写入量，缺少用于选择 30 分钟或 12 小时单价的证据，正写入的金额未知。显式零仍可计零。
+- `CostCoverage` 区分完整、部分、未知。`estimated_usd` 加总有依据的金额，`complete_usd()` 在任何调用估价不全时返回空。空时段与存在未知费用的时段可由调用数区分。
+- `Db::codex_counted_calls` 取该会话计入的调用，`cost::compare_codex` 只把主模型及其供应方的调用换到目标模型，逐次按目标阈值重算；其他调用维持原估价。目标可以是已核实的 OpenAI 模型或 core 已知的 Claude 模型。Claude 目标只映射普通输入、缓存读和输出；Codex 正写入无对应 Claude TTL。缺模型价或缺可映射桶时，比较结论同样带覆盖情况。
+
+### 10.7 入账实测（`codex-fz`，release）
 
 - 690 个 rollout（526 个压缩），61743 次调用，分布在 687 个线程，22 个子线程归到父线程。
 - 与独立脚本逐调用比对 0 处不同，线程核对 687 个全部一致。只有客户端总量的线程 6 个，含 3 个显式零，与账本的键、来源和值逐条相同。
@@ -478,4 +487,8 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
   - 无变化重扫：0.03 s，与 P2 相同。
 - 单线程逐个读：526 个压缩文件解压出 1.83 GB，用 1.87 s；164 个明文文件 0.77 GB，用 0.50 s。
 - 大小：只有 Codex 的索引从 33.3 MB 到 54.5 MB，Codex 账本从 3.4 MB 到 21.8 MB。
+
+### 10.8 计价实测（`codex-fz`，release）
+
+独立 Python 用 `Decimal` 从冻结 rollout 重算费用和 Ctx，和索引按线程比较。1,079 个线程全部一致，其中 687 个有调用及 Ctx 比例。61,743 次原始调用都可完整估价。各会话行按自身归属合计 62,260 次调用，含子线程在自身行和 owner 行各出现一次的 517 次调用。冻结样本没有超长档或正缓存写入，这两类边界由行为测试覆盖。 [核对记录](../sessions/2026-11-25-cdx-p3-price.md)
 

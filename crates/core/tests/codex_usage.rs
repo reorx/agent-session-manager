@@ -223,7 +223,7 @@ fn each_call_is_split_as_the_plan_counts_it_and_missing_parts_stay_missing() {
     assert_eq!(s.tokens_cache_read, 600 + 600 + 1500 + 2000 + 2900);
     assert_eq!(s.tokens_cache_write, 200);
     assert_eq!(s.tokens_out, 200 + 200 + 300 + 100 + 50 + 60 + 20 + 10);
-    assert_eq!(s.cost_usd, None, "no Codex price yet");
+    assert!(s.cost_usd.is_some(), "known buckets are priced");
     assert_eq!((s.context_tokens, s.context_peak, s.context_model.as_deref()), (Some(100), Some(3100), Some("gpt-6-astra")));
     assert_eq!(s.usage_owner, None, "counted under itself");
 }
@@ -658,6 +658,163 @@ fn a_weaker_rollout_preserves_known_usage_on_reread_and_in_the_shared_ledger() {
     compare_ledger();
 }
 
+#[test]
+fn equal_length_model_correction_reaches_both_indexes_and_the_ledger_without_salvage_rollback() {
+    let h = Home::new();
+    let mut hot = h.open();
+    h.scan(&mut hot);
+    let native = u_parent();
+    let before = calls(&hot, &native);
+    let mut backup = h.open_at("before.sqlite");
+    h.scan(&mut backup);
+    let path = h.rollout(&native);
+    let old = std::fs::read_to_string(&path).unwrap();
+    let new = old.replace(r#""model":"gpt-6.2-sol""#, r#""model":"gpt-6.1-sol""#);
+    assert_eq!(old.len(), new.len());
+    assert_ne!(old, new);
+    std::fs::write(&path, new).unwrap();
+    set_mtime(&path, ms("2026-10-21T00:00:00Z"));
+    h.scan(&mut hot);
+    h.scan(&mut hot);
+    let mut second = h.open_at("second.sqlite");
+    h.scan(&mut second);
+    let cold_dir = h.sb.tmp.path().join("independent");
+    std::fs::create_dir(&cold_dir).unwrap();
+    let cold_path = cold_dir.join("fresh.sqlite");
+    let mut cold = Db::open(&cold_path).unwrap();
+    h.scan(&mut cold);
+    let updated = calls(&cold, &native);
+    for (old, new) in before.iter().zip(&updated) {
+        assert_eq!(old.response_id, new.response_id);
+        assert_eq!(old.tokens, new.tokens);
+        assert_eq!(new.model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(new.model_from, ModelSource::Turn);
+    }
+    assert_eq!(calls(&hot, &native), updated, "warm index");
+    assert_eq!(calls(&second, &native), updated, "second entry point");
+
+    let ledger = CodexLedger::open(&codex_ledger_path(&h.sb.db_path())).unwrap();
+    ledger.salvage_from(backup.conn()).unwrap();
+    assert!(ledger.calls(std::slice::from_ref(&native)).unwrap().iter().all(|c| c.model.as_deref() == Some("gpt-6.1-sol")));
+    let cold_ledger = Connection::open(codex_ledger_path(&cold_path)).unwrap();
+    let hours = ledger_hours(&h.ledger());
+    assert_eq!(hours_of(&hours, &native), hours_of(&ledger_hours(&cold_ledger), &native));
+    assert!(hours_of(&hours, &native).iter().all(|h| h.3 || h.2 == "gpt-6.1-sol"));
+}
+
+#[test]
+fn codex_session_cost_is_partial_and_context_uses_the_last_own_call() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let session = db.session(&SessionId::codex(u_main())).unwrap().unwrap();
+    assert!(session.cost_usd.is_some(), "published buckets still count");
+    let catalog = agent_session_core::claude::model_catalog::ModelCatalog::default();
+    assert_eq!(session.context_ratio(&catalog), Some(100.0 / 475_000.0));
+    assert_eq!(session.context_peak, Some(3100));
+    let cost = session.codex_usage.unwrap();
+    assert_eq!((cost.cost.complete, cost.cost.partial, cost.cost.unknown), (4, 4, 0));
+    assert_eq!(cost.primary_model().unwrap().model.as_deref(), Some("gpt-6.2-sol"));
+    let owner = db.codex_ledger_usage(Some(&[session.id])).unwrap().unwrap().pop().unwrap();
+    let mut usage = CodexUsageData::default();
+    usage.replace_all(vec![owner]);
+    let hours = usage.totals(Span { from_ms: ms("2026-10-10T03:00:00Z"), until_ms: ms("2026-10-10T06:00:00Z") });
+    assert!((hours.cost.estimated_usd.unwrap() - session.cost_usd.unwrap()).abs() < 1e-12);
+    assert_eq!((hours.cost.complete, hours.cost.partial, hours.cost.unknown), (4, 4, 0));
+}
+
+#[test]
+fn codex_hour_and_session_group_each_call_at_its_model_threshold() {
+    use agent_session_core::pricing::PromptTier;
+    let h = Home::new();
+    let thread = u_parent();
+    let path = h.rollout(&thread);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let extra = [("under", 120_000), ("at", 272_000), ("over", 272_001)]
+        .map(|(key, input)| record_lines(&thread, &thread, "pt1", key, "2026-10-11T09:01:00Z", [input, 0, 0, 1, 0]))
+        .concat();
+    std::fs::write(path, format!("{original}{extra}")).unwrap();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let id = SessionId::codex(thread);
+    let session = db.session(&id).unwrap().unwrap();
+    let sol = session.codex_usage.as_ref().unwrap().models.iter().find(|m| m.model.as_deref() == Some("gpt-6.2-sol")).unwrap();
+    assert_eq!(sol.tiers[&PromptTier::Standard].responses, 4);
+    assert_eq!(sol.tiers[&PromptTier::Long].responses, 1);
+    let hours = db.codex_ledger_usage(Some(&[id])).unwrap().unwrap().pop().unwrap().hours;
+    assert_eq!(hours.iter().find(|h| h.tier == PromptTier::Long).unwrap().totals.responses, 1);
+    let standard = hours.iter().find(|h| h.tier == PromptTier::Standard && !h.sub).unwrap();
+    assert_eq!(standard.totals.responses, 4);
+}
+
+#[test]
+fn codex_prices_the_executing_provider_even_when_a_child_counts_under_an_openai_parent() {
+    let h = Home::new();
+    let mut db = h.open();
+    let owner = SessionId::codex(u_parent());
+    let child = u_child();
+    h.scan(&mut db);
+    let before = db.session(&owner).unwrap().unwrap().codex_usage.unwrap();
+    h.state().execute("UPDATE threads SET model_provider = 'other' WHERE id = ?", [&child]).unwrap();
+    h.scan(&mut db);
+    let after = db.session(&owner).unwrap().unwrap().codex_usage.unwrap();
+    let calls = db.codex_counted_calls(&owner).unwrap();
+    let child_calls: Vec<_> = calls.iter().filter(|call| call.thread_id == child).collect();
+    assert!(!child_calls.is_empty());
+    assert!(child_calls.iter().all(|call| call.model_provider.as_deref() == Some("other")));
+    assert_eq!(after.cost.unknown, before.cost.unknown + child_calls.len() as u64);
+    assert!(after.cost.estimated_usd.unwrap() < before.cost.estimated_usd.unwrap());
+    let ledger = db.codex_ledger_usage(Some(&[owner])).unwrap().unwrap().pop().unwrap();
+    let child_hours: Vec<_> = ledger.hours.iter().filter(|hour| hour.sub).collect();
+    assert!(!child_hours.is_empty());
+    assert!(child_hours.iter().all(|hour| hour.model_provider.as_deref() == Some("other") && hour.totals.cost.estimated_usd.is_none()));
+}
+
+#[test]
+fn codex_uses_rollout_provider_across_scans_when_state_has_no_provider() {
+    let h = Home::new();
+    let mut db = h.open();
+    let native = u_parent();
+    let id = SessionId::codex(&native);
+    let state = h.state();
+    for provider in ["", "", "other", ""] {
+        state.execute("UPDATE threads SET model_provider = ? WHERE id = ?", [provider, &native]).unwrap();
+        h.scan(&mut db);
+        let actual = if provider.is_empty() { "openai" } else { provider };
+        let calls = db.codex_calls(&id).unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|call| call.model_provider.as_deref() == Some(actual)), "state provider {provider:?}: {calls:?}");
+        let ledger = db.codex_ledger_usage(Some(std::slice::from_ref(&id))).unwrap().unwrap().pop().unwrap();
+        let parent_hours: Vec<_> = ledger.hours.iter().filter(|hour| !hour.sub).collect();
+        assert!(!parent_hours.is_empty());
+        assert!(parent_hours.iter().all(|hour| hour.model_provider.as_deref() == Some(actual)));
+    }
+}
+
+#[test]
+fn codex_context_falls_back_to_the_effective_catalog_window_and_refreshes_on_catalog_changes() {
+    let h = Home::new();
+    let native = u_parent();
+    let path = h.rollout(&native);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let no_window = original.lines().filter(|line| !line.contains(r#""type":"token_count""#)).collect::<Vec<_>>().join("\n");
+    std::fs::write(path, format!("{no_window}\n")).unwrap();
+    let mut db = h.open();
+    let id = SessionId::codex(native);
+    let empty = agent_session_core::claude::model_catalog::ModelCatalog::default();
+    h.scan(&mut db);
+    let row = db.session(&id).unwrap().unwrap();
+    assert_eq!(row.context_tokens, Some(1200));
+    assert_eq!(row.context_ratio(&empty), None);
+    let catalog = h.root().join("models_cache.json");
+    std::fs::write(&catalog, r#"{"models":[{"slug":"gpt-6.2-sol","context_window":4000,"effective_context_window_percent":95}]}"#).unwrap();
+    h.scan(&mut db);
+    assert_eq!(db.session(&id).unwrap().unwrap().context_ratio(&empty), Some(1200.0 / 3800.0));
+    std::fs::write(&catalog, r#"{"models":[{"slug":"gpt-6.2-sol","context_window":4000}]}"#).unwrap();
+    h.scan(&mut db);
+    assert_eq!(db.session(&id).unwrap().unwrap().context_ratio(&empty), None);
+}
+
 /// A plain rollout read part way and then compressed (the same bytes, plus what was written
 /// since) is read on from where the scan stopped, not again from the start; a compressed file
 /// whose start differs from what was read is read again.
@@ -869,7 +1026,7 @@ fn favorites_compression_archiving_deletion_and_rebuilds_leave_the_ledger_s_call
     indexer().rebuild(&mut db, &mut |_| {}).unwrap();
     check(&mut db, "rebuilt");
     let fork = db.codex_ledger_usage(Some(&[SessionId::codex(&u_fork())])).unwrap().unwrap();
-    assert_eq!(fork[0].hours.iter().map(|h| h.responses).sum::<u64>(), 2, "a deleted thread's usage stays");
+    assert_eq!(fork[0].hours.iter().map(|h| h.totals.responses).sum::<u64>(), 2, "a deleted thread's usage stays");
 }
 
 /// The ledger's schema is what its migrations build, from nothing and from P1's version 1, which

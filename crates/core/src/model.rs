@@ -680,6 +680,11 @@ pub struct SessionSummary {
     /// own, so a sum over the table leaves it out. `None`: counted under itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_owner: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage: Option<Box<CodexSessionCost>>,
+    /// Effective Codex context window for the last call, including any catalog fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_context_window: Option<u64>,
 }
 
 impl SessionSummary {
@@ -732,6 +737,8 @@ impl SessionSummary {
             model_usage: Vec::new(),
             codex: None,
             usage_owner: None,
+            codex_usage: None,
+            codex_context_window: None,
         }
     }
 
@@ -802,7 +809,10 @@ impl SessionSummary {
 
     /// How full the context window was at the end: last main-thread prompt / the model's window.
     pub fn context_ratio(&self, catalog: &crate::claude::model_catalog::ModelCatalog) -> Option<f64> {
-        let window = crate::pricing::context_window(catalog, self.context_model.as_deref()?)?;
+        let window = match self.id.provider() {
+            Provider::Claude => crate::pricing::context_window(catalog, self.context_model.as_deref()?)?,
+            Provider::Codex => self.codex_context_window?,
+        };
         Some(self.context_tokens? as f64 / window as f64)
     }
 
@@ -1208,6 +1218,17 @@ impl CodexTokens {
         }
     }
 
+    pub fn cache_read_tokens(&self) -> Option<u64> {
+        let (input, cached) = (self.input?, self.cached?);
+        cached.checked_add(self.cache_write.unwrap_or(0)).filter(|&sum| sum <= input)?;
+        Some(cached)
+    }
+
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        let input = self.input.filter(|&n| n > 0)?;
+        Some(self.cache_read_tokens()? as f64 / input as f64)
+    }
+
     /// Add `other` field by field; a field either side has is there in the sum.
     pub fn add(&mut self, other: &CodexTokens) {
         let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
@@ -1272,7 +1293,7 @@ impl ModelSource {
 
 /// One Codex response, as its rollout's `token_usage_record` tells it, with what the records
 /// around it say: a call is (`thread_id`, `response_id`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexCall {
     /// The thread that made the call: the rollout's.
     pub thread_id: String,
@@ -1291,26 +1312,56 @@ pub struct CodexCall {
     /// Unix ms of the record (of the latest record before it when it has none).
     pub ts: i64,
     pub model: Option<String>,
+    /// Executing thread's model provider, attached by the index when returning calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
     pub model_from: ModelSource,
     pub tokens: CodexTokens,
-    /// The context window then: the `token_count` after the call (`info.model_context_window`),
-    /// else its turn's `task_started`.
+    /// The context window reported by the `token_count` after the call.
     pub window: Option<u64>,
     /// Whether that `token_count` told the same usage (`info.last_token_usage`); `None`: none came
     /// after the call before the next one.
     pub matched: Option<bool>,
 }
 
-/// UTC-hour Codex usage of one owner session: the calls of one model, its own or its subagents'
-/// (`sub`). `input` is the input neither read from nor written to the cache (with the whole input
-/// of calls whose parts do not split, `unsplit` of them); cache read and write are summed over
-/// the calls whose input splits.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CodexHourly {
-    pub hour: i64,
-    /// Empty when not known.
-    pub model: String,
-    pub sub: bool,
+/// Known API-equivalent amount and counts by response pricing coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostCoverage {
+    pub estimated_usd: Option<f64>,
+    pub complete: u64,
+    pub partial: u64,
+    pub unknown: u64,
+}
+
+impl CostCoverage {
+    pub fn complete_usd(&self) -> Option<f64> {
+        (self.partial == 0 && self.unknown == 0).then_some(self.estimated_usd).flatten()
+    }
+
+    pub(crate) fn record(&mut self, lines: crate::pricing::CodexCostLines) {
+        let estimated_usd = lines.total();
+        self.add(Self {
+            estimated_usd,
+            complete: u64::from(lines.complete()),
+            partial: u64::from(!lines.complete() && estimated_usd.is_some()),
+            unknown: u64::from(estimated_usd.is_none()),
+        });
+    }
+
+    pub fn add(&mut self, other: Self) {
+        if let Some(usd) = other.estimated_usd {
+            *self.estimated_usd.get_or_insert(0.0) += usd;
+        }
+        self.complete += other.complete;
+        self.partial += other.partial;
+        self.unknown += other.unknown;
+    }
+}
+
+/// Codex token totals. Input includes the whole prompt when its split is unknown. Cache reads
+/// and writes sum only over split inputs. Estimated costs track each response's known buckets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodexTotals {
     pub responses: u64,
     pub input: u64,
     pub cache_read: u64,
@@ -1318,6 +1369,61 @@ pub struct CodexHourly {
     pub output: u64,
     pub reasoning: u64,
     pub unsplit: u64,
+    pub cost: CostCoverage,
+}
+
+impl CodexTotals {
+    pub(crate) fn record(&mut self, tokens: &CodexTokens, lines: crate::pricing::CodexCostLines) {
+        self.responses += 1;
+        if let Some(input) = tokens.normal_input() {
+            self.input += input;
+            self.cache_read += tokens.cached.unwrap_or_default();
+            self.cache_write += tokens.cache_write.unwrap_or_default();
+        } else {
+            self.input += tokens.input.unwrap_or_default();
+        }
+        self.output += tokens.output.unwrap_or_default();
+        self.reasoning += tokens.reasoning.unwrap_or_default();
+        self.unsplit += u64::from(!tokens.splits());
+        self.cost.record(lines);
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.responses += other.responses;
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+        self.reasoning += other.reasoning;
+        self.unsplit += other.unsplit;
+        self.cost.add(other.cost);
+    }
+}
+
+/// UTC-hour Codex usage of one owner, grouped by executing provider, exact model, tier and
+/// whether the calls came from a subagent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodexHourly {
+    pub hour: i64,
+    pub model: String,
+    pub model_provider: Option<String>,
+    pub tier: crate::pricing::PromptTier,
+    pub sub: bool,
+    pub totals: CodexTotals,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodexModelUsage {
+    pub model: Option<String>,
+    pub model_provider: Option<String>,
+    pub totals: CodexTotals,
+    pub tiers: BTreeMap<crate::pricing::PromptTier, CodexTotals>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodexSessionCost {
+    pub cost: CostCoverage,
+    pub models: Vec<CodexModelUsage>,
 }
 
 /// A text-free projection of a transcript record. Retained before filtering so replay can

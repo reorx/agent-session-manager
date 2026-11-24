@@ -5,8 +5,8 @@
 //!   response used; a response written again counts once;
 //! - its model is its turn's latest `turn_context` before it, else the latest one of any turn,
 //!   else the state database's model of the thread (`state_model`), else not known;
-//! - its window is the `token_count` after it (`info.model_context_window`), else its turn's
-//!   `task_started`; that `token_count`'s `last_token_usage` checks the call, and the record's
+//! - its window is the `token_count` after it (`info.model_context_window`); that event's
+//!   `last_token_usage` checks the call, and the record's
 //!   `thread_token_usage` checks the thread's sum (a fork's starts from its parent's);
 //! - only whole lines are read: a read stops before a line still being written, and the next one
 //!   goes on from there (`Resume`) once the file still starts with what was read (`Check`).
@@ -77,7 +77,6 @@ pub struct Carry {
     turn_calls: BTreeMap<String, u32>,
     turn_models: BTreeMap<String, String>,
     last_model: Option<String>,
-    turn_windows: BTreeMap<String, u64>,
     last_ts: Option<i64>,
     /// The latest call, until the `token_count` after it.
     awaiting: Option<Awaiting>,
@@ -332,7 +331,6 @@ impl<'a> Scan<'a> {
             Some("turn_context") => self.turn_context(&payload),
             Some("event_msg") => match event.as_deref() {
                 Some("token_count") => self.token_count(&payload),
-                Some("task_started") => self.task_started(&payload),
                 _ => {}
             },
             _ => {}
@@ -346,12 +344,6 @@ impl<'a> Scan<'a> {
                 carry.turn_models.insert(turn, model.clone());
             }
             carry.last_model = Some(model);
-        }
-    }
-
-    fn task_started(&mut self, p: &Members) {
-        if let (Some(turn), Some(window)) = (text(p, "turn_id"), count(p, "model_context_window")) {
-            self.at.carry.turn_windows.insert(turn, window);
         }
     }
 
@@ -392,7 +384,6 @@ impl<'a> Scan<'a> {
             *n += 1;
             *n - 1
         });
-        let window = turn_id.as_ref().and_then(|t| carry.turn_windows.get(t)).copied();
         carry.foreign_pending_count = false;
         carry.awaiting = Some(Awaiting { response_id: response_id.clone(), tokens: tokens.clone() });
         self.calls.push(CodexCall {
@@ -406,9 +397,10 @@ impl<'a> Scan<'a> {
             ordinal,
             ts: carry.last_ts.unwrap_or(0),
             model,
+            model_provider: None,
             model_from,
             tokens,
-            window,
+            window: None,
             matched: None,
         });
         carry.calls += 1;
@@ -427,7 +419,7 @@ impl<'a> Scan<'a> {
             carry.check.unpaired += 1;
             return;
         };
-        let window = count(&info, "model_context_window");
+        let window = count(&info, "model_context_window").filter(|&n| n > 0);
         let matched = info.get("last_token_usage").is_some_and(|raw| tokens_of(Some(raw)) == awaiting.tokens);
         match matched {
             true => carry.check.matched += 1,
@@ -435,7 +427,7 @@ impl<'a> Scan<'a> {
         }
         match self.calls.iter_mut().rev().find(|c| c.response_id == awaiting.response_id) {
             Some(call) => {
-                call.window = window.or(call.window);
+                call.window = window;
                 call.matched = Some(matched);
             }
             None => self.updates.push(WindowUpdate { response_id: awaiting.response_id, window, matched: Some(matched) }),

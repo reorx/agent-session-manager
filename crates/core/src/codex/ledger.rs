@@ -5,7 +5,7 @@
 //! project, title and Kind, and its usage stays counted, through rebuilds of the index too. Schema
 //! in `ledger.sql` (version 1) and `ledger_usage.sql` (version 2).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::usage::WindowUpdate;
+use crate::cost::codex_call_cost;
 use crate::model::{CodexCall, CodexHourly, CodexSource, CodexThread, CodexTokens, ModelSource};
 use crate::usage::{ClientTotal, ClientTotalSource, CodexSessionUsage};
 
@@ -361,15 +362,38 @@ impl CodexLedger {
         let wants = |id: &str| wanted.as_ref().is_none_or(|w| w.contains(id));
         let mut threads = self.threads()?;
         let mut out: std::collections::BTreeMap<String, CodexSessionUsage> = std::collections::BTreeMap::new();
-        let mut stmt = self.conn.prepare(
-            "SELECT owner_id, hour, model, sub, responses, input, cache_read, cache_write, output, reasoning, unsplit
-             FROM usage_hourly ORDER BY owner_id, hour, model, sub",
-        )?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, hourly(r, 1)?)))? {
-            let (owner, hour) = row?;
-            if wants(&owner) {
-                out.entry(owner.clone()).or_insert_with(|| CodexSessionUsage { id: owner, ..Default::default() }).hours.push(hour);
-            }
+        // Price using raw counts. The v2 hourly table predates pricing and cannot distinguish
+        // tiers or missing token fields. Deriving the returned buckets keeps that format intact.
+        let selected = ids.map(serde_json::to_string).transpose()?;
+        let sql = format!(
+            "SELECT o.owner_id, {qualified}
+             FROM {owners} JOIN responses r ON o.thread_id = r.thread_id",
+            qualified = CALL_COLUMNS.split(", ").map(|col| format!("r.{col}")).collect::<Vec<_>>().join(", "),
+            owners = if selected.is_some() {
+                "(SELECT DISTINCT value FROM json_each(?1)) requested JOIN owners o ON o.owner_id = requested.value"
+            } else {
+                "owners o"
+            },
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let bindings: &[&dyn rusqlite::ToSql] = match &selected {
+            Some(selected) => &[selected],
+            None => &[],
+        };
+        let mut hours = BTreeMap::new();
+        for row in stmt.query_map(bindings, |r| Ok((r.get::<_, String>(0)?, call_at(r, 1, None)?)))? {
+            let (owner, mut call) = row?;
+            call.model_provider = threads.get(&call.thread_id).and_then(|t| t.facts.model_provider.clone());
+            let (tier, lines) = codex_call_cost(&call);
+            let hour = call.ts / 3_600_000;
+            let sub = owner != call.thread_id;
+            let model = call.model.unwrap_or_default();
+            let key = (owner, hour, model.clone(), call.model_provider.clone(), tier, sub);
+            hours.entry(key).or_insert_with(|| CodexHourly { hour, model, model_provider: call.model_provider, tier, sub, ..Default::default() })
+                .totals.record(&call.tokens, lines);
+        }
+        for ((owner, ..), hour) in hours {
+            out.entry(owner.clone()).or_insert_with(|| CodexSessionUsage { id: owner, ..Default::default() }).hours.push(hour);
         }
         let with_calls: HashSet<String> =
             self.conn.prepare("SELECT DISTINCT thread_id FROM responses")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -459,6 +483,7 @@ pub(crate) fn call_at(r: &Row, at: usize, thread: Option<String>) -> rusqlite::R
         ordinal: r.get(at + 7)?,
         ts: r.get(at + 8)?,
         model: r.get(at + 9)?,
+        model_provider: None,
         model_from: ModelSource::parse(&r.get::<_, String>(at + 10)?),
         tokens: CodexTokens { input: n(11)?, cached: n(12)?, cache_write: n(13)?, output: n(14)?, reasoning: n(15)?, total: n(16)? },
         window: n(17)?,
@@ -504,22 +529,6 @@ pub(crate) fn index_owners(source: &Connection) -> Result<Vec<OwnerEdge>> {
 
 /// An hourly row from column `at` on: hour, model, sub, responses, input, cache read, cache
 /// write, output, reasoning, unsplit.
-fn hourly(r: &Row, at: usize) -> rusqlite::Result<CodexHourly> {
-    let n = |ix: usize| -> rusqlite::Result<u64> { Ok(r.get::<_, i64>(at + ix)? as u64) };
-    Ok(CodexHourly {
-        hour: r.get(at)?,
-        model: r.get(at + 1)?,
-        sub: r.get(at + 2)?,
-        responses: n(3)?,
-        input: n(4)?,
-        cache_read: n(5)?,
-        cache_write: n(6)?,
-        output: n(7)?,
-        reasoning: n(8)?,
-        unsplit: n(9)?,
-    })
-}
-
 const INSERT_RESPONSE: &str = "INSERT INTO responses (thread_id, response_id, session_id, turn_id, root_turn_id, seq, turn_seq, ordinal,
         ts, model, model_from, input, cached, cache_write, output, reasoning, total, window, matched, seen_at)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)";
@@ -560,12 +569,16 @@ pub(crate) fn response_evidence_updates(mode: Record) -> String {
         updates.push(format!("{field} = {value}"));
     }
     let window = match mode {
-        Record::Read => "coalesce(excluded.window, window)",
+        Record::Read => "excluded.window",
         Record::Missing => "coalesce(window, excluded.window)",
     };
     updates.push(format!("window = {window}"));
     let rank = |source| format!("CASE {source} WHEN 'turn' THEN 3 WHEN 'previous' THEN 2 WHEN 'state' THEN 1 ELSE 0 END");
-    let better = format!("excluded.model IS NOT NULL AND (model IS NULL OR {} > {})", rank("excluded.model_from"), rank("model_from"));
+    let direct = match mode {
+        Record::Read => " OR (excluded.model_from = 'turn' AND model_from = 'turn')",
+        Record::Missing => "",
+    };
+    let better = format!("excluded.model IS NOT NULL AND (model IS NULL OR {} > {}{direct})", rank("excluded.model_from"), rank("model_from"));
     for field in ["model", "model_from"] {
         updates.push(format!("{field} = CASE WHEN {better} THEN excluded.{field} ELSE {field} END"));
     }
