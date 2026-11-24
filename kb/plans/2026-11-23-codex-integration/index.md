@@ -87,7 +87,7 @@ SELECT thread_id, next_rollout_byte_offset FROM thread_history_projection_state;
 
 - [x] [P0 来源身份与项目键](provider-identity.md)。只在 Claude 数据上引入来源身份、项目真实路径键、新索引文件名和按来源隔离的账本批次；用现有测试、`make parity` 和真实索引前后对比把关。同步 `kb/docs/app-architecture.md`。
 - [x] [P1 发现与恢复](sessions.md)。完成 Codex 根配置、扫描与 UI 表格；补双来源数据说明。
-- [ ] [P2 搜索与阅读](conversation-search.md)。接通历史库对话及自包含收藏。更新搜索和导出说明、GPUI 验收入口。
+- [x] [P2 搜索与阅读](conversation-search.md)。接通历史库对话及自包含收藏。更新搜索和导出说明、GPUI 验收入口。
 - [ ] [P3 用量与缓存](usage-cache.md)。按响应对账，通过新旧账本共存验证。更新费用、缓存与 Usage 口径。入账验证通过后恢复 `mac-dev-cleanup` 的 codex 删除（`kb/next-up.md`）。
 - [ ] [P4 CLI 与整体验收](cli-parity.md)。更新 CLI 规范、skill 和 README，按矩阵核对双来源结果与 Claude 回归。每期通过后更新产品状态表与 AGENTS.md。
 
