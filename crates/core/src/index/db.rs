@@ -24,7 +24,9 @@ use crate::model::{
 // 10: sessions keyed by provider and native id, projects by real path with name aliases.
 // 11: Codex threads (codex_threads).
 // 12: Codex conversations: messages.address and logical addresses, codex_history.
-pub const SCHEMA_VERSION: i32 = 12;
+// 13: Codex items with an empty type column are indexed by their JSON's type; a mark keeps
+//     each fork ancestor's part (counts, projection) instead of its projection alone.
+pub const SCHEMA_VERSION: i32 = 13;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";

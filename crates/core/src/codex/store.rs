@@ -302,7 +302,11 @@ pub fn history_threads(conn: &Connection) -> Result<Option<HashSet<String>>> {
     if !has_table(conn, "thread_turns")? {
         return Ok(None);
     }
-    let ids = conn.prepare("SELECT DISTINCT thread_id FROM thread_turns")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    // an id of another type is its text: one row does not fail the set
+    let ids = conn
+        .prepare("SELECT DISTINCT thread_id FROM thread_turns")?
+        .query_map([], |r| Ok(text(&r.get::<_, Value>(0)?).unwrap_or_default()))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Some(ids))
 }
 

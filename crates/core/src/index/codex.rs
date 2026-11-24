@@ -40,6 +40,7 @@ use super::codex_history::{self, HistoryMark, HistoryPlan, HistoryScan};
 use super::db::{CODEX_ROOT_BEFORE_REBUILD, CODEX_VERSION, CodexStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
 use crate::codex::CodexDir;
+use crate::codex::history::HistoryDb;
 use crate::codex::ledger::LedgerThread;
 use crate::codex::paths::RolloutFiles;
 use crate::codex::rollout::{SessionMeta, read_session_meta, structured_parent};
@@ -286,7 +287,12 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         }
         false => HashMap::new(),
     };
-    let history = codex_history::open(dir);
+    let (history, unopened) = match HistoryDb::open(dir) {
+        Ok(history) => (history, None),
+        // it cannot be opened now (locked, not a database): every thread keeps its rows and
+        // the report says why
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
     let inputs = Inputs {
         dir,
         prompts,
@@ -316,7 +322,8 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         },
         _ => (HistoryPlan::default(), None),
     };
-    let conversations = HistoryScan { unread: unread.or_else(|| history.report.unread.clone()), ..history.report.clone() };
+    let unread = unopened.or(unread).or_else(|| history.report.unread.clone());
+    let conversations = HistoryScan { unread, ..history.report.clone() };
     Ok(Prepared {
         only_new: state != CodexState::Read,
         report: CodexScanReport { state, threads: built.threads, history_only: built.history_only, conversations, ..Default::default() },

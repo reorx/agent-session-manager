@@ -41,6 +41,11 @@ tags:
 >   - `Db::clear_all` 清空 `codex_history`。
 > - **按来源计数**：`messages_counted` 索引加了 `address` 列，`Db::stats_for(Some(provider))` 只数那个来源的消息，仍只读索引（`the_message_count_reads_its_own_index_and_never_the_rows`）。
 > - **按来源搜索**：`FtsQuery::provider` 按来源过滤，`asm search-old --index` 和 app 这一期都只搜 Claude。
+> - **schema 13（返工 r1）**：
+>   - 类型列为空串的条目按 JSON 的类型进索引，和阅读、导出一致；
+>   - 记号里 fork 的每个祖先部分存 `PartState`（祖先的投影、基点前的条目数和回合数），祖先基点前的条目被改时 fork 整条重读；
+>   - 增量读按新增序号和更新序号两路选候选；
+>   - 历史库的列逐个读，一条坏记录不再让整批计划变空。
 >
 > 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`，行为测试见 `crates/core/tests/codex_history.rs`。
 >

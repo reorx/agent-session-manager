@@ -569,24 +569,70 @@ fn the_index_the_reading_and_the_export_point_to_the_same_content() {
     let h = Home::new();
     let db = h.index();
     for id in [r_main(), r_fork(), r_fork2(), r_loop_a(), r_live()] {
-        let conv = h.read(&db, &id, None);
-        let export = read_transcript(&h.codex, &view(&db, &id)).unwrap();
-        let rows = messages(&db, &id);
-        let prompts: Vec<String> = rows.iter().filter(|m| m.kind == TextKind::Prompt).map(|m| m.text.clone()).collect();
-        let cards: Vec<String> = turns(&conv).iter().filter(|t| t.number.is_some()).map(|t| t.prompt.text.clone()).collect();
-        assert_eq!(prompts, cards, "{id}");
-        assert_eq!(prompts, bodies(&export.text, "user"), "{id}");
-        assert_eq!(prompts.len() as u32, row(&db, &id).user_msg_count, "{id}");
-        let replies: Vec<String> = turns(&conv).iter().filter_map(|t| t.reply.as_ref()).map(|r| r.text.text.clone()).collect();
-        assert_eq!(replies, bodies(&export.text, "agent"), "{id}");
-        // every row's address leads to the place that shows its text
-        let anchors = &conv.codex.as_ref().unwrap().anchors;
-        for m in &rows {
-            let MessageAt::Item(at) = &m.at else { panic!("{m:?}") };
-            let anchor = anchors.iter().find(|a| a.item_id == at.item_id && a.turn_id == at.turn_id).unwrap_or_else(|| panic!("{id}: no card for {at:?}"));
-            assert_eq!(text_at(&conv, anchor.place.as_ref().unwrap()), m.text, "{id}: {at:?}");
-        }
+        agree(&h, &db, &id);
     }
+}
+
+/// R1 for one thread: its prompt rows are its numbered cards, its export's `<user>` blocks and
+/// its prompt count; its replies are the export's; every row's address leads to the place that
+/// shows its text.
+fn agree(h: &Home, db: &Db, id: &str) {
+    let conv = h.read(db, id, None);
+    let export = read_transcript(&h.codex, &view(db, id)).unwrap();
+    let rows = messages(db, id);
+    let prompts: Vec<String> = rows.iter().filter(|m| m.kind == TextKind::Prompt).map(|m| m.text.clone()).collect();
+    let cards: Vec<String> = turns(&conv).iter().filter(|t| t.number.is_some()).map(|t| t.prompt.text.clone()).collect();
+    assert_eq!(prompts, cards, "{id}");
+    assert_eq!(prompts, bodies(&export.text, "user"), "{id}");
+    assert_eq!(prompts.len() as u32, row(db, id).user_msg_count, "{id}");
+    let replies: Vec<String> = turns(&conv).iter().filter_map(|t| t.reply.as_ref()).map(|r| r.text.text.clone()).collect();
+    assert_eq!(replies, bodies(&export.text, "agent"), "{id}");
+    let anchors = &conv.codex.as_ref().unwrap().anchors;
+    for m in &rows {
+        let MessageAt::Item(at) = &m.at else { panic!("{m:?}") };
+        let anchor = anchors.iter().find(|a| a.item_id == at.item_id && a.turn_id == at.turn_id).unwrap_or_else(|| panic!("{id}: no card for {at:?}"));
+        assert_eq!(text_at(&conv, anchor.place.as_ref().unwrap()), m.text, "{id}: {at:?}");
+    }
+}
+
+/// The Codex threads whose rows have `text`, by full-text search.
+fn hits(db: &Db, text: &str) -> Vec<SessionId> {
+    let query = FtsQuery { text: text.into(), roles: FtsRoles::both(), project: None, since_ms: None, sessions: None, provider: Some(Provider::Codex), limit: 50 };
+    let mut found: Vec<SessionId> = fts::search_sessions(db, &query).unwrap().into_iter().map(|h| h.session_id).collect();
+    found.sort_by(|a, b| a.row_key().cmp(b.row_key()));
+    found
+}
+
+/// The type column is empty (the history database's default) and the JSON says what the item
+/// is: the index reads it as the reader and the export do, in a full read and when appended.
+#[test]
+fn an_item_with_an_empty_type_column_is_what_its_json_says_everywhere() {
+    let h = Home::new();
+    let conn = h.history();
+    let (main, live) = (r_main(), r_live());
+    conn.execute(
+        "UPDATE thread_items SET item_type = '', item_json = json_set(item_json, '$.content[0].text', 'zqxemptytype') WHERE thread_id = ?1 AND item_id = 'u2'",
+        [&main],
+    )
+    .unwrap();
+    let mut db = h.index();
+    assert!(kinds(&db, &main).contains(&(TextKind::Prompt, "u2".into())), "{:?}", kinds(&db, &main));
+    for id in [&main, &r_fork(), &r_fork2()] {
+        agree(&h, &db, id);
+    }
+    assert_eq!(hits(&db, "zqxemptytype"), [codex(&main), codex(&r_fork()), codex(&r_fork2())]);
+    // one appended without its type column
+    conn.execute_batch(&format!(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+           VALUES ('{live}', 'l2', 'l2-a', 8, 1790000008000, '{{\"type\":\"agentMessage\",\"id\":\"l2-a\",\"text\":\"zqxemptyreply\",\"phase\":\"final_answer\"}}', '', 8);
+         UPDATE thread_history_projection_state SET next_rollout_ordinal = 9 WHERE thread_id = '{live}';"
+    ))
+    .unwrap();
+    let scan = h.codex_scan(&mut db).conversations;
+    assert_eq!((scan.full, scan.appended), (0, 1));
+    assert!(kinds(&db, &live).contains(&(TextKind::Reply, "l2-a".into())));
+    assert_eq!(messages(&db, &live), messages(&h.fresh(), &live));
+    agree(&h, &db, &live);
 }
 
 /// The export reads like Claude's: each numbered turn's input, the tools it called, its final
@@ -822,6 +868,178 @@ fn put(conn: &rusqlite::Connection, table: &str, values: &[rusqlite::types::Valu
     conn.execute(&format!("INSERT INTO {table} VALUES ({marks})"), rusqlite::params_from_iter(values)).unwrap();
 }
 
+/// A connection holding a WAL database locked until dropped: in exclusive locking mode with a
+/// write transaction open, no other connection can read it (a plain `BEGIN EXCLUSIVE` keeps
+/// none out in WAL mode, which the test copies are in, as Codex's are).
+struct Locked {
+    _conn: rusqlite::Connection,
+}
+
+impl Locked {
+    fn on(path: &std::path::Path) -> Locked {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+        let probe = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        probe.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(probe.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).is_err(), "the lock keeps a reader out");
+        Locked { _conn: conn }
+    }
+}
+
+fn next_of(conn: &rusqlite::Connection, thread: &str) -> i64 {
+    conn.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = ?1", [thread], |r| r.get(0)).unwrap()
+}
+
+/// Differential: after an item appended with its update ordinal, one appended with the column's
+/// default (0), and an earlier one changed in place, the scan's rows and facts are a new
+/// index's, and the scan after it reads nothing.
+#[test]
+fn appends_and_changes_in_place_are_read_as_a_new_index_reads_them() {
+    let live = r_live();
+    let insert = |item: &str, text: &str, updated: &str| {
+        let (column, value) = match updated {
+            "" => (String::new(), String::new()),
+            n => (", updated_at_ordinal".to_string(), format!(", {n}")),
+        };
+        format!(
+            "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type{column})
+               VALUES ('{live}', 'l2', '{item}', 8, 1790000008000, '{{\"type\":\"agentMessage\",\"id\":\"{item}\",\"text\":\"{text}\",\"phase\":\"final_answer\"}}', 'agentMessage'{value});
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 9 WHERE thread_id = '{live}';"
+        )
+    };
+    let cases = [
+        ("an append", "zqxappended", insert("l2-a", "zqxappended", "8")),
+        ("an append with the default update ordinal", "zqxdefault", insert("l2-a", "zqxdefault", "")),
+        (
+            "a change in place",
+            "zqxchanged",
+            format!(
+                "UPDATE thread_items SET item_json = json_set(item_json, '$.text', 'zqxchanged'), updated_at_ordinal = 8 WHERE thread_id = '{live}' AND item_id = 'l1-a';
+                 UPDATE thread_history_projection_state SET next_rollout_ordinal = 9 WHERE thread_id = '{live}';"
+            ),
+        ),
+    ];
+    for (case, text, sql) in cases {
+        let h = Home::new();
+        let mut db = h.index();
+        h.history().execute_batch(&sql).unwrap();
+        h.codex_scan(&mut db);
+        let fresh = h.fresh();
+        assert_eq!(messages(&db, &live), messages(&fresh, &live), "{case}");
+        assert_eq!(facts(&db, &live), facts(&fresh, &live), "{case}");
+        assert_eq!(hits(&db, text), [codex(&live)], "{case}");
+        let again = h.codex_scan(&mut db).conversations;
+        assert_eq!((again.full, again.appended), (0, 0), "{case}: the scan after it");
+    }
+}
+
+/// An ancestor's item before a fork's base changes after the fork was indexed (the ancestor's
+/// projection moves on, the item's update ordinal with it): every fork through it, a fork of
+/// the fork included, is read again, its rows and full-text hits as a new index has them. An
+/// ancestor that only goes on after the base reads none of its forks.
+#[test]
+fn an_ancestor_s_item_changed_before_the_base_reads_its_forks_again() {
+    let h = Home::new();
+    let mut db = h.index();
+    let conn = h.history();
+    let main = r_main();
+    let next = next_of(&conn, &main);
+    let last_turn: String =
+        conn.query_row("SELECT turn_id FROM thread_turns WHERE thread_id = ?1 ORDER BY rollout_ordinal DESC LIMIT 1", [&main], |r| r.get(0)).unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+           VALUES ('{main}', '{last_turn}', 'a-late', {next}, 1790000099000, '{{\"type\":\"agentMessage\",\"id\":\"a-late\",\"text\":\"zqxmainlater\",\"phase\":\"commentary\"}}', 'agentMessage', {next});
+         UPDATE thread_history_projection_state SET next_rollout_ordinal = {} WHERE thread_id = '{main}';",
+        next + 1
+    ))
+    .unwrap();
+    let scan = h.codex_scan(&mut db).conversations;
+    assert_eq!((scan.full, scan.appended), (0, 1), "only the parent is read on");
+    assert_eq!(hits(&db, "zqxmainlater"), [codex(&main)]);
+    let steps = [
+        (r_main(), "a1", "zqxmainchanged", vec![r_main(), r_fork(), r_fork2()]),
+        (r_fork(), "f1-a", "zqxforkchanged", vec![r_fork(), r_fork2()]),
+    ];
+    for (ancestor, item, text, found) in steps {
+        let next = next_of(&conn, &ancestor);
+        conn.execute(
+            "UPDATE thread_items SET item_json = json_set(item_json, '$.text', ?3), updated_at_ordinal = ?4 WHERE thread_id = ?1 AND item_id = ?2",
+            rusqlite::params![ancestor, item, text, next],
+        )
+        .unwrap();
+        conn.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?2 WHERE thread_id = ?1", rusqlite::params![ancestor, next + 1])
+            .unwrap();
+        h.codex_scan(&mut db);
+        let fresh = h.fresh();
+        for id in [r_main(), r_fork(), r_fork2()] {
+            assert_eq!(messages(&db, &id), messages(&fresh, &id), "{id} after {text}");
+            assert_eq!(facts(&db, &id), facts(&fresh, &id), "{id} after {text}");
+        }
+        let found: Vec<SessionId> = found.iter().map(|id| codex(id)).collect();
+        assert_eq!(hits(&db, text), found, "{text}");
+        assert_eq!(hits(&fresh, text), found, "{text}");
+        let again = h.codex_scan(&mut db).conversations;
+        assert_eq!((again.full, again.appended), (0, 0), "the scan after {text}");
+    }
+}
+
+/// A value of another type in an optional column (a text timestamp, a text duration) leaves
+/// that field unknown: the item's thread is read and indexed as before, and so is every other.
+#[test]
+fn a_column_of_another_type_leaves_that_field_unknown() {
+    let main = r_main();
+    let before = Home::new();
+    let had = before.index();
+    let h = Home::new();
+    h.history()
+        .execute_batch(&format!(
+            "UPDATE thread_items SET created_at_ms = 'unknown' WHERE thread_id = '{main}' AND item_id = 'a1';
+             UPDATE thread_turns SET started_at = 'soon', completed_at = x'00', duration_ms = 'long' WHERE thread_id = '{main}';"
+        ))
+        .unwrap();
+    let mut db = h.index();
+    let scan = h.codex_scan(&mut Db::open_in_memory().unwrap()).conversations;
+    assert_eq!(scan.unread, None, "{scan:?}");
+    for id in [r_main(), r_fork(), r_fork2(), r_loop_a(), r_live()] {
+        assert_eq!(kinds(&db, &id), kinds(&had, &id), "{id}");
+        assert_eq!(facts(&db, &id), facts(&had, &id), "{id}");
+    }
+    assert_eq!(shape(&h.read(&db, &main, None)), shape(&before.read(&had, &main, None)));
+    agree(&h, &db, &main);
+    assert_eq!(h.codex_scan(&mut db).conversations.full, 0);
+}
+
+/// The history database cannot be opened now (not a database; locked by a writer): every thread
+/// keeps its rows and its reader, and the scan says why.
+#[test]
+fn a_history_database_that_cannot_be_opened_keeps_the_rows_and_says_why() {
+    let h = Home::new();
+    let mut db = h.index();
+    let main = r_main();
+    let before = messages(&db, &main);
+    let path = h.codex.root().join("thread_history_1.sqlite");
+
+    let lock = Locked::on(&path);
+    let scan = h.codex_scan(&mut db);
+    let report = scan.conversations.clone();
+    assert!(report.unread.as_deref().is_some_and(|why| why.contains("thread_history_1.sqlite")), "{scan:?}");
+    assert_eq!((report.full, report.appended, report.cleared), (0, 0, 0));
+    assert_eq!(messages(&db, &main), before);
+    assert_eq!(row(&db, &main).locator().reader(), Reader::CodexHistory);
+    drop(lock);
+
+    let kept = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"not a database, not even close to one").unwrap();
+    let report = h.codex_scan(&mut db).conversations;
+    assert!(report.unread.as_deref().is_some_and(|why| why.contains("thread_history_1.sqlite")), "{report:?}");
+    assert_eq!(messages(&db, &main), before);
+    assert_eq!(row(&db, &main).locator().reader(), Reader::CodexHistory);
+
+    std::fs::write(&path, kept).unwrap();
+    let report = h.codex_scan(&mut db).conversations;
+    assert_eq!((report.unread, report.full), (None, 0));
+}
+
 // ---- the scan's own time -------------------------------------------------------------------
 
 /// The Codex part of a scan counts the time of its own reads and writes, not Claude's parsing
@@ -897,8 +1115,15 @@ fn real_codex_conversations() {
         h.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = ?1", [thread], |r| r.get(0)).optional().unwrap()
     };
     let has_turns = |thread: &str| h.query_row("SELECT 1 FROM thread_turns WHERE thread_id = ?1 LIMIT 1", [thread], |_| Ok(())).optional().unwrap().is_some();
+    // an empty type column is the JSON's type
     let user_items = |thread: &str, below: i64| -> u32 {
-        h.query_row("SELECT count(*) FROM thread_items WHERE thread_id = ?1 AND item_type = 'userMessage' AND rollout_ordinal < ?2", rusqlite::params![thread, below], |r| r.get(0)).unwrap()
+        h.query_row(
+            "SELECT count(*) FROM thread_items WHERE thread_id = ?1 AND rollout_ordinal < ?2
+               AND (item_type = 'userMessage' OR (item_type = '' AND json_extract(item_json, '$.type') = 'userMessage'))",
+            rusqlite::params![thread, below],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
 
     let rows: Vec<SessionSummary> = db.list_sessions(&agent_session_core::index::ListFilter { provider: Some(Provider::Codex), ..Default::default() }).unwrap();
@@ -959,4 +1184,164 @@ fn real_codex_conversations() {
     for m in &mismatches {
         println!("  {m}");
     }
+}
+
+/// The review's four counterexamples (`cdx-p2-review/review-reader.md` D1–D4) on a copy of a
+/// real Codex home, one after another: index the copy, make the change as Codex would (the
+/// projection moves on, a changed item's update ordinal with it), scan again, and compare every
+/// Codex row's message rows and facts, and the full-text hits of the changed text, with a new
+/// index of the data as it is then.
+///
+/// - D1: an answer of a fork's ancestor before the fork's base changes;
+/// - D2: a user input of that ancestor before the base loses its type column (and changes);
+/// - D3: an answer of another thread gets a text `created_at_ms`;
+/// - D4: an answer is appended to a third thread with the update ordinal's default (0).
+///
+/// It writes to the copy: `ASM_RECON_CODEX` is a disposable clone (`cp -c -R`).
+/// `ASM_RECON_CODEX=<clone> ASM_RECON_OUT=<new directory> cargo test --release -p agent-session-core --test codex_history real_codex_counterexamples -- --ignored --nocapture`
+#[test]
+#[ignore = "changes a copy of a real Codex home; see the doc comment"]
+fn real_codex_counterexamples() {
+    use agent_session_core::claude::paths::ClaudeDir;
+    use agent_session_core::codex::store;
+    use rusqlite::params;
+    use std::time::Instant;
+
+    let codex = CodexDir::new(std::env::var("ASM_RECON_CODEX").unwrap());
+    let out = std::path::PathBuf::from(std::env::var("ASM_RECON_OUT").unwrap());
+    let claude = out.join("no-claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    assert!(!out.join("index-0.sqlite").exists(), "a new directory for each run");
+    let indexer = Indexer::new(ClaudeDir::new(claude), None).with_codex(codex.clone());
+    let scan = |db: &mut Db| indexer.scan(db, &mut |_| {}).unwrap().codex.unwrap();
+    let mut db = Db::open(&out.join("index-0.sqlite")).unwrap();
+    let cold = scan(&mut db);
+    println!("index: {:?}", cold.conversations);
+    let h = rusqlite::Connection::open(store::find_db(&codex.db_dir().0, "thread_history").unwrap()).unwrap();
+    let next = |thread: &str| -> i64 {
+        h.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = ?1", [thread], |r| r.get(0)).unwrap()
+    };
+    // as Codex records a change: a new rollout line, its ordinal the item's update ordinal
+    let moved = |thread: &str| -> i64 {
+        let n = next(thread);
+        h.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?2 WHERE thread_id = ?1", params![thread, n + 1]).unwrap();
+        n
+    };
+    let rows = db.list_sessions(&agent_session_core::index::ListFilter { provider: Some(Provider::Codex), ..Default::default() }).unwrap();
+    let fork = rows.iter().find(|s| s.history_view().is_some_and(|v| !v.prefix.is_empty())).expect("a fork with a prefix");
+    let fork_view = fork.history_view().unwrap();
+    let (ancestor, base) = (fork_view.prefix[0].thread.clone(), fork_view.prefix[0].below);
+    let others: Vec<String> = rows
+        .iter()
+        .filter_map(|s| s.history_view())
+        .filter(|v| v.prefix.is_empty() && v.thread != ancestor)
+        .map(|v| v.thread)
+        .filter(|t| h.query_row("SELECT 1 FROM thread_items WHERE thread_id = ?1 AND item_type = 'agentMessage'", [t], |_| Ok(())).is_ok())
+        .take(2)
+        .collect();
+    // the last item of `kind` below `below` (an input whose first part is text)
+    let last_item = |thread: &str, kind: &str, below: i64| -> String {
+        h.query_row(
+            "SELECT item_id FROM thread_items WHERE thread_id = ?1 AND item_type = ?2 AND rollout_ordinal < ?3
+               AND (?2 <> 'userMessage' OR json_extract(item_json, '$.content[0].type') = 'text')
+             ORDER BY rollout_ordinal DESC LIMIT 1",
+            params![thread, kind, below],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    println!("fork {} (ancestor {ancestor}, base {base}); others {others:?}", fork.id.native());
+
+    let d1 = last_item(&ancestor, "agentMessage", base);
+    let d2 = last_item(&ancestor, "userMessage", base);
+    let steps: Vec<(&str, &str, Box<dyn Fn()>)> = vec![
+        (
+            "D1 an answer before a fork's base changes",
+            "zqxrealdone",
+            Box::new(|| {
+                let at = moved(&ancestor);
+                h.execute(
+                    "UPDATE thread_items SET item_json = json_set(item_json, '$.text', 'zqxrealdone'), updated_at_ordinal = ?3 WHERE thread_id = ?1 AND item_id = ?2",
+                    params![ancestor, d1, at],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "D2 an input before the base loses its type column",
+            "zqxrealdtwo",
+            Box::new(|| {
+                let at = moved(&ancestor);
+                h.execute(
+                    "UPDATE thread_items SET item_type = '', item_json = json_set(item_json, '$.content[0].text', 'zqxrealdtwo'), updated_at_ordinal = ?3 WHERE thread_id = ?1 AND item_id = ?2",
+                    params![ancestor, d2, at],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "D3 an answer's created_at_ms is text",
+            "zqxrealdthree",
+            Box::new(|| {
+                let thread = &others[0];
+                let item = last_item(thread, "agentMessage", i64::MAX);
+                let at = moved(thread);
+                h.execute(
+                    "UPDATE thread_items SET created_at_ms = 'unknown', item_json = json_set(item_json, '$.text', 'zqxrealdthree'), updated_at_ordinal = ?3 WHERE thread_id = ?1 AND item_id = ?2",
+                    params![thread, item, at],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "D4 an answer appended with the default update ordinal",
+            "zqxrealdfour",
+            Box::new(|| {
+                let thread = &others[1];
+                let (turn, last): (String, i64) = h
+                    .query_row("SELECT turn_id, max(rollout_ordinal) FROM thread_items WHERE thread_id = ?1", [thread], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap();
+                let at = next(thread).max(last + 1);
+                h.execute(
+                    "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type)
+                     VALUES (?1, ?2, 'zqx-d4', ?3, 1790000000000, '{\"type\":\"agentMessage\",\"id\":\"zqx-d4\",\"text\":\"zqxrealdfour\",\"phase\":\"commentary\"}', 'agentMessage')",
+                    params![thread, turn, at],
+                )
+                .unwrap();
+                h.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?2 WHERE thread_id = ?1", params![thread, at + 1]).unwrap();
+            }),
+        ),
+    ];
+    let mut failures = 0;
+    for (i, (step, text, change)) in steps.iter().enumerate() {
+        change();
+        let t = Instant::now();
+        let again = scan(&mut db);
+        let took = t.elapsed();
+        let mut fresh = Db::open(&out.join(format!("index-{}.sqlite", i + 1))).unwrap();
+        scan(&mut fresh);
+        let ids: Vec<String> = fresh
+            .list_sessions(&agent_session_core::index::ListFilter { provider: Some(Provider::Codex), ..Default::default() })
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id.native().to_string())
+            .collect();
+        let differ: Vec<&String> = ids.iter().filter(|id| messages(&db, id) != messages(&fresh, id) || facts(&db, id) != facts(&fresh, id)).collect();
+        let total = |d: &Db| d.conn().query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap();
+        let (found, expected) = (hits(&db, text), hits(&fresh, text));
+        let ok = differ.is_empty() && found == expected && !found.is_empty() && again.conversations.unread.is_none() && total(&db) == total(&fresh);
+        failures += usize::from(!ok);
+        println!(
+            "{step}: {} · rescan {:.3}s {:?} · rows differing from a new index {} · messages {} / new {} · hits {} / new {}",
+            if ok { "agree" } else { "DIFFER" },
+            took.as_secs_f64(),
+            again.conversations,
+            differ.len(),
+            total(&db),
+            total(&fresh),
+            found.len(),
+            expected.len()
+        );
+    }
+    assert_eq!(failures, 0);
 }

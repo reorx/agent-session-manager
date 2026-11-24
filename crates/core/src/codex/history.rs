@@ -8,17 +8,23 @@
 //! an item in the turn of its `turn_id` (a command can finish after the next turn began). A fork's
 //! view starts with its ancestors' parts (`HistoryView::prefix`), each the items and turns of
 //! that thread before the ordinal the fork was taken at.
+//!
+//! Each column is read on its own: a value of another type than the schema's (text in a
+//! timestamp, a blob in a status) leaves that field unknown, so no row fails a read. A row whose
+//! ordinal is no number has no place in the reading order and is left out, as the projection's
+//! bound (`rollout_ordinal < next`) leaves it out of every count.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
-use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 
 use super::CodexDir;
 use super::store;
-use crate::model::{HistoryGap, HistoryView};
+use crate::model::{HistoryGap, HistorySegment, HistoryView};
 
 /// The columns this version reads; a database without one of them is not read.
 const TURN_COLUMNS: &[&str] = &["thread_id", "turn_id", "rollout_ordinal", "status", "error_json", "started_at", "completed_at", "duration_ms"];
@@ -27,7 +33,8 @@ const PROJECTION_COLUMNS: &[&str] = &["thread_id", "next_rollout_ordinal"];
 
 /// The item types the index reads (`codex::items`): user input, agent messages, reasoning
 /// summaries, file changes. Command output, most of the database, is read only when a
-/// conversation is.
+/// conversation is. A read of these types also takes the items whose type column is empty (its
+/// default): their JSON says what they are (`Item::parse`).
 pub const INDEXED_TYPES: &[&str] = &["userMessage", "agentMessage", "reasoning", "fileChange"];
 
 /// A read-only connection to a Codex home's thread history database.
@@ -97,10 +104,35 @@ pub struct ItemFilter<'a> {
     pub after: Option<i64>,
     /// Ordinal below this (a fork's base, the projection's next ordinal).
     pub below: Option<i64>,
-    /// Changed at or after this ordinal (`updated_at_ordinal`): an incremental read.
-    pub updated_since: Option<i64>,
-    /// Only these types; all when `None`.
+    /// Added (`rollout_ordinal`) or changed (`updated_at_ordinal`) at or after this ordinal: an
+    /// incremental read. An item added with the column's default update ordinal (0) is added
+    /// all the same.
+    pub changed_since: Option<i64>,
+    /// Only these types, and the items whose type column is empty (`INDEXED_TYPES`); all when
+    /// `None`.
     pub types: Option<&'a [&'a str]>,
+}
+
+/// What an ancestor's part of a fork's view was when read: how far Codex had projected the
+/// ancestor (all of it, not only up to the base), and how many items and turns the part had.
+/// The part is read again once its counts differ, or an item of it changed at or after `next`
+/// (`HistoryDb::check_prefix`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartState {
+    pub next: Option<i64>,
+    pub items: i64,
+    pub turns: i64,
+}
+
+/// How a fork's ancestors' parts compare with what a read of them found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefixCheck {
+    /// No ancestor's projection moved.
+    Same,
+    /// Projections moved, nothing of the parts changed: they are these now.
+    Moved(Vec<PartState>),
+    /// A part changed: the fork is to be read again in full.
+    Changed,
 }
 
 /// One part of a view as read: a thread's turns and items, in ordinal order.
@@ -120,13 +152,13 @@ pub struct ThreadRead {
     pub gap: Option<HistoryGap>,
     /// The projection's next ordinal of the thread; `None` when the projection table lacks it.
     pub next: Option<i64>,
-    /// Of each ancestor of the view's prefix, its next ordinal up to the part's end
-    /// (`HistorySegment::below`): how much of the part Codex had recorded (`prefix_next`).
-    pub prefix_next: Vec<Option<i64>>,
+    /// Each ancestor's part of the view's prefix as this read found it (a read with ancestors).
+    pub prefix: Vec<PartState>,
     /// Items of its own (all types) below `next`.
     pub own_items: i64,
-    /// Of those, the ones at or after the incremental read's `updated_since`.
-    pub new_items: i64,
+    /// Of those, the ones added (`rollout_ordinal`) at or after the incremental read's
+    /// `changed_since`: the same condition that selects the added items.
+    pub added: i64,
 }
 
 impl ThreadRead {
@@ -161,11 +193,18 @@ impl HistoryDb {
         store::history_threads(&self.conn)
     }
 
-    /// Every thread's next projection ordinal.
+    /// Every thread's next projection ordinal (a thread whose ordinal is no number is left out:
+    /// as if the table lacked it).
     pub fn projections(&self) -> Result<HashMap<String, i64>> {
         let mut stmt = self.conn.prepare("SELECT thread_id, next_rollout_ordinal FROM thread_history_projection_state")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        let rows = stmt.query_map([], |r| Ok((text_of(r.get_ref(0)?), int_of(r.get_ref(1)?))))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            if let (thread, Some(next)) = row? {
+                out.insert(thread, next);
+            }
+        }
+        Ok(out)
     }
 
     /// Read `view` in one read transaction: every ancestor part, and of the thread's own items
@@ -180,7 +219,7 @@ impl HistoryDb {
         let mut read = ThreadRead { gap: view.gap.clone(), next, ..Default::default() };
         if ancestors {
             for segment in &view.prefix {
-                read.prefix_next.push(self.next_ordinal(&segment.thread)?.map(|n| n.min(segment.below)));
+                read.prefix.push(self.part_state(segment)?);
                 if !self.has_turns(&segment.thread)? {
                     read.parts.clear();
                     read.gap = Some(HistoryGap::Missing { thread: segment.thread.clone() });
@@ -198,7 +237,7 @@ impl HistoryDb {
         let own = ItemFilter { below: min_some(own.below, next), ..own };
         read.parts.push(PartRead { thread: view.thread.clone(), turns: self.turns(&view.thread, next)?, items: self.items(&view.thread, own, None)? });
         read.own_items = self.count(&view.thread, None, next)?;
-        read.new_items = match own.updated_since {
+        read.added = match own.changed_since {
             Some(since) => self.count(&view.thread, Some(since), next)?,
             None => read.own_items,
         };
@@ -206,38 +245,96 @@ impl HistoryDb {
         Ok(Some(read))
     }
 
+    /// How `view`'s ancestors' parts compare with `had`, what a read of them found (one read
+    /// transaction). A part whose ancestor's projection is where it was (`projections`) is not
+    /// looked at: an item of it changes only with a rollout line Codex projects. One that moved
+    /// changed when its counts differ, or one of its items changed at or after the ordinal the
+    /// projection was at (`updated_at_ordinal`, by its index).
+    pub fn check_prefix(&self, view: &HistoryView, had: &[PartState], projections: &HashMap<String, i64>) -> Result<PrefixCheck> {
+        if had.len() != view.prefix.len() {
+            return Ok(PrefixCheck::Changed);
+        }
+        if view.prefix.iter().zip(had).all(|(s, h)| projections.get(&s.thread).copied() == h.next) {
+            return Ok(PrefixCheck::Same);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut now = Vec::new();
+        for (segment, had) in view.prefix.iter().zip(had) {
+            let state = self.part_state(segment)?;
+            let updated = match (state.next == had.next, had.next) {
+                (true, _) => false,
+                (false, None) => true,
+                (false, Some(since)) => self.changed_below(segment, since)?,
+            };
+            if updated || state.items != had.items || state.turns != had.turns {
+                return Ok(PrefixCheck::Changed);
+            }
+            now.push(state);
+        }
+        tx.commit()?;
+        Ok(PrefixCheck::Moved(now))
+    }
+
+    /// The part `segment` of a view as it is now.
+    fn part_state(&self, segment: &HistorySegment) -> Result<PartState> {
+        let mut turns = self.conn.prepare_cached("SELECT count(*) FROM thread_turns WHERE thread_id = ?1 AND rollout_ordinal < ?2")?;
+        Ok(PartState {
+            next: self.next_ordinal(&segment.thread)?,
+            items: self.count(&segment.thread, None, Some(segment.below))?,
+            turns: turns.query_row(rusqlite::params![segment.thread, segment.below], |r| r.get(0))?,
+        })
+    }
+
+    /// Whether an item of `segment` changed at or after `since`. The update ordinal's index
+    /// finds the candidates (the unary `+` keeps the planner off the ordinal's index, which would
+    /// read every item of the part through its JSON).
+    fn changed_below(&self, segment: &HistorySegment, since: i64) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM thread_items WHERE thread_id = ?1 AND updated_at_ordinal >= ?2 AND +rollout_ordinal < ?3)",
+        )?;
+        Ok(stmt.query_row(rusqlite::params![segment.thread, since, segment.below], |r| r.get(0))?)
+    }
+
     /// Up to `limit` items of `thread` that `filter` lets through, in ordinal order: a page for
     /// a reader that goes through a thread piece by piece (the next page is `after` the last
     /// ordinal of this one).
     pub fn items(&self, thread: &str, filter: ItemFilter, limit: Option<usize>) -> Result<Vec<HistoryItem>> {
-        let mut sql = String::from(
-            "SELECT thread_id, turn_id, item_id, rollout_ordinal, updated_at_ordinal, created_at_ms, item_type, item_json
-             FROM thread_items WHERE thread_id = ?1",
-        );
+        const COLUMNS: &str = "thread_id, turn_id, item_id, rollout_ordinal, updated_at_ordinal, created_at_ms, item_type, item_json";
         let mut args: Vec<Value> = vec![Value::Text(thread.to_string())];
-        let mut bound = |sql: &mut String, cond: &str, v: i64| {
-            args.push(Value::Integer(v));
-            sql.push_str(&format!(" AND {cond} ?{}", args.len()));
+        let mut arg = |v: Value| {
+            args.push(v);
+            format!("?{}", args.len())
         };
-        if let Some(after) = filter.after {
-            bound(&mut sql, "rollout_ordinal >", after);
-        }
-        if let Some(below) = filter.below {
-            bound(&mut sql, "rollout_ordinal <", below);
-        }
-        if let Some(since) = filter.updated_since {
-            bound(&mut sql, "updated_at_ordinal >=", since);
-        }
-        if let Some(types) = filter.types {
-            let marks: Vec<String> = types
-                .iter()
-                .map(|t| {
-                    args.push(Value::Text(t.to_string()));
-                    format!("?{}", args.len())
-                })
-                .collect();
-            sql.push_str(&format!(" AND item_type IN ({})", marks.join(", ")));
-        }
+        // a bound either way: an ordinal that is no number is in no read, as in no count
+        let below = arg(Value::Integer(filter.below.unwrap_or(i64::MAX)));
+        let after = filter.after.map(|a| arg(Value::Integer(a)));
+        let types = filter.types.map(|types| types.iter().map(|t| arg(Value::Text(t.to_string()))).collect::<Vec<_>>().join(", "));
+        let since = filter.changed_since.map(|s| arg(Value::Integer(s)));
+        // a branch's conditions, its ordinal written `+rollout_ordinal` when another index is to
+        // find its rows (the ordinal's would take every item of the thread, through its JSON)
+        let conditions = |ordinal: &str| {
+            let mut c = format!("thread_id = ?1 AND {ordinal} < {below}");
+            if let Some(after) = &after {
+                c.push_str(&format!(" AND {ordinal} > {after}"));
+            }
+            if let Some(types) = &types {
+                // the column as `HistoryItem::item_type` reads it; empty: the JSON says
+                c.push_str(&format!(" AND coalesce(CAST(item_type AS TEXT), '') IN ('', {types})"));
+            }
+            c
+        };
+        let mut sql = match &since {
+            None => format!("SELECT {COLUMNS} FROM thread_items WHERE {}", conditions("rollout_ordinal")),
+            // the added ones by the ordinal (as `count` counts them), the earlier ones changed
+            // since by the update ordinal's index
+            Some(since) => format!(
+                "SELECT {COLUMNS} FROM thread_items WHERE {} AND rollout_ordinal >= {since}
+                 UNION ALL
+                 SELECT {COLUMNS} FROM thread_items WHERE {} AND updated_at_ordinal >= {since} AND +rollout_ordinal < {since}",
+                conditions("rollout_ordinal"),
+                conditions("+rollout_ordinal")
+            ),
+        };
         sql.push_str(" ORDER BY rollout_ordinal");
         if let Some(limit) = limit {
             sql.push_str(&format!(" LIMIT {limit}"));
@@ -245,13 +342,13 @@ impl HistoryDb {
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             Ok(HistoryItem {
-                thread_id: r.get(0)?,
-                turn_id: r.get(1)?,
-                item_id: r.get(2)?,
-                ordinal: r.get(3)?,
-                updated: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                created_ms: r.get::<_, Option<i64>>(5)?,
-                item_type: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                thread_id: text_of(r.get_ref(0)?),
+                turn_id: text_of(r.get_ref(1)?),
+                item_id: text_of(r.get_ref(2)?),
+                ordinal: ordinal_of(r, 3)?,
+                updated: int_of(r.get_ref(4)?).unwrap_or(0),
+                created_ms: int_of(r.get_ref(5)?),
+                item_type: text_of(r.get_ref(6)?),
                 json: text_of(r.get_ref(7)?),
             })
         })?;
@@ -266,14 +363,14 @@ impl HistoryDb {
         )?;
         let rows = stmt.query_map(rusqlite::params![thread, below.unwrap_or(i64::MAX)], |r| {
             Ok(HistoryTurn {
-                thread_id: r.get(0)?,
-                turn_id: r.get(1)?,
-                ordinal: r.get(2)?,
-                status: TurnStatus::parse(&r.get::<_, Option<String>>(3)?.unwrap_or_default()),
-                error: r.get::<_, Option<String>>(4)?.map(|json| error_message(&json)),
-                started_ms: r.get::<_, Option<i64>>(5)?.and_then(super::date_ms_of_secs),
-                completed_ms: r.get::<_, Option<i64>>(6)?.and_then(super::date_ms_of_secs),
-                duration_ms: r.get(7)?,
+                thread_id: text_of(r.get_ref(0)?),
+                turn_id: text_of(r.get_ref(1)?),
+                ordinal: ordinal_of(r, 2)?,
+                status: TurnStatus::parse(&text_of(r.get_ref(3)?)),
+                error: text_opt(r.get_ref(4)?).map(|json| error_message(&json)),
+                started_ms: int_of(r.get_ref(5)?).and_then(super::date_ms_of_secs),
+                completed_ms: int_of(r.get_ref(6)?).and_then(super::date_ms_of_secs),
+                duration_ms: int_of(r.get_ref(7)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -284,15 +381,11 @@ impl HistoryDb {
         Ok(found.is_some())
     }
 
-    /// What `ThreadRead::prefix_next` of a read of `view` is, by the projections as `projections`
-    /// gave them.
-    pub fn prefix_next(view: &HistoryView, projections: &HashMap<String, i64>) -> Vec<Option<i64>> {
-        view.prefix.iter().map(|s| projections.get(&s.thread).map(|n| (*n).min(s.below))).collect()
-    }
-
+    /// The thread's next projection ordinal; `None` when the table lacks it or it is no number
+    /// (as `projections`).
     fn next_ordinal(&self, thread: &str) -> Result<Option<i64>> {
         let mut stmt = self.conn.prepare_cached("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = ?1")?;
-        Ok(stmt.query_row([thread], |r| r.get(0)).optional()?)
+        Ok(stmt.query_row([thread], |r| Ok(int_of(r.get_ref(0)?))).optional()?.flatten())
     }
 
     /// Items of `thread` (all types) below `below`, and at or after `since` when given.
@@ -310,14 +403,37 @@ fn min_some(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
-/// A column's text whatever type SQLite kept it as.
-fn text_of(v: rusqlite::types::ValueRef) -> String {
+/// A column's text whatever type SQLite kept it as (empty for null). SQL that compares a text
+/// column (the type filter) reads it as `coalesce(CAST(column AS TEXT), '')`, the same.
+fn text_of(v: ValueRef) -> String {
+    text_opt(v).unwrap_or_default()
+}
+
+fn text_opt(v: ValueRef) -> Option<String> {
     match v {
-        rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => String::from_utf8_lossy(t).into_owned(),
-        rusqlite::types::ValueRef::Integer(n) => n.to_string(),
-        rusqlite::types::ValueRef::Real(f) => f.to_string(),
-        rusqlite::types::ValueRef::Null => String::new(),
+        ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Integer(n) => Some(n.to_string()),
+        ValueRef::Real(f) => Some(f.to_string()),
+        ValueRef::Null => None,
     }
+}
+
+/// A column's whole number; `None` for null, text, a blob or a real with a fraction.
+fn int_of(v: ValueRef) -> Option<i64> {
+    match v {
+        ValueRef::Integer(n) => Some(n),
+        ValueRef::Real(f) if f.fract() == 0.0 && f.abs() < 9.0e18 => Some(f as i64),
+        _ => None,
+    }
+}
+
+/// A row's ordinal. Every read bounds it (`rollout_ordinal < ?`), which leaves text, blobs and
+/// null out, so it is a number: a real with a fraction is cut to its whole part.
+fn ordinal_of(r: &Row, i: usize) -> rusqlite::Result<i64> {
+    Ok(match r.get_ref(i)? {
+        ValueRef::Real(f) => f as i64,
+        v => int_of(v).unwrap_or(i64::MAX),
+    })
 }
 
 /// What a failed turn's `error_json` says: its `message`, else the JSON as written.

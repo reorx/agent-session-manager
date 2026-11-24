@@ -12,17 +12,20 @@ tags:
 
 ## 协调者摘要（cdx-p2-reader）
 
-- **结果**：完成。core 能从 Codex 历史库读出对话（`codex::conversation::read_conversation`）和导出（`read_transcript`）。prompt / reply / thinking 带逻辑地址进 `messages` 和 FTS，按投影序号增量，schema 12。app 行为不变：编译修补之外，搜索和状态栏消息数限定为 Claude。
-- **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-reader.md`）。
-- **测试**：`crates/core/tests/codex_history.rs` 的 26 个先红（编译不过，`evidence/01-red-compile.txt`）后绿；其中 2 个第一次能编译时仍失败，一个是真 bug，见「一」。后来先红再修的有 `a_history_database_of_another_layout_is_not_read` 和单元测试 `a_turn_that_only_compacted_is_a_marker_without_an_empty_card`。`make test` 891 通过（core 566、app 325），0 失败，14 ignored（`evidence/make-test.txt`）。
-- **真实数据**（冻结副本 693 个线程，`evidence/real-final-142330/run.txt`）：逐线程比了五个数——prompt 行、`user_msg_count`、编号卡、导出的 `<user>`、SQL 直接数的 `userMessage`（含 fork 前缀），0 处不符；每行都在卡片上找得到位置。
-- **耗时与大小**：只扫 Codex 冷扫 1.8–3.2 s（冷缓存 4.3 s；P1 0.23 s，多出来的是读对话和写 FTS），无变化重扫 0.025 s（P1 0.05–0.08 s），索引 33 MB；加上 Claude 冷建 22 s（只有 Claude 26 s，差是页缓存），索引 343.9M → 371.9M（P1 r2 342.6M / 346.0M）。
-- **自查**（`evidence/selfcheck-141018/`）：只有 Claude 时 `export.sh` 与基线只差已知的两处，9 个 `transcript` 命令逐字相同；加上 Codex 后 `asm` 输出只差索引大小和收藏目录路径，Claude 行与基线 `sessions.tsv` 逐字节相同；`make parity` 21/21（`evidence/parity-141223/`）。
-- **自己的决定**（详见「四」）：fork 前缀在扫描时算好存进行上；空文字的输入也算 prompt 行，进度消息算 reply；fork 的首条输入取它自己的、输入条数含前缀；只有压缩的完成回合不加空卡；app 的搜索和状态栏先只算 Claude。
-- **未验证**：没在正在写的真实 `~/.codex` 上跑（并发写入只在 fixture 里模拟）；历史库被锁时返回 `Unavailable` 这条路径没有测试；冷缓存的耗时只量了一次；界面没有实机走过（按任务不变，只跑了 app 测试）。
-- **交给协调者**：见文末，共 6 条。其中我把 P1 留在 `tmp/2026-11-24-python-parity/` 的 parity 输出覆盖了；以及后续任务要撤掉的 app 限制。
+- **结果**：返工 r1 完成，审阅的 D1–D4 阻断项和 D5 都已修好（e0261be 之后）。core 能从 Codex 历史库读出对话（`codex::conversation::read_conversation`）和导出（`read_transcript`），prompt / reply / thinking 带逻辑地址进 `messages` 和 FTS，按投影序号增量，schema 13。app 行为不变。
+- **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-reader.md`），首轮是 e0261be。
+- **r1 测试**：5 个新测试用最终版本在 e0261be 的源码上跑都失败（`evidence/r1/02-final-tests-on-e0261be.txt`），改后通过（`evidence/r1/03-green.txt`），名字见「七」。`make test` 896 通过（core 571、app 325），0 失败，15 ignored（`evidence/r1/make-test.txt`）。
+- **反例比对**（`evidence/r1/cases-150438/run.txt`）：在冻结副本的克隆上依次造出 D1–D4，每步之后增量索引与新建索引逐行相同，改过的文字 FTS 命中数也相同。D1 用的是审阅那个祖先和基点 13976，命中 5 条线程，和审阅重建的结果相同。
+- **对账**：codex-fz 上五个数的逐线程对账，693 个线程 0 处不符（`evidence/r1/real-150423/`）；改过的克隆上也是 0 处不符（`real-cases-150458/`）。冷扫 3.6 s，无变化重扫 0.025 s，与首轮相同。
+- **Python 比对**：这轮没改 Claude 的代码路径，只提升了 `SCHEMA_VERSION`，所以没重跑 Python 比对；首轮 21/21（`evidence/parity-141223/`）。
+- **自己的决定**（详见「七」）：
+  - D1：fork 的记号存各祖先部分的投影和基点前的条目数、回合数；祖先投影动了才查，用 `updated_at_ordinal` 的索引找基点前被改的条目；
+  - 祖先动了但基点前没变时，只改记号；
+  - 增量读拆成两路，各走自己的索引。
+- **未验证**：没在正在写的真实 `~/.codex` 上跑；冷缓存耗时没有重量；界面没有实机走过。
+- **交给协调者**：见「交给协调者」一节（在「七」之前），共 7 条，第 7 条是这轮新加的。
 
-证据目录 `$E` = `tmp/2026-11-23-codex-integration/cdx-p2-reader/evidence/`。
+证据目录 `$E` = `tmp/2026-11-23-codex-integration/cdx-p2-reader/evidence/`。本节以下的「一」到「六」写的是首轮（e0261be），r1 改了的地方在「七」，「三」的接口已按 r1 改过。
 
 ## 一、先写的行为测试（红 → 绿）
 
@@ -155,7 +158,10 @@ app，只有这四处：
 **按线程分页读条目**（cdx-p2-search 的扫描搜索）：
 
 - `codex::history::HistoryDb::open(&CodexDir) -> Result<Option<HistoryDb>>`，然后 `missing_layout()`。
-- `items(thread, ItemFilter { after, below, updated_since, types }, limit) -> Vec<HistoryItem>`：按 `rollout_ordinal` 升序，下一页的 `after` 是这一页最后一条的 `ordinal`。`turns(thread, below)` 给回合。
+- `items(thread, ItemFilter { after, below, changed_since, types }, limit) -> Vec<HistoryItem>`：按 `rollout_ordinal` 升序，下一页的 `after` 是这一页最后一条的 `ordinal`。`turns(thread, below)` 给回合。
+  - `types` 同时取类型列为空串的条目，这些条目是什么由 `Item::parse` 按 JSON 判断；
+  - `changed_since` 取这个序号起新增或被改的条目（r1 前叫 `updated_since`，只按更新序号）；
+  - 不是数的序号不会读到；读不了的可选列（时间戳、状态等）是 `None` 或空串，不报错。
 - fork 的前缀：对 `view.prefix` 的每个 `HistorySegment` 用 `below: Some(segment.below)` 读祖先，再读自己的，自己的以 `projections()[thread]` 为上限。
 - 条目文字：`codex::items::Item::parse(&item).texts()` → `(part, Option<TextKind>, &str)`。`None` 是索引不收的工具文字（字段、命令输出），扫描搜索可以搜。
 - 按阅读顺序归回合：`codex::conversation::turns_of`（`pub(crate)`）。
@@ -176,7 +182,7 @@ app，只有这四处：
 
 **store 事件**：没有变化。`ScanReport::codex`（`CodexScanReport`）多了几个字段：
 
-- `conversations: HistoryScan { full, appended, cleared, rows, unread }`；
+- `conversations: HistoryScan { full, appended, cleared, rows, unread }`。`unread` 是这次历史库没读的原因：打不开（被锁、不是数据库，r1 起才报）、缺列、读时出错。只改记号的 fork 不计入 full / appended；
 - `read`、`write`，`elapsed = read + write`。
 
 app 的 `codex_changed` 仍按 `written + removed` 判断。只追加了回复、输入条数没变的线程不算「行变了」，app 现在也不显示 Codex 的消息，所以没有影响。
@@ -207,7 +213,7 @@ app 的 `codex_changed` 仍按 `written + removed` 判断。只追加了回复�
   - 0 处不符。
   - 冷扫：Codex 部分 4.3 / 1.8 / 3.2 s，其中读 2.7 / 0.5 / 1.9 s，写约 1.3–1.6 s。无变化重扫 0.025–0.07 s。
   - 读全部对话 1.8–3.7 s，最慢一条 0.04–0.11 s；导出全部 1.3–2.2 s。
-- **冷缓存为什么慢**：真实库的 `item_type` 列在 `item_json` 之后，按类型过滤要沿着命令输出的溢出页走，冷缓存时等于把 723 MB 的库读一遍。只在第一次冷建时出现，增量读按 `updated_at_ordinal` 索引，几乎不碰。
+- **冷缓存为什么慢**：真实库的 `item_type` 列在 `item_json` 之后，按类型过滤要沿着命令输出的溢出页走，冷缓存时等于把 723 MB 的库读一遍。只在第一次冷建时出现，增量读按 `updated_at_ordinal` 索引，几乎不碰。（r1 更正：e0261be 的增量读其实走的是序号索引，会读这条线程 `next` 之前的每一条；r1 拆成两路后才按索引只读候选，见「七」。）
 - **export.sh 与 asm**（`$E/selfcheck-141018/`，脚本 `../selfcheck.sh`）：
   - a（只有 Claude）与基线只差 `favorites-dir`、`stats`（大小 341.9M → 343.9M，新列和新索引）。
   - a 与 b 的命令输出只差这两处（大小 343.9M → 371.9M）；账本没有差别。
@@ -240,3 +246,86 @@ app 的 `codex_changed` 仍按 `written + removed` 判断。只追加了回复�
 4. **子线程 fork 没有前缀**：真实数据 3 个。它们拿到的父线程上下文只在 rollout 里，历史库没有；P3 读 rollout 时可以补。
 5. **推理内容读不到**：真实数据的 `reasoning` 摘要全空，所以没有 thinking 行。这是数据如此，不是读漏了。
 6. **`Db::stats()`（不按来源）现在包含 Codex 的消息**：`asm` 一直用 `stats_for(Claude)`，不受影响。
+7. **（r1）同一进程里的锁挡不住 WAL 的读者**：测试副本和真实 Codex 库都是 WAL。普通的 `BEGIN EXCLUSIVE` 不挡读者，要 `locking_mode = EXCLUSIVE` 才挡得住。rusqlite 打开连接时默认 busy timeout 是 5 s，探针要自己设成 0。后面写锁相关测试的任务可以照 `codex_history.rs` 的 `Locked` 写。
+
+## 七、返工 r1
+
+审阅报告：`tmp/2026-11-23-codex-integration/cdx-p2-review/review-reader.md`，任务：`tasks/cdx-p2-reader-r1.md`。证据在 `$E/r1/`。
+
+### 先写的测试（在 e0261be 上失败 → 改后通过）
+
+先在没改代码的工作区（HEAD = e0261be）跑了一次，`$E/r1/01-red-on-e0261be.txt`。之后 D5 的锁和 D1 的第 0 步都改过测试，所以又把最终版的测试文件放进 `git archive e0261be` 导出的源码树，用独立的 `CARGO_TARGET_DIR` 跑，`$E/r1/02-final-tests-on-e0261be.txt`。结果：旧的 27 个通过，新的 5 个失败，失败处都是该失败的断言。导出树已删。
+
+| 测试 | 对应 | 在 e0261be 上 |
+|---|---|---|
+| `an_ancestor_s_item_changed_before_the_base_reads_its_forks_again` | D1：先让父线程只在基点后追加（只读父线程，fork 不读），再改主线程基点前的回答（影响 fork 和 fork 的 fork），最后改 fork 基点前的回答（影响 fork 的 fork）。每步比对三条线程的行、事实和 FTS 命中，并检查下一次扫描什么都不读 | fork 还是旧行 |
+| `an_item_with_an_empty_type_column_is_what_its_json_says_everywhere` | D2：输入的类型列为空，全量读时 R1 五方一致，FTS 命中主线程和两个 fork；再追加一条类型列为空的回答，走追加 | 没有这条 prompt 行 |
+| `a_column_of_another_type_leaves_that_field_unknown` | D3：条目的 `created_at_ms` 是文字，回合的 `started_at` 是文字、`completed_at` 是 blob、`duration_ms` 是文字。各线程的行和事实与原数据相同，卡片形状不变，`unread` 为空 | `Invalid column type Text … started_at`，整个计划变空 |
+| `appends_and_changes_in_place_are_read_as_a_new_index_reads_them` | D4 差分：普通追加、默认更新序号的追加、原位修改，三种各与新建索引比对，再扫一次什么都不读 | 默认值那种少一行 |
+| `a_history_database_that_cannot_be_opened_keeps_the_rows_and_says_why` | D5：库被锁、库不是数据库时保留各行、读取器不变、`unread` 带库的路径；恢复后什么都不读 | `unread: None` |
+
+另加 ignored 测试 `real_codex_counterexamples`（命令在它的 doc comment）。`real_codex_conversations` 用 SQL 数输入时，类型列为空、JSON 是 `userMessage` 的也算进去。
+
+### 怎么改的
+
+- **D1**：
+  - 记号的 `prefix_next` 换成 `prefix: Vec<PartState>`，每个祖先部分记三样：祖先当时的投影 `next`（整条线程的）、基点前的条目数、基点前的回合数，在读视图的同一个读事务里记下。
+  - 扫描时用 `HistoryDb::check_prefix` 比：
+    - 祖先的投影都没动：不查（`Same`）；
+    - 动了：同一个读事务里重算三样，再查基点前有没有 `updated_at_ordinal ≥ 记号里的 next` 的条目。查这一步走 `idx_thread_items_updated_page`，SQL 写 `+rollout_ordinal`，免得 SQLite 改走序号索引、把基点前每条的 JSON 都读一遍；
+    - 有变化：fork 整条重读（`Changed`）；
+    - 没变化：只改记号（新的 `HistoryUpdate::Mark`，`Moved`），下次从现在的位置比。
+  - 依据：条目只会随 Codex 投影的新 rollout 行而改，改它的那一行的序号就是新的 `updated_at_ordinal`，所以一定不小于读时祖先的 `next`。多层 fork 的每个祖先都单独比。
+- **D2**：
+  - 按类型过滤时写成 `coalesce(CAST(item_type AS TEXT), '') IN ('', …)`，类型列为空串的条目也读进来。这和读取器读这一列的方式相同（`text_of`），全量读、增量读都经过这里。
+  - 读进来之后由 `Item::parse` 按 JSON 的 `type` 判断，所以它是什么和阅读、导出认的一样。
+- **D3**：
+  - `history.rs` 的每一列都经 `ValueRef` 读：`int_of` 只认整数（和没有小数的实数），`text_of` / `text_opt` 什么类型都转成文字。读不了的可选字段是 `None` 或空串，不会再报错。
+  - 序号列靠查询里的上限 `rollout_ordinal < ?` 挡掉文字、blob 和 null：`items` 在没有 `below` 时也带上 `< i64::MAX`，和计数用的条件一样。
+  - `projections` / `next_ordinal` 里不是数的投影当作线程不在投影表。
+  - 顺带查了同类问题，又改了一处：`store::history_threads` 原来用 `r.get::<String>`，一个 blob 的 `thread_id` 会让整个集合读不出来，所有行的 `in_history_db` 都只能退回索引里存的值；改成转文字。
+  - 状态库的线程行（P1）本来就按 `Value` 逐列读，Codex 账本是本应用自己写的，`marks()` 读不懂的记号会当作没有。现在扫描计划只会因为 SQLite 自身的错误（锁、I/O）整体放弃，这时各行保留，原因写进 `unread`。
+- **D4**：
+  - `ItemFilter::updated_since` 改为 `changed_since`，SQL 拆成 `UNION ALL` 的两路：
+    - 新增：`rollout_ordinal >= since`，走序号索引；
+    - 被改：`updated_at_ordinal >= since AND +rollout_ordinal < since`，走更新序号索引。
+  - 新增的条目用 `rollout_ordinal >= since` 选，`ThreadRead::added`（原来叫 `new_items`）也用这个条件计数，两者用的是同一个条件。
+  - 实测查询计划：e0261be 的单条件写法在真实库上走 `idx_thread_items_page (thread_id=? AND rollout_ordinal<?)`，会读这条线程 `next` 之前的每一条（`updated_at_ordinal` 在 `item_json` 之后）。现在两路各是一次索引范围查询。
+- **D5**：`index/codex.rs::prepare` 直接调 `HistoryDb::open`。打开失败时历史库当作没有，各行保留；错误链（含路径，例如 `read …/thread_history_1.sqlite: database is locked`）写进 `unread`。原来的 `codex_history::open` 删掉了。
+- **`SCHEMA_VERSION` 12 → 13**：D2 让同样的数据多出行，记号的格式也变了。按 AGENTS.md 的规则要提升。
+
+### 实测（`$E/r1/`）
+
+- `real-150423/run.txt`，codex-fz：
+  - 冷扫 3.6 s（读 2.3 s、写 1.2 s），无变化重扫 0.025–0.028 s；
+  - 14652 行，693 个记号，索引 33.3 MB；
+  - 逐线程五方对账 0 处不符。
+- `cases-150438/run.txt`，codex-fz 的克隆 `cdx-p2-reader/r1-cases/codex/` 上依次做：
+
+  | 反例 | 结果 |
+  |---|---|
+  | D1：改祖先 `01a1f815…` 基点 13976 前的回答 | 祖先和 4 个 fork 整条重读，0.53 s，命中 5 |
+  | D2：同一祖先基点前一条输入的类型列改空、改文字 | 5 条重读，命中 5 |
+  | D3：另一线程一条回答的 `created_at_ms` 改为 `'unknown'` | 那条线程整读，0.026 s，`unread` 为空，总行数不变 |
+  | D4：第三个线程用默认更新序号追加一条回答 | 追加 1 行，0.027 s |
+
+  每步之后和新建索引逐行相同（各 Codex 行的消息行与事实、总行数、FTS 命中）。
+- `real-cases-150458/run.txt`：改过的克隆再做五方对账，0 处不符，共 14653 行（多的是 D4 那一行）。
+- 克隆和各步的索引都留在原处，审阅可以直接复查。审阅目录 `cdx-p2-review/` 和 codex-fz 都没有改动。
+
+### 文档
+
+- `codex-session-data-format.md`：
+  - §7.1：每列单独读，`ItemFilter` 的新字段；
+  - §7.3：类型列为空时怎么认；
+  - §7.4：`PartState`；
+  - §7.5：扫描时的 `unread`；
+  - §7.7：增量表、祖先检查、两路读；
+  - §7.8：r1 实测与反例。
+- `data-layer-design.md`：schema 13 一段。
+
+### 没改的、没测的
+
+- Python 比对：这轮没改 Claude 的代码路径（只动了 `codex/`、`index/codex*.rs` 和 `db.rs` 的版本号），按任务说明不重跑。
+- 同一线程在正在写的真实 `~/.codex` 上的行为仍只在 fixture 和克隆上模拟。
+- 冷缓存下 `check_prefix` 的耗时没有量。真实数据只有 4 个 fork，祖先没动时不查。

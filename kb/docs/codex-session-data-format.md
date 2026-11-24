@@ -185,15 +185,17 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 | `thread_history_projection_state` | `thread_id`、`next_rollout_ordinal`：Codex 已把 rollout 投影到哪一行 |
 
 - 连接同 §3。读之前用 `PRAGMA table_info` 核对这些列（`HistoryDb::missing_layout`），缺了就不读：阅读返回 `Unrecognized(缺的列)`，扫描保留各行原有的消息。
+- **每列单独读**：值的类型和 schema 不符（时间戳是文字、状态是 blob、`next_rollout_ordinal` 不是数），只有这个字段算未知，整条记录照读，一条坏记录不会让整批读取失败。不是数的 `next_rollout_ordinal` 当作线程不在投影表。不是数的 `rollout_ordinal` 在阅读顺序里没有位置：每次读和计数都带 `rollout_ordinal < 上限`，SQLite 比较时文字、blob、null 都不满足，所以这样的条目或回合既不读也不计。
 - 一条线程（连同 fork 的祖先部分）在一个读事务里读完（`HistoryDb::read_view`），回合、条目和投影进度来自同一个快照。
 - 自己的条目只读到投影的 `next_rollout_ordinal` 之前，之后的等 Codex 投影完、下次扫描再读。
-- 要一页一页读的调用方用 `HistoryDb::items(thread, ItemFilter { after, below, updated_since, types }, limit)`，按序号升序，下一页的 `after` 是这一页最后一条的序号。
+- 要一页一页读的调用方用 `HistoryDb::items(thread, ItemFilter { after, below, changed_since, types }, limit)`，按序号升序，下一页的 `after` 是这一页最后一条的序号。`types` 同时取类型列为空串的条目，由 JSON 的 `type` 决定它是什么（§7.3）。`changed_since` 取这个序号起新增（`rollout_ordinal`）或被改（`updated_at_ordinal`）的条目，两部分各走自己的索引（§7.7）。
 
 冻结副本（`cdx-p1-verify/codex-fz`）：
 - 库 723 MB，693 个线程有回合。
 - 回合状态：`completed` 1526、`interrupted` 30、`failed` 22、`inProgress` 1。
 - 条目类型：`commandExecution` 69732、`reasoning` 42715、`agentMessage` 10129、`fileChange` 8652、`userMessage` 2691、`imageView` 2241、`sleep` 1225、`contextCompaction` 423、`subAgentActivity` 151、`webSearch` 85、`collabAgentToolCall` 52、`mcpToolCall` 41、`plan` 3。
 - `reasoning` 的 `summary` 全是空的，所以没有 thinking 行。
+- 所有条目都有类型列，时间戳都是整数；类型列为空串（schema 默认值）、文字时间戳的情况是返工 r1 照审阅造的数据验证的。
 - `item_type` 列在 `item_json` 之后。按类型过滤时，SQLite 要沿着命令输出的溢出页走到这一列，页缓存是冷的时候等于把库读一遍（§7.8 的冷扫 4.3 s 里读占 2.7 s）。
 
 ### 7.2 阅读顺序与卡片
@@ -217,6 +219,8 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 ### 7.3 条目类型
 
 每个字段单独读（同 §1.2 的做法）：类型不对、或者是读不了的数（`1e400`），只有这个字段算未知。`item_json` 不是对象时，这条按 `item_type` 显示，原文放进 `item_json` 字段，计入 `skipped_lines`。
+
+类型以 `item_type` 列为准；列是空串（它的默认值）时用 JSON 的 `type`（`Item::parse`）。阅读、导出、索引都经 `Item::parse`，索引的按类型过滤也取空串的条目（`coalesce(CAST(item_type AS TEXT), '') IN ('', …)`，与读取器读这一列的方式相同），所以三处认的是同一个类型。
 
 | `item_type` | 卡片里 | 进索引 |
 |---|---|---|
@@ -246,6 +250,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
     - 祖先没有基点：停，不算缺。
   - 没有基点的 fork（带父线程上下文生成的子线程）没有前缀：它拿到的上下文只在它的 rollout 里。
 - **读时**：`SessionSummary::history_view()` 给出 `HistoryView { thread, prefix, gap }`。每个祖先读 `below` 之前的回合和条目，再读自己的。读的时候祖先已没有回合，就记 `Missing`，丢掉它和更老的部分。
+- **祖先部分的状态**（`history::PartState`，读时在同一个读事务里记下）：祖先当时的投影 `next`（整条线程的，不截到基点）、基点前的条目数和回合数。增量怎么用它见 §7.7。
 - 冻结副本：fork 7 个。4 个有基点，前缀长 1–4（一条连续 fork 的链）；3 个是没有基点的子线程。没有缺段。
 
 ### 7.5 读不了的原因（`model::Unreadable`）
@@ -258,6 +263,8 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 | `Gone` | 行说在，读时历史库已没有它的回合 |
 | `Unavailable(原因)` | 打不开、被锁（`Codex holds it locked`）等 |
 | `Unrecognized(缺的列)` | 表结构不是这个版本认识的 |
+
+扫描时同样的情况不删任何行，原因写进 `CodexScanReport::conversations.unread`：打不开（被锁、不是数据库）时是 `HistoryDb::open` 的错误链（含库的路径），缺列时是「路径 lacks 列」，读的过程中 SQLite 出错时是那条错误。
 
 `Locator::reader()` 只对历史库里有的 Codex 行（`in_history_db`，非历史行）给 `Reader::CodexHistory`，其余的 Codex 行仍是 `Unsupported`，原因由 `Locator::unreadable()` 给出。app 暂时把 `CodexHistory` 当作 `Unsupported`。
 
@@ -274,18 +281,24 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 ### 7.7 增量
 
-`codex_history` 每线程一行 `HistoryMark`（JSON）：读的视图、当时投影的 `next`、前缀各祖先当时的投影进度（`prefix_next`，以 `below` 为上限）、自己条目总数、最大阅读键、`prompt` 行数、首末输入、改过的文件。扫描在写事务外读（`prepare`），在事务里写，和 Codex 行受同一个 `codex_version` 守卫。
+`codex_history` 每线程一行 `HistoryMark`（JSON）：读的视图、当时投影的 `next`、前缀各祖先部分当时的状态（`prefix: Vec<PartState>`，§7.4）、自己条目总数、最大阅读键、`prompt` 行数、首末输入、改过的文件。扫描在写事务外读（`prepare`），在事务里写，和 Codex 行受同一个 `codex_version` 守卫。
 
 | 情况 | 做法 |
 |---|---|
-| 视图、`prefix_next`、`next` 都没变 | 不读 |
-| `next` 变大 | 只读 `updated_at_ordinal ≥ 旧 next` 的可索引条目（`userMessage`、`agentMessage`、`reasoning`、`fileChange`），追加新行 |
-| 追加时：条目总数对不上（`现在 ≠ 记的 + 新增`，即旧条目没了）、读到旧序号的条目被改、条目的回合不在表里、新行的阅读键不大于已有的最大键（较早回合迟到的回复） | 整条重读 |
-| `next` 变小、线程不在投影表、视图变了（fork 链变了或祖先投影追上来） | 整条重读 |
+| 视图、`next` 没变，祖先的投影也都没动 | 不读 |
+| `next` 变大 | 只读这个序号起的可索引条目（`userMessage`、`agentMessage`、`reasoning`、`fileChange`，加类型列为空串的）：`rollout_ordinal ≥ 旧 next` 的是新增，`updated_at_ordinal ≥ 旧 next` 且序号更早的是被改。新增的用 `rollout_ordinal` 选，也用它计数，所以用默认更新序号 0 写入的新条目也会选到。追加新行 |
+| 追加时：条目总数对不上（`现在 ≠ 记的 + 新增`，即旧条目没了）、读到被改的旧条目、条目的回合不在表里、新行的阅读键不大于已有的最大键（较早回合迟到的回复） | 整条重读 |
+| `next` 变小、线程不在投影表、视图变了（fork 链变了） | 整条重读 |
+| fork 的祖先投影动了（`HistoryDb::check_prefix`）：基点前的条目数或回合数变了，或基点前有条目的 `updated_at_ordinal ≥ 记号里祖先的 next` | 整条重读（多层 fork 的每个祖先都查） |
+| fork 的祖先投影动了，但基点前什么都没变 | 不读，只把记号里的祖先状态改成现在的（`HistoryUpdate::Mark`），下次从这里比 |
 | 行不再是 `CodexHistory`（历史库没了这个线程） | 删掉它的消息和记号 |
-| 历史库这次读不了，或状态库降级 | 什么都不动（`HistoryScan::unread` 记原因） |
+| 历史库这次打不开、读不了，或状态库降级 | 什么都不动（`HistoryScan::unread` 记原因，§7.5） |
 
-整条重读替换这个线程的全部行。追加只插新行，不重排、不改旧行，所以结果与重读一致（`codex_history.rs` 的 `full_and_incremental_reads_agree_at_every_cut` 逐个序号验证）。行上的输入条数等事实在算指纹前从记号写上（§4），没有记号时用 P1 的 `history.jsonl` 规则。`Db::clear_all` 连消息一起清空 `codex_history`，重建后整条重读。
+祖先投影没动时不查祖先部分：条目只会随 Codex 投影的新 rollout 行而改，改它的那一行的序号就是新的 `updated_at_ordinal`，所以它一定不小于读时的祖先 `next`。查的时候按 `updated_at_ordinal` 的索引找候选（SQL 里写 `+rollout_ordinal`，免得 SQLite 改走序号索引、把基点前每条的 JSON 都读一遍）。
+
+增量读的两部分各走自己的索引：新增按 `(thread_id, rollout_ordinal)`，被改按 `(thread_id, updated_at_ordinal)`，用 `UNION ALL` 合起来按序号排。e0261be 的写法只有一个条件，SQLite 会走序号索引、把线程在 `next` 之前的每条都读一遍（`updated_at_ordinal` 在 `item_json` 之后）。
+
+整条重读替换这个线程的全部行。追加只插新行，不重排、不改旧行，所以结果与重读一致：`codex_history.rs` 的 `full_and_incremental_reads_agree_at_every_cut` 逐个序号验证，`appends_and_changes_in_place_are_read_as_a_new_index_reads_them` 做普通追加、默认更新序号的追加、原位修改三种的差分，`an_ancestor_s_item_changed_before_the_base_reads_its_forks_again` 验证两层 fork。行上的输入条数等事实在算指纹前从记号写上（§4），没有记号时用 P1 的 `history.jsonl` 规则。`Db::clear_all` 连消息一起清空 `codex_history`，重建后整条重读。
 
 ### 7.8 实测
 
@@ -296,5 +309,8 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - 14652 行（`prompt` 3948、`reply` 10704），693 个记号，索引 33 MB。
 - 逐线程对账：`prompt` 行 = `user_msg_count` = 编号卡 = 导出的 `<user>` = SQL 直接数的 `userMessage`（含前缀），693 个线程 0 处不符；每行都在卡片上找得到位置。
 - 读全部 693 个线程的对话热缓存 1.8 s，最慢一条 0.04–0.11 s。
+- 返工 r1（schema 13）重跑：冷扫 3.6 s（读 2.3 s、写 1.2 s），无变化重扫 0.025 s，行数、记号数、对账结果与上面相同。
 
 加上冻结的 Claude 副本时，索引从 343.9 MiB 增到 371.9 MiB。
+
+审阅的四个反例（`real_codex_counterexamples`，在冻结副本的克隆上依次造出）每步之后增量索引与新建索引逐行相同，改过的文字 FTS 命中数也相同：D1 改祖先基点前的回答，祖先和 4 个 fork 整条重读（0.53 s）；D2 让基点前的输入类型列为空，同样 5 条；D3 文字的 `created_at_ms`，那条线程照常整读；D4 用默认更新序号追加一条回答，追加 1 行。改完的克隆再做逐线程对账仍是 0 处不符。
