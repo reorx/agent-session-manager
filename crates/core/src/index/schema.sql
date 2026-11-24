@@ -74,11 +74,13 @@ CREATE INDEX sessions_native ON sessions(native_id);
 
 -- A Codex row's facts the session columns have no place for (model::CodexThread as JSON), with
 -- the fingerprint of the row as the scan built it: a scan rewrites only the rows whose
--- fingerprint changed (index::codex).
+-- fingerprint changed (index::codex). Db::clear_all keeps these rows (a rebuild that cannot read
+-- Codex must not empty them); the next scan that reads Codex settles them.
 CREATE TABLE codex_threads (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   fingerprint TEXT NOT NULL,
-  data TEXT NOT NULL
+  data TEXT NOT NULL,
+  meta_path TEXT                        -- the rollout whose first line gave the facts; NULL until one was read
 ) WITHOUT ROWID;
 
 CREATE TABLE session_tool_counts (

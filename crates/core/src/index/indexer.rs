@@ -123,7 +123,7 @@ impl Indexer {
     pub fn scan_streaming(&self, db: &mut Db, emit: &mut dyn FnMut(ScanEvent)) -> Result<ScanReport> {
         let started = Instant::now();
         let mut report = ScanReport::default();
-        let roots = self.roots()?;
+        let (roots, codex_root) = self.roots()?;
         check_roots(db, &roots)?;
         let discovered = discover_all(&self.claude, self.favorites.as_ref())?;
         let files = discovered.sessions; let subagents = discovered.subagents;
@@ -165,7 +165,11 @@ impl Indexer {
             .collect::<Result<Vec<_>>>()?;
         report.elapsed_parse = t.elapsed();
         let (sessions, subagents): (Vec<&Parsed>, Vec<&Parsed>) = parsed.iter().partition(|p| p.file.agent.is_empty());
-        let codex = self.codex.as_ref().map(|dir| super::codex::prepare(dir, db)).transpose()?;
+        let codex = match (&self.codex, codex_root) {
+            (Some(dir), Some(Ok(root))) => Some(super::codex::prepare(dir, db, root)?),
+            (Some(_), Some(Err(why))) => Some(super::codex::Prepared::unreachable(why)),
+            _ => None,
+        };
 
         let mut done = report.files_unchanged;
         let t = Instant::now();
@@ -238,7 +242,8 @@ impl Indexer {
         Ok(db.meta("claude_root")?.is_some())
     }
 
-    /// Drop the whole index and scan again.
+    /// Drop the whole index and scan again; the Codex rows stay until a scan that reads Codex
+    /// settles them (`Db::clear_all`).
     pub fn rebuild(&self, db: &mut Db, progress: &mut dyn FnMut(&Progress)) -> Result<ScanReport> {
         db.clear_all()?;
         self.scan(db, progress)
@@ -246,15 +251,19 @@ impl Indexer {
 
     /// The directories a scan reads, with the `meta` key each is recorded under: a provider's
     /// data directory under `<provider>_root`, Claude's favorites under `favorites_root`. Codex's
-    /// only when this indexer reads it.
-    fn roots(&self) -> Result<Vec<(String, String)>> {
+    /// is apart: `None` when this indexer does not read it, an error (why) when it cannot be
+    /// resolved (a directory above it nobody may enter). Only Codex is left out of the scan then,
+    /// and its recorded home stays as it was: there is nothing to compare it with.
+    #[allow(clippy::type_complexity)]
+    fn roots(&self) -> Result<(Vec<(String, String)>, Option<std::result::Result<String, String>>)> {
         let canonical = |root: &std::path::Path| -> Result<String> { Ok(crate::config::canonical_root(root)?.to_string_lossy().into_owned()) };
         let favorites = self.favorites.as_ref().map(|f| canonical(f.root())).transpose()?.unwrap_or_default();
         let mut roots = vec![(root_key(Provider::Claude), canonical(self.claude.root())?), ("favorites_root".into(), favorites)];
-        if let Some(codex) = &self.codex {
-            roots.push((root_key(Provider::Codex), canonical(codex.root())?));
+        let codex = self.codex.as_ref().map(|codex| canonical(codex.root()).map_err(|e| format!("{}: {e:#}", codex.root().display())));
+        if let Some(Ok(root)) = &codex {
+            roots.push((root_key(Provider::Codex), root.clone()));
         }
-        Ok(roots)
+        Ok((roots, codex))
     }
 
     /// Sessions that exist only in history.jsonl (transcript gone or never indexed). Rows that
@@ -289,7 +298,7 @@ impl Indexer {
 }
 
 /// The `meta` key of a provider's data directory: `claude_root`.
-fn root_key(provider: Provider) -> String {
+pub(super) fn root_key(provider: Provider) -> String {
     format!("{}_root", provider.as_str())
 }
 

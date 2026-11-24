@@ -4,10 +4,12 @@
 //!
 //! Reading rules (probe `kb/sessions/2026-11-23-cdx-p1-probe.md`): only the top-level regular
 //! files named `<prefix>_<n>.sqlite` count, the highest `n` wins; open with
-//! `SQLITE_OPEN_READ_ONLY` and a short busy timeout. When that fails for another reason than a
-//! lock (a directory nobody may write, where a WAL database cannot get its `-shm` file) and no
-//! `-wal` file is beside it, the file is read as immutable. With a `-wal` file it cannot be read
-//! that way: what the log holds would be missed.
+//! `SQLITE_OPEN_READ_ONLY` and a short busy timeout. Only when that fails for another reason than
+//! a lock, in a directory this process cannot write (where a WAL database cannot get its `-shm`
+//! file, so nobody is writing it through SQLite), with no `-wal` file beside it, is the file read
+//! as immutable. With a `-wal` file it is not: what the log holds would be missed. Nor in a
+//! directory that can be written: there a failed connection may mean a write in progress (a
+//! journal to roll back), which an immutable read would see half done.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,11 +43,29 @@ pub fn find_db(dir: &Path, prefix: &str) -> Option<PathBuf> {
 /// A read-only connection to a Codex database (see the module's reading rules).
 pub fn open(path: &Path) -> Result<Connection> {
     match try_open(path, false) {
-        Err(e) if !crate::index::is_busy(&e) && !suffixed(path, "-wal").exists() => {
+        Err(e) if !crate::index::is_busy(&e) && !writable(directory_of(path)) && !suffixed(path, "-wal").exists() => {
             try_open(path, true).map_err(|again| again.context(format!("{e:#}")))
         }
         result => result,
     }
+}
+
+fn directory_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Whether this process may create files in `dir`.
+#[cfg(unix)]
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a NUL-terminated path that lives through the call
+    unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn writable(dir: &Path) -> bool {
+    std::fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly())
 }
 
 fn try_open(path: &Path, immutable: bool) -> Result<Connection> {
@@ -179,21 +199,30 @@ pub fn read_state(conn: &Connection) -> Result<Option<StateRead>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let threads = threads.into_iter().filter(|t| !t.id.is_empty()).collect();
-    let edges = match has_table(conn, "thread_spawn_edges")? {
-        true => conn
-            .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?
-            .query_map([], |r| Ok((text(&r.get(0)?).unwrap_or_default(), text(&r.get(1)?).unwrap_or_default())))?
-            .collect::<rusqlite::Result<_>>()?,
-        false => Vec::new(),
-    };
-    Ok(Some(StateRead { threads, edges, missing }))
+    Ok(Some(StateRead { threads, edges: read_edges(conn)?, missing }))
+}
+
+/// The (parent, child) pairs of `thread_spawn_edges`; none when the table, or a column of the two,
+/// is missing (the threads are read all the same).
+fn read_edges(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let have: HashSet<String> =
+        conn.prepare("SELECT name FROM pragma_table_info('thread_spawn_edges')")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    if !have.contains("parent_thread_id") || !have.contains("child_thread_id") {
+        return Ok(Vec::new());
+    }
+    let edges = conn
+        .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?
+        .query_map([], |r| Ok((text(&r.get(0)?).unwrap_or_default(), text(&r.get(1)?).unwrap_or_default())))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(edges)
 }
 
 fn thread_of(values: &[Value]) -> StateThread {
     let get = |name: &str| &values[COLUMNS.iter().position(|c| *c == name).unwrap()];
     let s = |name: &str| text(get(name));
     let n = |name: &str| int(get(name));
-    let ms = |millis: &str, secs: &str| n(millis).filter(|v| *v > 0).or_else(|| n(secs).filter(|v| *v > 0).map(|v| v * 1000));
+    // a time that is no date (0, or seconds past what milliseconds can hold) is not known
+    let ms = |millis: &str, secs: &str| n(millis).and_then(super::date_ms).or_else(|| n(secs).and_then(super::date_ms_of_secs));
     let state_updated_ms = ms("updated_at_ms", "updated_at");
     StateThread {
         id: s("id").unwrap_or_default(),

@@ -102,8 +102,10 @@ also when the other directory's build was written while it waited for the lock.
 
 The same holds for Codex: each refresh also reads the Codex home (`$ASM_CODEX_DIR`, else
 `$CODEX_HOME`, else `~/.codex`, read only), and an index built from one Codex home refuses
-another the same way. While Codex support is being added, every command answers from Claude's
-sessions only: Codex threads are indexed but never listed, counted or matched.
+another the same way. A Codex home that cannot be read (missing, locked by Codex, a directory
+above it nobody may enter) fails no command: the refresh leaves the Codex threads as they were.
+While Codex support is being added, every command answers from Claude's sessions only: Codex
+threads are indexed but never listed, counted or matched.
 
 Several `asm` commands may run at once (an agent often starts them in parallel) next to the app:
 each refresh writes a file only if no other one indexed it since it looked, so nothing is indexed
@@ -1100,7 +1102,7 @@ asm index [--rebuild]
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
-| `--rebuild` | — | off | Drop everything and index all files again |
+| `--rebuild` | — | off | Drop everything and index all files again (Codex threads it cannot read this time stay as they were, unless the Codex home changed) |
 
 Output: one line of scan counts and timings, one line of index totals. Fails (exit 1) when the
 app or another `asm` holds the write lock (on an index no scan has gone through yet, it first waits up to 60

@@ -17,7 +17,7 @@ CREATE TABLE threads (
   git_branch TEXT,
   facts TEXT NOT NULL,                  -- JSON: model::CodexThread as last seen
   facts_from TEXT NOT NULL,             -- 'state' | 'rollout': a rollout's facts never replace the state database's
-  seen_at INTEGER NOT NULL              -- unix ms of the scan that wrote it
+  seen_at INTEGER NOT NULL              -- unix ms the scan that wrote it began reading Codex: an earlier read never replaces a later one
 ) WITHOUT ROWID;
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);

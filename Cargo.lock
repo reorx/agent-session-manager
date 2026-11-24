@@ -120,6 +120,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "directories",
+ "libc",
  "memchr",
  "memmap2",
  "predicates",

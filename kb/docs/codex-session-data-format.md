@@ -60,7 +60,12 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 
 ## 3. 只读连接
 
-`codex/store.rs::open`：`SQLITE_OPEN_READ_ONLY | URI`，`busy_timeout` 500 ms，开完先跑一条查询确认能读。失败且不是「忙」、库旁边没有 `-wal` 时，改用 `file:…?immutable=1` 再开（只读目录里的 WAL 库没有 `-shm` 时只有这样能读）。有 `-wal` 时 `immutable` 会看不到 WAL 里的新数据，所以不这么做，报告这个库读不了。
+`codex/store.rs::open`：先开普通只读连接，`SQLITE_OPEN_READ_ONLY | URI`，`busy_timeout` 500 ms，开完先跑一条查询确认能读。目录不可写、但旁边已有可读的 `-wal` / `-shm` 时，它照样能读，WAL 里还没写回的数据也读得到。它失败时，只有同时满足三条才改用 `file:…?immutable=1` 再开：不是「忙」；库所在目录本进程不可写（`access(W_OK)`；这种目录里 WAL 库建不了 `-shm`，也就没人能通过 SQLite 写它）；旁边没有 `-wal`。只读目录里没有 `-shm` 的 WAL 库，只有这样能读。
+
+另外两种情况不用 `immutable`，直接报告这个库读不了（`CodexState::Degraded`）：
+
+- 有 `-wal`：`immutable` 会漏掉 WAL 里的数据。
+- 目录可写：普通连接在这里失败，可能是写到一半，比如回滚日志模式下 Codex 中途停下，留下待回滚的 `-journal`，只读连接回滚不了，报 `SQLITE_READONLY_ROLLBACK`。`immutable` 会忽略日志，把没写完的页当真读进来。
 
 已知副作用：WAL 库没有 `-shm` / `-wal`、目录可写时，只读连接会创建这两个文件并留下（SQLite 的行为，probe 已接受）。不要用系统 `sqlite3`（3.51）验证 ASM 的读取行为，它对同一个库的结果和 rusqlite 捆绑的 3.53 不同。
 
@@ -72,7 +77,7 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 
 **标题**：`threads.name` > `session_index.jsonl` 的名字 > 客户端标题（只在它不等于首条消息时）；都没有时界面按首条输入显示；连首条输入都没有的子线程用昵称。首条输入取 `first_user_message`，没有时取 `history.jsonl` 的第一条。末条输入和输入条数来自 `history.jsonl`。
 
-**时间**：开始 = `created_at_ms`；更新 = `recency_at_ms`（没有时 `updated_at`）。降级行（只有 rollout）的更新时间是文件修改时间；历史行取账本记下的时间与最后一条输入的较晚者。
+**时间**：开始 = `created_at_ms`；更新 = `recency_at_ms`（没有时 `updated_at`）。不是日期的值按不知道处理：0、负数、9999 年以后，以及乘 1000 会溢出的秒数（`codex::date_ms`）。毫秒列不是日期时退回秒列；`history.jsonl` 里时间不是日期的行，和解析不了的行一样跳过。降级行（只有 rollout）的更新时间取线程活动的证据：最后一条输入、首行的创建时间，两者取较晚。两者都没有就是不知道（`updated_at = 0`），不用文件修改时间，因为压缩、复制、迁移 rollout 都会改它。历史行取账本记下的时间与最后一条输入的较晚者。
 
 **Kind**（`session::codex_kind`，按序第一个成立的）：
 
@@ -84,7 +89,7 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 
 历史行一律 `history`。冻结副本：cli 625、subagent 22、app-server 41、exec 1、history 386。
 
-**关系**：`parent_id` 依次取 `thread_spawn_edges`、结构化 `source` 里的 `parent_thread_id`、首行的 `parent_thread_id`；父线程的 `subagent_count` 是指向它的子线程数。`forked_from` 来自首行。
+**关系**：`parent_id` 依次取 `thread_spawn_edges`、结构化 `source` 里的 `parent_thread_id`、首行的 `parent_thread_id`；父线程的 `subagent_count` 是指向它的子线程数。`forked_from` 来自首行。`thread_spawn_edges` 的两列单独探测，缺表或缺列时没有这部分关系，线程照常读。
 
 **内容在哪**（`Locator::codex_holdings`）：rollout 在不在、什么形态（`Plain` / `Compressed`）、是否在 `archived_sessions/`、历史库有没有它、`history.jsonl` 有没有它的输入、是否收藏（Codex 这一期没有收藏）。`Locator::original_file` 是 rollout 路径（Finder 里显示用）。
 
@@ -103,17 +108,21 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 
 一次扫描先在写事务外读 Codex（`prepare`），再在 Claude 之后、同一个事务里写（`write`）。
 
-- 指纹：行按这次建出的样子（`SessionSummary` 的 JSON）算 FNV-1a 64，存 `codex_threads.fingerprint`；不变的行不写、不发事件。指纹含 rollout 大小，所以正在写的线程每次扫描都会重写一次。
-- rollout 首行：已存的事实里 rollout 路径与这次定位到的相同就不重读，只读新线程和换了位置的。
-- 状态库被锁（busy）：Codex 行这次一律不动（`CodexState::Locked`）。
+- 指纹：行按这次建出的样子（`SessionSummary` 的 JSON）算 FNV-1a 64，存 `codex_threads.fingerprint`。指纹不变、读首行的 rollout 也不变的行不写、不发事件。在事务里和索引当时的行比，不和 `prepare` 读到的比，因为中间可能有别的扫描写过。指纹含 rollout 大小，所以正在写的线程每次扫描都会重写一次。
+- rollout 首行：`codex_threads.meta_path` 记首行事实读自哪个 rollout。它与这次定位到的相同就不重读；读失败（文件刚建、首行还没写完、文件损坏）时为空，下次扫描再读，直到读到为止。所以增量扫描和重建得到的 fork 关系一样。
+- 状态库被锁（busy），或 Codex 根解析不了（上层目录不可进入，`CodexState::Unreachable`）：Codex 行这次一律不动（`CodexState::Locked` / `Unreachable`）。根解析不了时 Claude 照常扫描，索引里记的 `codex_root` 也不动；等根能解析了照常比对，换了根仍然拒绝。
 - 状态库缺失或读不了：只从 rollout 首行补索引里还没有的线程（`CodexState::Degraded`），已有的行不改不删。
-- 删除：只有读到了状态库、而且 `history.jsonl` 读成功的扫描，才删两边都没有的线程的行；删后没有会话、也没有 Claude 目录名的项目一起删。
-- 索引 `meta` 记 `codex_root`；换了 Codex 根要换索引或重建。不读 Codex 的扫描（app 这一期）不碰 Codex 行。
+- `session_index.jsonl` 读失败（不是不存在）：每行保留它原来的标题，没有行时用账本记的。文件不存在算没有名字，Codex 第一次改名才建它。
+- `history.jsonl` 读失败，或者索引里已有来自它的输入、它却不在了：每行保留原来的首末输入与条数，这次不建历史行，也不删任何行。首次扫描、或索引里没有来自它的输入时，文件不存在就算没有输入，照常建状态库的行。
+- 删除：只有读到了状态库、而且确实读到了 `history.jsonl` 的扫描（见上一条），才删两边都没有的线程的行；删后没有会话、也没有 Claude 目录名的项目一起删。
+- 重建（`Db::clear_all`）保留 Codex 行和它们所在的项目，清空 `meta_path`，把 `codex_root` 转存为 `codex_root_before_rebuild`。来源被锁、读不了或 `history.jsonl` 不在时，重建不会先清空再写进零行。下一次读 Codex 的扫描收尾：同一个根就在保留的行上照常增量，首行全部重读；根解析不了就保留这些行并恢复 `codex_root`；换成另一个根就先删掉保留的行，哪怕新根这次读不了。
+- 两次扫描同时读 Codex（app 和 `asm`，或两个 `asm`）：`prepare` 开始读的时刻（Unix ms）记在索引 `meta.codex_observed_at`。写的时候如果索引里已有更晚读到的结果，这次的 Codex 部分整个不写（`CodexScanReport::superseded`），Claude 部分照常。
+- 索引 `meta` 记 `codex_root`；换了 Codex 根要换索引或重建。不读 Codex 的扫描（app 这一期）不碰 Codex 行，它的重建也保留 Codex 行。
 
 冻结副本上只扫 Codex：冷扫 0.23 s（1075 行，读 686 个 rollout 首行），无变化重扫 0.05–0.08 s。
 
 ## 6. ASM 的 Codex 账本
 
-`usage-ledger-codex.sqlite`，在索引同目录（`claude::paths::codex_ledger_path`），表结构在 `crates/core/src/codex/ledger.sql`，版本 `CODEX_LEDGER_VERSION`（1），比本版本新的库不打开（这一期不写它，Codex 行照常建）。`threads` 一线程一行：项目路径、工作目录、标题、首条输入、开始与更新时间、模型、CLI 版本、分支、完整的 `CodexThread`（`facts`），以及事实来自状态库还是 rollout。来自状态库的覆盖旧值，来自 rollout 的只在没有时插入；只增改不删。写在索引事务提交前。损坏时改名为 `usage-ledger-codex.corrupt-<时间>.sqlite` 再新建。
+`usage-ledger-codex.sqlite`，在索引同目录（`claude::paths::codex_ledger_path`），表结构在 `crates/core/src/codex/ledger.sql`，版本 `CODEX_LEDGER_VERSION`（1），比本版本新的库不打开（这一期不写它，Codex 行照常建）。`threads` 一线程一行：项目路径、工作目录、标题、首条输入、开始与更新时间、模型、CLI 版本、分支、完整的 `CodexThread`（`facts`），以及事实来自状态库还是 rollout。`seen_at` 是写这一行的扫描开始读 Codex 的时刻。来自状态库的事实，覆盖来自 rollout 的，也覆盖读得同样早或更早的状态库事实。app 和 `asm` 的索引共用这份账本，两次扫描交错提交时，以后读到的为准，与谁后提交无关。来自 rollout 的只在没有时插入；只增改不删。只写与账本现有内容不同的行，写在索引事务提交前。损坏时改名为 `usage-ledger-codex.corrupt-<时间>.sqlite` 再新建。
 
 用途：线程被删后的历史行、索引重建后，都从这里恢复项目、标题和元数据（S5）。它不存对话内容，也还不存用量（P3 的事）。

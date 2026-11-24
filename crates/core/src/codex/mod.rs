@@ -17,3 +17,17 @@ pub mod side;
 pub mod store;
 
 pub use paths::CodexDir;
+
+/// The last millisecond a time in Codex's files can stand for (9999-12-31): past it, or before
+/// 1970, a value is no date. Seconds that large would also overflow as milliseconds.
+const LAST_MS: i64 = 253_402_300_799_999;
+
+/// Unix ms `ms`, when it is a date.
+pub(crate) fn date_ms(ms: i64) -> Option<i64> {
+    (1..=LAST_MS).contains(&ms).then_some(ms)
+}
+
+/// Unix seconds `secs` in ms, when they are a date.
+pub(crate) fn date_ms_of_secs(secs: i64) -> Option<i64> {
+    secs.checked_mul(1000).and_then(date_ms)
+}

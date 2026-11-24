@@ -6,10 +6,15 @@
 //!   still has (Codex deleted it; ASM's Codex ledger gives back what it knew of it);
 //! - a row is rewritten only when what it was built from changed (`codex_threads.fingerprint`):
 //!   a rename, new activity, the rollout compressed or archived (same row, new location);
-//! - when the state database is locked, the scan leaves every Codex row as it is; when it is
-//!   missing or unreadable, it adds the threads the index lacks from their rollouts' first lines
-//!   and changes nothing else; only a scan that read it, and read `history.jsonl`, removes the
-//!   rows of threads gone from both.
+//! - what a scan could not read leaves the rows as they are. A state database held locked, or a
+//!   Codex home out of reach, changes no row; a state database missing or unreadable adds the
+//!   threads the index lacks from their rollouts' first lines and changes nothing else; a names
+//!   file or a `history.jsonl` that could not be read leaves each row the name or the prompts it
+//!   had. Only a scan that read both the state database and `history.jsonl` removes the rows of
+//!   the threads gone from both. A rebuild keeps the Codex rows to this end (`Db::clear_all`);
+//! - of two scans that read Codex at once, the later read stands: the write of a scan that read
+//!   before the last one this index committed is dropped (`OBSERVED_AT`), and the Codex ledger,
+//!   which other indexes beside this one share, keeps each thread's facts of its latest read.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,15 +23,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 
-use super::db::{Db, is_busy};
-use super::indexer::{ScanEvent, emit_session};
+use super::db::{CODEX_ROOT_BEFORE_REBUILD, CodexStored, Db, ListFilter, is_busy};
+use super::indexer::{ScanEvent, emit_session, root_key};
 use crate::codex::CodexDir;
 use crate::codex::ledger::LedgerThread;
 use crate::codex::paths::RolloutFiles;
 use crate::codex::rollout::{SessionMeta, read_session_meta, structured_parent};
 use crate::codex::side::{Prompt, read_history, read_session_index};
 use crate::codex::store::{self, StateRead, StateThread};
-use crate::model::{CodexSource, CodexThread, Origin, ResumeBlocker, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT};
+use crate::model::{
+    CodexSource, CodexThread, Origin, Provider, ResumeBlocker, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT,
+};
+
+/// The `meta` key of when the latest scan whose Codex part this index committed began reading
+/// Codex's files (unix ms).
+const OBSERVED_AT: &str = "codex_observed_at";
 
 /// What a scan could make of Codex's state database.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,6 +47,10 @@ pub enum CodexState {
     Read,
     /// No Codex home: nothing read, no row changed.
     NoRoot,
+    /// The Codex home could not be reached (why: a directory above it nobody may enter): nothing
+    /// read, no row changed. Claude's part of the scan goes on as usual, and the index still
+    /// refuses another Codex home once this one can be reached again.
+    Unreachable(String),
     /// Codex held it locked past the wait: no row changed; the next scan catches up.
     Locked,
     /// Missing or unreadable (why): the threads the index lacked were added from their rollouts'
@@ -55,6 +70,9 @@ pub struct CodexScanReport {
     pub written: usize,
     /// Rows removed: their thread is gone from the state database and from `history.jsonl`.
     pub removed: usize,
+    /// Another scan, which read Codex's files later, committed first: this one wrote nothing of
+    /// Codex (its rows would be older than the index's).
+    pub superseded: bool,
     pub elapsed: Duration,
 }
 
@@ -62,91 +80,188 @@ pub struct CodexScanReport {
 pub(super) struct Prepared {
     report: CodexScanReport,
     started: Instant,
+    /// Unix ms this scan began reading Codex's files; `None` when it read none (no row is
+    /// written then).
+    observed_at: Option<i64>,
+    /// The Codex home as the index records it; `None` when it could not be resolved.
+    root: Option<String>,
     rows: Vec<SessionSummary>,
+    /// The rollout each row's first-line facts came from.
+    meta_paths: HashMap<String, PathBuf>,
     /// Every Codex row of the index not among `rows` is removed.
     authoritative: bool,
     /// Only the rows the index lacks are written (a degraded read).
     only_new: bool,
-    stored: HashMap<String, (String, CodexThread)>,
-    ledger_ids: HashSet<String>,
+    /// ASM's Codex ledger as it was read.
+    ledger: HashMap<String, LedgerThread>,
+}
+
+impl Prepared {
+    fn nothing_read(root: Option<String>, state: CodexState, started: Instant) -> Prepared {
+        Prepared {
+            report: CodexScanReport { state, ..Default::default() },
+            started,
+            observed_at: None,
+            root,
+            rows: Vec::new(),
+            meta_paths: HashMap::new(),
+            authoritative: false,
+            only_new: false,
+            ledger: HashMap::new(),
+        }
+    }
+
+    /// The Codex part of a scan that could not resolve the Codex home (why).
+    pub(super) fn unreachable(why: String) -> Prepared {
+        Prepared::nothing_read(None, CodexState::Unreachable(why), Instant::now())
+    }
 }
 
 /// Codex's files and ASM's records of them, read once per scan.
 struct Inputs<'a> {
     dir: &'a CodexDir,
-    prompts: HashMap<String, Vec<Prompt>>,
-    names: HashMap<String, String>,
+    /// The prompts of `history.jsonl` by thread; `None` when it could not be read, or is gone
+    /// from a home whose prompts the index has (each row keeps the prompts it had).
+    prompts: Option<HashMap<String, Vec<Prompt>>>,
+    /// The names of `session_index.jsonl`; `None` when it could not be read (each row keeps the
+    /// name it had).
+    names: Option<HashMap<String, String>>,
+    /// The rows the index has, for what could not be read; empty when everything was.
+    known: HashMap<String, SessionSummary>,
     /// The threads the history database has; `None` when it could not be read (the rows keep
     /// what they had).
     history_db: Option<HashSet<String>>,
     files: RolloutFiles,
-    stored: &'a HashMap<String, (String, CodexThread)>,
-    ledger: HashMap<String, LedgerThread>,
+    stored: &'a HashMap<String, CodexStored>,
+    ledger: &'a HashMap<String, LedgerThread>,
+}
+
+/// What `history.jsonl` says of a thread.
+#[derive(Default)]
+struct PromptFacts {
+    first: Option<String>,
+    last: Option<String>,
+    /// Unix ms of the last prompt, when known.
+    last_at: Option<i64>,
+    count: u32,
+    /// Whether it has any prompt of the thread.
+    any: bool,
 }
 
 impl Inputs<'_> {
     fn in_history_db(&self, id: &str) -> bool {
         match &self.history_db {
             Some(ids) => ids.contains(id),
-            None => self.stored.get(id).is_some_and(|(_, t)| t.in_history_db),
+            None => self.stored.get(id).is_some_and(|s| s.thread.in_history_db),
+        }
+    }
+
+    /// The name thread `id` has in `session_index.jsonl`. When that could not be read: the title
+    /// its row had, else the one the Codex ledger kept.
+    fn indexed_name(&self, id: &str) -> Option<String> {
+        match &self.names {
+            Some(names) => names.get(id).cloned(),
+            None => match self.known.get(id) {
+                Some(s) => s.title.clone(),
+                None => self.ledger.get(id).and_then(|l| l.title.clone()),
+            },
+        }
+    }
+
+    /// Thread `id`'s prompts. When `history.jsonl` could not be read: what its row had.
+    fn prompt_facts(&self, id: &str) -> PromptFacts {
+        let Some(all) = &self.prompts else {
+            let Some(s) = self.known.get(id) else { return PromptFacts::default() };
+            return PromptFacts {
+                first: Some(s.first_prompt.clone()).filter(|p| !p.is_empty()),
+                last: s.last_prompt.clone(),
+                last_at: None,
+                count: s.user_msg_count,
+                any: s.codex.as_ref().is_some_and(|t| t.input_history),
+            };
+        };
+        let prompts = all.get(id).map(Vec::as_slice).unwrap_or_default();
+        PromptFacts {
+            first: prompts.first().map(|p| p.text.clone()),
+            last: prompts.last().map(|p| p.text.clone()),
+            last_at: prompts.last().map(|p| p.ts),
+            count: prompts.len() as u32,
+            any: all.contains_key(id),
         }
     }
 }
 
-/// Read Codex's data (outside the write transaction).
-pub(super) fn prepare(dir: &CodexDir, db: &Db) -> Result<Prepared> {
+/// Read Codex's data (outside the write transaction). `root`: the Codex home as the index
+/// records it.
+pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared> {
     let started = Instant::now();
-    let stored = db.codex_rows()?;
-    let mut p = Prepared {
-        report: CodexScanReport::default(),
-        started,
-        rows: Vec::new(),
-        authoritative: false,
-        only_new: false,
-        stored,
-        ledger_ids: HashSet::new(),
+    let observed_at = chrono::Utc::now().timestamp_millis();
+    // the rows a rebuild kept are of another home: this scan starts from none (`settle_rebuild`)
+    let other_home = db.meta(CODEX_ROOT_BEFORE_REBUILD)?.is_some_and(|before| before != root);
+    let stored = match other_home {
+        true => HashMap::new(),
+        false => db.codex_rows()?,
     };
     if !dir.root().is_dir() {
-        p.report.state = CodexState::NoRoot;
-        return Ok(p);
+        return Ok(Prepared::nothing_read(Some(root), CodexState::NoRoot, started));
     }
     let (db_dir, _) = dir.db_dir();
     let state = match read_state_db(&db_dir) {
-        Err(e) if is_busy(&e) => {
-            p.report.state = CodexState::Locked;
-            return Ok(p);
-        }
+        Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), CodexState::Locked, started)),
         result => result,
     };
     let ledger = db.codex_ledger_threads()?;
-    p.ledger_ids = ledger.keys().cloned().collect();
-    let history = read_history(&dir.history_file());
-    let history_read = history.is_ok();
+    let had_prompts = stored.values().any(|s| s.thread.input_history);
+    let prompts = match read_history(&dir.history_file()) {
+        Ok(Some(prompts)) => Some(prompts),
+        // none typed yet; unless the index has prompts from it, and it is only away for now
+        Ok(None) if !had_prompts => Some(HashMap::new()),
+        _ => None,
+    };
+    let names = read_session_index(&dir.session_index_file()).ok();
+    let known = match (prompts.is_none() || names.is_none()) && !other_home {
+        true => {
+            let rows = db.list_sessions(&ListFilter { provider: Some(Provider::Codex), ..Default::default() })?;
+            rows.into_iter().map(|s| (s.id.native().to_string(), s)).collect()
+        }
+        false => HashMap::new(),
+    };
     let inputs = Inputs {
         dir,
-        prompts: history.unwrap_or_default(),
-        names: read_session_index(&dir.session_index_file()).unwrap_or_default(),
+        prompts,
+        names,
+        known,
         history_db: store::find_db(&db_dir, "thread_history").and_then(|path| store::open(&path).and_then(|c| store::history_threads(&c)).ok().flatten()),
         files: RolloutFiles::find(dir),
-        stored: &p.stored,
+        stored: &stored,
+        ledger: &ledger,
+    };
+    let (built, state) = match state {
+        Ok(state) => (rows_from_state(state, &inputs), CodexState::Read),
+        Err(e) => (rows_from_rollouts(&inputs), CodexState::Degraded(format!("{e:#}"))),
+    };
+    let authoritative = state == CodexState::Read && inputs.prompts.is_some();
+    drop(inputs);
+    Ok(Prepared {
+        only_new: state != CodexState::Read,
+        report: CodexScanReport { state, threads: built.threads, history_only: built.history_only, ..Default::default() },
+        started,
+        observed_at: Some(observed_at),
+        root: Some(root),
+        rows: built.rows,
+        meta_paths: built.meta_paths,
+        authoritative,
         ledger,
-    };
-    let (rows, state, threads, history_only) = match state {
-        Ok(state) => {
-            let threads = state.threads.len();
-            let (rows, history_only) = rows_from_state(state, &inputs);
-            (rows, CodexState::Read, threads, history_only)
-        }
-        Err(e) => {
-            let (rows, found, history_only) = rows_from_rollouts(&inputs);
-            (rows, CodexState::Degraded(format!("{e:#}")), found, history_only)
-        }
-    };
-    p.authoritative = state == CodexState::Read && history_read;
-    p.only_new = state != CodexState::Read;
-    p.report = CodexScanReport { state, threads, history_only, ..Default::default() };
-    p.rows = rows;
-    Ok(p)
+    })
+}
+
+/// The rows a read built.
+struct Built {
+    rows: Vec<SessionSummary>,
+    meta_paths: HashMap<String, PathBuf>,
+    /// Threads of the state database; the rollouts found when degraded.
+    threads: usize,
+    history_only: usize,
 }
 
 /// The state database's threads, or why there are none to read.
@@ -157,47 +272,62 @@ fn read_state_db(db_dir: &Path) -> Result<StateRead> {
 }
 
 /// The rows of the state database's threads, then of the threads only `history.jsonl` has.
-fn rows_from_state(state: StateRead, inputs: &Inputs) -> (Vec<SessionSummary>, usize) {
+fn rows_from_state(state: StateRead, inputs: &Inputs) -> Built {
     let located: Vec<Option<(PathBuf, RolloutForm)>> =
         state.threads.iter().map(|t| inputs.files.locate(&t.id, t.rollout_path.as_deref().map(Path::new))).collect();
-    let metas: Vec<Option<SessionMeta>> =
+    let metas: Vec<Option<(SessionMeta, PathBuf)>> =
         state.threads.par_iter().zip(located.par_iter()).map(|(t, found)| meta_for(&t.id, found.as_ref(), inputs.stored)).collect();
     let parents: HashMap<&str, &str> = state.edges.iter().map(|(parent, child)| (child.as_str(), parent.as_str())).collect();
-    let mut rows: Vec<SessionSummary> = state
-        .threads
-        .iter()
-        .zip(located)
-        .zip(metas)
-        .map(|((t, found), meta)| state_row(t, found, meta.unwrap_or_default(), &state, &parents, inputs))
-        .collect();
-    let in_state: HashSet<String> = state.threads.iter().map(|t| t.id.clone()).collect();
-    let mut history_only: Vec<&String> = inputs.prompts.keys().filter(|id| !in_state.contains(*id)).collect();
-    history_only.sort();
-    let count = history_only.len();
-    rows.extend(history_only.into_iter().map(|id| history_row(id, &inputs.prompts[id], inputs.ledger.get(id), inputs.in_history_db(id))));
+    let mut meta_paths = HashMap::new();
+    let mut rows = Vec::with_capacity(state.threads.len());
+    for ((t, found), meta) in state.threads.iter().zip(located).zip(metas) {
+        let meta = meta.map(|(meta, path)| {
+            meta_paths.insert(t.id.clone(), path);
+            meta
+        });
+        rows.push(state_row(t, found, meta.unwrap_or_default(), &state, &parents, inputs));
+    }
+    let in_state: HashSet<&str> = state.threads.iter().map(|t| t.id.as_str()).collect();
+    let history_only = add_history_rows(&mut rows, inputs, |id| !in_state.contains(id));
     relate(&mut rows, inputs);
-    (rows, count)
+    Built { rows, meta_paths, threads: state.threads.len(), history_only }
+}
+
+/// A row for each thread `history.jsonl` has that `wanted`; none when it could not be read.
+/// Returns how many.
+fn add_history_rows(rows: &mut Vec<SessionSummary>, inputs: &Inputs, wanted: impl Fn(&str) -> bool) -> usize {
+    let Some(prompts) = &inputs.prompts else { return 0 };
+    let mut ids: Vec<&String> = prompts.keys().filter(|id| wanted(id)).collect();
+    ids.sort();
+    let count = ids.len();
+    rows.extend(ids.into_iter().map(|id| history_row(id, &prompts[id], inputs.ledger.get(id), inputs.in_history_db(id))));
+    count
 }
 
 /// The facts of a rollout's first line a state row uses (what it was forked from, and the raw
-/// fields of a column an older Codex lacks): read again only when the rollout is not where the
-/// last scan found it, else taken from the stored row.
-fn meta_for(id: &str, found: Option<&(PathBuf, RolloutForm)>, stored: &HashMap<String, (String, CodexThread)>) -> Option<SessionMeta> {
+/// fields of a column an older Codex lacks), with the rollout they came from: read again until
+/// that rollout's first line has been read (Codex may have only created the file, or it is
+/// damaged), else taken from the stored row.
+fn meta_for(id: &str, found: Option<&(PathBuf, RolloutForm)>, stored: &HashMap<String, CodexStored>) -> Option<(SessionMeta, PathBuf)> {
     let (path, form) = found?;
     match stored.get(id) {
-        Some((_, t)) if t.rollout.as_deref() == Some(path.as_path()) => Some(SessionMeta {
-            source: t.source.clone(),
-            originator: t.originator.clone(),
-            thread_source: t.thread_source.clone(),
-            parent_thread_id: t.parent_id.clone(),
-            agent_nickname: t.agent_nickname.clone(),
-            agent_role: t.agent_role.clone(),
-            agent_path: t.agent_path.clone(),
-            forked_from: t.forked_from.clone(),
-            ..Default::default()
-        }),
-        // a rollout being written, or damaged, tells nothing
-        _ => read_session_meta(path, *form).ok().flatten(),
+        Some(s) if s.meta_path.as_deref() == Some(path.as_path()) => {
+            let t = &s.thread;
+            let meta = SessionMeta {
+                source: t.source.clone(),
+                originator: t.originator.clone(),
+                thread_source: t.thread_source.clone(),
+                parent_thread_id: t.parent_id.clone(),
+                agent_nickname: t.agent_nickname.clone(),
+                agent_role: t.agent_role.clone(),
+                agent_path: t.agent_path.clone(),
+                forked_from: t.forked_from.clone(),
+                ..Default::default()
+            };
+            Some((meta, path.clone()))
+        }
+        // a rollout being written, or damaged, tells nothing yet
+        _ => read_session_meta(path, *form).ok().flatten().map(|meta| (meta, path.clone())),
     }
 }
 
@@ -221,6 +351,7 @@ fn state_row(
         .or_else(|| source.as_deref().and_then(structured_parent))
         .or(meta.parent_thread_id.clone());
     let nickname = pick("agent_nickname", &t.agent_nickname, meta.agent_nickname.clone());
+    let prompts = inputs.prompt_facts(&t.id);
     let thread = CodexThread {
         source,
         originator: pick("originator", &t.originator, meta.originator.clone()),
@@ -231,7 +362,7 @@ fn state_row(
         rollout: found.as_ref().map(|(p, _)| p.clone()),
         rollout_form: found.as_ref().map(|(_, f)| *f),
         in_history_db: inputs.in_history_db(&t.id),
-        input_history: inputs.prompts.contains_key(&t.id),
+        input_history: prompts.any,
         resume_blocker: None,
         facts_from: CodexSource::State,
         model_provider: t.model_provider.clone(),
@@ -245,17 +376,16 @@ fn state_row(
         state_updated_at: t.state_updated_ms,
     };
     let mut s = SessionSummary::codex(&t.id, non_empty(&t.cwd).as_deref(), thread);
-    let prompts = inputs.prompts.get(&t.id).map(Vec::as_slice).unwrap_or_default();
     let first_message = non_empty(&t.first_user_message);
     // the client's own title, when it set one other than the first message
     let client_title = non_empty(&t.title).filter(|title| Some(title) != first_message.as_ref());
-    s.title = non_empty(&t.name).or_else(|| inputs.names.get(&t.id).cloned()).or(client_title);
-    s.first_prompt = first_message.or_else(|| prompts.first().map(|p| p.text.clone())).unwrap_or_default();
+    s.title = non_empty(&t.name).or_else(|| inputs.indexed_name(&t.id)).or(client_title);
+    s.first_prompt = first_message.or(prompts.first).unwrap_or_default();
     if s.title.is_none() && s.first_prompt.is_empty() {
         s.title = nickname;
     }
-    s.last_prompt = prompts.last().map(|p| p.text.clone());
-    s.user_msg_count = prompts.len() as u32;
+    s.last_prompt = prompts.last;
+    s.user_msg_count = prompts.count;
     s.started_at = t.created_ms;
     s.updated_at = t.recency_ms.or(s.started_at).unwrap_or(0);
     s.cwd = non_empty(&t.cwd);
@@ -300,7 +430,7 @@ fn history_row(id: &str, prompts: &[Prompt], ledger: Option<&LedgerThread>, in_h
 
 /// When the state database cannot be read: a row for each rollout the index lacks, from its
 /// first line, and for each thread only `history.jsonl` has that the index lacks.
-fn rows_from_rollouts(inputs: &Inputs) -> (Vec<SessionSummary>, usize, usize) {
+fn rows_from_rollouts(inputs: &Inputs) -> Built {
     let mut ids: Vec<&str> = inputs.files.ids().collect();
     ids.sort_unstable();
     let found = ids.len();
@@ -310,20 +440,22 @@ fn rows_from_rollouts(inputs: &Inputs) -> (Vec<SessionSummary>, usize, usize) {
         .filter_map(|id| inputs.files.get(id).map(|(path, form)| (*id, path, form)))
         .collect();
     let metas: Vec<Option<SessionMeta>> = new.par_iter().map(|(_, path, form)| read_session_meta(path, *form).ok().flatten()).collect();
-    let mut rows: Vec<SessionSummary> =
-        new.into_iter().zip(metas).map(|((id, path, form), meta)| rollout_row(id, path, form, meta.unwrap_or_default(), inputs)).collect();
+    let mut meta_paths = HashMap::new();
+    let mut rows = Vec::with_capacity(new.len());
+    for ((id, path, form), meta) in new.into_iter().zip(metas) {
+        if meta.is_some() {
+            meta_paths.insert(id.to_string(), path.clone());
+        }
+        rows.push(rollout_row(id, path, form, meta.unwrap_or_default(), inputs));
+    }
     let on_disk: HashSet<&str> = ids.into_iter().collect();
-    let mut history_only: Vec<&String> =
-        inputs.prompts.keys().filter(|id| !on_disk.contains(id.as_str()) && !inputs.stored.contains_key(*id)).collect();
-    history_only.sort();
-    let count = history_only.len();
-    rows.extend(history_only.into_iter().map(|id| history_row(id, &inputs.prompts[id], inputs.ledger.get(id), inputs.in_history_db(id))));
+    let history_only = add_history_rows(&mut rows, inputs, |id| !on_disk.contains(id) && !inputs.stored.contains_key(id));
     relate(&mut rows, inputs);
-    (rows, found, count)
+    Built { rows, meta_paths, threads: found, history_only }
 }
 
 fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, inputs: &Inputs) -> SessionSummary {
-    let file = std::fs::metadata(&path).ok();
+    let prompts = inputs.prompt_facts(id);
     let thread = CodexThread {
         source: meta.source,
         originator: meta.originator,
@@ -334,7 +466,7 @@ fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, in
         rollout: Some(path.clone()),
         rollout_form: Some(form),
         in_history_db: inputs.in_history_db(id),
-        input_history: inputs.prompts.contains_key(id),
+        input_history: prompts.any,
         resume_blocker: None,
         facts_from: CodexSource::Rollout,
         model_provider: meta.model_provider,
@@ -348,20 +480,20 @@ fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, in
         state_updated_at: None,
     };
     let mut s = SessionSummary::codex(id, non_empty(&meta.cwd).as_deref(), thread);
-    let prompts = inputs.prompts.get(id).map(Vec::as_slice).unwrap_or_default();
-    s.title = inputs.names.get(id).cloned();
-    s.first_prompt = prompts.first().map(|p| p.text.clone()).unwrap_or_default();
+    s.title = inputs.indexed_name(id);
+    s.first_prompt = prompts.first.unwrap_or_default();
     if s.title.is_none() && s.first_prompt.is_empty() {
         s.title = meta.agent_nickname;
     }
-    s.last_prompt = prompts.last().map(|p| p.text.clone());
-    s.user_msg_count = prompts.len() as u32;
+    s.last_prompt = prompts.last;
+    s.user_msg_count = prompts.count;
     s.started_at = meta.created_ms;
-    s.updated_at = file.as_ref().and_then(|m| m.modified().ok()).map(unix_ms).or(meta.created_ms).unwrap_or(0);
+    // what the thread did, not the file's time: compressing, copying or moving a rollout sets it
+    s.updated_at = prompts.last_at.into_iter().chain(meta.created_ms).max().unwrap_or(0);
     s.cwd = non_empty(&meta.cwd);
     s.git_branch = meta.git_branch;
     s.cc_version = meta.cli_version;
-    s.file_size = file.map(|m| m.len());
+    s.file_size = std::fs::metadata(&path).ok().map(|m| m.len());
     s.file_path = Some(path);
     s
 }
@@ -383,7 +515,7 @@ fn relate(rows: &mut [SessionSummary], inputs: &Inputs) {
     };
     let forked_from = |id: &str| match by_id.get(id) {
         Some(t) => t.forked_from.clone(),
-        None => inputs.stored.get(id).and_then(|(_, t)| t.forked_from.clone()),
+        None => inputs.stored.get(id).and_then(|s| s.thread.forked_from.clone()),
     };
     let blockers: Vec<Option<ResumeBlocker>> = rows
         .iter()
@@ -418,15 +550,32 @@ fn relate(rows: &mut [SessionSummary], inputs: &Inputs) {
 }
 
 /// Write what `prepare` read (inside the scan's write transaction); hands out every row written.
+/// Rows are compared with the index as it is now, inside the transaction: another scan may have
+/// written since `prepare` read it.
 pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<CodexScanReport> {
     let mut report = p.report;
+    let reset = settle_rebuild(db, p.root.as_deref())?;
+    let Some(observed_at) = p.observed_at else {
+        if reset {
+            db.drop_empty_projects()?;
+        }
+        report.elapsed = p.started.elapsed();
+        return Ok(report);
+    };
+    if db.meta(OBSERVED_AT)?.and_then(|v| v.parse::<i64>().ok()).is_some_and(|latest| latest > observed_at) {
+        report.superseded = true;
+        report.elapsed = p.started.elapsed();
+        return Ok(report);
+    }
+    let current = db.codex_rows()?;
     let mut projects = ProjectResolver::default();
     let mut ledger_rows = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
     for mut s in p.rows {
         let id = s.id.native().to_string();
         listed.insert(id.clone());
-        if p.only_new && p.stored.contains_key(&id) {
+        let now = current.get(&id);
+        if p.only_new && now.is_some() {
             continue;
         }
         let project = match s.project_path.take() {
@@ -436,32 +585,51 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
         s.project_key = project.clone().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         s.project_path = project;
         let fingerprint = fingerprint(&s)?;
-        let changed = p.stored.get(&id).is_none_or(|(stored, _)| *stored != fingerprint);
-        if changed {
+        let meta_path = p.meta_paths.get(&id);
+        if now.is_none_or(|c| c.fingerprint != fingerprint || c.meta_path.as_ref() != meta_path) {
             let project_id = db.codex_project(s.project_path.as_deref())?;
-            db.upsert_codex_session(&s, project_id, &fingerprint)?;
+            db.upsert_codex_session(&s, project_id, &fingerprint, meta_path.map(PathBuf::as_path))?;
             emit_session(db, &s.id, emit)?;
             report.written += 1;
         }
         let seen = s.codex.as_ref().is_some_and(|t| matches!(t.facts_from, CodexSource::State | CodexSource::Rollout));
-        if seen && (changed || !p.ledger_ids.contains(&id)) {
-            ledger_rows.push(ledger_row(&s));
+        let kept = ledger_row(&s);
+        if seen && p.ledger.get(&id) != Some(&kept) {
+            ledger_rows.push(kept);
         }
     }
     if p.authoritative {
-        let mut gone: Vec<&String> = p.stored.keys().filter(|id| !listed.contains(*id)).collect();
+        let mut gone: Vec<&String> = current.keys().filter(|id| !listed.contains(*id)).collect();
         gone.sort();
         for id in gone {
             db.delete_session(&SessionId::codex(id.as_str()))?;
             report.removed += 1;
         }
     }
-    if report.written + report.removed > 0 {
+    if report.written + report.removed > 0 || reset {
         db.drop_empty_projects()?;
     }
-    db.record_codex_threads(&ledger_rows)?;
+    db.set_meta(OBSERVED_AT, &observed_at.to_string())?;
+    db.record_codex_threads(&ledger_rows, observed_at)?;
     report.elapsed = p.started.elapsed();
     Ok(report)
+}
+
+/// After `Db::clear_all` the index has kept its Codex rows and the home they came from. A scan of
+/// that home goes on from them; one that cannot reach its home keeps them, and puts the home back
+/// on record so another one is still refused; a scan of another home starts from none (it may
+/// not be able to read it, and those rows are not its). Returns whether it removed them.
+fn settle_rebuild(db: &Db, root: Option<&str>) -> Result<bool> {
+    let Some(before) = db.meta(CODEX_ROOT_BEFORE_REBUILD)? else { return Ok(false) };
+    db.delete_meta(CODEX_ROOT_BEFORE_REBUILD)?;
+    match root {
+        Some(root) if root != before => Ok(db.delete_codex_rows()? > 0),
+        Some(_) => Ok(false),
+        None => {
+            db.set_meta(&root_key(Provider::Codex), &before)?;
+            Ok(false)
+        }
+    }
 }
 
 fn ledger_row(s: &SessionSummary) -> LedgerThread {
@@ -536,8 +704,4 @@ impl ProjectResolver {
 
 fn non_empty(value: &Option<String>) -> Option<String> {
     value.as_ref().filter(|v| !v.trim().is_empty()).cloned()
-}
-
-fn unix_ms(t: std::time::SystemTime) -> i64 {
-    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

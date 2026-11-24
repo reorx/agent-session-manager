@@ -137,22 +137,19 @@ impl CodexLedger {
         Ok(out)
     }
 
-    /// Write `rows` in one transaction. A row the state database told replaces what the ledger
-    /// has; one a rollout told (the state database could not be read) is only added.
-    pub fn write(&self, rows: &[LedgerThread]) -> Result<()> {
+    /// Write `rows`, read from Codex's files at `seen_at` (unix ms), in one transaction. A row the
+    /// state database told replaces one a rollout told, and one the state database told at the
+    /// same time or earlier: of two scans that read Codex at once, the later read stands whichever
+    /// commits last (the app's index and `asm`'s share this file). One a rollout told (the state
+    /// database could not be read) is only added.
+    pub fn write(&self, rows: &[LedgerThread], seen_at: i64) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let now = chrono::Utc::now().timestamp_millis();
         {
-            let mut replace = tx.prepare(&insert_sql("INSERT OR REPLACE"))?;
-            let mut add = tx.prepare(&insert_sql("INSERT OR IGNORE"))?;
+            let mut stmt = tx.prepare(UPSERT)?;
             for t in rows {
-                let stmt = match t.facts.facts_from {
-                    CodexSource::State => &mut replace,
-                    _ => &mut add,
-                };
                 let from = match t.facts.facts_from {
                     CodexSource::State => "state",
                     _ => "rollout",
@@ -170,7 +167,7 @@ impl CodexLedger {
                     t.git_branch,
                     serde_json::to_string(&t.facts)?,
                     from,
-                    now
+                    seen_at
                 ])?;
             }
         }
@@ -179,12 +176,14 @@ impl CodexLedger {
     }
 }
 
-fn insert_sql(verb: &str) -> String {
-    format!(
-        "{verb} INTO threads (id, project_path, cwd, title, first_prompt, started_at, updated_at, model, cli_version, git_branch,
-            facts, facts_from, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
-    )
-}
+/// `CodexLedger::write`'s rule in one statement.
+const UPSERT: &str = "INSERT INTO threads (id, project_path, cwd, title, first_prompt, started_at, updated_at, model, cli_version,
+        git_branch, facts, facts_from, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+    ON CONFLICT (id) DO UPDATE SET project_path = excluded.project_path, cwd = excluded.cwd, title = excluded.title,
+        first_prompt = excluded.first_prompt, started_at = excluded.started_at, updated_at = excluded.updated_at,
+        model = excluded.model, cli_version = excluded.cli_version, git_branch = excluded.git_branch, facts = excluded.facts,
+        facts_from = excluded.facts_from, seen_at = excluded.seen_at
+    WHERE excluded.facts_from = 'state' AND (threads.facts_from <> 'state' OR excluded.seen_at >= threads.seen_at)";
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
@@ -217,13 +216,25 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("usage-ledger-codex.sqlite");
         let ledger = CodexLedger::open(&path).unwrap();
-        ledger.write(&[thread("a", CodexSource::Rollout, "from rollout"), thread("b", CodexSource::State, "b1")]).unwrap();
-        ledger.write(&[thread("a", CodexSource::State, "from state"), thread("b", CodexSource::Rollout, "b2")]).unwrap();
-        ledger.write(&[thread("a", CodexSource::Rollout, "rollout again")]).unwrap();
+        ledger.write(&[thread("a", CodexSource::Rollout, "from rollout"), thread("b", CodexSource::State, "b1")], 10).unwrap();
+        ledger.write(&[thread("a", CodexSource::State, "from state"), thread("b", CodexSource::Rollout, "b2")], 5).unwrap();
+        ledger.write(&[thread("a", CodexSource::Rollout, "rollout again")], 20).unwrap();
         let rows = CodexLedger::open(&path).unwrap().threads().unwrap();
-        assert_eq!(rows["a"].title.as_deref(), Some("from state"));
+        assert_eq!(rows["a"].title.as_deref(), Some("from state"), "over a rollout's, though read earlier");
         assert_eq!(rows["b"].title.as_deref(), Some("b1"));
         assert_eq!(rows["a"].facts.facts_from, CodexSource::State);
+    }
+
+    /// Two scans read the state database at 10 and at 20; whichever writes last, the read at 20
+    /// stands.
+    #[test]
+    fn of_two_reads_of_the_state_database_the_later_stands() {
+        let ledger = CodexLedger::open_in_memory().unwrap();
+        ledger.write(&[thread("a", CodexSource::State, "read at 20")], 20).unwrap();
+        ledger.write(&[thread("a", CodexSource::State, "read at 10")], 10).unwrap();
+        assert_eq!(ledger.threads().unwrap()["a"].title.as_deref(), Some("read at 20"));
+        ledger.write(&[thread("a", CodexSource::State, "read at 30")], 30).unwrap();
+        assert_eq!(ledger.threads().unwrap()["a"].title.as_deref(), Some("read at 30"));
     }
 
     #[test]

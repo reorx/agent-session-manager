@@ -24,6 +24,19 @@ use crate::model::{
 // 10: sessions keyed by provider and native id, projects by real path with name aliases.
 // 11: Codex threads (codex_threads).
 pub const SCHEMA_VERSION: i32 = 11;
+/// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
+/// from, until the next scan that reads Codex settles them.
+pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
+
+/// What the index has of a Codex row besides its session columns (`codex_threads`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodexStored {
+    pub fingerprint: String,
+    pub thread: CodexThread,
+    /// The rollout whose first line gave the facts; `None` until one was read.
+    pub meta_path: Option<PathBuf>,
+}
+
 /// rusqlite's own default, kept for `Db::open`.
 const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SCHEMA: &str = include_str!("schema.sql");
@@ -350,16 +363,22 @@ impl Db {
         Ok(())
     }
 
-    /// Delete every row but keep the schema (rebuild).
+    /// Delete every row but keep the schema (rebuild). The Codex rows stay, with the projects
+    /// they are in and the Codex home they came from (`CODEX_ROOT_BEFORE_REBUILD`): a rebuild that
+    /// cannot read Codex's files (locked, out of reach, its `history.jsonl` away) must not empty
+    /// them. The next scan that reads Codex settles them (`index::codex`): it reads every
+    /// rollout's first line again, and the scan of another Codex home starts from none.
     pub fn clear_all(&mut self) -> Result<()> {
-        self.conn.execute_batch(
+        self.conn.execute_batch(&format!(
             "DELETE FROM messages; DELETE FROM session_files; DELETE FROM session_tool_counts;
-             DELETE FROM codex_threads;
-             DELETE FROM sessions; DELETE FROM project_aliases; DELETE FROM projects; DELETE FROM index_state;
-             DELETE FROM api_usage; DELETE FROM meta WHERE key <> 'legacy_salvage';
+             DELETE FROM sessions WHERE provider <> 'codex'; UPDATE codex_threads SET meta_path = NULL;
+             DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
+             DELETE FROM index_state; DELETE FROM api_usage;
+             INSERT OR REPLACE INTO meta (key, value) SELECT '{CODEX_ROOT_BEFORE_REBUILD}', value FROM meta WHERE key = 'codex_root';
+             DELETE FROM meta WHERE key NOT IN ('legacy_salvage', '{CODEX_ROOT_BEFORE_REBUILD}');
              DELETE FROM session_model_usage;
-             INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');",
-        )?;
+             INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');"
+        ))?;
         Ok(())
     }
 
@@ -372,6 +391,10 @@ impl Db {
     }
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute("INSERT INTO meta VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+        Ok(())
+    }
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
         Ok(())
     }
 
@@ -1120,30 +1143,40 @@ impl Db {
 
     // ---- Codex ------------------------------------------------------------------------------
 
-    /// The stored fingerprint and facts of every Codex row, by thread id.
-    pub fn codex_rows(&self) -> Result<HashMap<String, (String, CodexThread)>> {
-        let mut stmt = self.conn.prepare_cached("SELECT session_id, fingerprint, data FROM codex_threads")?;
+    /// What the index has of every Codex row besides its session columns, by thread id.
+    pub fn codex_rows(&self) -> Result<HashMap<String, CodexStored>> {
+        let mut stmt = self.conn.prepare_cached("SELECT session_id, fingerprint, data, meta_path FROM codex_threads")?;
         let mut out = HashMap::new();
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-            let (key, fingerprint, data) = row?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
+        })?;
+        for row in rows {
+            let (key, fingerprint, data, meta_path) = row?;
             let id = SessionId::from_row_key(&key);
-            out.insert(id.native().to_string(), (fingerprint, serde_json::from_str(&data).unwrap_or_default()));
+            let thread = serde_json::from_str(&data).unwrap_or_default();
+            out.insert(id.native().to_string(), CodexStored { fingerprint, thread, meta_path: meta_path.map(PathBuf::from) });
         }
         Ok(out)
     }
 
-    /// Write a Codex row in project `project_id`, with its facts and the fingerprint it was built
-    /// with.
-    pub fn upsert_codex_session(&self, s: &SessionSummary, project_id: i64, fingerprint: &str) -> Result<()> {
+    /// Write a Codex row in project `project_id`, with its facts, the fingerprint it was built
+    /// with and the rollout whose first line it read.
+    pub fn upsert_codex_session(&self, s: &SessionSummary, project_id: i64, fingerprint: &str, meta_path: Option<&Path>) -> Result<()> {
         self.upsert_session(s, project_id)?;
         let data = serde_json::to_string(&s.codex.clone().unwrap_or_default())?;
         self.conn
             .prepare_cached(
-                "INSERT INTO codex_threads (session_id, fingerprint, data) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET fingerprint = excluded.fingerprint, data = excluded.data",
+                "INSERT INTO codex_threads (session_id, fingerprint, data, meta_path) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id) DO UPDATE SET fingerprint = excluded.fingerprint, data = excluded.data,
+                    meta_path = excluded.meta_path",
             )?
-            .execute(params![s.id.row_key(), fingerprint, data])?;
+            .execute(params![s.id.row_key(), fingerprint, data, meta_path.map(|p| p.to_string_lossy().into_owned())])?;
         Ok(())
+    }
+
+    /// Remove every Codex row (a rebuild from another Codex home).
+    pub fn delete_codex_rows(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM sessions WHERE provider = 'codex'", [])?)
     }
 
     /// The project of a session at `path` with no Claude directory name; `None`: the unknown
@@ -1188,13 +1221,13 @@ impl Db {
         Ok(self.with_codex_ledger(CodexLedger::threads)?.unwrap_or_default())
     }
 
-    /// Record `rows` in ASM's Codex ledger (before the index transaction commits, like the usage
-    /// ledger).
-    pub fn record_codex_threads(&self, rows: &[LedgerThread]) -> Result<()> {
+    /// Record `rows`, read from Codex's files at `seen_at` (unix ms), in ASM's Codex ledger
+    /// (before the index transaction commits, like the usage ledger).
+    pub fn record_codex_threads(&self, rows: &[LedgerThread], seen_at: i64) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
-        self.with_codex_ledger(|ledger| ledger.write(rows))?;
+        self.with_codex_ledger(|ledger| ledger.write(rows, seen_at))?;
         Ok(())
     }
 

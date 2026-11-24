@@ -159,7 +159,8 @@ pub(crate) fn rollout_id(name: &str) -> Option<&str> {
     if !stem.starts_with("rollout-") || stem.len() < 36 + 8 {
         return None;
     }
-    let id = &stem[stem.len() - 36..];
+    // a name with other characters may not split there
+    let id = stem.get(stem.len() - 36..)?;
     let uuid_like = id.char_indices().all(|(i, c)| match i {
         8 | 13 | 18 | 23 => c == '-',
         _ => c.is_ascii_hexdigit(),
@@ -263,5 +264,7 @@ mod tests {
         assert_eq!(rollout_id(&format!("rollout-2026-09-20T10-00-00-{id}.json")), None);
         assert_eq!(rollout_id("rollout-x.jsonl"), None);
         assert_eq!(rollout_id(&format!("notes-2026-09-20T10-00-00-{id}.jsonl")), None);
+        assert_eq!(rollout_id(&format!("rollout-x\u{e9}{}.jsonl", "x".repeat(35))), None, "split inside a character");
+        assert_eq!(rollout_id(&format!("rollout-2026-09-20T10-00-00-{}.jsonl", "\u{e9}".repeat(18))), None);
     }
 }

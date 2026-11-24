@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use agent_session_core::codex::CodexDir;
 use agent_session_core::index::{CodexState, Db, Indexer, ListFilter, Order, ScanEvent, ScanReport};
 use agent_session_core::model::{
-    Carrier, CodexHoldings, CodexSource, Provider, Resumable, ResumeBlocker, RolloutForm, SessionId, SessionSummary,
+    Carrier, CodexHoldings, CodexSource, Origin, Provider, Resumable, ResumeBlocker, RolloutForm, SessionId, SessionSummary,
     UNKNOWN_PROJECT,
 };
 use agent_session_core::session::{SessionKind, codex_kind, codex_resume_command, project_name};
@@ -770,6 +770,14 @@ fn a_thread_codex_deleted_keeps_its_project_and_title_as_a_history_row() {
 
 /// Codex's `codex delete`, done by hand: everything but history.jsonl.
 fn codex_delete(b: &Both, native: &str) {
+    codex_delete_but_the_name(b, native);
+    let index = b.root().join("session_index.jsonl");
+    let kept: String = std::fs::read_to_string(&index).unwrap().lines().filter(|l| !l.contains(native)).map(|l| format!("{l}\n")).collect();
+    std::fs::write(index, kept).unwrap();
+}
+
+/// `codex_delete` without the `session_index.jsonl` line.
+fn codex_delete_but_the_name(b: &Both, native: &str) {
     let rollout = b.rollout(native);
     for path in [rollout.clone(), PathBuf::from(format!("{}.zst", rollout.display()))] {
         let _ = std::fs::remove_file(path);
@@ -779,9 +787,6 @@ fn codex_delete(b: &Both, native: &str) {
     for table in ["thread_turns", "thread_items", "thread_history_projection_state"] {
         history.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [native]).unwrap();
     }
-    let index = b.root().join("session_index.jsonl");
-    let kept: String = std::fs::read_to_string(&index).unwrap().lines().filter(|l| !l.contains(native)).map(|l| format!("{l}\n")).collect();
-    std::fs::write(index, kept).unwrap();
 }
 
 /// A thread gone from the state database and from history.jsonl leaves no row.
@@ -794,6 +799,427 @@ fn a_thread_gone_from_every_codex_file_leaves_no_row() {
     let report = b.scan(&mut db);
     assert_eq!(report.codex.unwrap().removed, 1);
     assert!(db.session(&SessionId::codex(c_exec())).unwrap().is_none());
+}
+
+// ---- what a scan keeps when Codex's files are odd, unreadable or change under it -----------------
+
+/// Claude's rows are what a Claude-only scan of the same sandbox gives.
+fn assert_claude_unchanged(db: &Db, sb: &Sandbox) {
+    let strip = |rows: Vec<SessionSummary>| rows.into_iter().map(|mut s| { s.file_size = None; s }).collect::<Vec<_>>();
+    assert_eq!(strip(rows_of(db, Provider::Claude)), strip(claude_only(sb)));
+}
+
+/// Sets a directory's mode, and puts the old one back when dropped (so a failing test still
+/// leaves a directory its temp dir can remove).
+#[cfg(unix)]
+struct Mode(PathBuf, u32);
+
+#[cfg(unix)]
+impl Mode {
+    fn set(path: &Path, mode: u32) -> Mode {
+        use std::os::unix::fs::PermissionsExt;
+        let old = std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Mode(path.to_path_buf(), old)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+
+/// A file under `sessions/` named like a rollout, with other characters before the id, is no
+/// thread; the scan goes on, and Claude's rows and Codex's are all there.
+#[test]
+fn an_odd_rollout_file_name_is_skipped_and_the_scan_goes_on() {
+    let b = Both::new();
+    let odd = format!("rollout-x\u{e9}{}.jsonl", "x".repeat(35));
+    std::fs::write(b.root().join("sessions").join(odd), b"").unwrap();
+    let mut db = b.open();
+    let report = b.scan(&mut db);
+    assert_eq!(report.codex.unwrap().state, CodexState::Read);
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 1);
+    assert_claude_unchanged(&db, &b.sb);
+}
+
+/// A time no date can have (seconds that overflow as milliseconds) is not known: the history line
+/// does not count, the state row falls back to its other time, and the scan goes on.
+#[test]
+fn a_time_out_of_range_is_not_known_and_the_scan_goes_on() {
+    use std::io::Write;
+    let b = Both::new();
+    let mut history = std::fs::OpenOptions::new().append(true).open(b.root().join("history.jsonl")).unwrap();
+    write!(history, "\n{{\"session_id\":\"{}\",\"ts\":{},\"text\":\"a time no clock has\"}}\n", cid(50), i64::MAX).unwrap();
+    b.state().execute("UPDATE threads SET recency_at_ms = 0, recency_at = ?1 WHERE id = ?2", rusqlite::params![i64::MAX, c_probe()]).unwrap();
+    let mut db = b.open();
+    let report = b.scan(&mut db);
+    assert_eq!(report.codex.unwrap().state, CodexState::Read);
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 1, "the line with no time is no thread");
+    let probe = row(&db, &c_probe());
+    assert_eq!(Some(probe.updated_at), probe.codex.as_ref().unwrap().state_updated_at, "the state database's other time");
+    assert_claude_unchanged(&db, &b.sb);
+}
+
+/// A rollout whose first line was not there yet (Codex had only created the file) is read again
+/// once it is: the next scan knows what the thread was forked from, as a rebuild does.
+#[test]
+fn a_rollout_first_line_read_too_early_is_read_again() {
+    let b = Both::new();
+    let rollout = b.rollout(&c_orphan());
+    let bytes = std::fs::read(&rollout).unwrap();
+    std::fs::write(&rollout, b"").unwrap();
+    let mut db = b.open();
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_orphan()).codex.unwrap().forked_from, None, "nothing to tell yet");
+    std::fs::write(&rollout, &bytes).unwrap();
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_orphan()).codex.unwrap().resume_blocker, Some(ResumeBlocker::ForkAncestorMissing { ancestor: gone() }));
+    let scanned = rows_of(&db, Provider::Codex);
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(rows_of(&db, Provider::Codex), scanned);
+}
+
+/// A relation table without the columns this build reads loses only the relations it held: every
+/// thread of the state database is still a row, as with the table intact.
+#[test]
+fn a_relation_table_missing_a_column_loses_only_the_relations() {
+    let b = Both::new();
+    let mut intact = b.open();
+    b.scan(&mut intact);
+    b.state().execute_batch("ALTER TABLE thread_spawn_edges RENAME COLUMN child_thread_id TO child_id;").unwrap();
+    let mut db = Db::open(&b.sb.tmp.path().join("other-index.sqlite")).unwrap();
+    let report = b.scan(&mut db);
+    assert_eq!(report.codex.unwrap().state, CodexState::Read);
+    let unrelated = |rows: Vec<SessionSummary>| {
+        rows.into_iter()
+            .map(|mut s| {
+                s.subagent_count = 0;
+                s.codex.as_mut().unwrap().parent_id = None;
+                s
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unrelated(rows_of(&db, Provider::Codex)), unrelated(rows_of(&intact, Provider::Codex)));
+    assert!(db.session(&SessionId::codex(c_nofile())).unwrap().is_some(), "a thread only the state database has");
+    assert_eq!(row(&db, &c_sub()).codex.unwrap().parent_id, Some(c_cli()), "its structured source still names its parent");
+}
+
+/// `history.jsonl` gone for a while from a home whose prompts the index has removes no row and
+/// changes none, through a rescan and a rebuild; once it is back the rows are as they were. A
+/// first scan of a home without one lists the state database's threads as usual.
+#[test]
+fn a_history_file_gone_for_a_while_removes_and_changes_no_row() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex);
+    let history = b.root().join("history.jsonl");
+    let away = b.root().join("history-away");
+    std::fs::rename(&history, &away).unwrap();
+    let report = b.scan(&mut db).codex.unwrap();
+    assert_eq!((report.state, report.removed), (CodexState::Read, 0));
+    assert_eq!(rows_of(&db, Provider::Codex), before, "the row only history.jsonl had, and every prompt count");
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(rows_of(&db, Provider::Codex), before, "after a rebuild too");
+    std::fs::rename(&away, &history).unwrap();
+    b.scan(&mut db);
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+
+    let first = Both::new();
+    std::fs::remove_file(first.root().join("history.jsonl")).unwrap();
+    let mut db = first.open();
+    assert_eq!(first.scan(&mut db).codex.unwrap().state, CodexState::Read);
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS, "every thread of the state database");
+}
+
+/// A `session_index.jsonl` that cannot be read (a directory in its place) takes no name away: the
+/// row keeps the name it gave, and so does the Codex ledger, so a thread Codex deletes meanwhile
+/// is a history row with that name after a rebuild, and in another index beside it.
+#[test]
+fn a_names_file_that_cannot_be_read_takes_no_name_away() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_vscode()).title.as_deref(), Some("Index only name"));
+    let names = b.root().join("session_index.jsonl");
+    std::fs::rename(&names, b.root().join("names-away")).unwrap();
+    std::fs::create_dir(&names).unwrap();
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_vscode()).title.as_deref(), Some("Index only name"));
+    codex_delete_but_the_name(&b, &c_vscode());
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    let s = row(&db, &c_vscode());
+    assert_eq!((s.origin, s.title.as_deref()), (Origin::History, Some("Index only name")));
+    let mut beside = Db::open(&b.sb.tmp.path().join("other-index.sqlite")).unwrap();
+    b.scan(&mut beside);
+    assert_eq!(row(&beside, &c_vscode()).title.as_deref(), Some("Index only name"), "from the Codex ledger");
+}
+
+/// A Codex home that cannot be reached (a directory above it nobody may enter) leaves Codex out
+/// of the scan and Claude's part as it is: on a first scan, a rescan, a rebuild. Once it can be
+/// reached it is read; a different home is still refused.
+#[cfg(unix)]
+#[test]
+fn a_codex_home_that_cannot_be_reached_leaves_claude_s_scan_alone() {
+    let b = Both::new();
+    let parent = b.sb.tmp.path().join("closed");
+    std::fs::create_dir(&parent).unwrap();
+    let indexer = Indexer::new(b.sb.claude.clone(), None).with_codex(codex_copy("codex", &parent.join("codex")));
+    let scan = |db: &mut Db, when: &str| indexer.scan(db, &mut |_| {}).unwrap_or_else(|e| panic!("{when}: {e:#}"));
+    let mut db = b.open();
+    {
+        let _closed = Mode::set(&parent, 0o000);
+        for when in ["a first scan", "a rescan"] {
+            let state = scan(&mut db, when).codex.unwrap().state;
+            assert!(matches!(&state, CodexState::Unreachable(why) if why.contains("Permission denied")), "{when}: {state:?}");
+            assert_claude_unchanged(&db, &b.sb);
+            assert!(rows_of(&db, Provider::Codex).is_empty(), "{when}");
+        }
+    }
+    scan(&mut db, "once it can be reached");
+    let rows = rows_of(&db, Provider::Codex);
+    assert_eq!(rows.len(), STATE_THREADS + 1);
+    {
+        let _closed = Mode::set(&parent, 0o000);
+        scan(&mut db, "a rescan with the rows");
+        assert_eq!(rows_of(&db, Provider::Codex), rows, "a rescan keeps them");
+        indexer.rebuild(&mut db, &mut |_| {}).unwrap();
+        assert_eq!(rows_of(&db, Provider::Codex), rows, "and so does a rebuild");
+        assert_claude_unchanged(&db, &b.sb);
+    }
+    scan(&mut db, "reached again");
+    assert_eq!(rows_of(&db, Provider::Codex), rows);
+    let err = Indexer::new(b.sb.claude.clone(), None).with_codex(b.codex.clone()).scan(&mut db, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("RootsChanged"), "{err}");
+}
+
+/// A rebuild while Codex holds its state database locked keeps every Codex row, the ones only
+/// history.jsonl has too, as a scan does; the next rebuild once it is free reads it again.
+#[test]
+fn a_rebuild_while_the_state_database_is_locked_keeps_the_codex_rows() {
+    let b = Both::new();
+    let locker = b.state();
+    let mode: String = locker.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex);
+    locker.execute_batch(&format!("BEGIN EXCLUSIVE; UPDATE threads SET name = 'renamed meanwhile' WHERE id = '{}';", c_probe())).unwrap();
+    let report = b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(report.codex.unwrap().state, CodexState::Locked);
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+    assert_claude_unchanged(&db, &b.sb);
+    locker.execute_batch("COMMIT;").unwrap();
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(row(&db, &c_probe()).display_title(), "renamed meanwhile");
+    let mut fresh = Db::open_in_memory().unwrap();
+    b.scan(&mut fresh);
+    assert_eq!(rows_of(&db, Provider::Codex), rows_of(&fresh, Provider::Codex));
+}
+
+/// A rebuild from another Codex home (how an index changes homes) keeps none of the old home's
+/// rows, even while the new one's state database is locked; the new home is on record at once,
+/// and its rows come with the next scan.
+#[test]
+fn a_rebuild_from_another_codex_home_keeps_none_of_the_old_home_s_rows() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let other = codex_copy("codex", &b.sb.tmp.path().join("other-codex"));
+    let locker = rusqlite::Connection::open(other.root().join("state_5.sqlite")).unwrap();
+    let _: String = locker.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0)).unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let indexer = Indexer::new(b.sb.claude.clone(), None).with_codex(other.clone());
+    let report = indexer.rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(report.codex.unwrap().state, CodexState::Locked);
+    assert!(rows_of(&db, Provider::Codex).is_empty(), "the old home's rows are not the new one's");
+    let err = b.indexer().scan(&mut db, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("RootsChanged"), "the new home is on record: {err}");
+    locker.execute_batch("COMMIT;").unwrap();
+    indexer.scan(&mut db, &mut |_| {}).unwrap();
+    let rows = rows_of(&db, Provider::Codex);
+    assert_eq!(rows.len(), STATE_THREADS + 1);
+    assert!(rows.iter().filter_map(|s| s.file_path.as_deref()).all(|p| p.starts_with(other.root())), "every rollout in the new home");
+}
+
+/// When the state database cannot be read, a row from a rollout is dated by what the thread did:
+/// its last prompt, else when it was created; never by the file's time, which compressing or
+/// copying a rollout moves. A rollout that tells neither has no known time.
+#[test]
+fn a_row_from_a_rollout_is_dated_by_the_thread_not_by_the_file() {
+    let b = Both::new();
+    std::fs::File::options().write(true).open(b.rollout(&c_cli())).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+    std::fs::File::options().write(true).open(b.rollout(&c_exec())).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+    let blank = b.root().join("sessions/2026/09/30").join(format!("rollout-2026-09-30T00-00-00-{}.jsonl", cid(60)));
+    std::fs::create_dir_all(blank.parent().unwrap()).unwrap();
+    std::fs::write(&blank, b"").unwrap();
+    std::fs::write(b.root().join("state_5.sqlite"), b"not a database at all, just bytes").unwrap();
+    let mut db = b.open();
+    assert!(matches!(b.scan(&mut db).codex.unwrap().state, CodexState::Degraded(_)));
+    let cli = row(&db, &c_cli());
+    assert_eq!((cli.started_at, cli.updated_at), (Some(ms("2026-09-20T10:00:00Z")), 1_789_900_200_000), "its last prompt");
+    let exec = row(&db, &c_exec());
+    assert_eq!(Some(exec.updated_at), exec.started_at, "no prompt: when it was created");
+    let blank = row(&db, &cid(60));
+    assert_eq!((blank.started_at, blank.updated_at), (None, 0), "no time known");
+}
+
+/// A read-only directory with the write-ahead log and its index file beside the database (Codex
+/// wrote, the log is not checkpointed yet): an ordinary read-only connection reads it through
+/// them, what only the log has included. The log without its index file cannot be read that way,
+/// nor as an immutable file (which would miss the log): the database is reported unreadable.
+#[cfg(unix)]
+#[test]
+fn a_read_only_directory_with_the_log_beside_the_database_is_read_through_it() {
+    let b = Both::new();
+    let writer = b.state();
+    writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+    writer.execute("UPDATE threads SET name = 'renamed in the log' WHERE id = ?1", [c_probe()]).unwrap();
+    let wal = b.root().join("state_5.sqlite-wal");
+    assert!(wal.metadata().unwrap().len() > 0 && b.root().join("state_5.sqlite-shm").is_file());
+    let mut db = b.open();
+    let report = {
+        let _read_only = Mode::set(&b.root(), 0o555);
+        b.scan(&mut db)
+    };
+    assert_eq!(report.codex.unwrap().state, CodexState::Read);
+    assert_eq!(row(&db, &c_probe()).display_title(), "renamed in the log");
+
+    let other = Both::new();
+    std::fs::copy(b.root().join("state_5.sqlite"), other.root().join("state_5.sqlite")).unwrap();
+    std::fs::copy(&wal, other.root().join("state_5.sqlite-wal")).unwrap();
+    let mut db = other.open();
+    let report = {
+        let _read_only = Mode::set(&other.root(), 0o555);
+        other.scan(&mut db)
+    };
+    assert!(matches!(report.codex.unwrap().state, CodexState::Degraded(_)));
+    assert!(!other.root().join("state_5.sqlite-shm").exists());
+    drop(writer);
+}
+
+/// A state database in rollback-journal mode that Codex left in the middle of a write (pages of
+/// the unfinished transaction in the file, the journal that undoes them beside it), in a
+/// directory that can be written: an ordinary read-only connection cannot roll it back, and it is
+/// not read as an immutable file either, which ignores the journal and reads whatever pages the
+/// file has. The scan reports it unreadable and keeps the rows it has.
+#[test]
+fn a_database_left_in_the_middle_of_a_write_is_not_read_as_immutable() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex);
+    leave_a_hot_journal(&b);
+    let report = b.scan(&mut db);
+    assert!(matches!(report.codex.as_ref().unwrap().state, CodexState::Degraded(_)), "{:?}", report.codex);
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+}
+
+/// The state database as Codex would leave it stopped in the middle of a write in rollback-journal
+/// mode. Made on a copy, whose writer keeps its lock there, and copied over; the `-wal` / `-shm`
+/// the first scan's connection left from the WAL-mode fixture go, as a database in this mode has
+/// none.
+fn leave_a_hot_journal(b: &Both) {
+    let scratch = b.sb.tmp.path().join("mid-write");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let copy = scratch.join("state_5.sqlite");
+    std::fs::copy(b.root().join("state_5.sqlite"), &copy).unwrap();
+    let writer = rusqlite::Connection::open(&copy).unwrap();
+    let mode: String = writer.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    writer.execute_batch("PRAGMA cache_size = 10; PRAGMA cache_spill = 1; BEGIN; UPDATE threads SET name = 'half written'; CREATE TABLE filler (x);").unwrap();
+    for _ in 0..300 {
+        writer.execute("INSERT INTO filler VALUES (randomblob(4000))", []).unwrap();
+    }
+    let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+    assert!(size(&copy) > size(&b.root().join("state_5.sqlite")), "the transaction spilled into the file");
+    for leftover in ["state_5.sqlite-wal", "state_5.sqlite-shm"] {
+        let _ = std::fs::remove_file(b.root().join(leftover));
+    }
+    std::fs::copy(&copy, b.root().join("state_5.sqlite")).unwrap();
+    std::fs::copy(scratch.join("state_5.sqlite-journal"), b.root().join("state_5.sqlite-journal")).unwrap();
+}
+
+/// Runs a scan of the index at `index` that stops once it has read the state database (it waits
+/// on `session_index.jsonl`, made a pipe), runs `meanwhile`, then lets it go on with the names
+/// file as it is. Returns that scan's report.
+#[cfg(unix)]
+fn with_a_scan_paused(b: &Both, index: PathBuf, meanwhile: impl FnOnce()) -> ScanReport {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let names = b.root().join("session_index.jsonl");
+    let saved = b.root().join("names-saved");
+    std::fs::rename(&names, &saved).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&names).status().unwrap().success());
+    let indexer = b.indexer();
+    let paused = std::thread::spawn(move || {
+        let mut db = Db::open(&index).unwrap();
+        indexer.scan(&mut db, &mut |_| {}).unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut pipe = loop {
+        match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&names) {
+            Ok(pipe) => break pipe,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => panic!("the scan never got to the names file: {e}"),
+        }
+    };
+    std::fs::rename(&names, b.root().join("names-pipe")).unwrap();
+    std::fs::rename(&saved, &names).unwrap();
+    meanwhile();
+    pipe.write_all(&std::fs::read(&names).unwrap()).unwrap();
+    drop(pipe);
+    paused.join().unwrap()
+}
+
+/// Codex's thread gets a new name, then a scan reads and writes it.
+fn rename_and_scan(b: &Both, index: &Path) {
+    b.state().execute("UPDATE threads SET name = 'Fresh name', updated_at_ms = updated_at_ms + 1000 WHERE id = ?1", [c_cli()]).unwrap();
+    let mut db = Db::open(index).unwrap();
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_cli()).display_title(), "Fresh name");
+}
+
+/// Two scans of one index at once (the app and `asm`, two `asm`): one has read Codex's files when
+/// the user renames a thread and the other reads and writes; then the first writes. The later
+/// read stands, in the row and in the Codex ledger: the thread deleted afterwards keeps the name.
+#[cfg(unix)]
+#[test]
+fn of_two_scans_at_once_the_later_read_stands() {
+    let b = Both::new();
+    let index = b.sb.db_path();
+    let paused = with_a_scan_paused(&b, index.clone(), || rename_and_scan(&b, &index));
+    let codex = paused.codex.unwrap();
+    assert!(codex.superseded && codex.written == 0, "{codex:?}");
+    let mut db = b.open();
+    assert_eq!(row(&db, &c_cli()).display_title(), "Fresh name", "the earlier read wrote nothing over it");
+    codex_delete(&b, &c_cli());
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    let s = row(&db, &c_cli());
+    assert_eq!((s.origin, s.display_title()), (Origin::History, "Fresh name"));
+}
+
+/// The same with two indexes beside each other (the app's and `asm`'s), which share the Codex
+/// ledger: the ledger keeps the later read whichever index commits last, and the thread deleted
+/// afterwards has the newer name in both.
+#[cfg(unix)]
+#[test]
+fn two_indexes_scanning_at_once_leave_the_ledger_with_the_later_read() {
+    let b = Both::new();
+    let other = b.sb.tmp.path().join("other-index.sqlite");
+    with_a_scan_paused(&b, b.sb.db_path(), || rename_and_scan(&b, &other));
+    codex_delete(&b, &c_cli());
+    for index in [b.sb.db_path(), other] {
+        let mut db = Db::open(&index).unwrap();
+        b.scan(&mut db);
+        let s = row(&db, &c_cli());
+        assert_eq!((s.origin, s.display_title()), (Origin::History, "Fresh name"), "{}", index.display());
+    }
 }
 
 // ---- the CLI answers from Claude's sessions only in this phase -----------------------------------
@@ -868,7 +1294,7 @@ fn real_codex_reconciliation() {
     let (db_dir, _) = codex.db_dir();
     let conn = store::open(&store::find_db(&db_dir, "state").unwrap()).unwrap();
     let state = store::read_state(&conn).unwrap().unwrap();
-    let history = side::read_history(&codex.history_file()).unwrap();
+    let history = side::read_history(&codex.history_file()).unwrap().unwrap_or_default();
     let in_state: HashSet<&str> = state.threads.iter().map(|t| t.id.as_str()).collect();
     let history_only: BTreeSet<&str> = history.keys().map(String::as_str).filter(|id| !in_state.contains(id)).collect();
 
