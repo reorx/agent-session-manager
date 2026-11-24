@@ -15,7 +15,7 @@ fn indexed(sb: &Sandbox) -> Db {
 }
 
 fn q(text: &str) -> FtsQuery {
-    FtsQuery { text: text.into(), roles: FtsRoles::both(), project: None, since_ms: None, sessions: None, limit: 200 }
+    FtsQuery { text: text.into(), roles: FtsRoles::both(), project: None, since_ms: None, sessions: None, provider: None, limit: 200 }
 }
 
 #[test]

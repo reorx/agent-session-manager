@@ -602,7 +602,8 @@ fn turn_card(t: &Turn, time: SharedString, day: NaiveDate, hits: usize, paths: &
         TurnEnd::Completed => (Status::Ok, ""),
         TurnEnd::Interrupted { .. } => (Status::Failed, "interrupted"),
         TurnEnd::ApiError { .. } => (Status::Failed, "API error"),
-        TurnEnd::NoReply => (Status::Off, "no reply"),
+        // a Codex turn still running (no Codex card reaches here yet)
+        TurnEnd::NoReply | TurnEnd::InProgress => (Status::Off, "no reply"),
     };
     let tail = match (&t.end, &t.reply) {
         (TurnEnd::Interrupted { ts }, _) => Tail::Interrupted { time: time_label(*ts, day) },
@@ -1069,7 +1070,7 @@ pub mod tests {
     }
 
     pub fn conv(items: Vec<ConvItem>) -> Conversation {
-        Conversation { history_only: false, items, bytes: 0, skipped_lines: 0 }
+        Conversation { history_only: false, items, bytes: 0, skipped_lines: 0, codex: None }
     }
 
     pub fn view_of(items: Vec<ConvItem>) -> ConversationView {
@@ -1733,6 +1734,7 @@ pub mod tests {
             items: vec![ConvItem::Turn(prompt(1, at(10, 17, 10, 29, 0), "部署前检查一下 nginx 配置")), ConvItem::Turn(prompt(2, at(10, 17, 10, 35, 0), "改到 50m"))],
             bytes: 0,
             skipped_lines: 0,
+            codex: None,
         };
         let view = build(&history, PROJECT, today());
         assert!(view.history);
@@ -1743,7 +1745,7 @@ pub mod tests {
         assert_eq!(card.end_note, "", "a prompt kept in history.jsonl is not a turn without a reply");
         assert_eq!(rows(&view, &HashSet::new()), [Row::Head(0), Row::Head(1)], "a prompt-only card is its head");
 
-        let one = Conversation { history_only: true, items: vec![ConvItem::Turn(prompt(1, None, "x"))], bytes: 0, skipped_lines: 0 };
+        let one = Conversation { history_only: true, items: vec![ConvItem::Turn(prompt(1, None, "x"))], bytes: 0, skipped_lines: 0, codex: None };
         assert_eq!(build(&one, PROJECT, today()).summary, "1 prompt from history.jsonl");
         assert!(!view_of(vec![ConvItem::Turn(prompt(1, None, "x"))]).history, "a transcript's turn without a reply is a normal card");
         assert!(!turn_card(&view_of(vec![ConvItem::Turn(prompt(1, None, "x"))]), 0).prompt_only);

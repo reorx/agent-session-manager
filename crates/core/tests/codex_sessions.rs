@@ -282,7 +282,8 @@ fn the_kind_follows_subagent_exec_terminal_and_other_clients_in_that_order() {
 
 /// Title: the name the user gave (the state database, else `session_index.jsonl`, its last line),
 /// else the client's title, else the first prompt; a subagent without any is named by its
-/// nickname. First and last prompts and the prompt count come from `history.jsonl`.
+/// nickname. First and last prompts and the prompt count come from the thread history database's
+/// user input once it was read, else from `history.jsonl` (a deleted thread's).
 #[test]
 fn titles_prefer_the_user_s_name_then_the_client_s_title_then_the_first_prompt() {
     let b = Both::new();
@@ -295,7 +296,7 @@ fn titles_prefer_the_user_s_name_then_the_client_s_title_then_the_first_prompt()
     assert_eq!(cli.user_msg_count, 2);
     assert_eq!(row(&db, &c_vscode()).display_title(), "Index only name");
     assert_eq!(row(&db, &c_exec()).display_title(), "summarize the changelog");
-    assert_eq!(row(&db, &c_exec()).user_msg_count, 0, "exec threads type nothing into history.jsonl");
+    assert_eq!(row(&db, &c_exec()).user_msg_count, 1, "the history database has its prompt; history.jsonl has none (exec types nothing there)");
     assert_eq!(row(&db, &c_sub()).display_title(), "Sagan");
     let gone = row(&db, &h_gone());
     assert_eq!(gone.display_title(), "a prompt of a deleted thread");

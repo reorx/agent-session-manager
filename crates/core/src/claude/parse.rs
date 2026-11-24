@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 use super::clean::clean_prompt;
 use crate::format::parse_ts;
 use crate::model::{
-    MessageRow, Role, SessionSummary, TITLE_RANK_AGENT_NAME, TITLE_RANK_AI, TITLE_RANK_CUSTOM,
+    MessageAt, MessageRow, Role, SessionSummary, TITLE_RANK_AGENT_NAME, TITLE_RANK_AI, TITLE_RANK_CUSTOM,
     TITLE_RANK_SUMMARY, TextKind, Tokens, UsageRow,
 };
 use crate::pricing;
@@ -346,6 +346,7 @@ impl TranscriptParser {
             model: None,
             input_tokens: None,
             output_tokens: None,
+            at: MessageAt::Offset,
         });
         self.note_env(rec);
     }
@@ -401,6 +402,7 @@ impl TranscriptParser {
                 model: msg.model.as_deref().map(str::to_string),
                 input_tokens: msg.usage.as_ref().and_then(|u| u.input_tokens),
                 output_tokens: msg.usage.as_ref().and_then(|u| u.output_tokens),
+                at: MessageAt::Offset,
             };
             if !thoughts.is_empty() {
                 out.push(row(TextKind::Thinking, thoughts.join("\n")));

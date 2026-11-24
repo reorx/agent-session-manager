@@ -1,0 +1,962 @@
+//! Codex conversations from Codex's thread history database (plan
+//! `2026-11-23-codex-integration`, P2 `conversation-search.md`): the reader's turns and cards,
+//! forks and their missing parts, what cannot be read and why, the index's message rows with
+//! their logical addresses, incremental reading by projection ordinal, changed files, the export,
+//! and R1: the index, the reading and the export point to the same content.
+//!
+//! The fixture is `tests/fixtures/codex_history` (`gen_fixtures.py`, `codex_history_main`).
+
+mod common;
+
+use agent_session_core::codex::CodexDir;
+use agent_session_core::codex::conversation::{read_conversation, read_transcript};
+use agent_session_core::index::{CodexScanReport, Db, HistoryScan, Indexer, ScanReport};
+use agent_session_core::model::{
+    ConvItem, Conversation, HistoryGap, HistorySegment, HistoryView, HitPlace, MessageAt, MessageRow, Part, Provider, Reader, SessionId,
+    SessionSummary, StepKind, TextKind, Turn, TurnEnd, Unreadable,
+};
+use agent_session_core::search::Matcher;
+use agent_session_core::search::fts::{self, FtsQuery, FtsRoles};
+use agent_session_core::search::regex::ToolLineKind;
+use agent_session_core::session::files_touched;
+use common::*;
+
+fn rid(n: u32) -> String {
+    format!("019a{n:04x}-c0de-7000-8000-{n:012x}")
+}
+
+// the fixture's threads (gen_fixtures.py, history_threads)
+fn r_main() -> String { rid(0x41) }
+fn r_fork() -> String { rid(0x42) }
+fn r_fork2() -> String { rid(0x43) }
+fn r_orphan() -> String { rid(0x44) }
+fn r_loop_a() -> String { rid(0x45) }
+fn r_loop_b() -> String { rid(0x46) }
+fn r_spawn() -> String { rid(0x47) }
+fn r_nohist() -> String { rid(0x48) }
+fn r_live() -> String { rid(0x49) }
+fn r_gone() -> String { rid(0x98) }
+
+/// The threads with turns in the history database.
+const WITH_HISTORY: usize = 8;
+
+struct Home {
+    sb: Sandbox,
+    codex: CodexDir,
+}
+
+impl Home {
+    fn new() -> Home {
+        Home::of("codex_history")
+    }
+
+    fn of(fixture: &str) -> Home {
+        let sb = sandbox();
+        let codex = codex_copy(fixture, &sb.tmp.path().join("codex"));
+        Home { sb, codex }
+    }
+
+    fn indexer(&self) -> Indexer {
+        Indexer::new(self.sb.claude.clone(), None).with_codex(self.codex.clone())
+    }
+
+    /// The index on disk, scanned once.
+    fn index(&self) -> Db {
+        let mut db = Db::open(&self.sb.db_path()).unwrap();
+        self.scan(&mut db);
+        db
+    }
+
+    fn scan(&self, db: &mut Db) -> ScanReport {
+        self.indexer().scan(db, &mut |_| {}).unwrap()
+    }
+
+    fn codex_scan(&self, db: &mut Db) -> CodexScanReport {
+        self.scan(db).codex.unwrap()
+    }
+
+    /// A new index of the data as it is now: a full read of every thread.
+    fn fresh(&self) -> Db {
+        let mut db = Db::open_in_memory().unwrap();
+        self.scan(&mut db);
+        db
+    }
+
+    /// Codex's history database, writable: the tests play Codex.
+    fn history(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.codex.root().join("thread_history_1.sqlite")).unwrap()
+    }
+
+    fn read(&self, db: &Db, native: &str, matcher: Option<&Matcher>) -> Conversation {
+        read_conversation(&self.codex, &view(db, native), matcher).unwrap()
+    }
+}
+
+fn codex(native: &str) -> SessionId {
+    SessionId::codex(native)
+}
+
+fn row(db: &Db, native: &str) -> SessionSummary {
+    db.session(&codex(native)).unwrap().unwrap_or_else(|| panic!("no row for {native}"))
+}
+
+fn view(db: &Db, native: &str) -> HistoryView {
+    row(db, native).history_view().unwrap_or_else(|| panic!("{native} is not read from the history database"))
+}
+
+fn messages(db: &Db, native: &str) -> Vec<MessageRow> {
+    db.messages(&codex(native)).unwrap()
+}
+
+/// (kind, item id) of a thread's rows, in reading order.
+fn kinds(db: &Db, native: &str) -> Vec<(TextKind, String)> {
+    messages(db, native)
+        .into_iter()
+        .map(|m| match m.at {
+            MessageAt::Item(a) => (m.kind, a.item_id),
+            MessageAt::Offset => panic!("a Codex row with a byte offset: {m:?}"),
+        })
+        .collect()
+}
+
+/// The facts of a row that come from its conversation.
+fn facts(db: &Db, native: &str) -> (u32, String, Option<String>, Vec<String>) {
+    let s = row(db, native);
+    (s.user_msg_count, s.first_prompt.clone(), s.last_prompt.clone(), files_touched(&s))
+}
+
+fn turns(conv: &Conversation) -> Vec<&Turn> {
+    conv.items.iter().filter_map(|i| match i { ConvItem::Turn(t) => Some(t), ConvItem::Compact(_) => None }).collect()
+}
+
+fn end(t: &Turn) -> String {
+    match &t.end {
+        TurnEnd::Completed => "completed".into(),
+        TurnEnd::NoReply => "no reply".into(),
+        TurnEnd::Interrupted { .. } => "interrupted".into(),
+        TurnEnd::ApiError { text, .. } => format!("failed: {text}"),
+        TurnEnd::InProgress => "in progress".into(),
+    }
+}
+
+/// One line per card: its label and prompt, the kinds of its steps, its reply and how it ended.
+fn shape(conv: &Conversation) -> Vec<String> {
+    conv.items
+        .iter()
+        .map(|item| {
+            let ConvItem::Turn(t) = item else { return "compaction".to_string() };
+            let label = match t.number {
+                Some(n) => format!("#{n} {:?}", t.prompt.text),
+                None => format!("AUTO {}", t.origin.as_deref().unwrap_or("")),
+            };
+            let steps: Vec<String> = t
+                .steps
+                .iter()
+                .map(|s| match &s.kind {
+                    StepKind::Thinking(_) => "think".to_string(),
+                    StepKind::Text(_) => "text".to_string(),
+                    StepKind::Tool(call) => format!("tool:{}", call.name),
+                })
+                .collect();
+            let reply = t.reply.as_ref().map_or("-".to_string(), |r| format!("{:?}", r.text.text));
+            format!("{label} [{}] -> {reply} {}", steps.join(", "), end(t))
+        })
+        .collect()
+}
+
+/// The text shown at a place of a conversation.
+fn text_at(conv: &Conversation, place: &HitPlace) -> String {
+    let ConvItem::Turn(t) = &conv.items[place.item] else { return String::new() };
+    match place.part {
+        Part::Prompt => t.prompt.text.clone(),
+        Part::Reply => t.reply.as_ref().unwrap().text.text.clone(),
+        Part::Step(i) => match &t.steps[i].kind {
+            StepKind::Text(m) | StepKind::Thinking(m) => m.text.clone(),
+            StepKind::Tool(call) => call.arg.clone(),
+        },
+        Part::Summary => String::new(),
+    }
+}
+
+/// The bodies of an export's `<role>` blocks, in order (not the `status="missing"` ones).
+fn bodies(export: &str, role: &str) -> Vec<String> {
+    let re = regex::Regex::new(&format!("(?s)<{role}>\n(.*?)\n</{role}>")).unwrap();
+    re.captures_iter(export).map(|c| c[1].to_string()).collect()
+}
+
+fn tool<'a>(t: &'a Turn, step: usize) -> &'a agent_session_core::model::ToolCall {
+    match &t.steps[step].kind {
+        StepKind::Tool(call) => call,
+        other => panic!("step {step} is no tool call: {other:?}"),
+    }
+}
+
+fn field<'a>(call: &'a agent_session_core::model::ToolCall, key: &str) -> Option<&'a str> {
+    call.input.iter().find(|l| matches!(&l.kind, ToolLineKind::Field(k) if k == key)).map(|l| l.text.text.as_str())
+}
+
+const FIX: &str = "Fix the 解析器 bug in parser.rs";
+const FIXED: &str = r#"Fixed the 解析器 bug: "quoted" and \back\slash"#;
+
+// ---- the reader: turns, cards, status --------------------------------------------------------
+
+/// Each user input opens a numbered turn, the same sentence typed twice included; a Codex turn
+/// without one is an automatic card; a compaction is a marker and the turn goes on after it in
+/// a card of its own. A Codex turn's status is on its last card.
+#[test]
+fn turns_are_numbered_by_user_input_and_a_turn_without_one_is_an_automatic_card() {
+    let h = Home::new();
+    let db = h.index();
+    let conv = h.read(&db, &r_main(), None);
+    let tools6 = "tool:commandExecution, tool:commandExecution, tool:commandExecution, tool:fileChange, tool:fileChange, tool:commandExecution";
+    assert_eq!(
+        shape(&conv),
+        [
+            format!("#1 {FIX:?} [think, text, {tools6}] -> {FIXED:?} completed"),
+            r#"#2 "run the tests" [tool:commandExecution] -> - no reply"#.to_string(),
+            r#"#3 "run the tests" [tool:search_issues, tool:webSearch] -> "Tests pass now." completed"#.to_string(),
+            r#"AUTO automatic [tool:collabAgentToolCall, tool:subAgentActivity] -> "Spawned a helper." completed"#.to_string(),
+            r#"#4 "summarize everything" [] -> - no reply"#.to_string(),
+            "compaction".to_string(),
+            r#"AUTO continued [text, tool:plan, tool:imageView, tool:sleep, tool:futureThing, tool:commandExecution, tool:reasoning] -> "Summary done." completed"#.to_string(),
+            r#"#5 "start a long job" [tool:commandExecution] -> - interrupted"#.to_string(),
+            r#"#6 "try again" [] -> - failed: You have hit your usage limit."#.to_string(),
+            "AUTO automatic [] -> - interrupted".to_string(),
+            r#"#7 "last question" [text] -> - no reply"#.to_string(),
+            r#"#8 "still running" [think] -> - in progress"#.to_string(),
+        ]
+    );
+    let t1 = turns(&conv)[0];
+    let attached: Vec<&str> = t1.attachments.iter().map(|a| a.kind.as_str()).collect();
+    assert_eq!(attached, ["skill herdr", "image"], "a skill and an image go with the prompt, not into its text");
+    assert_eq!((conv.history_only, conv.skipped_lines), (false, 1), "one item whose JSON could not be read");
+    let reading = conv.codex.as_ref().unwrap();
+    assert_eq!((reading.own_from, &reading.gap), (0, &None));
+}
+
+/// Tool items keep their own fields; two calls that ran at once keep the order Codex recorded
+/// them in (the later one finished first), each with its own output.
+#[test]
+fn tool_items_keep_their_fields_and_parallel_results_stay_with_their_calls() {
+    let h = Home::new();
+    let db = h.index();
+    let conv = h.read(&db, &r_main(), None);
+    let all = turns(&conv);
+    let t1 = all[0];
+    let rg = tool(t1, 2);
+    assert_eq!((rg.arg.as_str(), field(rg, "cwd")), (r#"rg -n "fn parse" src"#, Some("/Users/me/Code/alpha")));
+    assert!(rg.input.iter().any(|l| l.kind == ToolLineKind::Command && l.text.text == r#"rg -n "fn parse" src"#), "{:?}", rg.input);
+    let (b, a) = (tool(t1, 3), tool(t1, 4));
+    assert_eq!((b.arg.as_str(), b.result.as_ref().unwrap().output.text.as_str()), ("cat b.txt", "contents of b"));
+    assert_eq!((a.arg.as_str(), a.result.as_ref().unwrap().output.text.as_str()), ("cat a.txt", "contents of a"));
+    let change = tool(t1, 5);
+    assert_eq!(change.arg, "/Users/me/Code/alpha/src/parser.rs, /Users/me/Code/alpha/src/new.rs");
+    assert!(change.result.as_ref().unwrap().output.text.contains("+new"), "the diff is the change's output");
+    assert!(!change.result.as_ref().unwrap().is_error);
+    assert!(tool(t1, 6).result.as_ref().unwrap().is_error, "a failed file change");
+
+    let failed = tool(all[1], 0);
+    assert_eq!(failed.arg, "cargo test");
+    assert!(failed.result.as_ref().unwrap().is_error && failed.result.as_ref().unwrap().output.text.contains("1 test failed"));
+
+    let mcp = tool(all[2], 0);
+    assert_eq!((mcp.name.as_str(), field(mcp, "server"), mcp.arg.as_str()), ("search_issues", Some("github"), "parser bug"));
+    assert_eq!(mcp.result.as_ref().unwrap().output.text, "issue #7: parser bug");
+    let web = tool(all[2], 1);
+    assert_eq!(web.arg, "rust parser crates");
+    assert!(web.result.as_ref().unwrap().output.text.contains("https://crates.io/crates/nom"));
+
+    let collab = tool(all[3], 0);
+    assert_eq!((collab.arg.as_str(), field(collab, "prompt")), ("spawn_agent", Some("check the docs")));
+    assert_eq!(field(collab, "receiverThreadIds"), Some(r_spawn().as_str()), "the thread it reached, to go to");
+    let activity = tool(all[3], 1);
+    assert_eq!((activity.arg.as_str(), field(activity, "agentThreadId")), ("started /root/docs", Some(r_spawn().as_str())));
+
+    let after = all[5];
+    let plan = tool(after, 1);
+    assert_eq!((plan.arg.as_str(), plan.result.as_ref().unwrap().output.text.as_str()), ("# Plan", "# Plan\n1. read\n2. write"));
+    assert_eq!((tool(after, 2).arg.as_str(), tool(after, 3).arg.as_str()), ("/tmp/shot-2.png", "2500 ms"));
+    // the late command of turn 5, recorded after turn 6 began, is in its own turn
+    assert_eq!(tool(all[6], 0).arg, "sleep 100");
+}
+
+/// What the reader does not know, or cannot read, it still shows: an unknown item type by its
+/// name and the text in it, a field no JSON reader holds as that field unknown, an item whose
+/// JSON is damaged by its type (and counted). The thread is read all the same.
+#[test]
+fn unknown_types_and_damaged_items_degrade_to_their_type_and_readable_text() {
+    let h = Home::new();
+    let db = h.index();
+    let conv = h.read(&db, &r_main(), None);
+    let after = turns(&conv)[5];
+    let future = tool(after, 4);
+    assert_eq!((future.name.as_str(), future.arg.as_str()), ("futureThing", "a text nobody knows"));
+    let texts: Vec<&str> = future.input.iter().map(|l| l.text.text.as_str()).collect();
+    assert!(texts.contains(&"a text nobody knows") && texts.contains(&"deeper text"), "{texts:?}");
+    let wide = tool(after, 5);
+    assert_eq!((wide.arg.as_str(), wide.result.as_ref().unwrap().output.text.as_str()), ("echo wide", "wide"));
+    assert!(!wide.result.as_ref().unwrap().is_error, "an exit code no reader holds is not known, not a failure");
+    let broken = tool(after, 6);
+    assert_eq!((broken.name.as_str(), broken.arg.as_str()), ("reasoning", ""));
+    assert_eq!(field(broken, "item_json"), Some("{not json"));
+}
+
+/// The matcher's hits are marked where they are shown, and every item's logical address leads
+/// to the card and part that show it: what a hit of the index resolves through.
+#[test]
+fn hits_and_item_addresses_resolve_to_cards_and_parts() {
+    let h = Home::new();
+    let db = h.index();
+    let matcher = Matcher::words("解析器").unwrap();
+    let conv = h.read(&db, &r_main(), Some(&matcher));
+    assert_eq!(conv.hit_places(), [HitPlace { item: 0, part: Part::Prompt }, HitPlace { item: 0, part: Part::Reply }]);
+    let reading = conv.codex.as_ref().unwrap();
+    let place = |item: &str| reading.anchors.iter().find(|a| a.item_id == item).unwrap_or_else(|| panic!("no anchor for {item}")).place.clone();
+    assert_eq!(place("u1"), Some(HitPlace { item: 0, part: Part::Prompt }));
+    assert_eq!(place("r1"), Some(HitPlace { item: 0, part: Part::Step(0) }));
+    assert_eq!(place("r1-empty"), None, "a reasoning item with no summary shows nowhere");
+    assert_eq!(place("a1-progress"), Some(HitPlace { item: 0, part: Part::Step(1) }));
+    assert_eq!(place("a1"), Some(HitPlace { item: 0, part: Part::Reply }));
+    assert_eq!(place("u3"), Some(HitPlace { item: 2, part: Part::Prompt }));
+    assert_eq!(place("compact-1"), Some(HitPlace { item: 5, part: Part::Summary }));
+    assert_eq!(place("cmd-late"), Some(HitPlace { item: 7, part: Part::Step(0) }));
+    assert!(reading.anchors.iter().all(|a| a.turn_id.starts_with('t')));
+}
+
+// ---- forks ---------------------------------------------------------------------------------
+
+/// A fork's conversation starts with its parent's items before the point it was forked at,
+/// then has its own; a fork of a fork follows the chain up.
+#[test]
+fn a_fork_reads_its_ancestors_items_before_its_base_then_its_own() {
+    let h = Home::new();
+    let db = h.index();
+    let main3 = [
+        format!("#1 {FIX:?}"),
+        r#"#2 "run the tests""#.to_string(),
+        r#"#3 "run the tests""#.to_string(),
+    ];
+    let labels = |conv: &Conversation| -> Vec<String> { shape(conv).into_iter().map(|s| s.split(" [").next().unwrap().to_string()).collect() };
+
+    let fork = h.read(&db, &r_fork(), None);
+    let mut expected: Vec<String> = main3.to_vec();
+    expected.push(r#"#4 "fork: try another approach""#.into());
+    assert_eq!(labels(&fork), expected);
+    assert_eq!(view(&db, &r_fork()).prefix, [HistorySegment { thread: r_main(), below: 22 }]);
+    let reading = fork.codex.as_ref().unwrap();
+    assert_eq!((reading.own_from, &reading.gap), (3, &None));
+
+    let fork2 = h.read(&db, &r_fork2(), None);
+    expected.push(r#"#5 "fork of the fork""#.into());
+    assert_eq!(labels(&fork2), expected);
+    assert_eq!(view(&db, &r_fork2()).prefix, [HistorySegment { thread: r_main(), below: 22 }, HistorySegment { thread: r_fork(), below: 26 }]);
+    assert_eq!(fork2.codex.as_ref().unwrap().own_from, 4);
+}
+
+/// A parent the history database does not have leaves a gap at the start, and the fork's own
+/// turns still show; forks forked from each other are followed once round and the loop noted.
+#[test]
+fn a_missing_parent_or_a_loop_of_forks_is_a_gap_before_the_own_turns() {
+    let h = Home::new();
+    let db = h.index();
+    let orphan = h.read(&db, &r_orphan(), None);
+    assert_eq!(shape(&orphan), [r#"#1 "orphan question" [] -> "Orphan answer." completed"#]);
+    assert_eq!(orphan.codex.as_ref().unwrap().gap, Some(HistoryGap::Missing { thread: r_gone() }));
+    assert_eq!(view(&db, &r_orphan()).gap, Some(HistoryGap::Missing { thread: r_gone() }));
+
+    let looped = h.read(&db, &r_loop_a(), None);
+    assert_eq!(shape(&looped), [r#"#1 "loop b prompt" [] -> "Loop b answer." completed"#, r#"#2 "loop a prompt" [] -> "Loop a answer." completed"#]);
+    let reading = looped.codex.as_ref().unwrap();
+    assert_eq!((reading.own_from, &reading.gap), (1, &Some(HistoryGap::Cycle { thread: r_loop_a() })));
+    // each side of the loop is followed once round from where it stands
+    let other = view(&db, &r_loop_b());
+    assert_eq!((other.prefix, other.gap), (vec![HistorySegment { thread: r_loop_a(), below: 20 }], Some(HistoryGap::Cycle { thread: r_loop_b() })));
+}
+
+/// A subagent spawned with a copy of its parent's context is forked without a base: the copy is
+/// in its own rollout, not in the history database, so there is no prefix and no gap.
+#[test]
+fn a_subagent_spawned_with_its_parent_s_context_has_no_prefix() {
+    let h = Home::new();
+    let db = h.index();
+    let s = row(&db, &r_spawn());
+    let t = s.codex.as_ref().unwrap();
+    assert_eq!((t.forked_from.as_deref(), t.fork_base), (Some(r_main().as_str()), None));
+    let conv = h.read(&db, &r_spawn(), None);
+    assert_eq!(shape(&conv), [r#"AUTO automatic [] -> "Docs checked." completed"#]);
+    assert_eq!((conv.codex.as_ref().unwrap().own_from, &conv.codex.as_ref().unwrap().gap), (0, &None));
+}
+
+// ---- what can be read, and why not ---------------------------------------------------------
+
+/// The locator gives the Codex reader to rows the history database has; the others say why
+/// their conversation cannot be read.
+#[test]
+fn codex_rows_in_the_history_database_get_the_codex_reader_and_the_others_a_reason() {
+    let h = Home::new();
+    let db = h.index();
+    let main = row(&db, &r_main());
+    assert_eq!((main.locator().reader(), main.locator().unreadable()), (Reader::CodexHistory, None));
+    assert_eq!(main.history_view(), Some(HistoryView { thread: r_main(), prefix: Vec::new(), gap: None }));
+    let only_state = row(&db, &r_nohist());
+    assert_eq!((only_state.locator().reader(), only_state.locator().unreadable()), (Reader::Unsupported, Some(Unreadable::NotInHistory)));
+    assert_eq!(only_state.history_view(), None);
+    assert!(Unreadable::NotInHistory.reason().contains("history database"), "{}", Unreadable::NotInHistory.reason());
+
+    // a thread Codex deleted: only its prompts in history.jsonl are left
+    let p1 = Home::of("codex");
+    let p1_db = p1.index();
+    let deleted = row(&p1_db, &format!("019a{:04x}-c0de-7000-8000-{:012x}", 20, 20));
+    assert_eq!((deleted.locator().reader(), deleted.locator().unreadable()), (Reader::Unsupported, Some(Unreadable::Deleted)));
+}
+
+/// Reading a thread the history database no longer has, or a home without one, fails with the
+/// reason, not with an empty conversation.
+#[test]
+fn reading_what_is_not_there_gives_the_reason() {
+    let h = Home::new();
+    let missing = HistoryView { thread: rid(0x77), prefix: Vec::new(), gap: None };
+    assert_eq!(read_conversation(&h.codex, &missing, None).unwrap_err(), Unreadable::Gone);
+    assert_eq!(read_transcript(&h.codex, &missing).unwrap_err(), Unreadable::Gone);
+    let old = Home::of("codex_minimal");
+    assert_eq!(read_conversation(&old.codex, &missing, None).unwrap_err(), Unreadable::NoDatabase);
+    for why in [Unreadable::Gone, Unreadable::NoDatabase, Unreadable::Deleted] {
+        assert!(!why.reason().is_empty());
+    }
+}
+
+/// A history database without a column this version reads (a Codex of another version) is not
+/// read: the reader says which column, and a scan keeps every thread's rows and says why.
+#[test]
+fn a_history_database_of_another_layout_is_not_read() {
+    let h = Home::new();
+    let mut db = h.index();
+    let before = messages(&db, &r_main());
+    h.history()
+        .execute_batch(
+            "DROP INDEX IF EXISTS idx_thread_items_updated_page;
+             ALTER TABLE thread_items DROP COLUMN updated_at_ordinal;
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = next_rollout_ordinal + 1;",
+        )
+        .unwrap();
+    match read_conversation(&h.codex, &view(&db, &r_main()), None).unwrap_err() {
+        Unreadable::Unrecognized(missing) => assert!(missing.contains("thread_items.updated_at_ordinal"), "{missing}"),
+        other => panic!("{other:?}"),
+    }
+    let report = h.codex_scan(&mut db).conversations;
+    assert!(report.unread.as_deref().is_some_and(|why| why.contains("thread_items.updated_at_ordinal")), "{report:?}");
+    assert_eq!((report.full, report.appended, report.cleared), (0, 0, 0));
+    assert_eq!(messages(&db, &r_main()), before);
+}
+
+/// Reading and indexing change nothing of Codex's files (a read-only connection may leave
+/// `-wal` / `-shm` files, which the snapshot leaves out).
+#[test]
+fn the_reader_and_the_index_leave_codex_s_files_as_they_are() {
+    let h = Home::new();
+    let before = tree_snapshot(h.codex.root());
+    let db = h.index();
+    for id in [r_main(), r_fork2(), r_loop_a(), r_orphan()] {
+        h.read(&db, &id, None);
+        read_transcript(&h.codex, &view(&db, &id)).unwrap();
+    }
+    assert_eq!(tree_snapshot(h.codex.root()), before);
+}
+
+// ---- the index -----------------------------------------------------------------------------
+
+/// User input is a `prompt` row, an agent message a `reply`, a reasoning summary `thinking`,
+/// each at its logical address (turn, item, part) in reading order; tool items have no row.
+/// Claude's rows keep their byte offsets.
+#[test]
+fn codex_text_is_indexed_by_logical_address_in_reading_order() {
+    let h = Home::new();
+    let db = h.index();
+    use TextKind::*;
+    let expected: Vec<(TextKind, String)> = [
+        (Prompt, "u1"), (Thinking, "r1"), (Reply, "a1-progress"), (Reply, "a1"),
+        (Prompt, "u2"), (Prompt, "u3"), (Reply, "a2"),
+        (Reply, "a3"),
+        (Prompt, "u4"), (Reply, "a4-progress"), (Reply, "a4"),
+        (Prompt, "u5"), (Prompt, "u6"),
+        (Prompt, "u7"), (Reply, "a7-progress"),
+        (Prompt, "u8"), (Thinking, "r8"),
+    ]
+    .into_iter()
+    .map(|(k, id)| (k, id.to_string()))
+    .collect();
+    assert_eq!(kinds(&db, &r_main()), expected);
+    let rows = messages(&db, &r_main());
+    let first = &rows[0];
+    assert_eq!((first.role, first.text.as_str(), first.is_meta), (agent_session_core::model::Role::User, FIX, false));
+    let MessageAt::Item(at) = &first.at else { unreachable!() };
+    assert_eq!((at.turn_id.as_str(), at.item_id.as_str(), at.part), ("t1", "u1", 0));
+    assert!(rows.iter().all(|m| m.byte_len == 0 && m.ts > 0));
+    // one prompt row per numbered turn
+    let numbered = turns(&h.read(&db, &r_main(), None)).iter().filter(|t| t.number.is_some()).count();
+    assert_eq!(rows.iter().filter(|m| m.kind == Prompt).count(), numbered);
+
+    // a fork's rows begin with its parent's prefix
+    let fork: Vec<String> = kinds(&db, &r_fork()).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(fork, ["u1", "r1", "a1-progress", "a1", "u2", "u3", "a2", "f1", "f1-a"]);
+
+    let claude = db.messages(&SessionId::claude(S1)).unwrap();
+    assert!(!claude.is_empty() && claude.iter().all(|m| m.at == MessageAt::Offset));
+}
+
+/// Codex's text is found by the index's full-text search; tool output is not in it. A query for
+/// Claude's sessions (what `asm` asks) finds none of it, and Claude's counts are what a
+/// Claude-only index has.
+#[test]
+fn full_text_search_finds_codex_text_and_claude_s_queries_do_not() {
+    let h = Home::new();
+    let db = h.index();
+    let query = |text: &str, provider: Option<Provider>| FtsQuery {
+        text: text.into(),
+        roles: FtsRoles::both(),
+        project: None,
+        since_ms: None,
+        sessions: None,
+        provider,
+        limit: 50,
+    };
+    let found: Vec<SessionId> = fts::search_sessions(&db, &query("Spawned a helper", None)).unwrap().into_iter().map(|h| h.session_id).collect();
+    assert_eq!(found, [codex(&r_main())]);
+    // the words, not the phrase: a Claude session has all three too
+    let mut in_fork: Vec<SessionId> =
+        fts::search_sessions(&db, &query("Tests pass now", Some(Provider::Codex))).unwrap().into_iter().map(|h| h.session_id).collect();
+    in_fork.sort_by(|a, b| a.row_key().cmp(b.row_key()));
+    assert_eq!(in_fork, [codex(&r_main()), codex(&r_fork()), codex(&r_fork2())], "the thread and the two forks whose prefix has it");
+    assert!(fts::search_sessions(&db, &query("contents of b", None)).unwrap().is_empty(), "tool output is not indexed");
+    assert!(fts::search_sessions(&db, &query("Spawned a helper", Some(Provider::Claude))).unwrap().is_empty());
+
+    let mut claude_only = Db::open_in_memory().unwrap();
+    Indexer::new(h.sb.claude.clone(), None).scan(&mut claude_only, &mut |_| {}).unwrap();
+    assert_eq!(db.stats_for(Some(Provider::Claude)).unwrap().messages, claude_only.stats().unwrap().messages);
+}
+
+/// A row's prompt count and its first and last prompt are its conversation's: the history
+/// database's user input, a fork's prefix counted (its first prompt is its own, as Codex keeps
+/// it). A thread the history database lacks keeps what `history.jsonl` says.
+#[test]
+fn a_row_s_prompts_come_from_its_conversation() {
+    let h = Home::new();
+    let db = h.index();
+    assert_eq!(facts(&db, &r_main()).0, 8);
+    let main = row(&db, &r_main());
+    assert_eq!((main.first_prompt.as_str(), main.last_prompt.as_deref()), (FIX, Some("still running")));
+    let fork = row(&db, &r_fork());
+    assert_eq!((fork.user_msg_count, fork.first_prompt.as_str(), fork.last_prompt.as_deref()), (4, "fork: try another approach", Some("fork: try another approach")));
+    assert_eq!(row(&db, &r_spawn()).user_msg_count, 0);
+    let only_state = row(&db, &r_nohist());
+    assert_eq!((only_state.user_msg_count, only_state.last_prompt.as_deref()), (2, Some("a prompt history.jsonl has")));
+}
+
+/// Changed files are the paths of the file changes that completed, nothing taken from command
+/// text (`rm src/gone.rs`), nothing of a change that failed.
+#[test]
+fn changed_files_come_from_completed_file_changes_only() {
+    let h = Home::new();
+    let db = h.index();
+    assert_eq!(files_touched(&row(&db, &r_main())), ["src/new.rs", "src/parser.rs"]);
+    assert!(files_touched(&row(&db, &r_live())).is_empty());
+}
+
+// ---- R1: the index, the reading and the export point to the same content -------------------
+
+#[test]
+fn the_index_the_reading_and_the_export_point_to_the_same_content() {
+    let h = Home::new();
+    let db = h.index();
+    for id in [r_main(), r_fork(), r_fork2(), r_loop_a(), r_live()] {
+        let conv = h.read(&db, &id, None);
+        let export = read_transcript(&h.codex, &view(&db, &id)).unwrap();
+        let rows = messages(&db, &id);
+        let prompts: Vec<String> = rows.iter().filter(|m| m.kind == TextKind::Prompt).map(|m| m.text.clone()).collect();
+        let cards: Vec<String> = turns(&conv).iter().filter(|t| t.number.is_some()).map(|t| t.prompt.text.clone()).collect();
+        assert_eq!(prompts, cards, "{id}");
+        assert_eq!(prompts, bodies(&export.text, "user"), "{id}");
+        assert_eq!(prompts.len() as u32, row(&db, &id).user_msg_count, "{id}");
+        let replies: Vec<String> = turns(&conv).iter().filter_map(|t| t.reply.as_ref()).map(|r| r.text.text.clone()).collect();
+        assert_eq!(replies, bodies(&export.text, "agent"), "{id}");
+        // every row's address leads to the place that shows its text
+        let anchors = &conv.codex.as_ref().unwrap().anchors;
+        for m in &rows {
+            let MessageAt::Item(at) = &m.at else { panic!("{m:?}") };
+            let anchor = anchors.iter().find(|a| a.item_id == at.item_id && a.turn_id == at.turn_id).unwrap_or_else(|| panic!("{id}: no card for {at:?}"));
+            assert_eq!(text_at(&conv, anchor.place.as_ref().unwrap()), m.text, "{id}: {at:?}");
+        }
+    }
+}
+
+/// The export reads like Claude's: each numbered turn's input, the tools it called, its final
+/// answer or a note that none was recorded.
+#[test]
+fn a_codex_export_is_the_cards_as_compact_text() {
+    let h = Home::new();
+    let db = h.index();
+    let export = read_transcript(&h.codex, &view(&db, &r_fork())).unwrap();
+    let expected = format!(
+        "<transcript session_id=\"{}\">\n\n\
+         <user>\n{FIX}\n</user>\n\n\
+         <turn-summary>\nCalled commandExecution 4 times, fileChange 2 times.\n</turn-summary>\n\
+         <agent>\n{FIXED}\n</agent>\n\n\
+         <user>\nrun the tests\n</user>\n\n\
+         <turn-summary>\nCalled commandExecution 1 time.\n</turn-summary>\n\
+         <agent status=\"missing\">\n[No final response recorded]\n</agent>\n\n\
+         <user>\nrun the tests\n</user>\n\n\
+         <turn-summary>\nCalled search_issues 1 time, webSearch 1 time.\n</turn-summary>\n\
+         <agent>\nTests pass now.\n</agent>\n\n\
+         <user>\nfork: try another approach\n</user>\n\n\
+         <agent>\nFork answer.\n</agent>\n\n\
+         </transcript>\n",
+        r_fork()
+    );
+    assert_eq!(export.text, expected);
+    assert_eq!((export.skipped_lines, export.tool_hits_hidden), (0, 0));
+    let main = read_transcript(&h.codex, &view(&db, &r_main())).unwrap();
+    assert_eq!(main.skipped_lines, 1);
+    assert!(main.text.contains("<turn-summary>\nCalled collabAgentToolCall 1 time, subAgentActivity 1 time.\n</turn-summary>\n<agent>\nSpawned a helper.\n</agent>"));
+}
+
+// ---- incremental reading -------------------------------------------------------------------
+
+/// The first scan reads every thread of the history database in full; a scan with nothing new
+/// reads no item.
+#[test]
+fn a_rescan_with_nothing_new_reads_no_item() {
+    let h = Home::new();
+    let mut db = Db::open(&h.sb.db_path()).unwrap();
+    let first = h.codex_scan(&mut db).conversations;
+    assert_eq!((first.full, first.appended, first.cleared), (WITH_HISTORY, 0, 0));
+    assert_eq!(h.codex_scan(&mut db).conversations, HistoryScan::default());
+}
+
+/// What Codex adds below its projection's next ordinal is read on the next scan, nothing else;
+/// the rows are those a full read gives.
+#[test]
+fn items_added_to_the_projection_are_appended() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    let conn = h.history();
+    // turn two finishes, a third begins
+    conn.execute_batch(&format!(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+           VALUES ('{live}', 'l2', 'l2-a', 8, 1790000008000, '{{\"type\":\"agentMessage\",\"id\":\"l2-a\",\"text\":\"live answer two\",\"phase\":\"final_answer\"}}', 'agentMessage', 8);
+         UPDATE thread_turns SET status = 'completed', rollout_end_ordinal = 9, final_agent_item_id = 'l2-a' WHERE thread_id = '{live}' AND turn_id = 'l2';
+         INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status) VALUES ('{live}', 'l3', 10, 'inProgress');
+         INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+           VALUES ('{live}', 'l3', 'l3-u', 11, 1790000011000, '{{\"type\":\"userMessage\",\"id\":\"l3-u\",\"content\":[{{\"type\":\"text\",\"text\":\"live prompt three\"}}]}}', 'userMessage', 11);
+         UPDATE thread_history_projection_state SET next_rollout_ordinal = 12 WHERE thread_id = '{live}';"
+    ))
+    .unwrap();
+    let scan = h.codex_scan(&mut db).conversations;
+    assert_eq!((scan.full, scan.appended), (0, 1));
+    let ids: Vec<String> = kinds(&db, &live).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(ids, ["l1-u", "l1-a", "l2-u", "l2-progress", "l2-a", "l3-u"]);
+    let fresh = h.fresh();
+    assert_eq!(messages(&db, &live), messages(&fresh, &live));
+    assert_eq!(facts(&db, &live), facts(&fresh, &live));
+    assert_eq!(facts(&db, &live).0, 3);
+    assert_eq!(row(&db, &live).last_prompt.as_deref(), Some("live prompt three"));
+}
+
+/// Codex may write items before it moves its projection: they wait for it.
+#[test]
+fn items_past_the_projection_wait_until_codex_records_them() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    let before = messages(&db, &live);
+    let conn = h.history();
+    conn.execute_batch(&format!(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+           VALUES ('{live}', 'l2', 'l2-a', 8, 1790000008000, '{{\"type\":\"agentMessage\",\"id\":\"l2-a\",\"text\":\"live answer two\",\"phase\":\"final_answer\"}}', 'agentMessage', 8);"
+    ))
+    .unwrap();
+    h.scan(&mut db);
+    assert_eq!(messages(&db, &live), before, "the projection has not reached it");
+    conn.execute(&format!("UPDATE thread_history_projection_state SET next_rollout_ordinal = 9 WHERE thread_id = '{live}'"), []).unwrap();
+    assert_eq!(h.codex_scan(&mut db).conversations.appended, 1);
+    assert_eq!(messages(&db, &live).len(), before.len() + 1);
+    assert_eq!(messages(&db, &live), messages(&h.fresh(), &live));
+}
+
+/// Codex rolled the thread back: the projection's next ordinal moved back and items are gone.
+/// The thread is read again in full.
+#[test]
+fn an_ordinal_moving_back_reads_the_thread_again_in_full() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    h.history()
+        .execute_batch(&format!(
+            "DELETE FROM thread_items WHERE thread_id = '{live}' AND turn_id = 'l2';
+             DELETE FROM thread_turns WHERE thread_id = '{live}' AND turn_id = 'l2';
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 5 WHERE thread_id = '{live}';"
+        ))
+        .unwrap();
+    let scan = h.codex_scan(&mut db).conversations;
+    assert_eq!((scan.full, scan.appended), (1, 0));
+    assert_eq!(messages(&db, &live), messages(&h.fresh(), &live));
+    assert_eq!(facts(&db, &live), (1, "live prompt one".into(), Some("live prompt one".into()), Vec::new()));
+}
+
+/// Items gone while the ordinal moved on (a rollback written as new lines): the count does not
+/// add up, and the thread is read again in full.
+#[test]
+fn items_gone_below_the_ordinal_read_the_thread_again_in_full() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    h.history()
+        .execute_batch(&format!(
+            "DELETE FROM thread_items WHERE thread_id = '{live}' AND item_id = 'l2-progress';
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 9 WHERE thread_id = '{live}';"
+        ))
+        .unwrap();
+    assert_eq!(h.codex_scan(&mut db).conversations.full, 1);
+    assert_eq!(messages(&db, &live), messages(&h.fresh(), &live));
+    assert!(!kinds(&db, &live).iter().any(|(_, id)| id == "l2-progress"));
+}
+
+/// A thread gone from the projection table is read again in full, each scan, as it is.
+#[test]
+fn a_thread_gone_from_the_projection_is_read_again_in_full() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    let before = messages(&db, &live);
+    h.history().execute(&format!("DELETE FROM thread_history_projection_state WHERE thread_id = '{live}'"), []).unwrap();
+    assert_eq!(h.codex_scan(&mut db).conversations.full, 1);
+    assert_eq!(messages(&db, &live), before);
+}
+
+/// A thread the history database lost has no message rows any more, and its prompts are what
+/// `history.jsonl` says (none here); its conversation cannot be read.
+#[test]
+fn a_thread_the_history_database_lost_keeps_no_rows() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    h.history()
+        .execute_batch(&format!(
+            "DELETE FROM thread_items WHERE thread_id = '{live}'; DELETE FROM thread_turns WHERE thread_id = '{live}';
+             DELETE FROM thread_history_projection_state WHERE thread_id = '{live}';"
+        ))
+        .unwrap();
+    assert_eq!(h.codex_scan(&mut db).conversations.cleared, 1);
+    assert!(messages(&db, &live).is_empty());
+    let s = row(&db, &live);
+    assert_eq!((s.locator().unreadable(), s.user_msg_count), (Some(Unreadable::NotInHistory), 0));
+}
+
+/// A reply recorded late in an earlier turn takes its place in reading order, as a full read
+/// puts it.
+#[test]
+fn a_late_reply_of_an_earlier_turn_keeps_reading_order() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    h.history()
+        .execute_batch(&format!(
+            "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+               VALUES ('{live}', 'l1', 'l1-late', 8, 1790000008000, '{{\"type\":\"agentMessage\",\"id\":\"l1-late\",\"text\":\"a late word\",\"phase\":\"commentary\"}}', 'agentMessage', 8);
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 9 WHERE thread_id = '{live}';"
+        ))
+        .unwrap();
+    h.scan(&mut db);
+    let ids: Vec<String> = kinds(&db, &live).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(ids, ["l1-u", "l1-a", "l1-late", "l2-u", "l2-progress"]);
+    assert_eq!(messages(&db, &live), messages(&h.fresh(), &live));
+}
+
+/// Full and incremental reads agree (differential): the main thread is given back to the
+/// history database one ordinal at a time, as Codex writes it, and after every step the index
+/// that read along has the rows and the facts of a new index of the same data.
+#[test]
+fn full_and_incremental_reads_agree_at_every_cut() {
+    let h = Home::new();
+    let main = r_main();
+    let conn = h.history();
+    let items: Vec<Vec<rusqlite::types::Value>> = taken(&conn, "thread_items", &main);
+    let turns: Vec<Vec<rusqlite::types::Value>> = taken(&conn, "thread_turns", &main);
+    conn.execute_batch(&format!(
+        "DELETE FROM thread_items WHERE thread_id = '{main}'; DELETE FROM thread_turns WHERE thread_id = '{main}';
+         UPDATE thread_history_projection_state SET next_rollout_ordinal = 1 WHERE thread_id = '{main}';"
+    ))
+    .unwrap();
+    let mut db = h.index();
+    let ordinal = |r: &Vec<rusqlite::types::Value>| match r[3] { rusqlite::types::Value::Integer(n) => n, _ => unreachable!() };
+    let turn_ordinal = |r: &Vec<rusqlite::types::Value>| match r[2] { rusqlite::types::Value::Integer(n) => n, _ => unreachable!() };
+    let last = items.iter().map(ordinal).max().unwrap() + 2;
+    let mut appended = 0;
+    for cut in 1..=last {
+        for t in turns.iter().filter(|t| turn_ordinal(t) == cut - 1) {
+            put(&conn, "thread_turns", t);
+        }
+        for i in items.iter().filter(|i| ordinal(i) == cut - 1) {
+            put(&conn, "thread_items", i);
+        }
+        conn.execute(&format!("UPDATE thread_history_projection_state SET next_rollout_ordinal = {cut} WHERE thread_id = '{main}'"), []).unwrap();
+        appended += h.codex_scan(&mut db).conversations.appended;
+        let fresh = h.fresh();
+        assert_eq!(messages(&db, &main), messages(&fresh, &main), "cut {cut}");
+        assert_eq!(facts(&db, &main), facts(&fresh, &main), "cut {cut}");
+        // the forks of it see their prefix grow with it
+        assert_eq!(messages(&db, &r_fork()), messages(&fresh, &r_fork()), "cut {cut}");
+    }
+    assert!(appended > 10, "most steps were appended, not read in full: {appended}");
+    assert_eq!(kinds(&db, &main), kinds(&Home::new().index(), &main));
+}
+
+fn taken(conn: &rusqlite::Connection, table: &str, thread: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {table} WHERE thread_id = ?1")).unwrap();
+    let n = stmt.column_count();
+    stmt.query_map([thread], |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect()).unwrap().map(Result::unwrap).collect()
+}
+
+fn put(conn: &rusqlite::Connection, table: &str, values: &[rusqlite::types::Value]) {
+    let marks = vec!["?"; values.len()].join(", ");
+    conn.execute(&format!("INSERT INTO {table} VALUES ({marks})"), rusqlite::params_from_iter(values)).unwrap();
+}
+
+// ---- the scan's own time -------------------------------------------------------------------
+
+/// The Codex part of a scan counts the time of its own reads and writes, not Claude's parsing
+/// and writing between them.
+#[test]
+fn the_codex_time_is_its_own_reads_and_writes() {
+    let h = Home::new();
+    let mut db = Db::open(&h.sb.db_path()).unwrap();
+    let report = h.scan(&mut db);
+    let codex = report.codex.unwrap();
+    assert_eq!(codex.elapsed, codex.read + codex.write);
+    assert!(codex.elapsed <= report.elapsed);
+}
+
+// ---- real data ------------------------------------------------------------------------------
+
+/// On a frozen copy of a real Codex home: cold-build an index of Codex alone (an empty Claude
+/// home), scan it again three times with nothing changed, then read every thread the history
+/// database has and reconcile it. Per thread: prompt rows = `user_msg_count` = numbered cards =
+/// the export's `<user>` bodies = a plain SQL count of its `userMessage` items (its own below
+/// the projection's next ordinal, and for a fork each ancestor's below the base, the chain
+/// followed here from the rows' `forked_from` / `fork_base`); every row's item has a place.
+/// Prints the mismatches with what they are, and times.
+///
+/// `ASM_RECON_CODEX=<codex home> ASM_RECON_OUT=<new directory> cargo test --release -p agent-session-core --test codex_history real_codex_conversations -- --ignored --nocapture`
+#[test]
+#[ignore = "reads a real Codex home; see the doc comment"]
+fn real_codex_conversations() {
+    use agent_session_core::claude::paths::ClaudeDir;
+    use agent_session_core::codex::store;
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    let codex = CodexDir::new(std::env::var("ASM_RECON_CODEX").unwrap());
+    let out = std::path::PathBuf::from(std::env::var("ASM_RECON_OUT").unwrap());
+    let claude = out.join("no-claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let path = out.join("index-codex-only.sqlite");
+    assert!(!path.exists(), "a new directory for each run");
+    let indexer = Indexer::new(ClaudeDir::new(claude), None).with_codex(codex.clone());
+    let mut db = Db::open(&path).unwrap();
+    let started = Instant::now();
+    let cold = indexer.scan(&mut db, &mut |_| {}).unwrap();
+    let c = cold.codex.unwrap();
+    println!("cold: wall {:.3}s · codex {:.3}s (read {:.3}s, write {:.3}s) · rows written {} · {:?}", started.elapsed().as_secs_f64(), c.elapsed.as_secs_f64(), c.read.as_secs_f64(), c.write.as_secs_f64(), c.written, c.conversations);
+    for i in 1..=3 {
+        let started = Instant::now();
+        let again = indexer.scan(&mut db, &mut |_| {}).unwrap().codex.unwrap();
+        println!("rescan {i}: wall {:.3}s · codex {:.3}s (read {:.3}s, write {:.3}s) · rows written {} · {:?}", started.elapsed().as_secs_f64(), again.elapsed.as_secs_f64(), again.read.as_secs_f64(), again.write.as_secs_f64(), again.written, again.conversations);
+        assert_eq!((again.written, &again.conversations), (0, &HistoryScan::default()), "nothing changed");
+    }
+    db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    println!("index (Codex only): {} bytes", std::fs::metadata(&path).unwrap().len());
+    let count = |sql: &str| db.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    println!(
+        "messages {} (prompt {}, reply {}, thinking {}) · fts rows {} · marks {}",
+        count("SELECT count(*) FROM messages"),
+        count("SELECT count(*) FROM messages WHERE kind = 'prompt'"),
+        count("SELECT count(*) FROM messages WHERE kind = 'reply'"),
+        count("SELECT count(*) FROM messages WHERE kind = 'thinking'"),
+        count("SELECT count(*) FROM messages_fts"),
+        count("SELECT count(*) FROM codex_history"),
+    );
+
+    // the history database as a plain SQL reader sees it
+    let file = store::find_db(&codex.db_dir().0, "thread_history").unwrap();
+    let h = Connection::open_with_flags(format!("file:{}?immutable=1", file.display()), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI).unwrap();
+    let mut types = h.prepare("SELECT item_type, count(*) FROM thread_items GROUP BY 1 ORDER BY 2 DESC").unwrap();
+    let types: Vec<(String, i64)> = types.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    println!("item types: {types:?}");
+    let next = |thread: &str| -> Option<i64> {
+        h.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = ?1", [thread], |r| r.get(0)).optional().unwrap()
+    };
+    let has_turns = |thread: &str| h.query_row("SELECT 1 FROM thread_turns WHERE thread_id = ?1 LIMIT 1", [thread], |_| Ok(())).optional().unwrap().is_some();
+    let user_items = |thread: &str, below: i64| -> u32 {
+        h.query_row("SELECT count(*) FROM thread_items WHERE thread_id = ?1 AND item_type = 'userMessage' AND rollout_ordinal < ?2", rusqlite::params![thread, below], |r| r.get(0)).unwrap()
+    };
+
+    let rows: Vec<SessionSummary> = db.list_sessions(&agent_session_core::index::ListFilter { provider: Some(Provider::Codex), ..Default::default() }).unwrap();
+    let by_id: HashMap<String, &SessionSummary> = rows.iter().map(|s| (s.id.native().to_string(), s)).collect();
+    let mut readers: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mismatches = Vec::new();
+    let (mut read_total, mut export_total) = (Duration::ZERO, Duration::ZERO);
+    let mut slowest = (Duration::ZERO, String::new(), 0usize);
+    let (mut threads, mut forks, mut gaps, mut skipped, mut unplaced) = (0, 0, 0, 0, 0);
+    for s in &rows {
+        let reader = s.locator().reader();
+        *readers.entry(format!("{reader:?} / {:?}", s.locator().unreadable())).or_default() += 1;
+        let Some(view) = s.history_view() else { continue };
+        threads += 1;
+        let id = s.id.native();
+        // the chain, followed here on its own
+        let mut expected = user_items(id, next(id).unwrap_or(i64::MAX));
+        let mut seen = HashSet::from([id.to_string()]);
+        let (mut at, mut below) = (s.codex.clone().unwrap_or_default(), i64::MAX);
+        while let (Some(parent), Some(base)) = (at.forked_from.clone(), at.fork_base) {
+            below = below.min(base);
+            if !seen.insert(parent.clone()) || !has_turns(&parent) {
+                break;
+            }
+            expected += user_items(&parent, below);
+            let Some(p) = by_id.get(&parent) else { break };
+            at = p.codex.clone().unwrap_or_default();
+        }
+        forks += usize::from(!view.prefix.is_empty());
+        gaps += usize::from(view.gap.is_some());
+        let rows_of = messages(&db, id);
+        let prompts = rows_of.iter().filter(|m| m.kind == TextKind::Prompt).count() as u32;
+        let t = Instant::now();
+        let conv = read_conversation(&codex, &view, None).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let took = t.elapsed();
+        read_total += took;
+        if took > slowest.0 {
+            slowest = (took, id.to_string(), conv.items.len());
+        }
+        let t = Instant::now();
+        let export = read_transcript(&codex, &view).unwrap();
+        export_total += t.elapsed();
+        skipped += conv.skipped_lines;
+        let cards = turns(&conv).iter().filter(|t| t.number.is_some()).count() as u32;
+        let users = export.text.matches("\n<user>\n").count() as u32;
+        let anchors = &conv.codex.as_ref().unwrap().anchors;
+        let placed: HashSet<&str> = anchors.iter().filter(|a| a.place.is_some()).map(|a| a.item_id.as_str()).collect();
+        unplaced += rows_of.iter().filter(|m| !placed.contains(m.uuid.as_str())).count();
+        let got = [prompts, s.user_msg_count, cards, users];
+        if got.iter().any(|n| *n != expected) {
+            mismatches.push(format!("{id}: expected {expected}, prompt rows / user_msg_count / cards / <user> = {got:?}; prefix {:?}, gap {:?}", view.prefix, view.gap));
+        }
+    }
+    println!("rows by reader: {readers:?}");
+    println!("threads read {threads} (forks with a prefix {forks}, with a gap {gaps}) · damaged items {skipped} · rows without a place {unplaced}");
+    println!("reading: all {:.3}s, slowest {:.3}s ({} with {} cards) · export: all {:.3}s", read_total.as_secs_f64(), slowest.0.as_secs_f64(), slowest.1, slowest.2, export_total.as_secs_f64());
+    println!("mismatches {}:", mismatches.len());
+    for m in &mismatches {
+        println!("  {m}");
+    }
+}

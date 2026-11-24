@@ -442,7 +442,12 @@ impl SessionRow {
             project: project.into(),
             project_path: or_none(s.project_path.as_deref().or(s.cwd.as_deref())),
             transcript_path: s.locator().record_file().map(Path::to_path_buf),
-            reader: s.locator().reader(),
+            // Codex conversations are read by core already; the detail panel shows them from P2's
+            // app task on, and until then keeps saying a later version will
+            reader: match s.locator().reader() {
+                Reader::CodexHistory => Reader::Unsupported,
+                reader => reader,
+            },
             title: single_line(s.display_title()),
             first_prompt: single_line(&s.first_prompt),
             last_prompt: single_line(s.last_prompt.as_deref().unwrap_or("")),

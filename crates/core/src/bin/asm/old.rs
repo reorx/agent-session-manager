@@ -7,7 +7,7 @@ use std::io::Write;
 use agent_session_core::claude::paths::{ClaudeDir, encode_project_path, expand_user};
 use agent_session_core::format::{fmt_datetime, fmt_time, human_size};
 use agent_session_core::index::{Db, ListFilter};
-use agent_session_core::model::{Role, SessionSummary};
+use agent_session_core::model::{Provider, Role, SessionSummary};
 use agent_session_core::search::fts::{FtsQuery, FtsRoles, search_sessions};
 use agent_session_core::search::regex::{RegexOptions, RoleSet, Snippet, ToolLineKind, list_transcripts, search};
 use anyhow::{Result, anyhow, bail};
@@ -123,6 +123,8 @@ impl App {
                         TurnEnd::Interrupted { .. } => { interrupted += 1; "interrupted" }
                         TurnEnd::ApiError { .. } => { errors += 1; "api-error" }
                         TurnEnd::NoReply => { no_reply += 1; "no-reply" }
+                        // a Codex turn still running; Claude's are never this
+                        TurnEnd::InProgress => { no_reply += 1; "in-progress" }
                     };
                     writeln!(self.out, "{label} steps={} end={end} hits={}", t.steps.len(), counts[i])?;
                 }
@@ -313,7 +315,16 @@ impl App {
         };
         let since_ms = args.days.filter(|d| *d > 0.0).map(|d| chrono::Utc::now().timestamp_millis() - (d * 86_400_000.0) as i64);
         let started = std::time::Instant::now();
-        let hits = search_sessions(&db, &FtsQuery { text: args.query.clone(), roles, project: args.project.clone(), since_ms, sessions: None, limit: args.limit })?;
+        let hits = search_sessions(&db, &FtsQuery {
+            text: args.query.clone(),
+            roles,
+            project: args.project.clone(),
+            since_ms,
+            sessions: None,
+            // the reference script searches Claude's sessions only
+            provider: Some(Provider::Claude),
+            limit: args.limit,
+        })?;
         let elapsed = started.elapsed();
         let mut total = 0;
         for hit in &hits {

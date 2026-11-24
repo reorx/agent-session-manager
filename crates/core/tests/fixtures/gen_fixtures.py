@@ -1232,8 +1232,11 @@ def rollout_records(t):
         payload['agent_path'] = t['agent_path']
     if t['fork_of']:
         payload['forked_from_id'] = t['fork_of']
-        payload['forked_from_ordinal_exclusive'] = 4
-        payload['history_base'] = {'thread_id': t['fork_of'], 'end_ordinal_exclusive': 4, 'end_byte_offset': 900}
+        # a subagent spawned with a copy of its parent's context has no base (fork_base None)
+        if t.get('fork_base', 2) is not None:
+            base = t.get('fork_base', 2)
+            payload['forked_from_ordinal_exclusive'] = base
+            payload['history_base'] = {'thread_id': t['fork_of'], 'end_ordinal_exclusive': base, 'end_byte_offset': 900}
     yield {'timestamp': t['created'], 'type': 'session_meta', 'payload': payload, 'ordinal': 0}
     yield {
         'timestamp': t['created'],
@@ -1392,23 +1395,463 @@ def write_state_db(root: Path, threads):
 
 
 def write_history_db(root: Path, threads):
+    """One turn with the thread's first prompt at ordinal 2 (a fork's base is 2, so it has no
+    prefix of its parent); C_CLI has a second turn with the prompt history.jsonl has too."""
     conn = new_db(root / 'thread_history_1.sqlite', [SQLX] + HISTORY_TABLES)
     for t in (t for t in threads if t['history_db']):
         created = ms(t['created'])
-        conn.execute('INSERT INTO thread_history_projection_state VALUES (?, 900, 4)', (t['id'],))
-        conn.execute(
-            'INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) '
-            "VALUES (?, 'turn-1', 2, 'completed', ?, ?)",
-            (t['id'], created // 1000, ms(t['recency']) // 1000),
+        prompts = [t['first']] + (['now run the tests'] if t['id'] == C_CLI else [])
+        for n, text in enumerate(prompts):
+            turn, item, ordinal = f'turn-{n + 1}', f'item-{n + 1}', 2 + 3 * n
+            conn.execute(
+                'INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at, rollout_end_ordinal) '
+                "VALUES (?, ?, ?, 'completed', ?, ?, ?)",
+                (t['id'], turn, ordinal, created // 1000 + n, ms(t['recency']) // 1000, ordinal + 1),
+            )
+            body = {
+                'type': 'userMessage',
+                'id': item,
+                'clientId': None,
+                'content': [{'type': 'text', 'text': text, 'text_elements': []}],
+            }
+            conn.execute(
+                'INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal) '
+                "VALUES (?, ?, ?, ?, ?, ?, 'userMessage', ?)",
+                (t['id'], turn, item, ordinal, created + n * 1000, dumps(body), ordinal),
+            )
+        conn.execute('INSERT INTO thread_history_projection_state VALUES (?, 900, ?)', (t['id'], 2 + 3 * len(prompts)))
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# Codex conversations (P2, conversation-search.md): a home of its own, `codex_history`, whose
+# history database holds the turns and items the reader, the index and the export read. Item
+# shapes follow the structure export (thread_items.json): the 13 types seen, and one nobody knows.
+
+CODEX_HIST_OUT = Path(__file__).parent / 'codex_history'
+
+R_MAIN = cid(0x41)  # every item type, every turn status, two prompts in one turn, an automatic turn
+R_FORK = cid(0x42)  # fork of R_MAIN after its second turn
+R_FORK2 = cid(0x43)  # fork of R_FORK after its own turn: a fork of a fork
+R_ORPHAN = cid(0x44)  # fork of R_GONE, which the history database does not have
+R_LOOP_A = cid(0x45)  # fork of R_LOOP_B, which is a fork of R_LOOP_A
+R_LOOP_B = cid(0x46)
+R_SPAWN = cid(0x47)  # subagent of R_MAIN spawned with a copy of its context: forked, no base
+R_NOHIST = cid(0x48)  # in the state database only
+R_LIVE = cid(0x49)  # its last turn is still running (the incremental tests add to it)
+R_GONE = cid(0x98)
+
+HIST_T0 = '2026-10-01T09:00:00Z'
+
+
+class Conv:
+    """Turns and items of one thread, in rollout order: every call takes the next ordinal."""
+
+    def __init__(self, thread: str, start: int = 1):
+        self.thread = thread
+        self.ordinal = start
+        self.turns = []
+        self.items = []
+        self.turn_id = None
+
+    def next(self) -> int:
+        o = self.ordinal
+        self.ordinal += 1
+        return o
+
+    def turn(self, turn_id: str, status='completed', error=None, final=None):
+        self.turn_id = turn_id
+        self.turns.append(
+            dict(
+                turn_id=turn_id,
+                ordinal=self.next(),
+                status=status,
+                error=error,
+                final=final,
+                first_user=None,
+                end=None,
+                ms=ms(HIST_T0) + len(self.turns) * 60_000,
+            )
         )
-        item = {'type': 'userMessage', 'id': 'item-1', 'content': [{'type': 'text', 'text': t['first']}]}
+        return self
+
+    def end(self):
+        self.turns[-1]['end'] = self.next()
+
+    def item(self, kind: str, item_id: str, body=None, raw=None, turn=None, started_ms=None):
+        o = self.next()
+        turn_id = turn or self.turn_id
+        json_text = raw if raw is not None else dumps({'type': kind, 'id': item_id, **(body or {})})
+        at = ms(HIST_T0) + o * 1000
+        self.items.append(
+            dict(
+                turn_id=turn_id, item_id=item_id, ordinal=o, kind=kind, json=json_text, at=at, started=started_ms or at
+            )
+        )
+        for t in self.turns:
+            if t['turn_id'] == turn_id and kind == 'userMessage' and t['first_user'] is None:
+                t['first_user'] = item_id
+        return o
+
+    def user(self, item_id, text, extra=()):
+        content = [{'type': 'text', 'text': text, 'text_elements': []}] if text is not None else []
+        return self.item('userMessage', item_id, {'clientId': None, 'content': content + list(extra)})
+
+    def agent(self, item_id, text, phase='final_answer'):
+        return self.item(
+            'agentMessage',
+            item_id,
+            {'text': text, 'phase': phase, 'memoryCitation': None, 'delivery': None, 'questions': None},
+        )
+
+    def reasoning(self, item_id, *summary):
+        return self.item('reasoning', item_id, {'summary': list(summary), 'content': []})
+
+    def command(
+        self,
+        item_id,
+        inner,
+        output,
+        exit_code=0,
+        status='completed',
+        cwd='/Users/me/Code/alpha',
+        raw=None,
+        started_ms=None,
+        turn=None,
+    ):
+        body = {
+            'pluginId': None,
+            'scriptPath': None,
+            'command': f"/bin/zsh -lc '{inner}'",
+            'cwd': cwd,
+            'processId': '4242',
+            'source': 'unifiedExecStartup',
+            'status': status,
+            'commandActions': [{'type': 'unknown', 'command': inner}],
+            'aggregatedOutput': output,
+            'exitCode': exit_code,
+            'durationMs': 12,
+        }
+        return self.item('commandExecution', item_id, body, raw=raw, started_ms=started_ms, turn=turn)
+
+
+def main_conversation() -> Conv:
+    """R_MAIN. Numbered turns 1–8 open at U1–U8; T3 and T6b have no prompt (automatic cards), T4
+    is compacted in the middle. Each status Codex records is here."""
+    c = Conv(R_MAIN)
+    alpha = '/Users/me/Code/alpha'
+    # T1: a prompt with a skill and an image, thinking, progress, tools, a final answer
+    c.turn('t1')
+    c.user(
+        'u1',
+        'Fix the 解析器 bug in parser.rs',
+        [
+            {'type': 'skill', 'name': 'herdr', 'path': '/skills/herdr/SKILL.md'},
+            {'type': 'localImage', 'detail': None, 'path': '/tmp/shot-1.png'},
+        ],
+    )
+    c.reasoning('r1', 'Looking at parser.rs for the bug')
+    c.reasoning('r1-empty')
+    c.agent('a1-progress', "I'll read the parser first.", phase='commentary')
+    c.command('cmd-rg', 'rg -n "fn parse" src', 'src/parser.rs:10:fn parse()')
+    # two calls run at once; the second finished first, so its item comes first
+    t_a = ms(HIST_T0) + 7_000
+    c.command('cmd-b', 'cat b.txt', 'contents of b', started_ms=t_a + 500)
+    c.command('cmd-a', 'cat a.txt', 'contents of a', started_ms=t_a)
+    c.item(
+        'fileChange',
+        'fc-1',
+        {
+            'changes': [
+                {
+                    'path': f'{alpha}/src/parser.rs',
+                    'kind': {'type': 'update', 'move_path': None},
+                    'diff': '@@ -1 +1 @@\n-old\n+new\n',
+                },
+                {'path': f'{alpha}/src/new.rs', 'kind': {'type': 'add'}, 'diff': '+fn new() {}\n'},
+            ],
+            'status': 'completed',
+        },
+    )
+    c.item(
+        'fileChange',
+        'fc-failed',
+        {'changes': [{'path': f'{alpha}/src/old.rs', 'kind': {'type': 'delete'}, 'diff': ''}], 'status': 'failed'},
+    )
+    c.command('cmd-rm', 'rm src/gone.rs', '', exit_code=0)
+    c.agent('a1', 'Fixed the 解析器 bug: "quoted" and \\back\\slash')
+    c.turns[-1]['final'] = 'a1'
+    c.end()
+    # T2: the same sentence typed twice, the second while the turn was running; MCP and web tools
+    c.turn('t2', final='a2')
+    c.user('u2', 'run the tests')
+    c.command('cmd-test', 'cargo test', 'test parser ... FAILED\nerror: 1 test failed', exit_code=101, status='failed')
+    c.user('u3', 'run the tests')
+    c.item(
+        'mcpToolCall',
+        'mcp-1',
+        {
+            'server': 'github',
+            'tool': 'search_issues',
+            'status': 'completed',
+            'arguments': {'query': 'parser bug', 'limit': 5},
+            'appContext': None,
+            'mcpAppUi': None,
+            'pluginId': None,
+            'readOnlyHint': True,
+            'result': {
+                'content': [{'type': 'text', 'text': 'issue #7: parser bug'}],
+                'structuredContent': None,
+                '_meta': None,
+            },
+            'error': None,
+            'durationMs': 40,
+        },
+    )
+    c.item(
+        'webSearch',
+        'web-1',
+        {
+            'query': 'rust parser crates',
+            'action': {'type': 'search', 'query': 'rust parser crates', 'queries': None},
+            'results': [
+                {
+                    'type': 'text_result',
+                    'ref_id': 'turn0search0',
+                    'title': 'nom',
+                    'url': 'https://crates.io/crates/nom',
+                    'domain': 'crates.io',
+                    'snippet': 'parser combinators',
+                }
+            ],
+        },
+    )
+    c.agent('a2', 'Tests pass now.')
+    c.end()
+    # T3: no prompt, the agent went on by itself (an automatic card): it spawned a helper
+    c.turn('t3', final='a3')
+    c.item(
+        'collabAgentToolCall',
+        'collab-1',
+        {
+            'tool': 'spawn_agent',
+            'status': 'completed',
+            'senderThreadId': R_MAIN,
+            'receiverThreadIds': [R_SPAWN],
+            'prompt': 'check the docs',
+            'model': None,
+            'reasoningEffort': None,
+            'agentsStates': {},
+        },
+    )
+    c.item(
+        'subAgentActivity',
+        'sub-1',
+        {
+            'model': None,
+            'reasoningEffort': None,
+            'kind': 'started',
+            'agentThreadId': R_SPAWN,
+            'agentPath': '/root/docs',
+        },
+    )
+    c.agent('a3', 'Spawned a helper.')
+    c.end()
+    # T4: compacted in the middle; a plan, an image, a sleep, a type nobody knows, a damaged item
+    c.turn('t4', final='a4')
+    c.user('u4', 'summarize everything')
+    c.item('contextCompaction', 'compact-1')
+    c.agent('a4-progress', 'Continuing after the compaction', phase='commentary')
+    c.item('plan', 'plan-1', {'text': '# Plan\n1. read\n2. write'})
+    c.item('imageView', 'img-1', {'path': '/tmp/shot-2.png'})
+    c.item('sleep', 'sleep-1', {'durationMs': 2500})
+    c.item('futureThing', 'future-1', {'note': 'a text nobody knows', 'nested': {'deep': 'deeper text'}, 'size': 3})
+    # a number no JSON reader holds: only that field is lost
+    c.item(
+        'commandExecution',
+        'cmd-wide',
+        raw='{"type":"commandExecution","id":"cmd-wide","command":"/bin/zsh -lc \'echo wide\'","cwd":"/Users/me/Code/alpha","status":"completed","aggregatedOutput":"wide","exitCode":1e400}',
+    )
+    c.item('reasoning', 'broken-1', raw='{not json')
+    c.agent('a4', 'Summary done.')
+    c.end()
+    # T5: interrupted; a command of it finished after T6 began (its item comes later)
+    c.turn('t5', status='interrupted')
+    c.user('u5', 'start a long job')
+    c.end()
+    # T6: failed with Codex's error
+    c.turn(
+        't6',
+        status='failed',
+        error={
+            'message': 'You have hit your usage limit.',
+            'codexErrorInfo': 'usageLimitExceeded',
+            'additionalDetails': None,
+        },
+    )
+    c.user('u6', 'try again')
+    c.command('cmd-late', 'sleep 100', 'slept', turn='t5')
+    c.end()
+    # T6b: interrupted before anything was recorded
+    c.turn('t6b', status='interrupted')
+    c.end()
+    # T7: completed, but its final message is missing from the database
+    c.turn('t7', final='a7-missing')
+    c.user('u7', 'last question')
+    c.agent('a7-progress', 'Let me check', phase='commentary')
+    c.end()
+    # T8: still running
+    c.turn('t8', status='inProgress')
+    c.user('u8', 'still running')
+    c.reasoning('r8', 'Thinking about the next step')
+    return c
+
+
+def fork_conversation(thread: str, start: int, prompt_id: str, prompt: str, answer: str) -> Conv:
+    c = Conv(thread, start=start)
+    c.turn(f'{prompt_id}-turn', final=f'{prompt_id}-a')
+    c.user(prompt_id, prompt)
+    c.agent(f'{prompt_id}-a', answer)
+    c.end()
+    return c
+
+
+def history_threads():
+    main = main_conversation()
+    t2_end = next(t['end'] for t in main.turns if t['turn_id'] == 't2')
+    fork = fork_conversation(R_FORK, t2_end + 1, 'f1', 'fork: try another approach', 'Fork answer.')
+    fork2 = fork_conversation(R_FORK2, fork.ordinal, 'g1', 'fork of the fork', 'Second fork answer.')
+    orphan = fork_conversation(R_ORPHAN, 11, 'o1', 'orphan question', 'Orphan answer.')
+    loop_b = fork_conversation(R_LOOP_B, 5, 'lb', 'loop b prompt', 'Loop b answer.')
+    loop_a = fork_conversation(R_LOOP_A, 21, 'la', 'loop a prompt', 'Loop a answer.')
+    spawn = Conv(R_SPAWN, start=41)
+    spawn.turn('s-turn', final='s-a')
+    spawn.agent('s-a', 'Docs checked.')
+    spawn.end()
+    live = Conv(R_LIVE)
+    live.turn('l1', final='l1-a')
+    live.user('l1-u', 'live prompt one')
+    live.agent('l1-a', 'live answer one')
+    live.end()
+    live.turn('l2', status='inProgress')
+    live.user('l2-u', 'live prompt two')
+    live.agent('l2-progress', 'working on two', phase='commentary')
+    convs = {c.thread: c for c in [main, fork, fork2, orphan, loop_a, loop_b, spawn, live]}
+    base = dict(
+        source='cli',
+        originator='codex-tui',
+        thread_source='user',
+        model='gpt-5.5',
+        effort='medium',
+        version='0.171.0',
+        branch='main',
+        form='plain',
+        where='sessions',
+        path='exact',
+        name=None,
+        archived=0,
+        fork_of=None,
+        fork_base=None,
+        parent=None,
+        nickname=None,
+        role=None,
+        agent_path=None,
+        history_db=True,
+        tokens=100,
+        cwd='/Users/me/Code/alpha',
+        created='2026-10-01T09:00:00Z',
+        recency='2026-10-01T10:00:00Z',
+        updated='2026-10-01T10:00:00Z',
+    )
+    threads = [
+        dict(id=R_MAIN, first='Fix the 解析器 bug in parser.rs'),
+        dict(id=R_FORK, first='fork: try another approach', fork_of=R_MAIN, fork_base=t2_end + 1),
+        dict(id=R_FORK2, first='fork of the fork', fork_of=R_FORK, fork_base=fork.ordinal),
+        dict(id=R_ORPHAN, first='orphan question', fork_of=R_GONE, fork_base=10),
+        dict(id=R_LOOP_A, first='loop a prompt', fork_of=R_LOOP_B, fork_base=20),
+        dict(id=R_LOOP_B, first='loop b prompt', fork_of=R_LOOP_A, fork_base=20),
+        dict(
+            id=R_SPAWN,
+            first='',
+            thread_source='subagent',
+            parent=R_MAIN,
+            nickname='Hubble',
+            agent_path='/root/docs',
+            fork_of=R_MAIN,
+            fork_base=None,
+        ),
+        dict(id=R_NOHIST, first='only in the state database', history_db=False),
+        dict(id=R_LIVE, first='live prompt one'),
+    ]
+    threads = [{**base, **t} for t in threads]
+    return threads, convs
+
+
+def write_conversations(root: Path, convs):
+    conn = new_db(root / 'thread_history_1.sqlite', [SQLX] + HISTORY_TABLES)
+    for c in convs.values():
+        for t in c.turns:
+            err = dumps({**t['error'], 'misalignment': None}) if t['error'] else None
+            conn.execute(
+                'INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, error_json, started_at, completed_at, duration_ms, '
+                'first_user_item_id, final_agent_item_id, rollout_end_ordinal, root_turn_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    c.thread,
+                    t['turn_id'],
+                    t['ordinal'],
+                    t['status'],
+                    err,
+                    t['ms'] // 1000,
+                    None if t['status'] == 'inProgress' else t['ms'] // 1000 + 30,
+                    None if t['status'] == 'inProgress' else 30_000,
+                    t['first_user'],
+                    t['final'],
+                    t['end'],
+                    t['turn_id'],
+                ),
+            )
+        for i in c.items:
+            conn.execute(
+                'INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, '
+                'updated_at_ordinal, started_at_ms, completed_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    c.thread,
+                    i['turn_id'],
+                    i['item_id'],
+                    i['ordinal'],
+                    i['at'],
+                    i['json'],
+                    i['kind'],
+                    i['ordinal'],
+                    i['started'],
+                    i['at'],
+                ),
+            )
         conn.execute(
-            'INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type) '
-            "VALUES (?, 'turn-1', 'item-1', 2, ?, ?, 'userMessage')",
-            (t['id'], created, dumps(item)),
+            'INSERT INTO thread_history_projection_state VALUES (?, ?, ?)', (c.thread, 1000 * c.ordinal, c.ordinal)
         )
     conn.commit()
     conn.close()
+
+
+def codex_history_main():
+    if CODEX_HIST_OUT.exists():
+        shutil.rmtree(CODEX_HIST_OUT)
+    threads, convs = history_threads()
+    for t in threads:
+        write_rollout(CODEX_HIST_OUT, t)
+    write_state_db(CODEX_HIST_OUT, threads)
+    write_conversations(CODEX_HIST_OUT, convs)
+    write_jsonl(
+        CODEX_HIST_OUT / 'history.jsonl',
+        [
+            {'session_id': R_NOHIST, 'ts': unix_s('2026-10-01T09:00:00Z'), 'text': 'only in the state database'},
+            {'session_id': R_NOHIST, 'ts': unix_s('2026-10-01T09:05:00Z'), 'text': 'a prompt history.jsonl has'},
+        ],
+    )
+    write_jsonl(CODEX_HIST_OUT / 'session_index.jsonl', [])
+    print(f'wrote {CODEX_HIST_OUT}')
 
 
 def codex_history_rows():
@@ -1494,6 +1937,7 @@ def codex_main():
 if __name__ == '__main__':
     main()
     codex_main()
+    codex_history_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

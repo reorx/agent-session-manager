@@ -249,6 +249,9 @@ impl Worker {
             project: None,
             since_ms: None,
             sessions: Some(request.targets.iter().map(|t| t.session_id.clone()).collect()),
+            // Codex threads' text is indexed, but the detail panel cannot show their hits yet:
+            // searched once it can (P2's search task)
+            provider: Some(Provider::Claude),
             limit: MAX_RESULT_SESSIONS,
         };
         let outcome = fts::search(db, &query)?;

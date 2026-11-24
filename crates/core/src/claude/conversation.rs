@@ -29,7 +29,7 @@ pub fn conversation_from_history(prompts: &[HistoryPrompt], matcher: Option<&Mat
         attachments: Vec::new(), steps: Vec::new(), reply: None,
         end: TurnEnd::NoReply, duration_ms: None, last_ts: Some(p.ts), cache_breaks: Vec::new(),
     })).collect();
-    Conversation { history_only: true, items, bytes: 0, skipped_lines: 0 }
+    Conversation { history_only: true, items, bytes: 0, skipped_lines: 0, codex: None }
 }
 
 impl Marked {
@@ -389,7 +389,7 @@ pub fn read_conversation(path: &Path, matcher: Option<&Matcher>) -> Result<Conve
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let bytes = map_file(&file, file.metadata()?.len())?;
     let mut reader = Reader {
-        conv: Conversation { history_only: false, items: Vec::new(), bytes: bytes.len() as u64, skipped_lines: 0 },
+        conv: Conversation { history_only: false, items: Vec::new(), bytes: bytes.len() as u64, skipped_lines: 0, codex: None },
         current: None, number: 0, record_no: 0, candidate: None, tool_messages: HashSet::new(), calls: HashMap::new(), matcher,
         cache: CacheTracker::default(), parents: HashMap::new(), call_of: HashMap::new(),
         requests: HashMap::new(), last_len: HashMap::new(),

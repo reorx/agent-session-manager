@@ -172,8 +172,79 @@ pub enum Reader {
     Transcript,
     /// Claude's input history (`history.jsonl`).
     History,
-    /// Nothing yet: this source's sessions cannot be read or exported here.
+    /// Codex's thread history database (`codex::conversation`, read through
+    /// `SessionSummary::history_view`).
+    CodexHistory,
+    /// Nothing here can read it (`Locator::unreadable` says why, for a Codex thread).
     Unsupported,
+}
+
+/// Why a Codex thread's conversation cannot be read. The first two are known from the row
+/// (`Locator::unreadable`), the others when the history database is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unreadable {
+    /// Codex deleted the thread: only its prompts in `history.jsonl` are left.
+    Deleted,
+    /// Codex's thread history database has no turns of the thread (as the last scan found it).
+    NotInHistory,
+    /// The Codex home has no thread history database.
+    NoDatabase,
+    /// The history database has no turns of the thread any more.
+    Gone,
+    /// The history database could not be opened or read now (why: locked, unreadable).
+    Unavailable(String),
+    /// The history database is not laid out as this version reads it (what is missing).
+    Unrecognized(String),
+}
+
+impl Unreadable {
+    /// What the UI says instead of the conversation.
+    pub fn reason(&self) -> String {
+        match self {
+            Unreadable::Deleted => "Codex deleted this thread; only its prompts are left".into(),
+            Unreadable::NotInHistory => "Codex's thread history database has no turns of this thread".into(),
+            Unreadable::NoDatabase => "this Codex home has no thread history database".into(),
+            Unreadable::Gone => "Codex's thread history database no longer has this thread".into(),
+            Unreadable::Unavailable(why) => format!("Codex's thread history database cannot be read now: {why}"),
+            Unreadable::Unrecognized(what) => format!("Codex's thread history database is of a layout this version does not read: {what}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason())
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// A part of a fork's conversation that is another thread's: that thread's items (and turns)
+/// before ordinal `below`, the point the fork was taken at (its `history_base`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HistorySegment {
+    pub thread: String,
+    pub below: i64,
+}
+
+/// Where a fork's history could not be followed further up: the conversation before it is
+/// missing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum HistoryGap {
+    /// The thread it was forked from is not in the history database.
+    Missing { thread: String },
+    /// The chain of forks comes back to `thread`: followed once round.
+    Cycle { thread: String },
+}
+
+/// What a Codex thread's conversation is read from in Codex's thread history database: its
+/// ancestors' parts, oldest first (empty unless it is a fork with a base), then its own items.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HistoryView {
+    pub thread: String,
+    pub prefix: Vec<HistorySegment>,
+    pub gap: Option<HistoryGap>,
 }
 
 /// What a session's content can be reached through, apart from which session it is. Readers,
@@ -213,13 +284,25 @@ impl CodexHoldings {
 
 impl<'a> Locator<'a> {
     /// What reads the conversation, from the source and the carrier together: Claude's record
-    /// file, else Claude's input history; nothing yet for another source, whatever file its row
-    /// names (a Claude reader would misread it).
+    /// file, else Claude's input history; a Codex thread's turns in Codex's thread history
+    /// database, whatever file its row names (a Claude reader would misread it).
     pub fn reader(&self) -> Reader {
         match (self.provider, self.carrier, self.file) {
             (Provider::Claude, Carrier::Transcript | Carrier::Favorite, Some(_)) => Reader::Transcript,
             (Provider::Claude, _, _) => Reader::History,
+            (Provider::Codex, Carrier::Transcript, _) if self.codex.is_some_and(|t| t.in_history_db) => Reader::CodexHistory,
             _ => Reader::Unsupported,
+        }
+    }
+
+    /// Why a Codex thread's conversation cannot be read, as far as its row tells; `None` when it
+    /// can (reading may still find a reason, `codex::conversation`) and for Claude's sessions.
+    pub fn unreadable(&self) -> Option<Unreadable> {
+        self.codex?;
+        match (self.reader(), self.carrier) {
+            (Reader::CodexHistory, _) => None,
+            (_, Carrier::History) => Some(Unreadable::Deleted),
+            _ => Some(Unreadable::NotInHistory),
         }
     }
 
@@ -228,7 +311,7 @@ impl<'a> Locator<'a> {
     pub fn record_file(&self) -> Option<&'a Path> {
         match self.reader() {
             Reader::Transcript => self.file,
-            Reader::History | Reader::Unsupported => None,
+            Reader::History | Reader::CodexHistory | Reader::Unsupported => None,
         }
     }
 
@@ -364,6 +447,19 @@ pub struct CodexThread {
     /// The thread this one was forked from (its rollout's `session_meta.forked_from_id`). A
     /// thread can be a subagent and a fork at once.
     pub forked_from: Option<String>,
+    /// The ordinal the fork was taken at (`history_base.end_ordinal_exclusive`, else
+    /// `forked_from_ordinal_exclusive`): its conversation begins with the items of
+    /// `forked_from` before it. `None` for a fork without one (a subagent spawned with a copy of
+    /// its parent's context, which is in its own rollout).
+    #[serde(default)]
+    pub fork_base: Option<i64>,
+    /// The parts of its ancestors its conversation begins with, oldest first, as the scan
+    /// followed `forked_from` and `fork_base` up (`SessionSummary::history_view`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_prefix: Vec<HistorySegment>,
+    /// Where that could not be followed further up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_gap: Option<HistoryGap>,
     /// The rollout file the scan found, `None` when it is nowhere.
     pub rollout: Option<PathBuf>,
     pub rollout_form: Option<RolloutForm>,
@@ -630,6 +726,16 @@ impl SessionSummary {
         Locator { provider: self.id.provider(), carrier, file: self.file_path.as_deref(), codex: self.codex.as_ref() }
     }
 
+    /// What `codex::conversation` reads this thread's conversation from; `None` unless its
+    /// reader is `Reader::CodexHistory`.
+    pub fn history_view(&self) -> Option<HistoryView> {
+        if self.locator().reader() != Reader::CodexHistory {
+            return None;
+        }
+        let thread = self.codex.as_ref()?;
+        Some(HistoryView { thread: self.id.native().to_string(), prefix: thread.history_prefix.clone(), gap: thread.history_gap.clone() })
+    }
+
     /// Title to display: explicit title, else the first line of the first prompt.
     pub fn display_title(&self) -> &str {
         match &self.title {
@@ -793,11 +899,36 @@ pub struct MessageRow {
     pub text: String,
     /// Harness-injected user text (`isMeta`), excluded from full-text search.
     pub is_meta: bool,
+    /// Claude: where the record is in its file. Codex (`MessageAt::Item`): the row's place in
+    /// reading order (`codex::items::reading_key`), `byte_len` 0.
     pub byte_offset: u64,
     pub byte_len: u64,
     pub model: Option<String>,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// What the row's text is found at again (`messages.address`).
+    pub at: MessageAt,
+}
+
+/// What a message row's text is found at again: Claude's record at `byte_offset`, or a Codex
+/// item of the thread history database.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MessageAt {
+    #[default]
+    Offset,
+    Item(ItemAddress),
+}
+
+/// The logical address of a Codex text: the turn and the item of the history database (of the
+/// thread itself, or for a fork's prefix of the ancestor it is in; ids are unique across
+/// threads), and which of the item's texts (`codex::items::Item::texts`; 0 for user input, an
+/// agent message and a reasoning summary). A conversation's `CodexReading::anchors` give the
+/// card and part that show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ItemAddress {
+    pub turn_id: String,
+    pub item_id: String,
+    pub part: u32,
 }
 
 /// A compact transcript handoff and diagnostics for its caller (CLI or GUI).
@@ -826,8 +957,34 @@ pub struct Conversation {
     pub items: Vec<ConvItem>,
     /// File size at read time, including any unfinished tail.
     pub bytes: u64,
-    /// Invalid complete JSON lines; an unfinished final line is not counted.
+    /// Invalid complete JSON lines; an unfinished final line is not counted. For a Codex
+    /// thread: the items whose JSON could not be read (each shown by its type).
     pub skipped_lines: usize,
+    /// What a Codex thread's reading adds; `None` for Claude's.
+    pub codex: Option<CodexReading>,
+}
+
+/// A Codex thread's conversation beyond its cards.
+#[derive(Debug, Default)]
+pub struct CodexReading {
+    /// Every item read, in reading order, with the card and part that show it: what an index
+    /// row's `ItemAddress` resolves to.
+    pub anchors: Vec<ItemAnchor>,
+    /// `items[..own_from]` are its ancestors' (`HistoryView::prefix`), the thread's own begin
+    /// there.
+    pub own_from: usize,
+    /// The history before the first card is missing (`HistoryView::gap`, or an ancestor the
+    /// history database no longer has).
+    pub gap: Option<HistoryGap>,
+}
+
+/// Where an item of the history database is shown; `place` is `None` for one shown nowhere (a
+/// reasoning item with no summary).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemAnchor {
+    pub turn_id: String,
+    pub item_id: String,
+    pub place: Option<HitPlace>,
 }
 #[derive(Debug)]
 pub enum ConvItem { Turn(Turn), Compact(Compaction) }
@@ -903,7 +1060,14 @@ pub struct ToolResult { pub output: Marked, pub bytes: usize, pub lines: usize, 
 #[derive(Debug)]
 pub struct Reply { pub ts: Option<i64>, pub text: Marked }
 #[derive(Debug)]
-pub enum TurnEnd { Completed, Interrupted { ts: Option<i64> }, ApiError { ts: Option<i64>, text: String }, NoReply }
+pub enum TurnEnd {
+    Completed,
+    Interrupted { ts: Option<i64> },
+    ApiError { ts: Option<i64>, text: String },
+    NoReply,
+    /// Still running when it was read (a Codex turn `inProgress`): what follows may be missing.
+    InProgress,
+}
 #[derive(Debug)]
 pub struct Compaction { pub ts: Option<i64>, pub summary: Option<Marked> }
 #[derive(Debug, Default)]

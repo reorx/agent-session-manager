@@ -12,8 +12,8 @@ use crate::ledger::{self, Ledger, LedgerBatch, LedgerFailure, NewerVersion, Prov
 use crate::claude::paths::{codex_ledger_path, ledger_path, legacy_index};
 use crate::codex::ledger::{CodexLedger, LedgerThread, NewerCodexLedger};
 use crate::model::{
-    CodexThread, MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary, SessionUsage, TextKind, Tokens,
-    UNKNOWN_PROJECT, UsageRow,
+    CodexThread, ItemAddress, MessageAt, MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary, SessionUsage,
+    TextKind, Tokens, UNKNOWN_PROJECT, UsageRow,
 };
 
 /// Also bump this when a price in `pricing.rs` changes: stored costs are computed at index time.
@@ -23,7 +23,8 @@ use crate::model::{
 // 9: drop persisted cache events; recompute results from changed main-file prefixes.
 // 10: sessions keyed by provider and native id, projects by real path with name aliases.
 // 11: Codex threads (codex_threads).
-pub const SCHEMA_VERSION: i32 = 11;
+// 12: Codex conversations: messages.address and logical addresses, codex_history.
+pub const SCHEMA_VERSION: i32 = 12;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -146,9 +147,18 @@ pub struct ListFilter {
 /// `messages_counted` (schema.sql) stores, written the same way, so counting searches that index
 /// only: `stats` runs before the app reports a finished scan, and user rows can carry long text in
 /// overflow pages. A partial index with this condition is not enough: SQLite would still read the
-/// rows to test it again.
+/// rows to test it again. `?1`: only rows of this address type (`address_of`), all when NULL.
 const COUNT_MESSAGES: &str =
-    "SELECT count(*) FROM messages WHERE (kind <> 'thinking' AND NOT (role = 'user' AND text = '')) = 1";
+    "SELECT count(*) FROM messages WHERE (kind <> 'thinking' AND NOT (role = 'user' AND text = '')) = 1 AND (?1 IS NULL OR address = ?1)";
+
+/// The address type of a source's message rows: Claude's are lines of a record file, Codex's
+/// items of its thread history database.
+fn address_of(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "offset",
+        Provider::Codex => "item",
+    }
+}
 
 /// The columns `row_to_session` reads, in its order, from `SESSION_FROM`.
 const SESSION_COLUMNS: &str = "s.provider, s.native_id, s.id_known, p.key, s.encoded_dir, p.path, s.file_path, s.source, \
@@ -375,7 +385,7 @@ impl Db {
     /// as a write of the Codex rows (`CODEX_VERSION`): a scan that read Codex before it writes none.
     pub fn clear_all(&mut self) -> Result<()> {
         self.conn.execute_batch(&format!(
-            "DELETE FROM messages; DELETE FROM session_files; DELETE FROM session_tool_counts;
+            "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
              DELETE FROM sessions WHERE provider <> 'codex'; UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
              DELETE FROM index_state; DELETE FROM api_usage;
@@ -902,10 +912,15 @@ impl Db {
     pub fn insert_messages(&self, session_id: &SessionId, messages: &[MessageRow]) -> Result<()> {
         let session_id = session_id.row_key();
         let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO messages (session_id, uuid, parent_uuid, role, kind, ts, text, is_meta, byte_offset, byte_len, model, input_tokens, output_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO messages (session_id, uuid, parent_uuid, role, kind, ts, text, is_meta, address, byte_offset, byte_len,
+                turn_id, item_id, part, model, input_tokens, output_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         for m in messages {
+            let (address, item) = match &m.at {
+                MessageAt::Offset => ("offset", None),
+                MessageAt::Item(item) => ("item", Some(item)),
+            };
             stmt.execute(params![
                 session_id,
                 m.uuid,
@@ -915,8 +930,12 @@ impl Db {
                 m.ts,
                 m.text,
                 m.is_meta,
+                address,
                 m.byte_offset as i64,
                 m.byte_len as i64,
+                item.map(|i| i.turn_id.as_str()),
+                item.map(|i| i.item_id.as_str()),
+                item.map(|i| i.part),
                 m.model,
                 m.input_tokens,
                 m.output_tokens
@@ -937,14 +956,24 @@ impl Db {
         Ok(())
     }
 
-    /// Messages of one session in file order (the rows of one line in the order they were written).
+    /// Messages of one session in file order (the rows of one line in the order they were
+    /// written); a Codex thread's in reading order.
     pub fn messages(&self, session_id: &SessionId) -> Result<Vec<MessageRow>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT uuid, parent_uuid, role, kind, ts, text, is_meta, byte_offset, byte_len, model, input_tokens, output_tokens
+            "SELECT uuid, parent_uuid, role, kind, ts, text, is_meta, byte_offset, byte_len, model, input_tokens, output_tokens,
+                address, turn_id, item_id, part
              FROM messages WHERE session_id = ?1 ORDER BY byte_offset, id",
         )?;
         let rows = stmt
             .query_map([session_id.row_key()], |r| {
+                let at = match r.get::<_, String>(12)?.as_str() {
+                    "item" => MessageAt::Item(ItemAddress {
+                        turn_id: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                        item_id: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                        part: r.get::<_, Option<u32>>(15)?.unwrap_or(0),
+                    }),
+                    _ => MessageAt::Offset,
+                };
                 Ok(MessageRow {
                     uuid: r.get(0)?,
                     parent_uuid: r.get(1)?,
@@ -958,6 +987,7 @@ impl Db {
                     model: r.get(9)?,
                     input_tokens: r.get(10)?,
                     output_tokens: r.get(11)?,
+                    at,
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;
@@ -1126,8 +1156,8 @@ impl Db {
         self.stats_for(None)
     }
 
-    /// `stats` of one source's sessions and projects (`None`: of all). Claude's projects are the
-    /// ones its directory names stand for; messages and files are Claude's only so far.
+    /// `stats` of one source's sessions, projects and messages (`None`: of all). Claude's
+    /// projects are the ones its directory names stand for; files are Claude's only so far.
     pub fn stats_for(&self, provider: Option<Provider>) -> Result<IndexStats> {
         let count = |sql: &str| -> Result<usize> {
             Ok(self.conn.query_row(sql, [provider.map(Provider::as_str)], |r| r.get::<_, i64>(0))? as usize)
@@ -1141,7 +1171,7 @@ impl Db {
         Ok(IndexStats {
             sessions: count("SELECT count(*) FROM sessions WHERE ?1 IS NULL OR provider = ?1")?,
             history_only: count("SELECT count(*) FROM sessions WHERE carrier = 'history' AND (?1 IS NULL OR provider = ?1)")?,
-            messages: self.conn.query_row(COUNT_MESSAGES, [], |r| r.get::<_, i64>(0))? as usize,
+            messages: self.conn.query_row(COUNT_MESSAGES, [provider.map(address_of)], |r| r.get::<_, i64>(0))? as usize,
             projects: count(projects)?,
             files: self.conn.query_row("SELECT count(*) FROM index_state", [], |r| r.get::<_, i64>(0))? as usize,
             db_bytes,
@@ -1505,15 +1535,18 @@ mod tests {
     #[test]
     fn the_message_count_reads_its_own_index_and_never_the_rows() {
         let db = Db::open_in_memory().unwrap();
-        let plan: Vec<String> = db
-            .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {COUNT_MESSAGES}"))
-            .unwrap()
-            .query_map([], |r| r.get(3))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap();
-        assert_eq!(plan, ["SEARCH messages USING COVERING INDEX messages_counted (<expr>=?)"]);
+        // all sources' messages, and one source's
+        for address in [None, Some(address_of(Provider::Claude))] {
+            let plan: Vec<String> = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {COUNT_MESSAGES}"))
+                .unwrap()
+                .query_map([address], |r| r.get(3))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert_eq!(plan, ["SEARCH messages USING COVERING INDEX messages_counted (<expr>=?)"], "{address:?}");
+        }
     }
     #[test]
     fn ledger_error_origin_preserves_busy_but_excludes_index_corruption() {

@@ -456,7 +456,9 @@ impl Worker {
         // reload takes it off the table
         let codex_changed = report.codex.as_ref().is_some_and(|c| c.written + c.removed > 0);
         let changed = report.files_seen != report.files_unchanged || report.files_missing > 0 || report.history_sessions > 0 || codex_changed;
-        self.events.send_blocking(StoreEvent::ScanDone { report, stats: self.db.stats()?, quiet })?;
+        // the status bar's message count stays Claude's until Codex conversations are shown
+        // (P2's app task): their rows are indexed, not yet readable here
+        self.events.send_blocking(StoreEvent::ScanDone { report, stats: self.db.stats_for(Some(Provider::Claude))?, quiet })?;
         let started = Instant::now();
         let catalog = Arc::new(ModelCatalog::load(&self.claude));
         let catalog_changed = catalog.windows() != self.catalog.windows();

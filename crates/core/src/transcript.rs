@@ -208,18 +208,7 @@ impl Turn {
         if !self.started {
             return;
         }
-        if !self.tools.is_empty() {
-            let calls = self.tools.iter().map(|(name, count)| {
-                let times = if *count == 1 { "time" } else { "times" };
-                format!("{name} {count} {times}")
-            }).collect::<Vec<_>>().join(", ");
-            output.push_str(&format!("<turn-summary>\nCalled {}.\n</turn-summary>\n", sanitize_text(&calls)));
-        }
-        if self.text.is_empty() {
-            output.push_str("<agent status=\"missing\">\n[No final response recorded]\n</agent>\n\n");
-        } else {
-            write_body(output, "agent", &self.text);
-        }
+        write_turn_end(output, self.tools.iter().map(|(name, count)| (name.as_str(), *count)), &self.text);
         *self = Self::default();
     }
 
@@ -263,14 +252,31 @@ fn sanitize_text(text: &str) -> String {
     }).collect()
 }
 
-fn xml_attribute(text: &str) -> String {
+pub(crate) fn xml_attribute(text: &str) -> String {
     sanitize_text(text).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
         .replace('"', "&quot;").replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
 }
 
-fn write_body(output: &mut String, role: &str, text: &str) {
+pub(crate) fn write_body(output: &mut String, role: &str, text: &str) {
     let body = sanitize_text(text);
     output.push_str(&format!("<{role}>\n{body}\n</{role}>\n\n"));
+}
+
+/// The end of a turn in an export: the tools it called (by name, in name order) and its final
+/// answer, or a note that none was recorded (`reply` empty). Claude's and Codex's exports share it.
+pub(crate) fn write_turn_end<'a>(output: &mut String, tools: impl Iterator<Item = (&'a str, usize)>, reply: &str) {
+    let calls = tools.map(|(name, count)| {
+        let times = if count == 1 { "time" } else { "times" };
+        format!("{name} {count} {times}")
+    }).collect::<Vec<_>>();
+    if !calls.is_empty() {
+        output.push_str(&format!("<turn-summary>\nCalled {}.\n</turn-summary>\n", sanitize_text(&calls.join(", "))));
+    }
+    if reply.is_empty() {
+        output.push_str("<agent status=\"missing\">\n[No final response recorded]\n</agent>\n\n");
+    } else {
+        write_body(output, "agent", reply);
+    }
 }
 
 /// The facts of a user record that decide whether the user typed it. The readers here and the

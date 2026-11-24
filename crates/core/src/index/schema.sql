@@ -108,16 +108,33 @@ CREATE TABLE messages (
   ts INTEGER NOT NULL,
   text TEXT NOT NULL,
   is_meta INTEGER NOT NULL DEFAULT 0,
+  -- offset (Claude): the line at byte_offset, byte_len long, of the record file;
+  -- item (Codex): item item_id of turn turn_id in Codex's thread history database, its text
+  -- part `part` (model::ItemAddress); byte_offset is then the item's place in the thread's
+  -- reading order (codex::items::reading_key) and byte_len 0
+  address TEXT NOT NULL DEFAULT 'offset' CHECK (address IN ('offset', 'item')),
   byte_offset INTEGER NOT NULL,
   byte_len INTEGER NOT NULL,
+  turn_id TEXT,
+  item_id TEXT,
+  part INTEGER,
   model TEXT,
   input_tokens INTEGER,
   output_tokens INTEGER
 );
 CREATE INDEX messages_session_ts ON messages(session_id, byte_offset);
 -- whether `Db::stats` counts the row as a message (its COUNT_MESSAGES asks for the same
--- expression = 1): counting reads this index only, not the rows and their text
-CREATE INDEX messages_counted ON messages((kind <> 'thinking' AND NOT (role = 'user' AND text = '')));
+-- expression = 1), then whose it is: counting reads this index only, not the rows and their text
+CREATE INDEX messages_counted ON messages((kind <> 'thinking' AND NOT (role = 'user' AND text = '')), address);
+
+-- How far a Codex thread's conversation was read into `messages` (index::codex_history::HistoryMark
+-- as JSON: its view, the projection's next ordinal then, its item count, what its rows add up
+-- to). A scan reads on from it, or the whole thread again; Db::clear_all empties it with the
+-- messages.
+CREATE TABLE codex_history (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+) WITHOUT ROWID;
 
 CREATE VIRTUAL TABLE messages_fts USING fts5(
   text,

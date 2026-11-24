@@ -7,9 +7,17 @@
 //! - `rollout`: the first line of a rollout (`session_meta`), plain or zstd-compressed
 //! - `side`: `history.jsonl` (prompts typed, by thread) and `session_index.jsonl` (names)
 //! - `ledger`: ASM's own record of the threads it saw, kept after Codex deletes them
+//! - `history`: the thread history database's turns and items, a thread (and a fork's
+//!   ancestors' parts) read in one read transaction, or a page at a time
+//! - `items`: what each item type holds, read field by field, and the index rows it gives
+//! - `conversation`: a thread's cards and its compact export, from one assembly of its items
 //!
-//! What a scan makes of them is in `index::codex`. Nothing here writes to the Codex home.
+//! What a scan makes of them is in `index::codex` (rows) and `index::codex_history` (messages).
+//! Nothing here writes to the Codex home.
 
+pub mod conversation;
+pub mod history;
+pub mod items;
 pub mod ledger;
 pub mod paths;
 pub mod rollout;

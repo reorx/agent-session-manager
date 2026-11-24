@@ -28,6 +28,22 @@ tags:
 >
 > **Codex 线程（schema 11，2026-11-24，Codex 接入 P1 core）**：`Indexer::with_codex(CodexDir)` 让一次扫描也读 Codex（`asm` 读 `ASM_CODEX_DIR` / `CODEX_HOME` / `~/.codex`；app 这一期还不接）。Codex 的读取在写事务前做（`index/codex.rs::prepare`：状态库、历史库里有哪些线程、`history.jsonl`、`session_index.jsonl`、rollout 文件清单与首行），写入在 Claude 那部分之后、同一个事务里（`write`）。每个状态库线程一行，`history.jsonl` 里有而状态库没有的线程（被 Codex 删了）一行历史行；行的额外事实（三个原始来源字段、关系、rollout 位置与形态、在不在历史库、为什么不能恢复、Metadata 字段）以 JSON 存在 `codex_threads(session_id, fingerprint, data, meta_path)`（`meta_path`：首行事实读自哪个 rollout，读到为止都会重读），`Db` 的会话查询都 LEFT JOIN 它（`SESSION_FROM`），读回 `SessionSummary::codex`。增量：行按扫描时建出的样子算指纹，在写事务里与索引当时的行比，指纹不变就不写、不发事件。读不全时保留已有的行：状态库或 Codex 账本被锁、Codex 根解析不了时 Codex 行一律不动（只影响 Codex，Claude 照常；没有 Codex 根时不打开账本；账本只在记录时被锁，就照写 Codex 行、这次不记账本）；库缺失或读不了时只从 rollout 首行补索引里还没有的线程；名字文件或 `history.jsonl` 读不了，或者索引里已有来自它的名字或输入、它却不在了，每行保留原来的标题或输入；这样留下的标题不写进 Codex 账本。只有读到了状态库、且读到了 `history.jsonl` 的扫描才删除两边都没有的线程的行；索引里已有来自 `history.jsonl` 的输入、它却不在了，不算读到。`Db::clear_all`（重建）保留 Codex 行和它们的项目，`codex_root` 转存到 `codex_root_before_rebuild`，由下一次读 Codex 的扫描收尾（同根照常增量，换根先删光）。两次扫描交错时按计数判断，不比较时钟：索引 `meta.codex_version` 记 Codex 行写过几次（只增，重建也加一），扫描读 Codex 之前读它、写时在事务里再比，变了就整个不写 Codex 部分（`superseded`），所以先提交的为准，较早的读先提交时下一次扫描更正。项目：Codex 行没有目录名，按工作目录走 `Db::codex_project`（路径项目，或经符号链接解析到同一真实目录的已有项目；工作目录不明的进 `model::UNKNOWN_PROJECT`），没有会话也没有目录名的项目在 Codex 行变化后删掉（`drop_empty_projects`，Claude 的项目都有目录名，不受影响）。索引的 `meta` 记 `codex_root`，换了 Codex 根要 `--db` 或重建，不读 Codex 的扫描不碰 Codex 行。ASM 自己的 Codex 账本 `usage-ledger-codex.sqlite`（索引同目录，`codex/ledger.sql`，独立版本，只增改不删）记下每个线程在状态库里时的项目、标题、首条输入、时间和原始字段，在索引事务提交前写入；app 和 `asm` 的索引共用它，所以它也有自己的计数 `meta.observed`：每次记录都加一（行没变也加），读 Codex 之后它被别的扫描推进过，这次就不记；线程被删后的历史行、索引重建后都从它恢复项目和标题。查询按来源过滤：`ListFilter::provider`、`SessionFilter::provider`、`Db::find_by_prefix_in`、`Db::stats_for`，`asm` 这一期一律只答 Claude。格式与规则见 [Codex 数据格式](codex-session-data-format.md)，方案见 `../plans/2026-11-23-codex-integration/sessions.md`，实现与取舍见 `../sessions/2026-11-24-cdx-p1-core.md`，行为测试见 `crates/core/tests/codex_sessions.rs`。
 >
+> **Codex 对话（schema 12，2026-11-24，Codex 接入 P2 cdx-p2-reader）**：Codex 线程的对话从 Codex 的历史库读，也进 `messages` 和 FTS。
+>
+> - **地址**：`messages` 加了地址类型 `address`（`offset` / `item`）和逻辑地址列 `turn_id`、`item_id`、`part`（`MessageRow::at`，`model::MessageAt`）。
+>   - Claude 的行仍是 `offset`，字节偏移不变。
+>   - Codex 的行是 `item`。`byte_offset` 存阅读顺序键，`byte_len = 0`，所以按 `byte_offset` 排序、按 `prompt` 行给回合编号的旧代码照常工作。
+> - **哪些条目进来**：输入 `prompt`，回答 `reply`（含进度消息），非空的推理摘要 `thinking`。工具条目和命令输出不进。fork 的行含祖先部分的条目。
+> - **增量**：新表 `codex_history(session_id, data)` 每线程存一个 `HistoryMark`（读的视图、投影的 `next_rollout_ordinal`、条目数、最大阅读键、输入条数与首末输入、改过的文件）。
+>   - 序号前进时只追加新行；序号后退、线程离开投影表、旧条目被改或少了、前缀变了时整条重读。
+>   - 读在写事务外（`index/codex_history.rs::prepare`），写在 Codex 行之后、同一事务里，受 `codex_version` 守卫。
+>   - 行上的输入条数、首末输入、改过的文件在算指纹前从记号写上。
+>   - `Db::clear_all` 清空 `codex_history`。
+> - **按来源计数**：`messages_counted` 索引加了 `address` 列，`Db::stats_for(Some(provider))` 只数那个来源的消息，仍只读索引（`the_message_count_reads_its_own_index_and_never_the_rows`）。
+> - **按来源搜索**：`FtsQuery::provider` 按来源过滤，`asm search-old --index` 和 app 这一期都只搜 Claude。
+>
+> 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`，行为测试见 `crates/core/tests/codex_history.rs`。
+>
 > **本文是开工前的设计稿，以下两处不要照着写**：§7.2 的 Rust 记录类型用了 `#[serde(tag)]`，实际实现是"大结构体 + `Option` 字段 + 按 `type` 匹配"，因为 `&RawValue` 不能放在 tag 之下；§2.1 提到的 closure 通道与 `Arc<Mutex<Connection>>` 都没有采用，线程划分、事件顺序和搜索连接的现状在 [运行时架构](app-architecture.md)。§2 的选型论证（为什么不用 tantivy、redb）仍然有效。
 
 ## 1. 决定设计的关键实测

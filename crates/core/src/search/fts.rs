@@ -45,6 +45,8 @@ pub struct FtsQuery {
     pub since_ms: Option<i64>,
     /// Only these sessions (`None` = all of them).
     pub sessions: Option<HashSet<SessionId>>,
+    /// Only this source's sessions (`None` = every source's).
+    pub provider: Option<Provider>,
     /// Maximum number of sessions returned.
     pub limit: usize,
 }
@@ -150,6 +152,10 @@ fn count_per_session(db: &Db, q: &FtsQuery) -> Result<Vec<(SessionHit, i64)>> {
     if let Some(project) = q.project.as_deref().filter(|p| !p.is_empty()) {
         args.push(project.to_lowercase().into());
         sql.push_str(&format!(" AND instr(lower(s.encoded_dir), ?{}) > 0", args.len()));
+    }
+    if let Some(provider) = q.provider {
+        args.push(provider.as_str().to_string().into());
+        sql.push_str(&format!(" AND s.provider = ?{}", args.len()));
     }
     sql.push_str(" GROUP BY m.session_id");
 

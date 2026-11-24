@@ -1,6 +1,7 @@
 //! Codex's SQLite databases, through read-only connections that never wait long: the state
 //! database (`state_<n>.sqlite`: `threads`, `thread_spawn_edges`) and the thread history database
-//! (`thread_history_<n>.sqlite`), of which only the thread ids are read in this phase.
+//! (`thread_history_<n>.sqlite`), of which only the thread ids are read here (its turns and
+//! items: `codex::history`).
 //!
 //! Reading rules (probe `kb/sessions/2026-11-23-cdx-p1-probe.md`): only the top-level regular
 //! files named `<prefix>_<n>.sqlite` count, the highest `n` wins; open with

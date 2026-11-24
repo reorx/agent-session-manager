@@ -23,7 +23,11 @@
 //!   or records in the ledger (which the app's index and `asm`'s share), only if that count has
 //!   not moved by then. Every scan that records moves the ledger's, rows changed or not. So the
 //!   first to commit stands and the other writes nothing of Codex; when that was the earlier
-//!   read, the next scan puts the later facts in.
+//!   read, the next scan puts the later facts in;
+//! - the conversations of the rows the thread history database has go into `messages`
+//!   (`index::codex_history`), read in `prepare` and written with the rows; a row's prompt count,
+//!   first and last prompt and changed files are its conversation's once it was read. A fork's
+//!   view (its ancestors' parts, `history_prefix`) is worked out here with the other relations.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,6 +36,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 
+use super::codex_history::{self, HistoryMark, HistoryPlan, HistoryScan};
 use super::db::{CODEX_ROOT_BEFORE_REBUILD, CODEX_VERSION, CodexStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
 use crate::codex::CodexDir;
@@ -41,7 +46,8 @@ use crate::codex::rollout::{SessionMeta, read_session_meta, structured_parent};
 use crate::codex::side::{Prompt, read_history, read_session_index};
 use crate::codex::store::{self, StateRead, StateThread};
 use crate::model::{
-    CodexSource, CodexThread, Origin, Provider, ResumeBlocker, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT,
+    CodexSource, CodexThread, HistoryGap, HistorySegment, Origin, Provider, ResumeBlocker, RolloutForm, SessionId, SessionSummary,
+    UNKNOWN_PROJECT,
 };
 
 /// What a scan could make of Codex's state database.
@@ -86,7 +92,13 @@ pub struct CodexScanReport {
     /// Another process held the Codex ledger locked past the wait when this scan came to record
     /// in it: nothing recorded there (its rows were written); the next scan records what it reads.
     pub ledger_locked: bool,
+    /// The threads' conversations: what was read of the history database and written.
+    pub conversations: HistoryScan,
+    /// Codex's own time: `read` (its files, before the write transaction) + `write` (its rows,
+    /// in it); Claude's parsing and writing between them is not in it.
     pub elapsed: Duration,
+    pub read: Duration,
+    pub write: Duration,
 }
 
 /// How often the index's Codex rows were written, and the Codex ledger recorded in, before a
@@ -101,7 +113,8 @@ struct Counts {
 /// What `prepare` read, for `write`.
 pub(super) struct Prepared {
     report: CodexScanReport,
-    started: Instant,
+    /// How long reading took.
+    read: Duration,
     /// `None` when this scan read none of Codex's files (no row is written then).
     counts: Option<Counts>,
     /// The Codex home as the index records it; `None` when it could not be resolved.
@@ -118,13 +131,17 @@ pub(super) struct Prepared {
     only_new: bool,
     /// ASM's Codex ledger as it was read.
     ledger: HashMap<String, LedgerThread>,
+    /// What to write of the rows' conversations.
+    history: HistoryPlan,
+    /// How far the index had read each thread's conversation.
+    marks: HashMap<String, HistoryMark>,
 }
 
 impl Prepared {
     fn nothing_read(root: Option<String>, state: CodexState, started: Instant) -> Prepared {
         Prepared {
             report: CodexScanReport { state, ..Default::default() },
-            started,
+            read: started.elapsed(),
             counts: None,
             root,
             rows: Vec::new(),
@@ -133,6 +150,8 @@ impl Prepared {
             authoritative: false,
             only_new: false,
             ledger: HashMap::new(),
+            history: HistoryPlan::default(),
+            marks: HashMap::new(),
         }
     }
 
@@ -267,12 +286,13 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         }
         false => HashMap::new(),
     };
+    let history = codex_history::open(dir);
     let inputs = Inputs {
         dir,
         prompts,
         names,
         known,
-        history_db: store::find_db(&db_dir, "thread_history").and_then(|path| store::open(&path).and_then(|c| store::history_threads(&c)).ok().flatten()),
+        history_db: codex_history::threads(history.as_ref()),
         files: RolloutFiles::find(dir),
         stored: &stored,
         ledger: &ledger,
@@ -283,10 +303,24 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
     };
     let authoritative = state == CodexState::Read && inputs.prompts.is_some();
     drop(inputs);
+    let marks = match other_home {
+        true => HashMap::new(),
+        false => codex_history::marks(db)?,
+    };
+    // the conversations of the rows only a full read of the state database lists
+    let (history, unread) = match state {
+        CodexState::Read => match codex_history::prepare(history.as_ref(), &built.rows, &marks) {
+            Ok(plan) => (plan, None),
+            // it could not be read now: every thread keeps its rows
+            Err(e) => (HistoryPlan::default(), Some(format!("{e:#}"))),
+        },
+        _ => (HistoryPlan::default(), None),
+    };
+    let conversations = HistoryScan { unread: unread.or_else(|| history.report.unread.clone()), ..history.report.clone() };
     Ok(Prepared {
         only_new: state != CodexState::Read,
-        report: CodexScanReport { state, threads: built.threads, history_only: built.history_only, ..Default::default() },
-        started,
+        report: CodexScanReport { state, threads: built.threads, history_only: built.history_only, conversations, ..Default::default() },
+        read: started.elapsed(),
         counts: Some(counts),
         root: Some(root),
         rows: built.rows,
@@ -294,6 +328,8 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         titles_unread: built.titles_unread,
         authoritative,
         ledger,
+        history,
+        marks,
     })
 }
 
@@ -376,6 +412,7 @@ fn meta_for(id: &str, found: Option<&(PathBuf, RolloutForm)>, stored: &HashMap<S
                 agent_role: t.agent_role.clone(),
                 agent_path: t.agent_path.clone(),
                 forked_from: t.forked_from.clone(),
+                fork_base: t.fork_base,
                 ..Default::default()
             };
             Some((meta, path.clone()))
@@ -413,6 +450,9 @@ fn state_row(
         archived: t.archived,
         parent_id: parent,
         forked_from: meta.forked_from.clone(),
+        fork_base: meta.fork_base,
+        history_prefix: Vec::new(),
+        history_gap: None,
         rollout: found.as_ref().map(|(p, _)| p.clone()),
         rollout_form: found.as_ref().map(|(_, f)| *f),
         in_history_db: inputs.in_history_db(&t.id),
@@ -531,6 +571,9 @@ fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, in
         archived: RolloutFiles::archived(inputs.dir, &path),
         parent_id: meta.parent_thread_id,
         forked_from: meta.forked_from,
+        fork_base: meta.fork_base,
+        history_prefix: Vec::new(),
+        history_gap: None,
         rollout: Some(path.clone()),
         rollout_form: Some(form),
         in_history_db: inputs.in_history_db(id),
@@ -613,12 +656,46 @@ fn relate(rows: &mut [SessionSummary], inputs: &Inputs) {
             None
         })
         .collect();
-    for (s, blocker) in rows.iter_mut().zip(blockers) {
+    let views: Vec<(Vec<HistorySegment>, Option<HistoryGap>)> = rows
+        .iter()
+        .map(|s| history_prefix(s.id.native(), |id: &str| by_id.get(id).or_else(|| inputs.stored.get(id).map(|s| &s.thread))))
+        .collect();
+    for ((s, blocker), (prefix, gap)) in rows.iter_mut().zip(blockers).zip(views) {
         s.subagent_count = children.get(s.id.native()).copied().unwrap_or(0);
         if let Some(t) = s.codex.as_mut() {
             t.resume_blocker = blocker;
+            t.history_prefix = prefix;
+            t.history_gap = gap;
         }
     }
+}
+
+/// The parts of its ancestors a fork's conversation starts with, oldest first (each below the
+/// ordinal the chain was forked at, the lowest base on the way down), and where the chain breaks:
+/// at an ancestor the history database lacks (or nothing has a row of), or one it passed already.
+/// A fork without a base, such as a subagent given its parent's context, starts with none: what
+/// it was given is only in its rollout.
+fn history_prefix<'a>(id: &str, thread: impl Fn(&str) -> Option<&'a CodexThread>) -> (Vec<HistorySegment>, Option<HistoryGap>) {
+    let mut prefix = Vec::new();
+    let mut gap = None;
+    let mut seen = HashSet::from([id.to_string()]);
+    let mut below = i64::MAX;
+    let mut at = thread(id);
+    while let Some(t) = at {
+        let (Some(parent), Some(base)) = (t.forked_from.as_deref(), t.fork_base) else { break };
+        below = below.min(base);
+        if !seen.insert(parent.to_string()) {
+            gap = Some(HistoryGap::Cycle { thread: parent.to_string() });
+            break;
+        }
+        at = thread(parent).filter(|p| p.in_history_db);
+        match at {
+            Some(_) => prefix.push(HistorySegment { thread: parent.to_string(), below }),
+            None => gap = Some(HistoryGap::Missing { thread: parent.to_string() }),
+        }
+    }
+    prefix.reverse();
+    (prefix, gap)
 }
 
 /// Write what `prepare` read (inside the scan's write transaction); hands out every row written.
@@ -627,17 +704,26 @@ fn relate(rows: &mut [SessionSummary], inputs: &Inputs) {
 /// (`ledger_superseded`), or another process held the ledger locked past the wait
 /// (`ledger_locked`). Rows are compared with the index as it is now.
 pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<CodexScanReport> {
+    let started = Instant::now();
+    let read = p.read;
+    let mut report = write_rows(db, p, emit)?;
+    report.read = read;
+    report.write = started.elapsed();
+    report.elapsed = report.read + report.write;
+    Ok(report)
+}
+
+fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<CodexScanReport> {
     let mut report = p.report;
     let Some(counts) = p.counts else {
         if settle_rebuild(db, p.root.as_deref())? {
             db.drop_empty_projects()?;
         }
-        report.elapsed = p.started.elapsed();
         return Ok(report);
     };
     if codex_version(db)? != counts.index {
         report.superseded = true;
-        report.elapsed = p.started.elapsed();
+        report.conversations = HistoryScan::default();
         return Ok(report);
     }
     let reset = settle_rebuild(db, p.root.as_deref())?;
@@ -658,11 +744,22 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
         };
         s.project_key = project.clone().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         s.project_path = project;
+        // its prompts and changed files are its conversation's, when the index has read it
+        if let Some(mark) = p.history.mark(&id, &p.marks) {
+            mark.apply_to(&mut s);
+        }
         let fingerprint = fingerprint(&s)?;
         let meta_path = p.meta_paths.get(&id);
-        if now.is_none_or(|c| c.fingerprint != fingerprint || c.meta_path.as_ref() != meta_path) {
+        let update = p.history.updates.get(&id);
+        let changed = now.is_none_or(|c| c.fingerprint != fingerprint || c.meta_path.as_ref() != meta_path);
+        if changed {
             let project_id = db.codex_project(s.project_path.as_deref())?;
             db.upsert_codex_session(&s, project_id, &fingerprint, meta_path.map(PathBuf::as_path))?;
+        }
+        if let Some(update) = update {
+            codex_history::apply(db, &s.id, update)?;
+        }
+        if changed {
             emit_session(db, &s.id, emit)?;
             report.written += 1;
         }
@@ -697,7 +794,6 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
             Err(e) => return Err(e),
         }
     }
-    report.elapsed = p.started.elapsed();
     Ok(report)
 }
 

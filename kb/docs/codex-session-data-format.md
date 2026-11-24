@@ -9,9 +9,9 @@ tags:
 
 # Codex 会话数据格式与 ASM 的读取规则
 
-本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`。代码在 core `codex/`（读取）和 `index/codex.rs`（建行、增量），行为测试是 `crates/core/tests/codex_sessions.rs`。
+本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行、对话从哪里读。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）、`cdx-p2-reader` 的读取器与消息索引（`../sessions/2026-11-24-cdx-p2-reader.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`、`conversation-search.md`。代码在 core `codex/`（读取）、`index/codex.rs`（建行、增量）和 `index/codex_history.rs`（消息行），行为测试是 `crates/core/tests/codex_sessions.rs`、`codex_history.rs`。
 
-这一期（P1）只做发现与恢复：列出线程、归项目、判 Kind、给恢复命令。对话内容（历史库的回合、rollout 正文）和用量都不读，Codex 行的阅读、导出一律 `Unsupported`。
+P1 做了发现与恢复：列出线程、归项目、判 Kind、给恢复命令。P2 的第一步（cdx-p2-reader）在 core 里从历史库读对话、建消息行、导出（§7）；app 的详情面板、导出按钮和搜索还没接，Codex 行在界面里仍是 `Unsupported`。rollout 正文和用量都不读（P3）。
 
 ## 1. 数据源
 
@@ -20,7 +20,7 @@ Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from
 | 位置 | 内容 | ASM 怎么用 |
 |---|---|---|
 | `<库目录>/state_<n>.sqlite` | `threads` 一线程一行；`thread_spawn_edges(parent, child)` 子线程关系 | 线程清单与元数据的主来源 |
-| `<库目录>/thread_history_<n>.sqlite` | `thread_turns`、`thread_items` 等，对话的分页历史 | 这一期只看某线程在不在（`thread_turns` 里有没有它的行），不读内容 |
+| `<库目录>/thread_history_<n>.sqlite` | `thread_turns`、`thread_items`、`thread_history_projection_state`，对话的分页历史 | 某线程在不在（`thread_turns` 里有没有它的行）；对话、消息行、导出的唯一来源（§7） |
 | `<根>/sessions/YYYY/MM/DD/rollout-<时间>-<uuid>.jsonl[.zst]` | 线程的完整记录，首行 `session_meta` | 定位记录在哪、以什么形态；状态库读不了时从首行建行 |
 | `<根>/archived_sessions/rollout-…` | 归档线程的 rollout，**平铺**，不按日期分目录 | 同上 |
 | `<根>/history.jsonl` | 输入历史，一行一条 `{session_id, ts（秒）, text}`；Codex 删线程时**不删**这里的行 | 每线程的首末输入与条数；状态库里没有的线程 = 被 Codex 删掉的线程 |
@@ -48,7 +48,7 @@ Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from
 
 `type` 是 `session_meta`、但 `payload` 不是对象（缺失、`null`、数字、字符串、数组）的首行，算什么都没读到。扫描不会把它记成「首行已读」，下次扫描会再读。空对象 `{}` 算读到了。（返工 r1 的 C22、r2 的 C23 / C24，测试在 `rollout.rs` 和 `tests/codex_sessions.rs`。）
 
-fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork 不互斥：冻结副本里 fork 7 个、子线程 22 个，其中 3 个两者都是（都在 `.zst` 里；probe 说有 18 个压缩文件同时是两者，按首行逐个核对只有 3 个带 `forked_from_id`，18 是压缩子线程文件的总数）。
+fork 还带 `forked_from_ordinal_exclusive`、`history_base`。ASM 读 `history_base.end_ordinal_exclusive`（没有时 `forked_from_ordinal_exclusive`）作为 fork 的基点 `CodexThread::fork_base`：fork 的对话是祖先在这个序号之前的部分，再接它自己的（§7）。带父线程上下文生成的子线程也写 `forked_from_id`，但没有基点。子线程与 fork 不互斥：冻结副本里 fork 7 个、子线程 22 个，其中 3 个两者都是（都在 `.zst` 里；probe 说有 18 个压缩文件同时是两者，按首行逐个核对只有 3 个带 `forked_from_id`，18 是压缩子线程文件的总数）。
 
 ## 2. 会变的东西
 
@@ -90,7 +90,7 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 
 **项目**：按 `cwd` 归项目。精确路径已有项目就并进去，否则按真实路径（解析符号链接）找已有项目，再否则新建路径项目；`cwd` 为空和不知道项目的历史行进 `(unknown project)`（`model::UNKNOWN_PROJECT`，`path` 为空）。冻结副本：689 个线程里 680 个落在 Claude 已有的 44 个项目里，9 个在 6 个只有 Codex 的新项目里；386 个历史行都在未知项目里（ASM 第一次见到它们时线程已被删，账本里没有）。
 
-**标题**：`threads.name` > `session_index.jsonl` 的名字 > 客户端标题（只在它不等于首条消息时）；都没有时界面按首条输入显示；连首条输入都没有的子线程用昵称。标题是 `session_index.jsonl` 给的名字时，`CodexThread::named_in_index` 为真，用来判断这个家目录是否有过名字（§5）。冻结副本里这样的行是 0 个：有名字的线程，名字都已在 `threads.name` 里。首条输入取 `first_user_message`，没有时取 `history.jsonl` 的第一条。末条输入和输入条数来自 `history.jsonl`。
+**标题**：`threads.name` > `session_index.jsonl` 的名字 > 客户端标题（只在它不等于首条消息时）；都没有时界面按首条输入显示；连首条输入都没有的子线程用昵称。标题是 `session_index.jsonl` 给的名字时，`CodexThread::named_in_index` 为真，用来判断这个家目录是否有过名字（§5）。冻结副本里这样的行是 0 个：有名字的线程，名字都已在 `threads.name` 里。首条输入取 `first_user_message`，没有时取 `history.jsonl` 的第一条。末条输入和输入条数来自 `history.jsonl`。历史库读过的线程（§7）改用对话：输入条数 = 它的 `prompt` 行数（fork 含祖先部分），首条输入 = 它自己的第一条有文字的输入（不取祖先的，与 Codex 的 `first_user_message` 一致），末条输入 = 最后一条有文字的输入；改过的文件 = 它自己已完成的 `fileChange` 的路径（含改名的目标路径），不从命令文字里猜。
 
 **时间**：开始 = `created_at_ms`；更新 = `recency_at_ms`（没有时 `updated_at`）。不是日期的值按不知道处理：0、负数、9999 年以后，以及乘 1000 会溢出的秒数（`codex::date_ms`）。毫秒列不是日期时退回秒列。`history.jsonl` 里时间不是日期的行照样算它线程的一条输入，只是时间不知道：排在已知时间的输入之后，不参与开始、更新时间。时间字段单独降级：越界的整数、超出 i64 的整数、小数、字符串、没有这个字段，都算不知道（`side::HistoryLine::ts` 按任意 JSON 读）。所以输入全都没有日期的线程照样有行。只有解析不了的行（不是 JSON 对象，`session_id` 缺失、为空或不是字符串，`text` 不是字符串）才跳过。降级行（只有 rollout）的更新时间取线程活动的证据：最后一条输入、首行的创建时间，两者取较晚。两者都没有就是不知道（`updated_at = 0`），不用文件修改时间，因为压缩、复制、迁移 rollout 都会改它。历史行取账本记下的时间与最后一条输入的较晚者。
 
@@ -148,7 +148,9 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 - 0f929a4 记的 `meta.codex_observed_at` 不再使用。
 - 索引 `meta` 记 `codex_root`；换了 Codex 根要换索引或重建。不读 Codex 的扫描（app 这一期）不碰 Codex 行，它的重建也保留 Codex 行。
 
-冻结副本上只扫 Codex：冷扫 0.23 s（1075 行，读 686 个 rollout 首行），无变化重扫 0.05–0.08 s。
+冻结副本上只扫 Codex：冷扫 0.23 s（1075 行，读 686 个 rollout 首行），无变化重扫 0.05–0.08 s。P2 起冷扫还要读对话（§7）。
+
+`CodexScanReport` 的耗时只算 Codex 自己：`read`（`prepare`，事务外读文件）+ `write`（事务里写它的行）= `elapsed`，中间 Claude 的解析和写入不算进去。
 
 ## 6. ASM 的 Codex 账本
 
@@ -169,3 +171,130 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 损坏时改名为 `usage-ledger-codex.corrupt-<时间>.sqlite` 再新建，计数从零开始。
 
 用途：线程被删后的历史行、索引重建后，都从这里恢复项目、标题和元数据（S5）。它不存对话内容，也还不存用量（P3 的事）。
+
+## 7. 历史库与对话
+
+代码：`codex/history.rs`（读表）、`codex/items.rs`（条目怎么读）、`codex/conversation.rs`（卡片与导出）、`index/codex_history.rs`（消息行与增量）。对话只从历史库读，不读 rollout 正文。
+
+### 7.1 读哪些表
+
+| 表 | 列 |
+|---|---|
+| `thread_turns` | `thread_id`、`turn_id`、`rollout_ordinal`、`status`、`error_json`、`started_at` / `completed_at`（秒）、`duration_ms` |
+| `thread_items` | `thread_id`、`turn_id`、`item_id`、`rollout_ordinal`、`created_at_ms`、`item_json`、`item_type`、`updated_at_ordinal` |
+| `thread_history_projection_state` | `thread_id`、`next_rollout_ordinal`：Codex 已把 rollout 投影到哪一行 |
+
+- 连接同 §3。读之前用 `PRAGMA table_info` 核对这些列（`HistoryDb::missing_layout`），缺了就不读：阅读返回 `Unrecognized(缺的列)`，扫描保留各行原有的消息。
+- 一条线程（连同 fork 的祖先部分）在一个读事务里读完（`HistoryDb::read_view`），回合、条目和投影进度来自同一个快照。
+- 自己的条目只读到投影的 `next_rollout_ordinal` 之前，之后的等 Codex 投影完、下次扫描再读。
+- 要一页一页读的调用方用 `HistoryDb::items(thread, ItemFilter { after, below, updated_since, types }, limit)`，按序号升序，下一页的 `after` 是这一页最后一条的序号。
+
+冻结副本（`cdx-p1-verify/codex-fz`）：
+- 库 723 MB，693 个线程有回合。
+- 回合状态：`completed` 1526、`interrupted` 30、`failed` 22、`inProgress` 1。
+- 条目类型：`commandExecution` 69732、`reasoning` 42715、`agentMessage` 10129、`fileChange` 8652、`userMessage` 2691、`imageView` 2241、`sleep` 1225、`contextCompaction` 423、`subAgentActivity` 151、`webSearch` 85、`collabAgentToolCall` 52、`mcpToolCall` 41、`plan` 3。
+- `reasoning` 的 `summary` 全是空的，所以没有 thinking 行。
+- `item_type` 列在 `item_json` 之后。按类型过滤时，SQLite 要沿着命令输出的溢出页走到这一列，页缓存是冷的时候等于把库读一遍（§7.8 的冷扫 4.3 s 里读占 2.7 s）。
+
+### 7.2 阅读顺序与卡片
+
+- **顺序**：回合按 `rollout_ordinal`，回合内的条目按各自的 `rollout_ordinal`。条目归它 `turn_id` 的回合，所以下一回合开始后才写完的命令结果仍留在原回合。条目的回合不在表里时，在它第一条条目的位置补一个回合。
+- **卡片**：
+  - 每条 `userMessage` 开一张编号卡，文字为空也开：编号卡数 = 输入条数。
+  - 没有 `userMessage` 的 Codex 回合是 AUTO 卡（`automatic`）。
+  - `contextCompaction` 收起当前卡，放一个压缩标记，同一回合剩下的条目进 AUTO 卡（`continued`）。
+  - 什么都没显示的回合（没有条目，或条目都是空的）是一张空 AUTO 卡。只有压缩的回合只显示压缩标记；它不是 `completed` 时，标记后再放一张空的 `continued` 卡写结束状态（冻结副本里只有压缩、`completed` 的回合 3 个）。
+- **回复**：
+  - `agentMessage` 的 `phase` 是 `final_answer`（或没写 phase）、并且后面再没有步骤时，是回复。
+  - 其余的 `agentMessage`（`commentary`）是文字步骤，非空的 `reasoning` 摘要是思考步骤，空的不显示。
+- **结束状态**放在这个 Codex 回合的最后一张卡上：
+  - `failed` → `ApiError`，文字取 `error_json.message`；
+  - `interrupted` → `Interrupted`；
+  - `inProgress` → `TurnEnd::InProgress`（P2 新增）；
+  - 这三种都不把最后一条回答提为回复。
+  - `completed` 和不认识的状态：有回复是 `Completed`，否则 `NoReply`。
+
+### 7.3 条目类型
+
+每个字段单独读（同 §1.2 的做法）：类型不对、或者是读不了的数（`1e400`），只有这个字段算未知。`item_json` 不是对象时，这条按 `item_type` 显示，原文放进 `item_json` 字段，计入 `skipped_lines`。
+
+| `item_type` | 卡片里 | 进索引 |
+|---|---|---|
+| `userMessage` | 编号卡的输入：`content` 里 `text` 段用空行连起来；`skill` / `image` / `localImage` 和其他段记为附件 | `prompt` |
+| `agentMessage` | 回复或文字步骤（`text` 去掉首尾空白） | 非空时 `reply`（含 commentary） |
+| `reasoning` | 思考步骤（`summary` 的各段） | 非空时 `thinking` |
+| `contextCompaction` | 压缩标记 | 无 |
+| `commandExecution` | 工具 `commandExecution`。参数是去掉 `/bin/zsh -lc '…'` 外壳的命令，字段有 Command、`cwd`，结果是 `aggregatedOutput`。`exitCode` ≠ 0 或状态 `failed` / `declined` 时算出错 | 无 |
+| `fileChange` | 参数是路径，用 `, ` 连；字段 `changes` 是「类型 路径」，改名写成 `→ 新路径`；结果是各段 diff | 无（只给「改过的文件」，只算 `completed` 的） |
+| `mcpToolCall` | 工具名用 `tool`。字段有 `server` 和 `arguments` 的各键，参数取第一个非空值。结果是 `result.content[].text`，没有时用 `error.message` 并算出错 | 无 |
+| `webSearch` | 参数是 `query`，结果是各条的 title、url、snippet | 无 |
+| `collabAgentToolCall` | 参数是 `tool`，字段有 `tool`、`receiverThreadIds`、`prompt` | 无 |
+| `subAgentActivity` | 参数是「`kind` `agentPath`」，字段有 `kind`、`agentThreadId`、`agentPath` | 无 |
+| `plan` | 参数是第一行，结果是全文 | 无 |
+| `imageView` | 参数是 `path` | 无 |
+| `sleep` | 参数是「`durationMs` ms」 | 无 |
+| 其他（不认识的） | 工具名是类型名。字段是它里面所有的字符串，按写入顺序，键用 `.` 连，跳过 `id`、`type`；参数是第一个 | 无 |
+
+### 7.4 fork 的前缀
+
+- **扫描时算**（`index/codex.rs::history_prefix`）：沿 `forked_from` + `fork_base` 往上走。
+  - `below` 取一路上最小的基点。
+  - 前缀按从老到新存进 `CodexThread::history_prefix`（`HistorySegment { thread, below }`），是行指纹的一部分。
+  - 停下来的三种情况：
+    - 祖先没有行或不在历史库里：`history_gap = Missing { thread }`。
+    - 回到走过的线程：`Cycle { thread }`，只绕一圈。
+    - 祖先没有基点：停，不算缺。
+  - 没有基点的 fork（带父线程上下文生成的子线程）没有前缀：它拿到的上下文只在它的 rollout 里。
+- **读时**：`SessionSummary::history_view()` 给出 `HistoryView { thread, prefix, gap }`。每个祖先读 `below` 之前的回合和条目，再读自己的。读的时候祖先已没有回合，就记 `Missing`，丢掉它和更老的部分。
+- 冻结副本：fork 7 个。4 个有基点，前缀长 1–4（一条连续 fork 的链）；3 个是没有基点的子线程。没有缺段。
+
+### 7.5 读不了的原因（`model::Unreadable`）
+
+| 原因 | 何时 |
+|---|---|
+| `Deleted` | 历史行：Codex 删了线程（行上就能判断，`Locator::unreadable`） |
+| `NotInHistory` | 状态库有这个线程，历史库没有它的回合（行上判断） |
+| `NoDatabase` | Codex 家目录没有历史库 |
+| `Gone` | 行说在，读时历史库已没有它的回合 |
+| `Unavailable(原因)` | 打不开、被锁（`Codex holds it locked`）等 |
+| `Unrecognized(缺的列)` | 表结构不是这个版本认识的 |
+
+`Locator::reader()` 只对历史库里有的 Codex 行（`in_history_db`，非历史行）给 `Reader::CodexHistory`，其余的 Codex 行仍是 `Unsupported`，原因由 `Locator::unreadable()` 给出。app 暂时把 `CodexHistory` 当作 `Unsupported`。
+
+### 7.6 消息行与逻辑地址
+
+- **哪些条目有行**：每条 `userMessage` 一行 `prompt`（空文字也写，所以 `prompt` 行数 = 编号卡数）；非空 `agentMessage` 一行 `reply`；非空 `reasoning` 摘要一行 `thinking`。工具条目没有行，命令输出不进 FTS。fork 的行含祖先部分的条目。
+- **行上的字段**：
+  - `address = 'item'`，`turn_id`、`item_id`、`part` 是逻辑地址（`model::ItemAddress`，`MessageRow::at`）。Claude 的行是 `address = 'offset'`，字节偏移照旧。
+  - `byte_offset` 存阅读顺序键（`items::reading_key`）：`(视图里的部分 << 56) | (回合序号 << 28) | 条目序号`，部分是前缀下标，自己的排在最后。所以按 `byte_offset` 排序就是阅读顺序。
+  - `byte_len = 0`；`uuid` 是 `item_id`；`ts` 是 `created_at_ms`。
+- **part**：`userMessage` / `agentMessage` / `reasoning` 都是 0；工具条目依次是它的字段、再是输出（`Item::texts`），供以后的扫描搜索用。
+- **命中对到卡片**：`Conversation::codex.anchors` 是每条读到的条目的 `ItemAnchor { turn_id, item_id, place }`，`place` 是卡片下标加 `Part::Prompt` / `Reply` / `Step(i)` / `Summary`（压缩）。空的 reasoning 是 `None`。按 `item_id` 查就能从行或扫描命中找到卡片的位置。
+- **计数**：`Db::stats_for(Some(provider))` 只数那个来源的消息（`messages_counted` 索引加了 `address` 列）；`asm` 和 app 的状态栏都只数 Claude 的。
+
+### 7.7 增量
+
+`codex_history` 每线程一行 `HistoryMark`（JSON）：读的视图、当时投影的 `next`、前缀各祖先当时的投影进度（`prefix_next`，以 `below` 为上限）、自己条目总数、最大阅读键、`prompt` 行数、首末输入、改过的文件。扫描在写事务外读（`prepare`），在事务里写，和 Codex 行受同一个 `codex_version` 守卫。
+
+| 情况 | 做法 |
+|---|---|
+| 视图、`prefix_next`、`next` 都没变 | 不读 |
+| `next` 变大 | 只读 `updated_at_ordinal ≥ 旧 next` 的可索引条目（`userMessage`、`agentMessage`、`reasoning`、`fileChange`），追加新行 |
+| 追加时：条目总数对不上（`现在 ≠ 记的 + 新增`，即旧条目没了）、读到旧序号的条目被改、条目的回合不在表里、新行的阅读键不大于已有的最大键（较早回合迟到的回复） | 整条重读 |
+| `next` 变小、线程不在投影表、视图变了（fork 链变了或祖先投影追上来） | 整条重读 |
+| 行不再是 `CodexHistory`（历史库没了这个线程） | 删掉它的消息和记号 |
+| 历史库这次读不了，或状态库降级 | 什么都不动（`HistoryScan::unread` 记原因） |
+
+整条重读替换这个线程的全部行。追加只插新行，不重排、不改旧行，所以结果与重读一致（`codex_history.rs` 的 `full_and_incremental_reads_agree_at_every_cut` 逐个序号验证）。行上的输入条数等事实在算指纹前从记号写上（§4），没有记号时用 P1 的 `history.jsonl` 规则。`Db::clear_all` 连消息一起清空 `codex_history`，重建后整条重读。
+
+### 7.8 实测
+
+冻结副本，只有 Codex、Claude 目录为空（`codex_history.rs::real_codex_conversations`，release）：
+
+- 页缓存冷时冷扫 4.3 s（读 2.7 s、写 1.6 s），热时 1.8 s（读 0.5 s、写 1.3 s）；写主要是 FTS。
+- 无变化重扫 0.025–0.07 s。
+- 14652 行（`prompt` 3948、`reply` 10704），693 个记号，索引 33 MB。
+- 逐线程对账：`prompt` 行 = `user_msg_count` = 编号卡 = 导出的 `<user>` = SQL 直接数的 `userMessage`（含前缀），693 个线程 0 处不符；每行都在卡片上找得到位置。
+- 读全部 693 个线程的对话热缓存 1.8 s，最慢一条 0.04–0.11 s。
+
+加上冻结的 Claude 副本时，索引从 343.9 MiB 增到 371.9 MiB。

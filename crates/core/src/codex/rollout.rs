@@ -35,6 +35,9 @@ pub struct SessionMeta {
     pub agent_path: Option<String>,
     /// The thread this one was forked from.
     pub forked_from: Option<String>,
+    /// The ordinal it was forked at: `history_base.end_ordinal_exclusive`, else
+    /// `forked_from_ordinal_exclusive` (`CodexThread::fork_base`).
+    pub fork_base: Option<i64>,
     pub git_branch: Option<String>,
     pub git_sha: Option<String>,
     pub git_origin_url: Option<String>,
@@ -61,14 +64,19 @@ fn first_line(reader: impl Read) -> Result<Vec<u8>> {
 /// not known, and a number of a member not read is never converted. A key written twice counts
 /// with its last value, as a reader of the whole object takes it (C24); read into a struct, a
 /// repeated key failed the whole object. `None` when `json` is no object.
-type Members<'a> = HashMap<String, &'a RawValue>;
+pub(crate) type Members<'a> = HashMap<String, &'a RawValue>;
 
-fn members(json: &str) -> Option<Members<'_>> {
+pub(crate) fn members(json: &str) -> Option<Members<'_>> {
     serde_json::from_str(json).ok()
 }
 
 /// Member `key` when it is a string; any other value is not known.
-fn text(members: &Members, key: &str) -> Option<String> {
+pub(crate) fn text(members: &Members, key: &str) -> Option<String> {
+    members.get(key).and_then(|raw| serde_json::from_str(raw.get()).ok())
+}
+
+/// Member `key` when it is an integer an `i64` holds; any other value is not known.
+pub(crate) fn int(members: &Members, key: &str) -> Option<i64> {
     members.get(key).and_then(|raw| serde_json::from_str(raw.get()).ok())
 }
 
@@ -103,11 +111,18 @@ fn parse_session_meta(line: &[u8]) -> Option<SessionMeta> {
         agent_nickname: text(&p, "agent_nickname"),
         agent_role: text(&p, "agent_role"),
         agent_path: text(&p, "agent_path"),
+        fork_base: fork_base(&p),
         forked_from: text(&p, "forked_from_id"),
         git_branch: text(&git, "branch"),
         git_sha: text(&git, "commit_hash"),
         git_origin_url: text(&git, "repository_url"),
     })
+}
+
+/// Where a fork's history ends in its parent's: the base Codex rebuilds it from.
+fn fork_base(payload: &Members) -> Option<i64> {
+    let base = payload.get("history_base").and_then(|raw| members(raw.get()));
+    base.and_then(|b| int(&b, "end_ordinal_exclusive")).or_else(|| int(payload, "forked_from_ordinal_exclusive"))
 }
 
 /// The parent of a subagent whose source is the structured

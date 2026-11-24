@@ -258,6 +258,7 @@ fn add_codex_twin_at(db: &Db, rollout: &Path) -> SessionId {
         model: None,
         input_tokens: None,
         output_tokens: None,
+        at: Default::default(),
     };
     let facts = CacheCallFacts {
         msg_id: "resp-codex".into(),
@@ -338,7 +339,7 @@ fn every_query_entry_keeps_a_codex_row_apart_from_the_claude_session_of_the_same
     assert_eq!((sources.get(&s1), sources.get(&codex)), (Some(&Origin::Transcript), Some(&Origin::Transcript)));
 
     // full-text search names the thread, not the Claude session
-    let hits = fts::search_sessions(&db, &FtsQuery { text: "zebracorn".into(), roles: FtsRoles::both(), project: None, since_ms: None, sessions: None, limit: 10 }).unwrap();
+    let hits = fts::search_sessions(&db, &FtsQuery { text: "zebracorn".into(), roles: FtsRoles::both(), project: None, since_ms: None, sessions: None, provider: None, limit: 10 }).unwrap();
     assert_eq!(hits.iter().map(|h| h.session_id.clone()).collect::<Vec<_>>(), [codex.clone()]);
     let query = Query::parse(&["zebracorn".into()], false, false).unwrap();
     let candidates = db.list_sessions(&ListFilter::default()).unwrap();

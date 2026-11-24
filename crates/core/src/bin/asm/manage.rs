@@ -25,7 +25,7 @@ impl App {
         } else {
             match s.locator().reader() {
                 Reader::History => bail!("cannot favorite a history-only session"),
-                Reader::Unsupported => bail!("favorites of {} sessions are not supported", s.id.provider().as_str()),
+                Reader::Unsupported | Reader::CodexHistory => bail!("favorites of {} sessions are not supported", s.id.provider().as_str()),
                 Reader::Transcript => {}
             }
             favorites::save(&root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
