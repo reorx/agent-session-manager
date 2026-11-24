@@ -347,12 +347,26 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 - **凡是可能改变上述状态的操作之后都尝试保存，内容与上次保存的相同就不写盘。** 表格的任何变动都会触发一次尝试，包括与视图状态无关的变动，所以比较是必须的
 - **读取时尽量宽容。** 文件不存在或内容损坏用默认值；缺少的字段取默认值，不认识的字段忽略。新版本加字段不需要迁移，旧文件照常可用。新加的字段必须有合理的默认值，例如 Kind 筛选的默认是全选
 - **选中还在等待恢复时保存，写进去的是等待恢复的那个 id。** 否则启动后行还没出现就改了一次过滤条件，上次的选中就丢了
-- **项目筛选和隐藏的项目按目录名保存；读回来的目录名一直按目录名匹配。** 行的 `project_key` 是项目的真实路径（没有路径时才是 `~/.claude/projects/` 下的目录名），界面里选项目、隐藏项目存的是它；写 `state.json` 时用 `model::saved_project_name` 换回目录名（这个项目的 Claude 行的 `encoded_dir`，没有 Claude 行时把路径编码成目录名），所以 1.0 写的文件和新版写的文件格式相同，旧版也读得懂。读回来的目录名不换成某个路径，而是按整个项目来认。
-  - **行的目录名**是 `SessionRow::dir_name`：Claude 行是 `encoded_dir`；Codex 线程没有 Claude 的目录，用路径按 Claude 的规则编码（`encode_project_path`）。
-  - **项目的别名**：表格的 delegate 在每次行变化时（`set_rows`、`upsert`）用全部行建一份 `model::ProjectAliases`，记下每个目录名对应哪些项目键、每个项目有哪些目录名。这份表跟着 `Filter.aliases`（`TableAliases`）走：`set_filter` 换上表格自己的那份；它不算选择，两个 filter 只差它时视为相等，也不存进 `state.json`。
-  - **怎么匹配**：`Filter::in_project`（选中）和 `Filter::hides`（隐藏）认行自己的项目键或目录名，也认它所在项目的任何一个别名。所以 Claude 截短加哈希的长路径目录名，也能覆盖同路径的 Codex 线程，虽然 Codex 线程自己编码出的名字不是它（返工 r2 的 A7）。下拉的条目用 `ProjectAliases::fill` 补全项目的全部别名，Source / Kind / Model 的计数、下钻的隐藏检查都用同一个 `Filter`。
-  - **只有 Codex 线程的项目**按保存时编码出的名字认回来。别名只来自表里现有的行：Claude 的行还没到时，长路径的 Codex 线程先按自己的名字显示，Claude 的行一到就跟着隐藏；索引里留着、但表里已经没有 Claude 行的别名不用。
-  - **测试**：A1 是 `keyboard_tests.rs` 的 `hidden_projects_hide_their_codex_threads_after_a_restart`、`a_picked_project_keeps_its_codex_threads_after_a_restart`（两次启动），和 `a_1_0_state_hiding_a_project_by_directory_name_hides_its_codex_threads`（从 1.0 格式的 `state.json` 起步，cdx-p1-verify 在真实数据上碰到的情形）。A7 是 `a_1_0_state_naming_a_project_by_a_claude_directory_its_path_does_not_encode_to_covers_its_codex_threads`、`table.rs` 的 `a_claude_name_arriving_after_the_codex_threads_hides_them_too`，以及 `model.rs` 的两个单元测试。
+- **项目筛选和隐藏的项目按目录名保存；读回来的目录名一直按目录名匹配。** 行的 `project_key` 是项目的真实路径（没有路径时才是 `~/.claude/projects/` 下的目录名），界面里选项目、隐藏项目存的是它；写 `state.json` 时用 `model::saved_project_name` 换回目录名（这个项目的 Claude 行的 `encoded_dir`，没有 Claude 行时把路径编码成目录名），所以 1.0 写的文件和新版写的文件格式相同，旧版也读得懂。读回来的目录名不换成某个路径。Claude 行和 1.0 一样按自己的目录认；Codex 线程没有自己的目录，按它所在项目的所有别名认。
+  - **行的目录名**是 `SessionRow::dir_name`：
+    - Claude 行是 `encoded_dir`。History 行也有一个，是 `history.jsonl` 里的路径编码出来的（`load_history` 按 `encode_project_path` 分组）。
+    - Codex 线程没有 Claude 的目录，也用路径按 Claude 的规则编码（`encode_project_path`）。
+  - **Claude 行只认自己的**：`Filter::in_project`（选中）和 `Filter::hides`（隐藏）只看这一行的项目键和目录名，和 1.0、P0 一样。
+    - 一个路径分在两个 Claude 目录里时，旧状态里按其中一个目录名隐藏或选中，只作用于这个目录里的 Claude 会话。另一个目录的会话、选中的会话都照旧（返工 r3 的 A9）。
+    - 只有 Claude 数据时，过滤、隐藏、选中恢复的结果和 89b95f8 逐行一致。
+  - **Codex 线程认整个项目**：表格的 delegate 在每次行变化时（`set_rows`、`upsert`）用全部行建一份 `model::ProjectAliases`，记下每个目录名对应哪些项目键、每个项目有哪些目录名。
+    - 这份表跟着 `Filter.aliases`（`TableAliases`）走：`set_filter` 换上表格自己的那份。它不算选择，两个 filter 只差它时视为相等，也不存进 `state.json`。
+    - Codex 线程除了自己编码出的名字，也认所在项目的任何一个别名。所以 Claude 截短加哈希的长路径目录名，也能覆盖同路径的 Codex 线程（返工 r2 的 A7）。
+    - 一个路径分在两个 Claude 目录里时，按其中任何一个目录名隐藏，都会藏掉这个路径的 Codex 线程。
+    - 长路径项目的 History 行按它编码出的名字认，所以按 Claude 截短后的目录名隐藏这个项目时，它照旧列着，和 1.0 一样。
+  - **下拉**：`ProjectAliases::fill` 只给列出的行里有 Codex 线程的条目补全项目的全部别名。只有 Claude 会话的条目只带它列出的行的目录名，和 1.0 一样：比如不显示空会话时，只装着空会话的那个目录名，不会让整个项目进「隐藏」。Source / Kind / Model 的计数、下钻的隐藏检查都用同一个 `Filter`。
+  - **只有 Codex 线程的项目**按保存时编码出的名字认回来。别名只来自表里现有的行：
+    - Claude 的行还没到时，长路径的 Codex 线程先按自己的名字显示，Claude 的行一到就跟着隐藏。
+    - 索引里留着、但表里已经没有行带着的别名不用。比如某个旧目录名下的最后一份记录被移到别的目录后，这个名字不再能隐藏同项目的 Codex 线程（A10，协调者定为已知问题，不改）。
+  - **测试**：
+    - A1 是 `keyboard_tests.rs` 的 `hidden_projects_hide_their_codex_threads_after_a_restart`、`a_picked_project_keeps_its_codex_threads_after_a_restart`（两次启动），和 `a_1_0_state_hiding_a_project_by_directory_name_hides_its_codex_threads`（从 1.0 格式的 `state.json` 起步，cdx-p1-verify 在真实数据上碰到的情形）。
+    - A7 是 `a_1_0_state_naming_a_project_by_a_claude_directory_its_path_does_not_encode_to_covers_its_codex_threads`、`table.rs` 的 `a_claude_name_arriving_after_the_codex_threads_hides_them_too`，以及 `model.rs` 的两个单元测试。
+    - A9 是 `a_1_0_state_naming_one_of_two_claude_directories_of_a_path_covers_that_directory_alone`（只有 Claude 数据，从 1.0 格式起步，隐藏和选中各起一次），`model.rs` 的 `a_name_of_one_of_two_claude_directories_of_a_path_covers_its_own_sessions_and_the_codex_threads`（混合来源）和 `a_dropdown_entry_of_claude_sessions_only_answers_to_the_names_of_its_rows`（下拉）。
 
   一个目录名对应几个路径时（`/a/b_c` 和 `/a/b.c` 都是 `-a-b-c`），它选中、隐藏的就是全部这些路径。下拉框按 `ProjectEntry::aliases` 认出目录名对应的项目：标签用 `model::entry_for` 取名字，隐藏的目录名把它下面每个项目都列进「隐藏」；从隐藏里点回一个路径时，`Filter::show_project` 去掉覆盖它的目录名，同目录的其他路径改按各自的项目键继续隐藏。`Filter::hide_project` 把选中项目最后一个可见的路径也藏掉时回到全部项目。Usage 视图同样认目录名：core `usage::ProjectUsage` / `ProjectEntry` 带 `aliases`（账本里这个项目的会话的目录名），By project 的行是否选中、Project 下拉的勾选和要不要补一个「没有调用的选择」都用它们的 `covers`，所以按目录名恢复的选择点一次就能清掉，下拉里也不会多出一项
 - 文件是索引同目录下的 `state.json`，环境变量 `ASM_STATE` 可以改到别处。验收时用一次性的文件，保证从默认视图开始

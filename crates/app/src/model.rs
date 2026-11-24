@@ -1,7 +1,7 @@
 //! View-model types for the UI. Everything the table renders is pre-formatted into
 //! `SharedString`s so `render_td` never allocates.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -833,10 +833,12 @@ pub enum CallsInRange {
 
 /// Which projects each directory name stands for, from every row of the table, Claude's and
 /// Codex's alike (`SessionRow::dir_name`: a Claude session's `encoded_dir`, a Codex thread's path
-/// encoded). A name the saved state keeps then covers whole projects: a Codex thread answers to
-/// every name its project is known by, Claude's truncated-and-hashed directory of a long path
-/// too, which its own encoded path is not (A7). Built from all rows, never from filtered or
-/// hidden ones; a project of Codex threads only is known by its encoded path alone.
+/// encoded). Codex threads find their project by it: a Codex thread, which has no directory of
+/// its own, answers to every name its project is known by, Claude's truncated-and-hashed
+/// directory of a long path too, which its own encoded path is not (A7). A Claude session answers
+/// to its own directory only, as before (A9, `Filter::in_project`). Built from all rows, never
+/// from filtered or hidden ones; a project of Codex threads only is known by its encoded path
+/// alone.
 #[derive(Default)]
 pub struct ProjectAliases {
     keys_of: HashMap<SharedString, BTreeSet<SharedString>>,
@@ -869,10 +871,13 @@ impl ProjectAliases {
         self.names_of.get(key).into_iter().flatten()
     }
 
-    /// Give each Project dropdown entry every name of its project, not only those of the rows it
-    /// was counted from (which leave out empty sessions while those are not shown).
-    pub fn fill(&self, entries: &mut [ProjectEntry]) {
-        for entry in entries {
+    /// Give each Project dropdown entry with Codex threads among `rows` (those it was counted
+    /// from) every name of its project, as its Codex threads answer to all of them, not only
+    /// the names of `rows` (which leave out empty sessions while those are not shown). An entry
+    /// of Claude sessions only keeps the names of its rows, as before (A9).
+    pub fn fill<'a>(&self, entries: &mut [ProjectEntry], rows: impl Iterator<Item = &'a Arc<SessionRow>>) {
+        let with_codex: HashSet<&SharedString> = rows.filter(|r| r.is_codex()).map(|r| &r.project_key).collect();
+        for entry in entries.iter_mut().filter(|e| with_codex.contains(&e.key)) {
             entry.aliases.extend(self.names_of(&entry.key).cloned());
         }
     }
@@ -945,17 +950,20 @@ impl Filter {
     }
 
     /// `row` belongs to `project` as a filter names it: by its own key or directory name
-    /// (`SessionRow::in_project`), or by any name its project is known by (`aliases`).
+    /// (`SessionRow::in_project`); a Codex thread also by any name its project is known by
+    /// (`aliases`). A Claude session answers to its own directory only, as in 1.0 (A9: a path in
+    /// two Claude directories is two names, each of its own sessions).
     pub fn in_project(&self, row: &SessionRow, project: &str) -> bool {
-        row.in_project(project) || self.aliases.0.covers(project, &row.project_key)
+        row.in_project(project) || (row.is_codex() && self.aliases.0.covers(project, &row.project_key))
     }
 
-    /// `row`'s project is hidden: by its key, by its directory name as the saved state keeps it,
-    /// or by any other name of its project (a Codex thread by the Claude directory of its path).
+    /// `row`'s project is hidden: by its key, or by its directory name as the saved state keeps
+    /// it; a Codex thread also by any other name of its project (the Claude directory of its
+    /// path), a Claude session by its own directory only, as in 1.0 (A9).
     pub fn hides(&self, row: &SessionRow) -> bool {
         self.hidden_projects.contains(&row.project_key)
             || row.dir_name.as_ref().is_some_and(|dir| self.hidden_projects.contains(dir))
-            || self.aliases.0.names_of(&row.project_key).any(|name| self.hidden_projects.contains(name))
+            || (row.is_codex() && self.aliases.0.names_of(&row.project_key).any(|name| self.hidden_projects.contains(name)))
     }
 
     fn updated_ok(&self, row: &SessionRow) -> bool {
@@ -1533,7 +1541,7 @@ pub mod tests {
         }
         assert!(Filter { source: Source::Codex, ..hide.clone() }.matches(&other) && !Filter { source: Source::Codex, ..hide.clone() }.matches(&codex));
         let mut entries = project_entries([&codex, &other].into_iter());
-        hide.aliases.0.fill(&mut entries);
+        hide.aliases.0.fill(&mut entries, [&codex, &other].into_iter());
         let (listed, hidden) = split_hidden(entries, &hide.hidden_projects);
         assert_eq!((listed.len(), hidden.iter().map(|e| e.key.as_ref()).collect::<Vec<_>>()), (1, vec![path]), "the dropdown lists it as hidden");
         assert!(entry_for(&hidden, dir).is_some_and(|e| e.key.as_ref() == path));
@@ -1567,6 +1575,63 @@ pub mod tests {
         assert_eq!(shown.hidden_projects, [SharedString::from(p2)].into());
         let hidden: Vec<(&str, bool)> = rows.iter().map(|r| (r.id.as_ref(), shown.hides(r))).collect();
         assert_eq!(hidden, [("c1", false), ("c2", true), ("codex:x1", false), ("codex:x2", true)]);
+    }
+
+    /// A9: one path in two Claude directories, and a Codex thread of it. Picked or hidden, each
+    /// directory name covers its own Claude sessions alone, as in 1.0, not the other
+    /// directory's; the Codex thread, which has no directory, answers to both (A7). With Claude
+    /// sessions only, the table's aliases change nothing: a row answers to its own key and
+    /// directory, as `SessionRow::in_project` says.
+    #[test]
+    fn a_name_of_one_of_two_claude_directories_of_a_path_covers_its_own_sessions_and_the_codex_threads() {
+        let path = "/Users/me/Code/alpha";
+        let (old, new) = ("-Users-me-Code-alph-1a2b3c", "-Users-me-Code-alpha");
+        let in_old = claude_in("c-old", path, old);
+        let in_new = claude_in("c-new", path, new);
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some(path), 10_000)));
+        let mixed = [&in_old, &in_new, &codex];
+        for (name, other) in [(old, &in_new), (new, &in_old)] {
+            let hide = with_aliases(Filter { hidden_projects: [SharedString::from(name)].into(), ..Default::default() }, mixed.into_iter());
+            let pick = with_aliases(Filter { project: Some(name.into()), ..Default::default() }, mixed.into_iter());
+            for r in mixed {
+                let of_name = !Arc::ptr_eq(r, other);
+                assert_eq!((hide.hides(r), hide.matches(r), pick.matches(r)), (of_name, !of_name, of_name), "{name}: {}", r.id);
+            }
+            let claude = [&in_old, &in_new];
+            let hide = with_aliases(Filter { hidden_projects: [SharedString::from(name)].into(), ..Default::default() }, claude.into_iter());
+            let pick = with_aliases(Filter { project: Some(name.into()), ..Default::default() }, claude.into_iter());
+            for r in claude {
+                assert_eq!((hide.hides(r), pick.matches(r)), (r.in_project(name), r.in_project(name)), "Claude only, {name}: {}", r.id);
+            }
+        }
+    }
+
+    /// A9, the Project dropdown: an entry of Claude sessions only answers to the names of the
+    /// rows it was counted from, as in 1.0. Hidden by the directory of an empty session alone,
+    /// while empty sessions are not listed, the project stays listed (its listed session is not
+    /// hidden) and the name is listed as hidden by itself. With a Codex thread among its rows,
+    /// the entry answers to every name of its project, as the thread does, and goes to hidden.
+    #[test]
+    fn a_dropdown_entry_of_claude_sessions_only_answers_to_the_names_of_its_rows() {
+        let path = "/Users/me/Code/alpha";
+        let (old, new) = ("-Users-me-Code-alph-1a2b3c", "-Users-me-Code-alpha");
+        let listed = claude_in("c", path, new);
+        let mut s = SessionSummary::transcript("e", old, Path::new("/tmp/x.jsonl"));
+        (s.project_path, s.project_key) = (Some(path.to_string()), path.to_string());
+        let empty = Arc::new(builtin_row(&s));
+        assert!(!empty.has_input && empty.dir_name.as_deref() == Some(old));
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some(path), 10_000)));
+        let dropdown = |rows: &[&Arc<SessionRow>]| {
+            let hide = with_aliases(Filter { hidden_projects: [SharedString::from(old)].into(), ..Default::default() }, rows.iter().copied());
+            let shown = || rows.iter().copied().filter(|r| r.has_input);
+            let mut entries = project_entries(shown());
+            hide.aliases.0.fill(&mut entries, shown());
+            let (listed, hidden) = split_hidden(entries, &hide.hidden_projects);
+            let keys = |entries: Vec<ProjectEntry>| entries.into_iter().map(|e| e.key.to_string()).collect::<Vec<_>>();
+            (keys(listed), keys(hidden), shown().filter(|r| hide.hides(r)).count())
+        };
+        assert_eq!(dropdown(&[&listed, &empty]), (vec![path.to_string()], vec![old.to_string()], 0), "Claude only, as 1.0");
+        assert_eq!(dropdown(&[&listed, &empty, &codex]), (vec![], vec![path.to_string()], 1), "its Codex thread hidden by the name");
     }
 
     /// A2: a Codex thread has no usage to rank its models by; its main model is the one Codex

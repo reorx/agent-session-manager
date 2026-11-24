@@ -3788,6 +3788,66 @@ fn a_1_0_state_naming_a_project_by_a_claude_directory_its_path_does_not_encode_t
     assert_eq!(picked.app.read_with(cx, listed_projects).len(), codex_alpha, "Source = Codex");
 }
 
+/// The app on the fixture of Claude data only, alpha's path in two Claude directories: S2 moved
+/// to `ALPHA_ALIAS`, its other sessions left in `ALPHA` (their `cwd` is alpha's path all the
+/// same); started on `state` (a state file's text), after the start-up scan.
+fn launch_alpha_split(cx: &mut TestAppContext, state: String) -> Harness {
+    let h = start_on(
+        cx,
+        |dir| std::fs::write(dir.join("state.json"), state).unwrap(),
+        |claude| {
+            let (projects, file) = (claude.join("projects"), format!("{S2}.jsonl"));
+            std::fs::create_dir_all(projects.join(ALPHA_ALIAS)).unwrap();
+            std::fs::rename(projects.join(ALPHA).join(&file), projects.join(ALPHA_ALIAS).join(&file)).unwrap();
+        },
+        |dir| dir.join("index.sqlite"),
+    );
+    wait_until(cx, &h, "the start-up scan", |app, cx| {
+        matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().row_by_id(S2).is_some()
+    });
+    h
+}
+
+/// The listed sessions' ids, sorted.
+fn listed_ids(app: &AppRoot, cx: &App) -> Vec<String> {
+    let delegate = app.table.read(cx).delegate();
+    let mut ids: Vec<String> = (0..delegate.ix.len()).map(|i| delegate.row(i).id.to_string()).collect();
+    ids.sort();
+    ids
+}
+
+/// A9: with Claude data only, a 1.0 state file naming one of the two Claude directories of a
+/// path covers that directory's sessions alone, as 1.0, P0 and 89b95f8 do: hidden, the
+/// sessions of the other directory stay listed and the saved selection (S1) with them; picked,
+/// S2 is the only session listed. A7's names of a whole project are Codex's only. Against
+/// the same tree with nothing hidden. Every kind is on in the file (S2 is an SDK session in
+/// the background, S4 alpha's History row).
+#[gpui_kit::test]
+fn a_1_0_state_naming_one_of_two_claude_directories_of_a_path_covers_that_directory_alone(cx: &mut TestAppContext) {
+    let state_1_0 = STATE_1_0.replace(r#""bg": false, "history": false"#, r#""bg": true, "history": true"#);
+    assert_ne!(state_1_0, STATE_1_0, "every kind on");
+    let open = launch_alpha_split(cx, state_1_0.replace("{HIDDEN}", ""));
+    let all = open.app.read_with(cx, listed_ids);
+    open.app.read_with(cx, |app, cx| {
+        let rows = &app.table.read(cx).delegate().rows;
+        assert!(rows.iter().all(|r| !r.is_codex()), "Claude data only");
+        let s2 = app.table.read(cx).delegate().row_by_id(S2).unwrap();
+        assert_eq!((s2.project_key.as_ref(), s2.dir_name.as_deref()), (ALPHA_PATH, Some(ALPHA_ALIAS)));
+        let s1 = app.table.read(cx).delegate().row_by_id(S1).unwrap();
+        assert_eq!((s1.project_key.as_ref(), s1.dir_name.as_deref()), (ALPHA_PATH, Some(ALPHA)), "one path, two directories");
+    });
+    assert!(all.contains(&S1.to_string()) && all.contains(&S2.to_string()), "{all:?}");
+
+    let hidden_state = state_1_0.replace("{HIDDEN}", &format!("\"{ALPHA_ALIAS}\"")).replace("\"selected_id\": null", &format!("\"selected_id\": \"{S1}\""));
+    let hidden = launch_alpha_split(cx, hidden_state);
+    let without_s2: Vec<String> = all.iter().filter(|id| id.as_str() != S2).cloned().collect();
+    assert_eq!(hidden.app.read_with(cx, listed_ids), without_s2, "hidden: only S2 goes");
+    assert_eq!(selected_id(cx, &hidden).as_deref(), Some(S1), "the saved selection stays");
+
+    let picked = launch_alpha_split(cx, state_1_0.replace("{HIDDEN}", "").replace("\"project_key\": null", &format!("\"project_key\": \"{ALPHA_ALIAS}\"")));
+    assert_eq!(picked.app.read_with(cx, listed_ids), [S2], "picked: S2 alone");
+}
+
 /// A1 (S1), two launches: a project picked in the first (delta, Codex only; then alpha, both
 /// sources) is saved by directory name; the second picks its Codex threads too, under Source =
 /// Codex as under All, and the dropdown checks the project.

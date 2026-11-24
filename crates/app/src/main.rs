@@ -707,9 +707,9 @@ impl AppRoot {
         let (show_empty, hidden) = (delegate.filter().show_empty, &delegate.filter().hidden_projects);
         let listed = || delegate.rows.iter().filter(|r| show_empty || r.has_input);
         let filter = delegate.filter();
-        // each entry answers to every name of its project, as the filter does
+        // an entry answers to the names its rows answer to, as the filter does
         let mut entries = project_entries(listed());
-        filter.aliases.0.fill(&mut entries);
+        filter.aliases.0.fill(&mut entries, listed());
         (self.projects, self.hidden_projects) = split_hidden(entries, hidden);
         self.source_counts = source_counts(listed().filter(|r| !filter.hides(r)));
         // the kinds of the picked source: Source = Claude offers Claude's kinds only
