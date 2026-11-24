@@ -292,10 +292,14 @@ pub(crate) fn manifest(path: &Path, id: &str) -> Result<Manifest> {
 }
 
 /// Only a complete package of this identity is safe to keep instead of migrating the source.
-pub(crate) fn validate_duplicate(path: &Path, id: &str) -> Result<()> {
-    let root = validate_saved_thread(path, id, true)?;
+pub(crate) fn validate_duplicate(source: &Path, target: &Path, id: &str) -> Result<()> {
+    let root = validate_saved_thread(target, id, true)?;
+    let original = manifest(source, id)?;
+    let same_generation = root.generation == original.generation;
+    ensure!(!same_generation || root.children == original.children, "same-generation Codex favorites declare different children");
     for child in root.children {
-        validate_saved_thread(&child_path(path, &child)?, &child, false)?;
+        let needs_body = same_generation && path_exists(&child_path(source, &child)?.join(CONVERSATION))?;
+        validate_saved_thread(&child_path(target, &child)?, &child, needs_body)?;
     }
     Ok(())
 }
@@ -326,6 +330,14 @@ fn check_content_files(path: &Path, manifest: &Manifest, needs_body: bool) -> Re
         check_regular_file(&path.join(rollout_name(form)))?;
     }
     Ok(has_body)
+}
+
+/// A legacy Claude-only favorites root may have an unrelated ordinary file named `codex`.
+pub(crate) fn discover_for_migration(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    if root.join("codex").symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(Vec::new());
+    }
+    discover(root)
 }
 
 /// Package directories, excluding staging and entries without a manifest.

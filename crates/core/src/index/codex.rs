@@ -121,11 +121,19 @@ struct Counts {
     ledger: Option<i64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum FavoritesScan {
     Unconfigured,
     Listed,
-    Unread,
+    Unread {
+        retained: HashSet<String>,
+        has_stale: bool,
+    },
+}
+
+impl FavoritesScan {
+    fn retains(&self, id: &str) -> bool {
+        matches!(self, Self::Unread { retained, .. } if retained.contains(id))
+    }
 }
 
 /// What `prepare` read, for `write`.
@@ -133,7 +141,7 @@ pub(super) struct Prepared {
     report: CodexScanReport,
     /// How long reading took.
     read: Duration,
-    /// `None` when this scan read none of Codex's files (no row is written then).
+    /// `None` when there is nothing to write or remove for Codex.
     counts: Option<Counts>,
     /// The Codex home as the index records it; `None` when it could not be resolved.
     root: Option<String>,
@@ -264,29 +272,38 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: std::result::Result<String,
     };
     let marks = if other_home { HashMap::new() } else { codex_history::marks(db)? };
     let (favorites_scan, mut favorites, favorite_history) = match favorites_root {
-        Some(path) => match prepare_favorites(path, &marks) {
-            Ok((favorites, history)) => (FavoritesScan::Listed, favorites, history),
-            Err(error) => (FavoritesScan::Unread, HashMap::new(), HistoryPlan {
-                report: HistoryScan { unread: Some(format!("{error:#}")), ..Default::default() },
-                ..Default::default()
-            }),
-        },
+        Some(path) => {
+            let resolved = crate::config::canonical_root(path).unwrap_or_else(|_| path.to_path_buf());
+            match prepare_favorites(&resolved, &marks) {
+                Ok((favorites, history)) => (FavoritesScan::Listed, favorites, history),
+                Err(error) => (unread_favorites(db, path, &resolved)?, HashMap::new(), HistoryPlan {
+                    report: HistoryScan { unread: Some(format!("{error:#}")), ..Default::default() },
+                    ..Default::default()
+                }),
+            }
+        }
         None => (FavoritesScan::Unconfigured, HashMap::new(), HistoryPlan::default()),
     };
-    // While the directory is unreadable, live messages must not replace the indexed snapshots.
-    let favorite_ids = if favorites_scan == FavoritesScan::Unread {
-        db.codex_rows()?.into_iter().filter_map(|(id, row)| row.thread.snapshot.is_some().then_some(id)).collect()
-    } else {
-        favorites.keys().cloned().collect()
+    let listed_ids = favorites.keys().cloned().collect();
+    let favorite_ids = match &favorites_scan {
+        FavoritesScan::Unread { retained, .. } => retained,
+        _ => &listed_ids,
     };
     let mut p = match root {
-        Ok(root) => prepare_live(dir, db, root, index_version, other_home, &marks, &favorite_ids)?,
+        Ok(root) => prepare_live(dir, db, root, index_version, other_home, &marks, favorite_ids)?,
         Err(why) => Prepared::nothing_read(None, CodexState::Unreachable(why), started),
     };
     let mut stored = HashMap::new();
-    if p.counts.is_none() && favorites_scan == FavoritesScan::Listed {
-        stored = db.codex_rows()?;
-        if !favorites.is_empty() || stored.values().any(|row| row.thread.snapshot.is_some()) {
+    if p.counts.is_none() {
+        let needs_write = match &favorites_scan {
+            FavoritesScan::Listed => {
+                stored = db.codex_rows()?;
+                !favorites.is_empty() || stored.values().any(|row| row.thread.snapshot.is_some())
+            }
+            FavoritesScan::Unread { has_stale, .. } => *has_stale,
+            FavoritesScan::Unconfigured => false,
+        };
+        if needs_write {
             p.counts = Some(Counts { index: index_version, ledger: None });
         }
     }
@@ -318,6 +335,22 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: std::result::Result<String,
     p.marks = marks;
     p.read = started.elapsed();
     Ok(p)
+}
+
+fn unread_favorites(db: &Db, configured: &Path, resolved: &Path) -> Result<FavoritesScan> {
+    let mut retained = HashSet::new();
+    let mut has_stale = false;
+    for (id, row) in db.codex_rows()? {
+        let Some(snapshot) = row.thread.snapshot else { continue };
+        let saved_root = snapshot.path.parent().and_then(Path::parent);
+        // Older rows may still store the configured spelling instead of the resolved root.
+        if saved_root == Some(resolved) || saved_root == Some(configured) {
+            retained.insert(id);
+        } else {
+            has_stale = true;
+        }
+    }
+    Ok(FavoritesScan::Unread { retained, has_stale })
 }
 
 fn prepare_favorites(path: &Path, marks: &HashMap<String, HistoryMark>) -> Result<(HashMap<String, SessionSummary>, HistoryPlan)> {
@@ -858,9 +891,9 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
 
 fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<CodexScanReport> {
     let mut report = p.report;
-    let keep_snapshots = p.favorites_scan == FavoritesScan::Unread;
+    let favorites_unread = matches!(p.favorites_scan, FavoritesScan::Unread { .. });
     let Some(counts) = p.counts else {
-        if settle_rebuild(db, p.root.as_deref(), keep_snapshots)? {
+        if settle_rebuild(db, p.root.as_deref(), favorites_unread)? {
             db.drop_empty_projects()?;
         }
         return Ok(report);
@@ -870,7 +903,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
         report.conversations = HistoryScan::default();
         return Ok(report);
     }
-    let reset = settle_rebuild(db, p.root.as_deref(), keep_snapshots)?;
+    let reset = settle_rebuild(db, p.root.as_deref(), favorites_unread)?;
     let current = db.codex_rows()?;
     let mut projects = ProjectResolver::default();
     let mut ledger_rows = Vec::new();
@@ -889,7 +922,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
         };
         s.project_key = project.clone().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         s.project_path = project;
-        if !(keep_snapshots && had_snapshot) {
+        if !(had_snapshot && p.favorites_scan.retains(&id)) {
             // its prompts and changed files are its conversation's, when the index has read it
             if let Some(mark) = p.history.mark(&id, &p.marks).filter(|mark| mark.view.snapshot.is_some() == s.favorite) {
                 mark.apply_to(&mut s);
@@ -927,11 +960,11 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
             ledger_rows.push(kept);
         }
     }
-    let listed_favorites = p.favorites_scan == FavoritesScan::Listed;
-    if p.authoritative || listed_favorites {
+    let scanned_favorites = !matches!(p.favorites_scan, FavoritesScan::Unconfigured);
+    if p.authoritative || scanned_favorites {
         let mut gone: Vec<&String> = current.iter()
             .filter(|(id, row)| !listed.contains(*id) && if row.thread.snapshot.is_some() {
-                !keep_snapshots
+                !p.favorites_scan.retains(id)
             } else {
                 p.authoritative
             })
