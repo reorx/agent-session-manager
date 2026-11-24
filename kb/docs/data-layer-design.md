@@ -49,6 +49,9 @@ tags:
 > - **schema 14（返工 r2）**：
 >   - 序号不是整数的条目和回合（如 2.5）不读也不计，分页游标总能前进；
 >   - fork 祖先的投影回退、消失或新出现时，fork 整条重读。
+> - **schema 15（返工 r3）**：
+>   - 表里没有、或序号不是整数的回合，补在它序号最小的有效条目处，不管这次读的是哪些类型；
+>   - 记号多存 `placed`：自己的部分有补出的回合时，下次整条重读。
 >
 > 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`，行为测试见 `crates/core/tests/codex_history.rs`。
 >

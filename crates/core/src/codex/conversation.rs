@@ -159,8 +159,9 @@ fn assemble(read: &ThreadRead) -> Assembled {
     b.out
 }
 
-/// A part's turns in reading order, each with its items: the turns of the table, and a turn for
-/// the items whose turn the table lacks, at its first item.
+/// A part's turns in reading order, each with its items. A read of the database brings a turn
+/// for every item (`HistoryDb::read_view` places the ones the table lacks); items given without
+/// theirs still get one, at the first of them.
 pub(crate) fn turns_of<'a>(turns: &[HistoryTurn], items: &'a [HistoryItem]) -> Vec<(HistoryTurn, Vec<&'a HistoryItem>)> {
     let mut by_turn: HashMap<&str, Vec<&HistoryItem>> = HashMap::new();
     for item in items {
@@ -178,6 +179,7 @@ pub(crate) fn turns_of<'a>(turns: &[HistoryTurn], items: &'a [HistoryItem]) -> V
             started_ms: first.created_ms,
             completed_ms: None,
             duration_ms: None,
+            placed: true,
         };
         out.push((turn, items));
     }
@@ -377,6 +379,7 @@ mod tests {
             started_ms: None,
             completed_ms: None,
             duration_ms: None,
+            placed: false,
         }
     }
 

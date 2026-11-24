@@ -1094,6 +1094,83 @@ fn an_ordinal_that_is_no_whole_number_is_left_out_everywhere() {
     assert!(!read_transcript(&h.codex, &view(&db, &live)).unwrap().text.contains("zqxhalf"));
 }
 
+/// `review-reader-r2.md` D8: two turns added to the live thread, A's turn row given by `turn_a`
+/// (an ordinal that is no whole number, or no row at all) and B's at 12. A has a command at 10
+/// and a user input at 14, B a user input at 13. A takes the place of its first item of any type
+/// (10), so it comes before B for every reader, whichever types the reader takes: the index's
+/// rows, the cards and their numbers, the last input and the export, appended or new.
+fn a_turn_placed_by_its_first_item(turn_a: &str) {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    let input = |id: &str, turn: &str, at: i64, text: &str| {
+        format!(
+            "('{live}', '{turn}', '{id}', {at}, {}, '{{\"type\":\"userMessage\",\"id\":\"{id}\",\"clientId\":null,\"content\":[{{\"type\":\"text\",\"text\":\"{text}\",\"text_elements\":[]}}]}}', 'userMessage', {at})",
+            1790845200000 + at * 1000
+        )
+    };
+    h.history()
+        .execute_batch(&format!(
+            "{turn_a}
+             INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at) VALUES ('{live}', 'l-b', 12, 'completed', 1790845212);
+             INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal) VALUES
+               ('{live}', 'l-a', 'l-a-cmd', 10, 1790845210000, '{{\"type\":\"commandExecution\",\"id\":\"l-a-cmd\",\"command\":\"ls\",\"cwd\":\"/tmp\",\"status\":\"completed\",\"aggregatedOutput\":\"\",\"exitCode\":0}}', 'commandExecution', 10),
+               {},
+               {};
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 15 WHERE thread_id = '{live}';",
+            input("l-a-u", "l-a", 14, "zqxturna"),
+            input("l-b-u", "l-b", 13, "zqxturnb"),
+        ))
+        .unwrap();
+
+    let scan = h.codex_scan(&mut db).conversations;
+    let fresh = h.fresh();
+    for (name, index) in [("appended", &db), ("new", &fresh)] {
+        let prompts: Vec<String> = messages(index, &live).into_iter().filter(|m| m.kind == TextKind::Prompt).map(|m| m.text).collect();
+        assert_eq!(prompts[prompts.len() - 2..], ["zqxturna", "zqxturnb"], "{name} index");
+        assert_eq!(row(index, &live).last_prompt.as_deref(), Some("zqxturnb"), "{name} index");
+    }
+    assert_eq!(messages(&db, &live), messages(&fresh, &live));
+    assert_eq!(facts(&db, &live), facts(&fresh, &live));
+    let conv = h.read(&db, &live, None);
+    let cards: Vec<(Option<u32>, String)> = turns(&conv).iter().map(|t| (t.number, t.prompt.text.clone())).collect();
+    assert_eq!(cards[cards.len() - 2..], [(Some(3), "zqxturna".to_string()), (Some(4), "zqxturnb".to_string())]);
+    let export = read_transcript(&h.codex, &view(&db, &live)).unwrap();
+    assert_eq!(bodies(&export.text, "user")[2..], ["zqxturna", "zqxturnb"]);
+    agree(&h, &db, &live);
+    agree(&h, &fresh, &live);
+    assert_eq!((scan.full, scan.appended), (1, 0), "a placed turn's items are read in full");
+
+    // A's row comes with a whole ordinal (9) as Codex projects one more line: A's rows take the
+    // row's place, as in a new index
+    h.history()
+        .execute_batch(&format!(
+            "DELETE FROM thread_turns WHERE thread_id = '{live}' AND turn_id = 'l-a';
+             INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at) VALUES ('{live}', 'l-a', 9, 'completed', 1790845209);
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 16 WHERE thread_id = '{live}';"
+        ))
+        .unwrap();
+    let scan = h.codex_scan(&mut db).conversations;
+    let fresh = h.fresh();
+    assert_eq!(messages(&db, &live), messages(&fresh, &live), "after A's row came");
+    assert_eq!(facts(&db, &live), facts(&fresh, &live));
+    assert_eq!((scan.full, scan.appended), (1, 0));
+    agree(&h, &db, &live);
+}
+
+#[test]
+fn a_turn_whose_ordinal_is_no_whole_number_takes_its_first_item_s_place_for_every_reader() {
+    let live = r_live();
+    a_turn_placed_by_its_first_item(&format!(
+        "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at) VALUES ('{live}', 'l-a', 9.5, 'completed', 1790845209);"
+    ));
+}
+
+#[test]
+fn a_turn_missing_from_the_turns_table_takes_its_first_item_s_place_for_every_reader() {
+    a_turn_placed_by_its_first_item("");
+}
+
 /// A value of another type in an optional column (a text timestamp, a text duration) leaves
 /// that field unknown: the item's thread is read and indexed as before, and so is every other.
 #[test]
@@ -1310,7 +1387,10 @@ fn real_codex_conversations() {
 /// - D6 (`review-reader-r1.md`): the two oldest ancestors of the longest fork chain are backed
 ///   up (their turns, items and projection), an answer of each before the bases changes, the
 ///   backup is put back, and the copy is scanned once more with nothing changed: the changed
-///   text is found while it is there, then nowhere.
+///   text is found while it is there, then nowhere;
+/// - D8 (`review-reader-r2.md`): a fourth thread gets a turn A whose ordinal is no whole number,
+///   with a command and then, after turn B's input, a user input of its own: the index's inputs
+///   and its last one are in the export's order, A's first.
 ///
 /// It writes to the copy: `ASM_RECON_CODEX` is a disposable clone (`cp -c -R`).
 /// `ASM_RECON_CODEX=<clone> ASM_RECON_OUT=<new directory> cargo test --release -p agent-session-core --test codex_history real_codex_counterexamples -- --ignored --nocapture`
@@ -1352,7 +1432,7 @@ fn real_codex_counterexamples() {
         .filter(|v| v.prefix.is_empty() && v.thread != ancestor)
         .map(|v| v.thread)
         .filter(|t| h.query_row("SELECT 1 FROM thread_items WHERE thread_id = ?1 AND item_type = 'agentMessage'", [t], |_| Ok(())).is_ok())
-        .take(2)
+        .take(3)
         .collect();
     // the last item of `kind` below `below` (an input whose first part is text)
     let last_item = |thread: &str, kind: &str, below: i64| -> String {
@@ -1463,6 +1543,31 @@ fn real_codex_counterexamples() {
         ),
         ("D6 the backup put back", "zqxrealdsix", false, Box::new(|| restore(&h, &saved, &chain_threads))),
         ("D6 the scan after that", "zqxrealdsix", false, Box::new(|| {})),
+        (
+            "D8 a turn whose ordinal is no whole number, its command before another turn and its input after",
+            "zqxrealdeight",
+            true,
+            Box::new(|| {
+                let thread = &others[2];
+                let at = next(thread);
+                let item = |id: &str, turn: &str, n: i64, kind: &str, json: String| {
+                    h.execute(
+                        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+                         VALUES (?1, ?2, ?3, ?4, 1790000000000 + ?4, ?5, ?6, ?4)",
+                        params![thread, turn, id, at + n, json, kind],
+                    )
+                    .unwrap();
+                };
+                let input = |id: &str, text: &str| format!(r#"{{"type":"userMessage","id":"{id}","content":[{{"type":"text","text":"{text}","text_elements":[]}}]}}"#);
+                h.execute("INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status) VALUES (?1, 'zqx-d8-a', ?2, 'completed')", params![thread, at as f64 + 0.5])
+                    .unwrap();
+                h.execute("INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status) VALUES (?1, 'zqx-d8-b', ?2, 'completed')", params![thread, at + 3]).unwrap();
+                item("zqx-d8-cmd", "zqx-d8-a", 1, "commandExecution", r#"{"type":"commandExecution","id":"zqx-d8-cmd","command":"ls","status":"completed","exitCode":0}"#.into());
+                item("zqx-d8-b-u", "zqx-d8-b", 4, "userMessage", input("zqx-d8-b-u", "zqxrealdeight b"));
+                item("zqx-d8-a-u", "zqx-d8-a", 5, "userMessage", input("zqx-d8-a-u", "zqxrealdeight a"));
+                h.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?2 WHERE thread_id = ?1", params![thread, at + 6]).unwrap();
+            }),
+        ),
     ];
     let mut failures = 0;
     for (i, (step, text, present, change)) in steps.iter().enumerate() {
@@ -1495,5 +1600,14 @@ fn real_codex_counterexamples() {
             expected.len()
         );
     }
+    // D8: the index's inputs, its last one and the export's in one order, A's first
+    let d8 = &others[2];
+    let prompts: Vec<String> = messages(&db, d8).into_iter().filter(|m| m.kind == TextKind::Prompt).map(|m| m.text).collect();
+    let exported = bodies(&read_transcript(&codex, &view(&db, d8)).unwrap().text, "user");
+    let last = row(&db, d8).last_prompt;
+    println!("D8 {d8}: index {:?} · last {last:?} · export {:?}", &prompts[prompts.len() - 2..], &exported[exported.len() - 2..]);
+    assert_eq!(prompts, exported);
+    assert_eq!(prompts[prompts.len() - 2..], ["zqxrealdeight a", "zqxrealdeight b"]);
+    assert_eq!(last.as_deref(), Some("zqxrealdeight b"));
     assert_eq!(failures, 0);
 }

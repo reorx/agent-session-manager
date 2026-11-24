@@ -56,6 +56,10 @@ pub(super) struct HistoryMark {
     pub last_prompt: Option<String>,
     /// What its own completed file changes changed.
     pub files: BTreeSet<String>,
+    /// A turn of its own had no row then (`HistoryTurn::placed`): its rows were keyed by its
+    /// first item, and a row that comes later moves them, so the next read is a full one.
+    #[serde(default)]
+    pub placed: bool,
 }
 
 impl HistoryMark {
@@ -243,6 +247,7 @@ fn full(db: &HistoryDb, view: &HistoryView) -> Result<HistoryUpdate> {
         first_prompt,
         last_prompt: last_prompt(&rows),
         files,
+        placed: read.own().turns.iter().any(|t| t.placed),
     };
     Ok(HistoryUpdate::Replace { rows, mark })
 }
@@ -256,8 +261,10 @@ fn append(db: &HistoryDb, view: &HistoryView, since: i64, had: &HistoryMark, pre
     let own = read.own();
     let turns: HashMap<&str, i64> = own.turns.iter().map(|t| (t.turn_id.as_str(), t.ordinal)).collect();
     // an earlier item changed, items went missing below `since` (the added ones are counted and
-    // taken by the same `rollout_ordinal >= since`), or one has no turn in the table
-    if read.own_items != had.items + read.added || own.items.iter().any(|i| i.ordinal < since || !turns.contains_key(i.turn_id.as_str())) {
+    // taken by the same `rollout_ordinal >= since`), or a turn has no row now or had none then
+    // (its place is its first item until a row comes)
+    let placed = had.placed || own.turns.iter().any(|t| t.placed);
+    if placed || read.own_items != had.items + read.added || own.items.iter().any(|i| i.ordinal < since || !turns.contains_key(i.turn_id.as_str())) {
         return Ok(None);
     }
     let part = view.prefix.len();

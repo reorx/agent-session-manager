@@ -85,6 +85,9 @@ pub struct HistoryTurn {
     pub started_ms: Option<i64>,
     pub completed_ms: Option<i64>,
     pub duration_ms: Option<i64>,
+    /// No row of the table: the turn of items whose turn has no row, or none with a whole
+    /// ordinal, placed where its first item of any type is (`HistoryDb::read_view`).
+    pub placed: bool,
 }
 
 /// A row of `thread_items`, its JSON as written (`codex::items::Item::parse` reads it).
@@ -214,7 +217,9 @@ impl HistoryDb {
 
     /// Read `view` in one read transaction: every ancestor part, and of the thread's own items
     /// those `own` lets through below the projection's next ordinal (and its turns). `None` when
-    /// the database has no turn of the thread.
+    /// the database has no turn of the thread. A part's items whose turn it has no row of come
+    /// with a turn `placed` at the turn's first item of any type (`place_missing`), so a turn
+    /// has one place whichever types a read takes.
     pub fn read_view(&self, view: &HistoryView, own: ItemFilter, ancestors: bool) -> Result<Option<ThreadRead>> {
         let tx = self.conn.unchecked_transaction()?;
         if !self.has_turns(&view.thread)? {
@@ -232,15 +237,11 @@ impl HistoryDb {
                 }
                 // all of the part, of the types the read takes
                 let part = ItemFilter { below: Some(segment.below), types: own.types, ..Default::default() };
-                read.parts.push(PartRead {
-                    thread: segment.thread.clone(),
-                    turns: self.turns(&segment.thread, Some(segment.below))?,
-                    items: self.items(&segment.thread, part, None)?,
-                });
+                read.parts.push(self.part(&segment.thread, Some(segment.below), part)?);
             }
         }
         let own = ItemFilter { below: min_some(own.below, next), ..own };
-        read.parts.push(PartRead { thread: view.thread.clone(), turns: self.turns(&view.thread, next)?, items: self.items(&view.thread, own, None)? });
+        read.parts.push(self.part(&view.thread, next, own)?);
         read.own_items = self.count(&view.thread, None, next)?;
         read.added = match own.changed_since {
             Some(since) => self.count(&view.thread, Some(since), next)?,
@@ -377,9 +378,62 @@ impl HistoryDb {
                 started_ms: int_of(r.get_ref(5)?).and_then(super::date_ms_of_secs),
                 completed_ms: int_of(r.get_ref(6)?).and_then(super::date_ms_of_secs),
                 duration_ms: int_of(r.get_ref(7)?),
+                placed: false,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A part of a view: `thread`'s turns below `below`, the items `filter` lets through, and a
+    /// placed turn for those of them whose turn is not among those turns.
+    fn part(&self, thread: &str, below: Option<i64>, filter: ItemFilter) -> Result<PartRead> {
+        let mut part = PartRead { thread: thread.to_string(), turns: self.turns(thread, below)?, items: self.items(thread, filter, None)? };
+        self.place_missing(&mut part, below)?;
+        Ok(part)
+    }
+
+    /// A turn for each turn of `part`'s items that its turns lack, at the turn's first item of
+    /// any type below `below`: the place a read of every type finds, whichever types this read
+    /// took (D8 of `review-reader-r2.md`). Only the ordinals are read, from the turn index. A
+    /// reader of pages (`items`, `turns`) puts its items in their turns' places with it too.
+    pub fn place_missing(&self, part: &mut PartRead, below: Option<i64>) -> Result<()> {
+        let missing: HashSet<String> = {
+            let found: HashSet<&str> = part.turns.iter().map(|t| t.turn_id.as_str()).collect();
+            part.items.iter().filter(|i| !found.contains(i.turn_id.as_str())).map(|i| i.turn_id.clone()).collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut firsts = self.conn.prepare_cached(&format!(
+            "SELECT turn_id, min(rollout_ordinal) FROM thread_items WHERE thread_id = ?1 AND {WHOLE} AND rollout_ordinal < ?2 GROUP BY turn_id"
+        ))?;
+        let mut first: HashMap<String, i64> = HashMap::new();
+        let rows = firsts.query_map(rusqlite::params![part.thread, below.unwrap_or(i64::MAX)], |r| Ok((text_of(r.get_ref(0)?), r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (turn, at) = row?;
+            if missing.contains(&turn) {
+                // ids that differ only in how SQLite keeps them are one turn, as the items read
+                let at = first.get(&turn).map_or(at, |had| at.min(*had));
+                first.insert(turn, at);
+            }
+        }
+        let mut created = self.conn.prepare_cached("SELECT created_at_ms FROM thread_items WHERE thread_id = ?1 AND rollout_ordinal = ?2")?;
+        for (turn_id, ordinal) in first {
+            let started_ms = created.query_row(rusqlite::params![part.thread, ordinal], |r| Ok(int_of(r.get_ref(0)?)))?;
+            part.turns.push(HistoryTurn {
+                thread_id: part.thread.clone(),
+                turn_id,
+                ordinal,
+                status: TurnStatus::Other(String::new()),
+                error: None,
+                started_ms,
+                completed_ms: None,
+                duration_ms: None,
+                placed: true,
+            });
+        }
+        part.turns.sort_by(|a, b| (a.ordinal, &a.turn_id).cmp(&(b.ordinal, &b.turn_id)));
+        Ok(())
     }
 
     fn has_turns(&self, thread: &str) -> Result<bool> {

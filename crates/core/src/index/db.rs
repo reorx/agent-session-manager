@@ -27,7 +27,8 @@ use crate::model::{
 // 13: Codex items with an empty type column are indexed by their JSON's type; a mark keeps
 //     each fork ancestor's part (counts, projection) instead of its projection alone.
 // 14: Codex items and turns whose ordinal is no whole number (2.5) are left out.
-pub const SCHEMA_VERSION: i32 = 14;
+// 15: a Codex turn without a row (or a whole ordinal) is placed at its first item of any type.
+pub const SCHEMA_VERSION: i32 = 15;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";

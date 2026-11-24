@@ -12,20 +12,28 @@ tags:
 
 ## 协调者摘要（cdx-p2-reader）
 
-- **结果**：返工 r2 完成，复核新提的阻断项 D6、D7 已修（23b8676 之后）；D1–D5 已在 r1 修好，复核通过。core 能从 Codex 历史库读出对话（`codex::conversation::read_conversation`）和导出（`read_transcript`），prompt / reply / thinking 带逻辑地址进 `messages` 和 FTS，按投影序号增量，schema 14。app 行为不变。
-- **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-reader.md`）。首轮是 e0261be，r1 是 23b8676。
-- **r2 测试**：`a_history_database_restored_from_a_backup_reads_the_forks_again`（D6）和 `an_ordinal_that_is_no_whole_number_is_left_out_everywhere`（D7）在 23b8676 上失败（`evidence/r2/01-red-on-23b8676.txt`），改后通过（`02-green.txt`）。`make test` 898 通过（core 573、app 325），0 失败，15 ignored（`evidence/r2/make-test.txt`）。
-- **反例比对**（`evidence/r2/cases-152107/run.txt`）：在新克隆上先做 D1–D4，再做 D6。D6 取真实数据里 4 层的 fork 链，先备份最老的两个祖先，改它们基点前的回答，再放回备份。之后两次扫描，增量都与新建索引逐行相同，被撤回的文字命中都是 0 / 0。
-- **对账**：codex-fz 上五个数的逐线程对账，693 个线程 0 处不符（`evidence/r2/real-152059/`）。
-- **Python 比对**：r1、r2 都没改 Claude 的代码路径，只提升了 `SCHEMA_VERSION`，所以没重跑；首轮 21/21（`evidence/parity-141223/`）。
-- **自己的决定**（详见「七」「八」）：
+- **结果**：返工 r3 完成，复核新提的阻断项 D8 已修（95c04f8 之后）。D1–D5 在 r1 修好，D6、D7 在 r2 修好，都已复核通过。core 能从 Codex 历史库读出对话（`codex::conversation::read_conversation`）和导出（`read_transcript`），prompt / reply / thinking 带逻辑地址进 `messages` 和 FTS，按投影序号增量，schema 15。app 行为不变。
+- **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-reader.md`）。首轮 e0261be，r1 23b8676，r2 95c04f8。
+- **r3 测试**：两个新测试在 95c04f8 上失败（`evidence/r3/01-red-on-95c04f8.txt`，索引给出 B → A），改后通过（`02-green.txt`）：
+  - `a_turn_whose_ordinal_is_no_whole_number_takes_its_first_item_s_place_for_every_reader`
+  - `a_turn_missing_from_the_turns_table_takes_its_first_item_s_place_for_every_reader`
+- **全量测试**：`make test` 900 通过（core 575、app 325），0 失败，15 ignored（`evidence/r3/make-test.txt`）。
+- **真实数据上的 D8**（`evidence/r3/cases-153834/run.txt`）：在新克隆上按复核的交错顺序加回合。增量与新建索引逐行相同；索引和导出的顺序都是 A → B，末条输入是 B。D1–D6 的结果与 r2 相同。
+- **对账**：五个数的逐线程对账都是 0 处不符：codex-fz 上 693 个线程（`evidence/r3/real-153823/`），改过的克隆上也是（`real-cases-153906/`）。
+- **Python 比对**：r1–r3 都没改 Claude 的代码路径，只提升了 `SCHEMA_VERSION`，所以没重跑；首轮 21/21（`evidence/parity-141223/`）。
+- **自己的决定**（详见「七」「八」「九」）：
   - fork 的记号存各祖先部分的投影和基点前的条目数、回合数；祖先投影往前走才按更新序号查，往回退、消失或新出现就整条重读；
   - 序号不是整数的条目和回合一律不读不计；
-  - schema 提到 14。
-- **未验证**：没在正在写的真实 `~/.codex` 上跑；冷缓存耗时没有重量；界面没有实机走过；投影回退后又在扫描前被推回同一个 `next` 的情况看不出来（线程自己的 `next` 也一样）。
-- **交给协调者**：见「交给协调者」一节（在「七」之前），共 7 条，r2 没有新增。
+  - 找不到的回合补在它序号最小的有效条目处，只读索引里的序号；记号记下补过，下次整条重读；
+  - schema 提到 15。
+- **未验证**：
+  - 没在正在写的真实 `~/.codex` 上跑；
+  - 冷缓存耗时没有重量；
+  - 界面没有实机走过；
+  - 投影回退后，如果扫描前又被推回同一个 `next`，看不出来（线程自己的 `next` 也一样）。
+- **交给协调者**：见「交给协调者」一节（在「七」之前），共 7 条，r2、r3 都没有新增。
 
-证据目录 `$E` = `tmp/2026-11-23-codex-integration/cdx-p2-reader/evidence/`。本节以下的「一」到「六」写的是首轮（e0261be）；r1 改了的地方在「七」，r2 在「八」；「三」的接口已按 r2 改过。
+证据目录 `$E` = `tmp/2026-11-23-codex-integration/cdx-p2-reader/evidence/`。本节以下的「一」到「六」写的是首轮（e0261be）；r1 改了的地方在「七」，r2 在「八」，r3 在「九」；「三」的接口已按 r3 改过。
 
 ## 一、先写的行为测试（红 → 绿）
 
@@ -164,8 +172,8 @@ app，只有这四处：
   - 不是整数的序号（含 2.5 这类小数）不会读到，也不计数，所以拿上一页最后一条的 `ordinal` 当游标总能往前走、最后读到空页（r2）；读不了的可选列（时间戳、状态等）是 `None` 或空串，不报错。
 - fork 的前缀：对 `view.prefix` 的每个 `HistorySegment` 用 `below: Some(segment.below)` 读祖先，再读自己的，自己的以 `projections()[thread]` 为上限。
 - 条目文字：`codex::items::Item::parse(&item).texts()` → `(part, Option<TextKind>, &str)`。`None` 是索引不收的工具文字（字段、命令输出），扫描搜索可以搜。
-- 按阅读顺序归回合：`codex::conversation::turns_of`（`pub(crate)`）。
-- 一次读完一条线程：`read_view(view, ItemFilter::default(), true)`。
+- 按阅读顺序归回合：`codex::conversation::turns_of`（`pub(crate)`）。分页读的条目要先放进 `PartRead`，用 `place_missing(&mut part, below)` 给表里找不到的回合补位（`below` 与读回合的上限相同），否则只读部分类型时位置会和索引、阅读器不一样（r3，D8）。
+- 一次读完一条线程：`read_view(view, ItemFilter::default(), true)`，补位已做好。
 
 **导出**（cdx-p2-app）：`codex::conversation::read_transcript(dir, view) -> Result<TranscriptExport, Unreadable>`；已经读过的用 `transcript_of(thread, &ThreadRead)`。格式与 Claude 的不带选项导出相同（`<user>`、`<turn-summary>`、`<agent>` / `<agent status="missing">`）。AUTO 卡不写 `<user>`，空 AUTO 卡和压缩不导出，缺段不导出。`asm transcript` 仍只答 Claude。`actions.rs` 的导出可用性仍按记录文件算，app 任务要改。
 
@@ -392,3 +400,81 @@ app 的 `codex_changed` 仍按 `written + removed` 判断。只追加了回复�
   - §7.7：祖先投影回退那一行，以及看不出来的情况；
   - §7.8：r2 实测。
 - `data-layer-design.md`：schema 14 一段。
+
+## 九、返工 r3
+
+复核报告：`tmp/2026-11-23-codex-integration/cdx-p2-review/review-reader-r2.md` 的 D8，任务：`tasks/cdx-p2-reader-r3.md`。证据在 `$E/r3/`。
+
+### 先写的测试（在 95c04f8 上失败 → 改后通过）
+
+两个测试共用一个辅助函数 `a_turn_placed_by_its_first_item`，按复核的交错顺序造数据。在 live 线程里加两个回合：
+
+- 回合 A：回合行由参数给出，有一条序号 10 的命令和一条序号 14 的输入 `zqxturna`；
+- 回合 B：序号 12，有一条序号 13 的输入 `zqxturnb`；
+- 投影推到 15。
+
+扫描后要满足：
+
+- 增量索引和新建索引的末两条 `prompt` 行都是 A、B，末条输入都是 B；
+- 两个索引逐行相同，事实相同；
+- 卡片是 #3 A、#4 B，导出 `<user>` 的末两条是 A、B；
+- 两个索引都过 R1 五方（`agree`）；
+- 这次扫描整读 1 条。
+
+接着模拟 A 的回合行后来补上：删掉 A 的行，在序号 9 插一行整数的，投影推到 16。再扫一次，要整读 1 条，并且和新建索引逐行相同。
+
+| 测试 | A 的回合行 | 在 95c04f8 上 |
+|---|---|---|
+| `a_turn_whose_ordinal_is_no_whole_number_takes_its_first_item_s_place_for_every_reader` | 序号 9.5 | 索引的末两条是 `["zqxturnb", "zqxturna"]` |
+| `a_turn_missing_from_the_turns_table_takes_its_first_item_s_place_for_every_reader` | 没有这一行 | 同上 |
+
+95c04f8 上的红：`$E/r3/01-red-on-95c04f8.txt`，旧的 34 个通过，新的 2 个失败。改后 36 个全过：`02-green.txt`。
+
+回合行补上那一步也单独验证过。把下面说的记号 `had.placed` 从追加判断里去掉，两个测试都停在「after A's row came」的逐行比较上（`03-without-had-placed.txt`），所以这一步确实在测记号。
+
+### 怎么改的
+
+- **补位不再看这次读了哪些类型**：
+  - `HistoryDb::read_view` 的每一段都经新的 `part()` 读。读完回合和条目后调用 `place_missing`：对这段条目里那些找不到回合的回合 id，补一个回合（`HistoryTurn::placed = true`）。
+  - 补出的位置是这个回合在本段上限以下序号最小的有效条目，条目是什么类型都算。查询是 `SELECT turn_id, min(rollout_ordinal) … GROUP BY turn_id`，查询计划只读回合索引（`idx_thread_items_by_turn_page`），不碰正文。
+  - 开始时间取那一条的 `created_at_ms`，按 `(thread_id, rollout_ordinal)` 的唯一索引查一行。
+  - 只在某段读到了找不到回合的条目时才查。真实数据里这样的条目是 0 条，所以冷扫和重扫都不多花时间。
+  - 存法不同、读出来是同一个文字的回合 id，按读出来的文字合并，和条目归回合的规则一样。
+- **原来的问题**：`turns_of` 用的是这次读到的第一条。阅读器读全部类型，A 落在 10；索引只读可索引类型，跳过了命令，A 落在 14，于是排到 B（12）后面。
+- **其他入口**：`turns_of` 自己的补位留着，给不经数据库、直接传条目进来的调用（单元测试）。`place_missing` 改成 `pub`，给分页读的 cdx-p2-search 用（见「三」）。
+- **增量**：
+  - `HistoryMark` 加 `placed`（`serde(default)`），记自己的部分上次整读时有没有补出的回合。
+  - 追加时，记号的 `placed` 为真，或这次读到的条目里有补出的回合，就整条重读。原因：回合行后来补上（或序号被改成整数）时，旧行的阅读键要跟着改，而只读新增条目看不到这个变化。
+  - 原来「条目的回合不在表里就整读」的判断保留了。
+- **`SCHEMA_VERSION` 14 → 15**：表里缺回合、或回合序号不是整数的数据，整读的结果变了。
+
+### 实测（`$E/r3/`）
+
+- `real-153823/run.txt`，codex-fz：
+  - 冷扫 4.6 s，比 r2 的 3.8 s 慢，按 7.8 节的说明是页缓存的差别；补位查询在真实数据上一次都没跑。
+  - 无变化重扫 0.03 s。
+  - 14652 行，693 个记号。
+  - 逐线程五方对账 0 处不符。
+- `cases-153834/run.txt`，新克隆 `cdx-p2-reader/r3-cases/` 上依次做 D1–D6，结果与 r2 相同。
+- 同一次运行又给第四条线程 `01a20b45…` 加了 D8：
+  - 回合 A 的序号是 `next + 0.5`，里面先是 `next + 1` 的命令，然后是 `next + 5` 的输入；
+  - 回合 B 的序号是 `next + 3`，输入在 `next + 4`；
+  - 这条线程整读，增量与新建索引逐行相同，命中 1 / 1；
+  - 索引的末两条输入是 A、B，导出也是 A、B，末条输入是 B；整条的 `prompt` 行和导出的 `<user>` 完全相同。
+- `real-cases-153906/run.txt`：改过的克隆做逐线程五方对账，14655 行，0 处不符。
+- `make test`（`make-test.txt`）：900 通过（core 575、app 325），0 失败，15 ignored。之后 `place_missing` 从私有改成 `pub`，只改了可见性，所以没有重跑全量，只重跑了历史库的 36 个测试（`04-after-pub.txt`），并编译了 app。
+- 克隆和各步的索引都留在原处。审阅目录和 codex-fz 没有改动。
+
+### 没改的、没测的
+
+- Python 比对：这轮没改 Claude 的代码路径（只动了 `codex/history.rs`、`codex/conversation.rs`、`index/codex_history.rs` 和 `db.rs` 的版本号），按任务说明不重跑。
+- 补出的回合序号若恰好等于另一个表里回合的序号，两者在索引里按条目序号交错，在阅读器里按回合排。这需要回合序号与条目序号相撞；真实数据里回合序号和条目序号没有一处相同，没处理。
+- 只改了回合行而投影没动时，增量看不出来，和其他原位改写一样（§7.7）。
+
+### 文档
+
+- `codex-session-data-format.md`：
+  - §7.2：补位的规则和原因；
+  - §7.7：记号的 `placed`，以及追加时整读的条件；
+  - §7.8：r3 实测。
+- `data-layer-design.md`：schema 15 一段。
