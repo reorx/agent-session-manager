@@ -26,7 +26,8 @@ use crate::model::{
 // 12: Codex conversations: messages.address and logical addresses, codex_history.
 // 13: Codex items with an empty type column are indexed by their JSON's type; a mark keeps
 //     each fork ancestor's part (counts, projection) instead of its projection alone.
-pub const SCHEMA_VERSION: i32 = 13;
+// 14: Codex items and turns whose ordinal is no whole number (2.5) are left out.
+pub const SCHEMA_VERSION: i32 = 14;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";

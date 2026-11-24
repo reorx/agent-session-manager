@@ -12,20 +12,20 @@ tags:
 
 ## 协调者摘要（cdx-p2-reader）
 
-- **结果**：返工 r1 完成，审阅的 D1–D4 阻断项和 D5 都已修好（e0261be 之后）。core 能从 Codex 历史库读出对话（`codex::conversation::read_conversation`）和导出（`read_transcript`），prompt / reply / thinking 带逻辑地址进 `messages` 和 FTS，按投影序号增量，schema 13。app 行为不变。
-- **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-reader.md`），首轮是 e0261be。
-- **r1 测试**：5 个新测试用最终版本在 e0261be 的源码上跑都失败（`evidence/r1/02-final-tests-on-e0261be.txt`），改后通过（`evidence/r1/03-green.txt`），名字见「七」。`make test` 896 通过（core 571、app 325），0 失败，15 ignored（`evidence/r1/make-test.txt`）。
-- **反例比对**（`evidence/r1/cases-150438/run.txt`）：在冻结副本的克隆上依次造出 D1–D4，每步之后增量索引与新建索引逐行相同，改过的文字 FTS 命中数也相同。D1 用的是审阅那个祖先和基点 13976，命中 5 条线程，和审阅重建的结果相同。
-- **对账**：codex-fz 上五个数的逐线程对账，693 个线程 0 处不符（`evidence/r1/real-150423/`）；改过的克隆上也是 0 处不符（`real-cases-150458/`）。冷扫 3.6 s，无变化重扫 0.025 s，与首轮相同。
-- **Python 比对**：这轮没改 Claude 的代码路径，只提升了 `SCHEMA_VERSION`，所以没重跑 Python 比对；首轮 21/21（`evidence/parity-141223/`）。
-- **自己的决定**（详见「七」）：
-  - D1：fork 的记号存各祖先部分的投影和基点前的条目数、回合数；祖先投影动了才查，用 `updated_at_ordinal` 的索引找基点前被改的条目；
-  - 祖先动了但基点前没变时，只改记号；
-  - 增量读拆成两路，各走自己的索引。
-- **未验证**：没在正在写的真实 `~/.codex` 上跑；冷缓存耗时没有重量；界面没有实机走过。
-- **交给协调者**：见「交给协调者」一节（在「七」之前），共 7 条，第 7 条是这轮新加的。
+- **结果**：返工 r2 完成，复核新提的阻断项 D6、D7 已修（23b8676 之后）；D1–D5 已在 r1 修好，复核通过。core 能从 Codex 历史库读出对话（`codex::conversation::read_conversation`）和导出（`read_transcript`），prompt / reply / thinking 带逻辑地址进 `messages` 和 FTS，按投影序号增量，schema 14。app 行为不变。
+- **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-reader.md`）。首轮是 e0261be，r1 是 23b8676。
+- **r2 测试**：`a_history_database_restored_from_a_backup_reads_the_forks_again`（D6）和 `an_ordinal_that_is_no_whole_number_is_left_out_everywhere`（D7）在 23b8676 上失败（`evidence/r2/01-red-on-23b8676.txt`），改后通过（`02-green.txt`）。`make test` 898 通过（core 573、app 325），0 失败，15 ignored（`evidence/r2/make-test.txt`）。
+- **反例比对**（`evidence/r2/cases-152107/run.txt`）：在新克隆上先做 D1–D4，再做 D6。D6 取真实数据里 4 层的 fork 链，先备份最老的两个祖先，改它们基点前的回答，再放回备份。之后两次扫描，增量都与新建索引逐行相同，被撤回的文字命中都是 0 / 0。
+- **对账**：codex-fz 上五个数的逐线程对账，693 个线程 0 处不符（`evidence/r2/real-152059/`）。
+- **Python 比对**：r1、r2 都没改 Claude 的代码路径，只提升了 `SCHEMA_VERSION`，所以没重跑；首轮 21/21（`evidence/parity-141223/`）。
+- **自己的决定**（详见「七」「八」）：
+  - fork 的记号存各祖先部分的投影和基点前的条目数、回合数；祖先投影往前走才按更新序号查，往回退、消失或新出现就整条重读；
+  - 序号不是整数的条目和回合一律不读不计；
+  - schema 提到 14。
+- **未验证**：没在正在写的真实 `~/.codex` 上跑；冷缓存耗时没有重量；界面没有实机走过；投影回退后又在扫描前被推回同一个 `next` 的情况看不出来（线程自己的 `next` 也一样）。
+- **交给协调者**：见「交给协调者」一节（在「七」之前），共 7 条，r2 没有新增。
 
-证据目录 `$E` = `tmp/2026-11-23-codex-integration/cdx-p2-reader/evidence/`。本节以下的「一」到「六」写的是首轮（e0261be），r1 改了的地方在「七」，「三」的接口已按 r1 改过。
+证据目录 `$E` = `tmp/2026-11-23-codex-integration/cdx-p2-reader/evidence/`。本节以下的「一」到「六」写的是首轮（e0261be）；r1 改了的地方在「七」，r2 在「八」；「三」的接口已按 r2 改过。
 
 ## 一、先写的行为测试（红 → 绿）
 
@@ -161,7 +161,7 @@ app，只有这四处：
 - `items(thread, ItemFilter { after, below, changed_since, types }, limit) -> Vec<HistoryItem>`：按 `rollout_ordinal` 升序，下一页的 `after` 是这一页最后一条的 `ordinal`。`turns(thread, below)` 给回合。
   - `types` 同时取类型列为空串的条目，这些条目是什么由 `Item::parse` 按 JSON 判断；
   - `changed_since` 取这个序号起新增或被改的条目（r1 前叫 `updated_since`，只按更新序号）；
-  - 不是数的序号不会读到；读不了的可选列（时间戳、状态等）是 `None` 或空串，不报错。
+  - 不是整数的序号（含 2.5 这类小数）不会读到，也不计数，所以拿上一页最后一条的 `ordinal` 当游标总能往前走、最后读到空页（r2）；读不了的可选列（时间戳、状态等）是 `None` 或空串，不报错。
 - fork 的前缀：对 `view.prefix` 的每个 `HistorySegment` 用 `below: Some(segment.below)` 读祖先，再读自己的，自己的以 `projections()[thread]` 为上限。
 - 条目文字：`codex::items::Item::parse(&item).texts()` → `(part, Option<TextKind>, &str)`。`None` 是索引不收的工具文字（字段、命令输出），扫描搜索可以搜。
 - 按阅读顺序归回合：`codex::conversation::turns_of`（`pub(crate)`）。
@@ -329,3 +329,66 @@ app 的 `codex_changed` 仍按 `written + removed` 判断。只追加了回复�
 - Python 比对：这轮没改 Claude 的代码路径（只动了 `codex/`、`index/codex*.rs` 和 `db.rs` 的版本号），按任务说明不重跑。
 - 同一线程在正在写的真实 `~/.codex` 上的行为仍只在 fixture 和克隆上模拟。
 - 冷缓存下 `check_prefix` 的耗时没有量。真实数据只有 4 个 fork，祖先没动时不查。
+
+## 八、返工 r2
+
+复核报告：`tmp/2026-11-23-codex-integration/cdx-p2-review/review-reader-r1.md`，任务：`tasks/cdx-p2-reader-r2.md`。证据在 `$E/r2/`。
+
+### 先写的测试（在 23b8676 上失败 → 改后通过）
+
+两个新测试在没改代码的工作区（HEAD = 23b8676）先跑，`$E/r2/01-red-on-23b8676.txt`：旧的 32 个通过，新的 2 个失败。改后 34 个全过，`$E/r2/02-green.txt`。
+
+| 测试 | 对应 | 在 23b8676 上 |
+|---|---|---|
+| `a_history_database_restored_from_a_backup_reads_the_forks_again` | D6：<br>1. 用 `VACUUM INTO` 备份历史库；<br>2. 改主线程和 fork 在各自基点前的回答（推进投影、设更新序号），扫描，三条线程都命中；<br>3. 用 `ATTACH` 把这两个线程的回合、条目、投影从备份放回；<br>4. 连续两次扫描，每次都和新建索引比行、比事实、比 FTS 命中，第一次应整读 3 条，第二次什么都不读；<br>5. 删掉主线程的投影行，三条线程都应整读，并和新建索引相同 | 放回备份后 fork 的 fork（`…0043`）仍命中被撤回的文字 |
+| `an_ordinal_that_is_no_whole_number_is_left_out_everywhere` | D7：<br>1. 插入一条 `rollout_ordinal = 2.5` 的回答，再正常追加一条；<br>2. 用 `items(…, Some(1))` 一条一页地读，应读到 2.5 后面的正常条目，最后是空页；<br>3. 增量与新建索引相同，那条坏记录不进行、不进 FTS、不上卡片、不进导出，R1 五方一致 | 分页停在 `l-half`，一直重复 |
+
+`real_codex_counterexamples` 加了 D6 的三步（备份后改、放回、再扫）。
+
+### 怎么改的
+
+- **D6**：`HistoryDb::check_prefix` 里，祖先投影只在往前走（`now > then`）时才去查基点前被改的条目。往回退、从有值变成缺失、从缺失变成有值，都直接算作 `Changed`，fork 整条重读。原来只要投影值不同就查 `updated_at_ordinal ≥ 记号里的 next`；放回备份后，旧条目的更新序号都比这个小，计数又没变，于是走了 `Plan::Mark`，把回退后的状态记成已处理。
+- **D7**：
+  - `history.rs` 新增常量 `WHOLE = "typeof(rollout_ordinal) = 'integer'"`，用在下面每一处，所以分页游标、两路增量选取和相关计数用的是同一个条件：
+    - `items` 的两路；
+    - `turns`；
+    - `count`（自己的条目总数、新增数、基点前的条目数）；
+    - 基点前的回合数；
+    - `changed_below`。
+  - `ordinal_of` 不再把小数截成整数。
+  - 原来的约定只靠 `rollout_ordinal < 上限` 挡掉文字、blob、null，挡不住 2.5 这类小数：SQLite 按 2.5 排序和比较游标，读出来却成了 2，于是下一页又从 2 之后开始。
+  - 查询计划在真实库上没变：两路仍各走自己的索引，计数仍只读索引（covering index）。
+- **`SCHEMA_VERSION` 13 → 14**：D7 改变了含小数序号的数据全量读出的结果，按 AGENTS.md 的规则要提升。D6 只改增量判断，全量结果不变。
+
+### 实测（`$E/r2/`）
+
+- `real-152059/run.txt`，codex-fz：
+  - 冷扫 3.8 s，无变化重扫 0.03 s；
+  - 14652 行，693 个记号；
+  - 逐线程五方对账 0 处不符。
+- `cases-152107/run.txt`，新克隆 `cdx-p2-reader/r2-cases/` 上依次做：
+
+  | 步骤 | 结果 |
+  |---|---|
+  | D1–D4 | 结果同 r1 |
+  | 备份前两个祖先后，改它们基点前的回答 | 整读 5 条，命中 5 / 5 |
+  | 放回备份 | 整读 5 条，命中 0 / 0 |
+  | 再扫一次 | 什么都不读，命中 0 / 0 |
+
+  - D6 用的是真实数据最长的 fork 链：`01a1f815…`（基点 13976）→ `01a1feca…`（13993）→ `01a1fed9…`（14442）→ … → `01a20602…`，4 个 fork 都在这条链上。
+  - 每步之后各 Codex 行的消息行、事实、总行数、FTS 命中都和新建索引相同。
+- 克隆和各步的索引都留在原处。审阅目录和 codex-fz 没有改动。
+
+### 没改的、没测的
+
+- Python 比对：这轮没改 Claude 的代码路径（只动了 `codex/history.rs` 和 `db.rs` 的版本号），按任务说明不重跑。
+- 投影回退后，如果在下次扫描之前又被推回到同一个 `next`、内容却不同，这个变化看不出来，线程自己的 `next` 也是这样，写进了 `codex-session-data-format.md` §7.7。
+- 只有一个回合的序号是小数时，它的条目会成为没有回合的条目，读取器按 §7.2 在第一条的位置补一个回合。这条路径的代码共用，但没有单独写测试。
+
+### 文档
+
+- `codex-session-data-format.md`：
+  - §7.1：不是整数的序号；
+  - §7.7：祖先投影回退那一行，以及看不出来的情况；
+  - §7.8：r2 实测。
+- `data-layer-design.md`：schema 14 一段。

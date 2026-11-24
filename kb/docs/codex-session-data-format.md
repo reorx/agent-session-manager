@@ -185,7 +185,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 | `thread_history_projection_state` | `thread_id`、`next_rollout_ordinal`：Codex 已把 rollout 投影到哪一行 |
 
 - 连接同 §3。读之前用 `PRAGMA table_info` 核对这些列（`HistoryDb::missing_layout`），缺了就不读：阅读返回 `Unrecognized(缺的列)`，扫描保留各行原有的消息。
-- **每列单独读**：值的类型和 schema 不符（时间戳是文字、状态是 blob、`next_rollout_ordinal` 不是数），只有这个字段算未知，整条记录照读，一条坏记录不会让整批读取失败。不是数的 `next_rollout_ordinal` 当作线程不在投影表。不是数的 `rollout_ordinal` 在阅读顺序里没有位置：每次读和计数都带 `rollout_ordinal < 上限`，SQLite 比较时文字、blob、null 都不满足，所以这样的条目或回合既不读也不计。
+- **每列单独读**：值的类型和 schema 不符（时间戳是文字、状态是 blob、`next_rollout_ordinal` 不是数），只有这个字段算未知，整条记录照读，一条坏记录不会让整批读取失败。不是数的 `next_rollout_ordinal` 当作线程不在投影表。不是整数的 `rollout_ordinal`（文字、blob、null，或 INTEGER 列照原样存下的 2.5 这类小数）在阅读顺序里没有位置：条目和回合的每次读、每页、每个计数都只取 `typeof(rollout_ordinal) = 'integer'` 的行（`history.rs` 的 `WHOLE`），所以这样的行既不读也不计，分页的游标也总能往前走（返工 r2，D7）。
 - 一条线程（连同 fork 的祖先部分）在一个读事务里读完（`HistoryDb::read_view`），回合、条目和投影进度来自同一个快照。
 - 自己的条目只读到投影的 `next_rollout_ordinal` 之前，之后的等 Codex 投影完、下次扫描再读。
 - 要一页一页读的调用方用 `HistoryDb::items(thread, ItemFilter { after, below, changed_since, types }, limit)`，按序号升序，下一页的 `after` 是这一页最后一条的序号。`types` 同时取类型列为空串的条目，由 JSON 的 `type` 决定它是什么（§7.3）。`changed_since` 取这个序号起新增（`rollout_ordinal`）或被改（`updated_at_ordinal`）的条目，两部分各走自己的索引（§7.7）。
@@ -289,12 +289,13 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 | `next` 变大 | 只读这个序号起的可索引条目（`userMessage`、`agentMessage`、`reasoning`、`fileChange`，加类型列为空串的）：`rollout_ordinal ≥ 旧 next` 的是新增，`updated_at_ordinal ≥ 旧 next` 且序号更早的是被改。新增的用 `rollout_ordinal` 选，也用它计数，所以用默认更新序号 0 写入的新条目也会选到。追加新行 |
 | 追加时：条目总数对不上（`现在 ≠ 记的 + 新增`，即旧条目没了）、读到被改的旧条目、条目的回合不在表里、新行的阅读键不大于已有的最大键（较早回合迟到的回复） | 整条重读 |
 | `next` 变小、线程不在投影表、视图变了（fork 链变了） | 整条重读 |
-| fork 的祖先投影动了（`HistoryDb::check_prefix`）：基点前的条目数或回合数变了，或基点前有条目的 `updated_at_ordinal ≥ 记号里祖先的 next` | 整条重读（多层 fork 的每个祖先都查） |
-| fork 的祖先投影动了，但基点前什么都没变 | 不读，只把记号里的祖先状态改成现在的（`HistoryUpdate::Mark`），下次从这里比 |
+| fork 的祖先投影往前走了（`HistoryDb::check_prefix`）：基点前的条目数或回合数变了，或基点前有条目的 `updated_at_ordinal ≥ 记号里祖先的 next` | 整条重读（多层 fork 的每个祖先都查） |
+| fork 的祖先投影往回退了（恢复了备份）、从投影表消失或新出现 | 整条重读：读时依据的内容可能已不在，被撤回的条目的更新序号还会比记号里的小（返工 r2，D6） |
+| fork 的祖先投影往前走了，但基点前什么都没变 | 不读，只把记号里的祖先状态改成现在的（`HistoryUpdate::Mark`），下次从这里比 |
 | 行不再是 `CodexHistory`（历史库没了这个线程） | 删掉它的消息和记号 |
 | 历史库这次打不开、读不了，或状态库降级 | 什么都不动（`HistoryScan::unread` 记原因，§7.5） |
 
-祖先投影没动时不查祖先部分：条目只会随 Codex 投影的新 rollout 行而改，改它的那一行的序号就是新的 `updated_at_ordinal`，所以它一定不小于读时的祖先 `next`。查的时候按 `updated_at_ordinal` 的索引找候选（SQL 里写 `+rollout_ordinal`，免得 SQLite 改走序号索引、把基点前每条的 JSON 都读一遍）。
+恢复备份后，如果 Codex 在下次扫描之前又把投影推回同一个 `next`，内容却不同，这个变化看不出来；线程自己的 `next` 也有同样的限制。祖先投影没动时不查祖先部分：条目只会随 Codex 投影的新 rollout 行而改，改它的那一行的序号就是新的 `updated_at_ordinal`，所以它一定不小于读时的祖先 `next`。查的时候按 `updated_at_ordinal` 的索引找候选（SQL 里写 `+rollout_ordinal`，免得 SQLite 改走序号索引、把基点前每条的 JSON 都读一遍）。
 
 增量读的两部分各走自己的索引：新增按 `(thread_id, rollout_ordinal)`，被改按 `(thread_id, updated_at_ordinal)`，用 `UNION ALL` 合起来按序号排。e0261be 的写法只有一个条件，SQLite 会走序号索引、把线程在 `next` 之前的每条都读一遍（`updated_at_ordinal` 在 `item_json` 之后）。
 
@@ -314,3 +315,5 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 加上冻结的 Claude 副本时，索引从 343.9 MiB 增到 371.9 MiB。
 
 审阅的四个反例（`real_codex_counterexamples`，在冻结副本的克隆上依次造出）每步之后增量索引与新建索引逐行相同，改过的文字 FTS 命中数也相同：D1 改祖先基点前的回答，祖先和 4 个 fork 整条重读（0.53 s）；D2 让基点前的输入类型列为空，同样 5 条；D3 文字的 `created_at_ms`，那条线程照常整读；D4 用默认更新序号追加一条回答，追加 1 行。改完的克隆再做逐线程对账仍是 0 处不符。
+
+返工 r2（schema 14）在新的克隆上再跑：D1–D4 结果同上。D6 取最长的 fork 链（一条 4 层的链，4 个 fork 都在上面），先备份最老的两个祖先，再改它们基点前的回答。之后增量与新建索引一致，命中 5 条线程。把备份放回后第一次扫描整读 5 条，命中 0 / 0；下一次扫描什么都不读，命中仍是 0 / 0。冻结副本上的逐线程对账仍是 0 处不符：冷扫 3.8 s，无变化重扫 0.03 s。

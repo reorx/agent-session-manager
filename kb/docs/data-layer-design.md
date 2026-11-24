@@ -46,6 +46,9 @@ tags:
 >   - 记号里 fork 的每个祖先部分存 `PartState`（祖先的投影、基点前的条目数和回合数），祖先基点前的条目被改时 fork 整条重读；
 >   - 增量读按新增序号和更新序号两路选候选；
 >   - 历史库的列逐个读，一条坏记录不再让整批计划变空。
+> - **schema 14（返工 r2）**：
+>   - 序号不是整数的条目和回合（如 2.5）不读也不计，分页游标总能前进；
+>   - fork 祖先的投影回退、消失或新出现时，fork 整条重读。
 >
 > 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`，行为测试见 `crates/core/tests/codex_history.rs`。
 >

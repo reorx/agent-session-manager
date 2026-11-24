@@ -11,8 +11,10 @@
 //!
 //! Each column is read on its own: a value of another type than the schema's (text in a
 //! timestamp, a blob in a status) leaves that field unknown, so no row fails a read. A row whose
-//! ordinal is no number has no place in the reading order and is left out, as the projection's
-//! bound (`rollout_ordinal < next`) leaves it out of every count.
+//! ordinal is no whole number (text, a blob, null, or a real such as 2.5, which an INTEGER column
+//! keeps as it is) has no place in the reading order: every read, page and count of items and
+//! turns takes only `typeof(rollout_ordinal) = 'integer'` (`WHOLE`), so they leave it out alike
+//! and a page's cursor always moves on.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -30,6 +32,9 @@ use crate::model::{HistoryGap, HistorySegment, HistoryView};
 const TURN_COLUMNS: &[&str] = &["thread_id", "turn_id", "rollout_ordinal", "status", "error_json", "started_at", "completed_at", "duration_ms"];
 const ITEM_COLUMNS: &[&str] = &["thread_id", "turn_id", "item_id", "rollout_ordinal", "created_at_ms", "item_json", "item_type", "updated_at_ordinal"];
 const PROJECTION_COLUMNS: &[&str] = &["thread_id", "next_rollout_ordinal"];
+
+/// The rows every read and count of items and turns takes: those with a whole-number ordinal.
+const WHOLE: &str = "typeof(rollout_ordinal) = 'integer'";
 
 /// The item types the index reads (`codex::items`): user input, agent messages, reasoning
 /// summaries, file changes. Command output, most of the database, is read only when a
@@ -247,9 +252,11 @@ impl HistoryDb {
 
     /// How `view`'s ancestors' parts compare with `had`, what a read of them found (one read
     /// transaction). A part whose ancestor's projection is where it was (`projections`) is not
-    /// looked at: an item of it changes only with a rollout line Codex projects. One that moved
-    /// changed when its counts differ, or one of its items changed at or after the ordinal the
-    /// projection was at (`updated_at_ordinal`, by its index).
+    /// looked at: an item of it changes only with a rollout line Codex projects. One whose
+    /// projection moved on changed when its counts differ, or one of its items changed at or
+    /// after the ordinal the projection was at (`updated_at_ordinal`, by its index). One whose
+    /// projection went back (a backup restored), left the table or came into it changed: what
+    /// it was read from may be gone, with update ordinals below the ones the mark has.
     pub fn check_prefix(&self, view: &HistoryView, had: &[PartState], projections: &HashMap<String, i64>) -> Result<PrefixCheck> {
         if had.len() != view.prefix.len() {
             return Ok(PrefixCheck::Changed);
@@ -261,10 +268,10 @@ impl HistoryDb {
         let mut now = Vec::new();
         for (segment, had) in view.prefix.iter().zip(had) {
             let state = self.part_state(segment)?;
-            let updated = match (state.next == had.next, had.next) {
-                (true, _) => false,
-                (false, None) => true,
-                (false, Some(since)) => self.changed_below(segment, since)?,
+            let updated = match (state.next, had.next) {
+                (now, then) if now == then => false,
+                (Some(now), Some(then)) if now > then => self.changed_below(segment, then)?,
+                _ => true,
             };
             if updated || state.items != had.items || state.turns != had.turns {
                 return Ok(PrefixCheck::Changed);
@@ -277,7 +284,7 @@ impl HistoryDb {
 
     /// The part `segment` of a view as it is now.
     fn part_state(&self, segment: &HistorySegment) -> Result<PartState> {
-        let mut turns = self.conn.prepare_cached("SELECT count(*) FROM thread_turns WHERE thread_id = ?1 AND rollout_ordinal < ?2")?;
+        let mut turns = self.conn.prepare_cached(&format!("SELECT count(*) FROM thread_turns WHERE thread_id = ?1 AND {WHOLE} AND rollout_ordinal < ?2"))?;
         Ok(PartState {
             next: self.next_ordinal(&segment.thread)?,
             items: self.count(&segment.thread, None, Some(segment.below))?,
@@ -289,9 +296,9 @@ impl HistoryDb {
     /// finds the candidates (the unary `+` keeps the planner off the ordinal's index, which would
     /// read every item of the part through its JSON).
     fn changed_below(&self, segment: &HistorySegment, since: i64) -> Result<bool> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM thread_items WHERE thread_id = ?1 AND updated_at_ordinal >= ?2 AND +rollout_ordinal < ?3)",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM thread_items WHERE thread_id = ?1 AND updated_at_ordinal >= ?2 AND {WHOLE} AND +rollout_ordinal < ?3)"
+        ))?;
         Ok(stmt.query_row(rusqlite::params![segment.thread, since, segment.below], |r| r.get(0))?)
     }
 
@@ -305,7 +312,6 @@ impl HistoryDb {
             args.push(v);
             format!("?{}", args.len())
         };
-        // a bound either way: an ordinal that is no number is in no read, as in no count
         let below = arg(Value::Integer(filter.below.unwrap_or(i64::MAX)));
         let after = filter.after.map(|a| arg(Value::Integer(a)));
         let types = filter.types.map(|types| types.iter().map(|t| arg(Value::Text(t.to_string()))).collect::<Vec<_>>().join(", "));
@@ -313,7 +319,7 @@ impl HistoryDb {
         // a branch's conditions, its ordinal written `+rollout_ordinal` when another index is to
         // find its rows (the ordinal's would take every item of the thread, through its JSON)
         let conditions = |ordinal: &str| {
-            let mut c = format!("thread_id = ?1 AND {ordinal} < {below}");
+            let mut c = format!("thread_id = ?1 AND {WHOLE} AND {ordinal} < {below}");
             if let Some(after) = &after {
                 c.push_str(&format!(" AND {ordinal} > {after}"));
             }
@@ -357,10 +363,10 @@ impl HistoryDb {
 
     /// The turns of `thread` that begin below `below`, in ordinal order.
     pub fn turns(&self, thread: &str, below: Option<i64>) -> Result<Vec<HistoryTurn>> {
-        let mut stmt = self.conn.prepare_cached(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT thread_id, turn_id, rollout_ordinal, status, error_json, started_at, completed_at, duration_ms
-             FROM thread_turns WHERE thread_id = ?1 AND rollout_ordinal < ?2 ORDER BY rollout_ordinal",
-        )?;
+             FROM thread_turns WHERE thread_id = ?1 AND {WHOLE} AND rollout_ordinal < ?2 ORDER BY rollout_ordinal"
+        ))?;
         let rows = stmt.query_map(rusqlite::params![thread, below.unwrap_or(i64::MAX)], |r| {
             Ok(HistoryTurn {
                 thread_id: text_of(r.get_ref(0)?),
@@ -390,8 +396,9 @@ impl HistoryDb {
 
     /// Items of `thread` (all types) below `below`, and at or after `since` when given.
     fn count(&self, thread: &str, since: Option<i64>, below: Option<i64>) -> Result<i64> {
-        let mut stmt =
-            self.conn.prepare_cached("SELECT count(*) FROM thread_items WHERE thread_id = ?1 AND rollout_ordinal >= ?2 AND rollout_ordinal < ?3")?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT count(*) FROM thread_items WHERE thread_id = ?1 AND {WHOLE} AND rollout_ordinal >= ?2 AND rollout_ordinal < ?3"
+        ))?;
         Ok(stmt.query_row(rusqlite::params![thread, since.unwrap_or(i64::MIN), below.unwrap_or(i64::MAX)], |r| r.get(0))?)
     }
 }
@@ -427,12 +434,12 @@ fn int_of(v: ValueRef) -> Option<i64> {
     }
 }
 
-/// A row's ordinal. Every read bounds it (`rollout_ordinal < ?`), which leaves text, blobs and
-/// null out, so it is a number: a real with a fraction is cut to its whole part.
+/// A row's ordinal: a whole number, as every read takes only those (`WHOLE`). Were it ever not,
+/// it would sort last rather than fail the read.
 fn ordinal_of(r: &Row, i: usize) -> rusqlite::Result<i64> {
     Ok(match r.get_ref(i)? {
-        ValueRef::Real(f) => f as i64,
-        v => int_of(v).unwrap_or(i64::MAX),
+        ValueRef::Integer(n) => n,
+        _ => i64::MAX,
     })
 }
 
