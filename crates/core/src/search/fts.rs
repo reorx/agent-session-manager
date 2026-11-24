@@ -8,7 +8,8 @@ use rusqlite::types::Value as SqlValue;
 
 use super::{Highlighted, Matcher};
 use crate::index::Db;
-use crate::model::{Provider, Role, SessionId, TextKind};
+use crate::index::db::message_at;
+use crate::model::{MessageAt, Provider, Role, SessionId, TextKind};
 
 /// The app's two scopes: User is every user-side text (`prompt` and `other`), Assistant the
 /// replies. Thinking is in the index for the CLI, not for these.
@@ -61,6 +62,8 @@ pub struct SessionHit {
     pub first: Highlighted,
     pub first_role: Role,
     pub first_ts: i64,
+    /// Where the first hit is: a Codex thread's at its item's logical address.
+    pub first_at: MessageAt,
     pub updated_at: i64,
 }
 
@@ -129,7 +132,9 @@ fn count_per_session(db: &Db, q: &FtsQuery) -> Result<Vec<(SessionHit, i64)>> {
     }
     let like = needs_like(&q.text);
     // min() makes the bare columns (id, role, ts) come from the first message in conversation order
-    let mut sql = String::from("SELECT s.provider, s.native_id, s.encoded_dir, s.updated_at, count(*), min(m.byte_offset), m.id, m.role, m.ts FROM ");
+    let mut sql = String::from(
+        "SELECT s.provider, s.native_id, s.encoded_dir, s.updated_at, count(*), min(m.byte_offset), m.id, m.role, m.ts, m.address, m.turn_id, m.item_id, m.part FROM ",
+    );
     let mut args: Vec<SqlValue> = Vec::new();
     sql.push_str(if like { "messages m" } else { "messages_fts JOIN messages m ON m.id = messages_fts.rowid" });
     sql.push_str(" JOIN sessions s ON s.id = m.session_id WHERE ");
@@ -170,6 +175,7 @@ fn count_per_session(db: &Db, q: &FtsQuery) -> Result<Vec<(SessionHit, i64)>> {
             first: Highlighted::default(),
             first_role: Role::parse(&r.get::<_, String>(7)?).unwrap_or(Role::User),
             first_ts: r.get(8)?,
+            first_at: message_at(r, 9)?,
         };
         Ok((hit, r.get::<_, i64>(6)?))
     })?;

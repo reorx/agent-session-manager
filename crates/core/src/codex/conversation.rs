@@ -36,15 +36,26 @@ pub fn read_transcript(dir: &CodexDir, view: &HistoryView) -> Result<TranscriptE
 
 /// Every item of `view`, or why it cannot be read.
 fn read_all(dir: &CodexDir, view: &HistoryView) -> Result<ThreadRead, Unreadable> {
-    let unavailable = |e: anyhow::Error| match is_busy(&e) {
-        true => Unreadable::Unavailable("Codex holds it locked".into()),
-        false => Unreadable::Unavailable(format!("{e:#}")),
-    };
+    let db = open_history(dir)?;
+    db.read_view(view, ItemFilter::default(), true).map_err(unavailable)?.ok_or(Unreadable::Gone)
+}
+
+/// The Codex home's thread history database, of a layout this version reads; or why not (also
+/// for a search of the items, `search::codex`).
+pub(crate) fn open_history(dir: &CodexDir) -> Result<HistoryDb, Unreadable> {
     let db = HistoryDb::open(dir).map_err(unavailable)?.ok_or(Unreadable::NoDatabase)?;
     if let Some(missing) = db.missing_layout().map_err(unavailable)? {
         return Err(Unreadable::Unrecognized(missing));
     }
-    db.read_view(view, ItemFilter::default(), true).map_err(unavailable)?.ok_or(Unreadable::Gone)
+    Ok(db)
+}
+
+/// Why a read of the history database failed.
+pub(crate) fn unavailable(e: anyhow::Error) -> Unreadable {
+    match is_busy(&e) {
+        true => Unreadable::Unavailable("Codex holds it locked".into()),
+        false => Unreadable::Unavailable(format!("{e:#}")),
+    }
 }
 
 /// The cards of a read, its hits of `matcher` marked.
@@ -159,9 +170,9 @@ fn assemble(read: &ThreadRead) -> Assembled {
     b.out
 }
 
-/// A part's turns in reading order, each with its items. A read of the database brings a turn
-/// for every item (`HistoryDb::read_view` places the ones the table lacks); items given without
-/// theirs still get one, at the first of them.
+/// A part's turns in reading order (`HistoryTurn::order`), each with its items. A read of the
+/// database brings a turn for every item (`HistoryDb::read_view` places the ones the table
+/// lacks); items given without theirs still get one, at the first of them.
 pub(crate) fn turns_of<'a>(turns: &[HistoryTurn], items: &'a [HistoryItem]) -> Vec<(HistoryTurn, Vec<&'a HistoryItem>)> {
     let mut by_turn: HashMap<&str, Vec<&HistoryItem>> = HashMap::new();
     for item in items {
@@ -183,7 +194,8 @@ pub(crate) fn turns_of<'a>(turns: &[HistoryTurn], items: &'a [HistoryItem]) -> V
         };
         out.push((turn, items));
     }
-    out.sort_by_key(|(t, items)| (t.ordinal, items.first().map(|i| i.ordinal)));
+    // stable: a part's turns came in this order
+    out.sort_by(|(a, _), (b, _)| a.order().cmp(&b.order()));
     out
 }
 

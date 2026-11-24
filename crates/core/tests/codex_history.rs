@@ -1171,6 +1171,111 @@ fn a_turn_missing_from_the_turns_table_takes_its_first_item_s_place_for_every_re
     a_turn_placed_by_its_first_item("");
 }
 
+/// `review-reader-r3.md` D9, with its ordinals: A's turn row given by `turn_a` (no whole ordinal,
+/// or none), so A is placed at its first item, a command at 20; B's row is at 20 too, with a user
+/// input at 23, and A's input is at 24. Tied turns go in one order everywhere, a placed one first
+/// (it began at or before its first item): every reader has A's items, then B's, together. The
+/// index (appended or new), the cards and their numbers, the last input, the export and a scan of
+/// the items agree; and they still do once A's row comes, at 19.
+fn tied_turns_keep_their_items_together(turn_a: &str) {
+    use agent_session_core::search::codex::search_thread;
+    use agent_session_core::search::regex::{RegexOptions, RoleSet};
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    let input = |id: &str, turn: &str, at: i64, text: &str| {
+        format!(
+            "('{live}', '{turn}', '{id}', {at}, {}, '{{\"type\":\"userMessage\",\"id\":\"{id}\",\"clientId\":null,\"content\":[{{\"type\":\"text\",\"text\":\"{text}\",\"text_elements\":[]}}]}}', 'userMessage', {at})",
+            1790845200000 + at * 1000
+        )
+    };
+    h.history()
+        .execute_batch(&format!(
+            "{turn_a}
+             INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at) VALUES ('{live}', 'l-b', 20, 'completed', 1790845220);
+             INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal) VALUES
+               ('{live}', 'l-a', 'l-a-cmd', 20, 1790845220000, '{{\"type\":\"commandExecution\",\"id\":\"l-a-cmd\",\"command\":\"ls\",\"cwd\":\"/tmp\",\"status\":\"completed\",\"aggregatedOutput\":\"\",\"exitCode\":0}}', 'commandExecution', 20),
+               {},
+               {};
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 25 WHERE thread_id = '{live}';",
+            input("l-a-u", "l-a", 24, "zqxturna"),
+            input("l-b-u", "l-b", 23, "zqxturnb"),
+        ))
+        .unwrap();
+
+    let all = RegexOptions { roles: RoleSet::all(), labels: Vec::new(), case_sensitive: false, context: 80, limit: usize::MAX };
+    let check = |db: &Db, when: &str| {
+        let fresh = h.fresh();
+        for (name, index) in [("appended", db), ("new", &fresh)] {
+            let rows: Vec<(String, String)> = kinds(index, &live).into_iter().map(|(k, id)| (format!("{k:?}"), id)).collect();
+            let at = |id: &str| rows.iter().position(|(_, i)| i == id).unwrap();
+            assert_eq!(at("l-b-u"), at("l-a-u") + 1, "{name} index {when}: A's rows, then B's: {rows:?}");
+            let prompts: Vec<String> = messages(index, &live).into_iter().filter(|m| m.kind == TextKind::Prompt).map(|m| m.text).collect();
+            assert_eq!(prompts[prompts.len() - 2..], ["zqxturna", "zqxturnb"], "{name} index {when}");
+            assert_eq!(row(index, &live).last_prompt.as_deref(), Some("zqxturnb"), "{name} index {when}");
+        }
+        assert_eq!(messages(db, &live), messages(&fresh, &live), "{when}");
+        assert_eq!(facts(db, &live), facts(&fresh, &live), "{when}");
+        let conv = h.read(db, &live, None);
+        let cards: Vec<(Option<u32>, String)> = turns(&conv).iter().map(|t| (t.number, t.prompt.text.clone())).collect();
+        assert_eq!(cards[cards.len() - 2..], [(Some(3), "zqxturna".to_string()), (Some(4), "zqxturnb".to_string())], "{when}");
+        let export = read_transcript(&h.codex, &view(db, &live)).unwrap();
+        assert_eq!(bodies(&export.text, "user")[2..], ["zqxturna", "zqxturnb"], "{when}");
+        let found = search_thread(&h.codex, &view(db, &live), "zqxturn|^ls$", &all).unwrap();
+        let ids: Vec<String> = found.matches.iter().map(|m| m.at.clone().unwrap().item_id).collect();
+        assert_eq!(ids, ["l-a-cmd", "l-a-u", "l-b-u"], "{when}: the scan reads in the same order");
+        agree(&h, db, &live);
+        agree(&h, &fresh, &live);
+    };
+    h.codex_scan(&mut db);
+    check(&db, "tied");
+
+    // A's row comes with a whole ordinal (19) as Codex projects one more line
+    h.history()
+        .execute_batch(&format!(
+            "DELETE FROM thread_turns WHERE thread_id = '{live}' AND turn_id = 'l-a';
+             INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at) VALUES ('{live}', 'l-a', 19, 'completed', 1790845219);
+             UPDATE thread_history_projection_state SET next_rollout_ordinal = 26 WHERE thread_id = '{live}';"
+        ))
+        .unwrap();
+    let scan = h.codex_scan(&mut db).conversations;
+    assert_eq!((scan.full, scan.appended), (1, 0), "a placed turn's thread is read in full");
+    check(&db, "after A's row came");
+}
+
+#[test]
+fn a_turn_placed_at_another_turn_s_ordinal_comes_first_with_its_items_together_for_every_reader() {
+    let live = r_live();
+    tied_turns_keep_their_items_together(&format!(
+        "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at) VALUES ('{live}', 'l-a', 19.5, 'completed', 1790845219);"
+    ));
+    tied_turns_keep_their_items_together("");
+}
+
+/// Turns appended after a thread was read go after its turns, whatever their ordinals tie with:
+/// an index that read along has the rows of a new one. Here a turn row is put back below the
+/// ordinal the thread was read to (Codex does not write this; the index reads it all again).
+#[test]
+fn a_turn_row_added_below_where_a_thread_was_read_reads_it_again_in_full() {
+    let h = Home::new();
+    let mut db = h.index();
+    let live = r_live();
+    let conn = h.history();
+    let next = next_of(&conn, &live);
+    conn.execute_batch(&format!(
+        "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at) VALUES ('{live}', 'l-early', 0, 'completed', 1790845100);
+         INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+           VALUES ('{live}', 'l2', 'l2-a', {next}, 1790000008000, '{{\"type\":\"agentMessage\",\"id\":\"l2-a\",\"text\":\"zqxafter\",\"phase\":\"final_answer\"}}', 'agentMessage', {next});
+         UPDATE thread_history_projection_state SET next_rollout_ordinal = {} WHERE thread_id = '{live}';",
+        next + 1
+    ))
+    .unwrap();
+    let scan = h.codex_scan(&mut db).conversations;
+    assert_eq!((scan.full, scan.appended), (1, 0));
+    assert_eq!(messages(&db, &live), messages(&h.fresh(), &live));
+    agree(&h, &db, &live);
+}
+
 /// A value of another type in an optional column (a text timestamp, a text duration) leaves
 /// that field unknown: the item's thread is read and indexed as before, and so is every other.
 #[test]

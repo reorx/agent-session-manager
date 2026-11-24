@@ -453,8 +453,9 @@ impl Worker {
             self.events.send_blocking(StoreEvent::Usage { sessions, full: false })?;
         }
         // a Codex thread deleted, or turned into a history row, has no event of its own: the
-        // reload takes it off the table
-        let codex_changed = report.codex.as_ref().is_some_and(|c| c.written + c.removed > 0);
+        // reload takes it off the table; what Codex added to a conversation changes no row, but
+        // the reload runs the search on screen again (`refresh_search`)
+        let codex_changed = report.codex.as_ref().is_some_and(|c| c.changed());
         let changed = report.files_seen != report.files_unchanged || report.files_missing > 0 || report.history_sessions > 0 || codex_changed;
         // the status bar's message count stays Claude's until Codex conversations are shown
         // (P2's app task): their rows are indexed, not yet readable here

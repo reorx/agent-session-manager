@@ -1,7 +1,10 @@
 //! Two search paths: FTS5 over the index (text mode) and a regex scan of the raw transcripts
 //! (regex mode, the only way to search tool inputs / outputs). `sessions` (with `query`, `scan`
-//! and `prefilter`) is the session-level search of `asm search`, built on both.
+//! and `prefilter`) is the session-level search of `asm search`, built on both. `codex` is the
+//! regex scan of Codex threads, their items read page by page from Codex's thread history
+//! database (`regex::scan_targets` scans them with Claude's transcripts).
 
+pub mod codex;
 pub mod fts;
 mod prefilter;
 pub mod pyjson;

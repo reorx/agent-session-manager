@@ -90,6 +90,21 @@ pub struct HistoryTurn {
     pub placed: bool,
 }
 
+impl HistoryTurn {
+    /// Its place among a part's turns, the same for every reader (the index, the reading, the
+    /// export, a scan of the items), whichever items it read: by ordinal; at a tie (a placed turn
+    /// at another turn's ordinal, D9 of `review-reader-r3.md`; turns of a table without Codex's
+    /// unique index) a placed one first, as it began at or before its first item; then by id.
+    pub fn order(&self) -> (i64, bool, &str) {
+        (self.ordinal, !self.placed, &self.turn_id)
+    }
+}
+
+/// `turns` in reading order (`HistoryTurn::order`).
+pub fn sort_turns(turns: &mut [HistoryTurn]) {
+    turns.sort_by(|a, b| a.order().cmp(&b.order()));
+}
+
 /// A row of `thread_items`, its JSON as written (`codex::items::Item::parse` reads it).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HistoryItem {
@@ -143,7 +158,31 @@ pub enum PrefixCheck {
     Changed,
 }
 
-/// One part of a view as read: a thread's turns and items, in ordinal order.
+/// Where a part of a view is in the database: `place` in the view (`HistoryView::prefix` index,
+/// the thread's own after them, as `codex::items::reading_key` has it), whose items, below which
+/// ordinal (a fork's base; for the thread's own, the projection's next ordinal, `None` when the
+/// projection table lacks it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartBound {
+    pub place: usize,
+    pub thread: String,
+    pub below: Option<i64>,
+}
+
+/// The parts of a view a read takes now (`HistoryDb::view_parts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewParts {
+    /// The ancestors' parts that are there (those before the nearest missing one are left out
+    /// with it), then the thread's own.
+    pub parts: Vec<PartBound>,
+    /// The view's gap, or the ancestor nearest the thread the database no longer has.
+    pub gap: Option<HistoryGap>,
+    /// The projection's next ordinal of the thread.
+    pub next: Option<i64>,
+}
+
+/// One part of a view as read: a thread's turns (in reading order, `HistoryTurn::order`) and
+/// items (in ordinal order).
 #[derive(Clone, Debug, Default)]
 pub struct PartRead {
     pub thread: String,
@@ -222,26 +261,22 @@ impl HistoryDb {
     /// has one place whichever types a read takes.
     pub fn read_view(&self, view: &HistoryView, own: ItemFilter, ancestors: bool) -> Result<Option<ThreadRead>> {
         let tx = self.conn.unchecked_transaction()?;
-        if !self.has_turns(&view.thread)? {
-            return Ok(None);
-        }
-        let next = self.next_ordinal(&view.thread)?;
-        let mut read = ThreadRead { gap: view.gap.clone(), next, ..Default::default() };
+        let Some(bounds) = self.view_parts(view, ancestors)? else { return Ok(None) };
+        let next = bounds.next;
+        let mut read = ThreadRead { gap: bounds.gap, next, ..Default::default() };
         if ancestors {
             for segment in &view.prefix {
                 read.prefix.push(self.part_state(segment)?);
-                if !self.has_turns(&segment.thread)? {
-                    read.parts.clear();
-                    read.gap = Some(HistoryGap::Missing { thread: segment.thread.clone() });
-                    continue;
-                }
-                // all of the part, of the types the read takes
-                let part = ItemFilter { below: Some(segment.below), types: own.types, ..Default::default() };
-                read.parts.push(self.part(&segment.thread, Some(segment.below), part)?);
             }
         }
-        let own = ItemFilter { below: min_some(own.below, next), ..own };
-        read.parts.push(self.part(&view.thread, next, own)?);
+        for bound in &bounds.parts {
+            let filter = match bound.place == view.prefix.len() {
+                true => ItemFilter { below: min_some(own.below, bound.below), ..own },
+                // all of an ancestor's part, of the types the read takes
+                false => ItemFilter { below: bound.below, types: own.types, ..Default::default() },
+            };
+            read.parts.push(self.part(&bound.thread, bound.below, filter)?);
+        }
         read.own_items = self.count(&view.thread, None, next)?;
         read.added = match own.changed_since {
             Some(since) => self.count(&view.thread, Some(since), next)?,
@@ -249,6 +284,30 @@ impl HistoryDb {
         };
         tx.commit()?;
         Ok(Some(read))
+    }
+
+    /// The parts `view` is read from now (`read_view` reads these, a scan of the items pages
+    /// through them): with `ancestors`, each ancestor's below the fork's base, except those before
+    /// the nearest one the database no longer has (the gap); then the thread's own, below the
+    /// projection's next ordinal. `None` when the database has no turn of the thread.
+    pub fn view_parts(&self, view: &HistoryView, ancestors: bool) -> Result<Option<ViewParts>> {
+        if !self.has_turns(&view.thread)? {
+            return Ok(None);
+        }
+        let next = self.next_ordinal(&view.thread)?;
+        let mut out = ViewParts { gap: view.gap.clone(), next, ..Default::default() };
+        if ancestors {
+            for (place, segment) in view.prefix.iter().enumerate() {
+                if !self.has_turns(&segment.thread)? {
+                    out.parts.clear();
+                    out.gap = Some(HistoryGap::Missing { thread: segment.thread.clone() });
+                    continue;
+                }
+                out.parts.push(PartBound { place, thread: segment.thread.clone(), below: Some(segment.below) });
+            }
+        }
+        out.parts.push(PartBound { place: view.prefix.len(), thread: view.thread.clone(), below: next });
+        Ok(Some(out))
     }
 
     /// How `view`'s ancestors' parts compare with `had`, what a read of them found (one read
@@ -362,7 +421,7 @@ impl HistoryDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The turns of `thread` that begin below `below`, in ordinal order.
+    /// The turns of `thread` that begin below `below`, in reading order (`HistoryTurn::order`).
     pub fn turns(&self, thread: &str, below: Option<i64>) -> Result<Vec<HistoryTurn>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT thread_id, turn_id, rollout_ordinal, status, error_json, started_at, completed_at, duration_ms
@@ -381,7 +440,9 @@ impl HistoryDb {
                 placed: false,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut turns: Vec<HistoryTurn> = rows.collect::<rusqlite::Result<_>>()?;
+        sort_turns(&mut turns);
+        Ok(turns)
     }
 
     /// A part of a view: `thread`'s turns below `below`, the items `filter` lets through, and a
@@ -432,7 +493,7 @@ impl HistoryDb {
                 placed: true,
             });
         }
-        part.turns.sort_by(|a, b| (a.ordinal, &a.turn_id).cmp(&(b.ordinal, &b.turn_id)));
+        sort_turns(&mut part.turns);
         Ok(())
     }
 

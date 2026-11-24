@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 use super::history::HistoryItem;
 use super::rollout::{Members, int, members, text};
 use crate::model::{ItemAddress, MessageAt, MessageRow, Role, TextKind};
-use crate::search::regex::ToolLineKind;
+use crate::search::regex::{MatchRole, ToolLineKind};
 
 /// The longest one-line preview of a tool call (`ToolCall::arg`).
 const ARG_CHARS: usize = 300;
@@ -50,6 +50,19 @@ pub struct Tool {
     pub failed: bool,
     /// Files a completed file change changed (moves: the new path too).
     pub changed: Vec<String>,
+}
+
+/// A text of an item a search looks at (`Item::search_texts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchText<'a> {
+    /// `ItemAddress::part`.
+    pub part: u32,
+    pub role: MatchRole,
+    /// `thinking`, `tool_use:<name>`, `tool_result`, or empty.
+    pub label: String,
+    pub text: &'a str,
+    /// A tool's input: which field it is (`Tool::fields`).
+    pub field: Option<ToolLineKind>,
 }
 
 impl Item {
@@ -109,6 +122,32 @@ impl Item {
         }
     }
 
+    /// What a search looks at in the item (`search::codex`): `texts()`, each with who it is from
+    /// and its label, as a Claude transcript's pieces have them (`search::regex::iter_texts`).
+    /// User input and an agent message have no label, a reasoning summary is `thinking`; a tool's
+    /// field is `tool_use:<name>` (the name its card shows: the item type, an MCP call's own tool),
+    /// its output `tool_result`; a damaged item's JSON is a field of `tool_use:<its type>`, as its
+    /// card shows it.
+    pub fn search_texts(&self) -> Vec<SearchText<'_>> {
+        self.texts()
+            .into_iter()
+            .map(|(part, kind, text)| {
+                let (role, label, field) = match (kind, self) {
+                    (Some(TextKind::Prompt), _) => (MatchRole::User, String::new(), None),
+                    (Some(TextKind::Thinking), _) => (MatchRole::Assistant, "thinking".to_string(), None),
+                    (Some(_), _) => (MatchRole::Assistant, String::new(), None),
+                    (None, Item::Tool(tool)) => match tool.fields.get(part as usize) {
+                        Some((kind, _)) => (MatchRole::Tool, format!("tool_use:{}", tool.name), Some(kind.clone())),
+                        None => (MatchRole::Tool, "tool_result".to_string(), None),
+                    },
+                    (None, Item::Unreadable { item_type, .. }) => (MatchRole::Tool, format!("tool_use:{item_type}"), Some(ToolLineKind::Field("item_json".into()))),
+                    (None, _) => (MatchRole::Tool, String::new(), None),
+                };
+                SearchText { part, role, label, text, field }
+            })
+            .collect()
+    }
+
     /// The files it changed, for "changed files": only a completed file change's.
     pub fn changed_files(&self) -> &[String] {
         match self {
@@ -119,11 +158,12 @@ impl Item {
 }
 
 /// An item's place in a thread's reading order, for `MessageRow::byte_offset`: the part of the
-/// view it is in (`HistoryView::prefix` index, the thread's own after them), its turn's ordinal,
-/// then its own. Ordinals above 2^28 share the last place.
-pub fn reading_key(part: usize, turn_ordinal: i64, ordinal: i64) -> u64 {
+/// view it is in (`HistoryView::prefix` index, the thread's own after them), its turn's place
+/// among the part's turns (`HistoryTurn::order`: turns tied on an ordinal keep their items
+/// together), then its own ordinal. Places and ordinals above 2^28 share the last place.
+pub fn reading_key(part: usize, turn_rank: usize, ordinal: i64) -> u64 {
     const MAX: i64 = (1 << 28) - 1;
-    ((part.min(127) as u64) << 56) | ((turn_ordinal.clamp(0, MAX) as u64) << 28) | ordinal.clamp(0, MAX) as u64
+    ((part.min(127) as u64) << 56) | ((turn_rank.min(MAX as usize) as u64) << 28) | ordinal.clamp(0, MAX) as u64
 }
 
 /// The index rows of an item at reading place `key`: user input is a `prompt`, an agent message
@@ -387,7 +427,7 @@ mod tests {
 
     #[test]
     fn the_reading_key_orders_by_part_then_turn_then_item() {
-        let keys = [reading_key(0, 1, 2), reading_key(0, 1, 9), reading_key(0, 5, 3), reading_key(1, 0, 0), reading_key(1, i64::MAX, -4)];
+        let keys = [reading_key(0, 1, 2), reading_key(0, 1, 9), reading_key(0, 5, 3), reading_key(1, 0, 0), reading_key(1, usize::MAX, -4)];
         assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
     }
 }

@@ -11,7 +11,7 @@ tags:
 
 本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行、对话从哪里读。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）、`cdx-p2-reader` 的读取器与消息索引（`../sessions/2026-11-24-cdx-p2-reader.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`、`conversation-search.md`。代码在 core `codex/`（读取）、`index/codex.rs`（建行、增量）和 `index/codex_history.rs`（消息行），行为测试是 `crates/core/tests/codex_sessions.rs`、`codex_history.rs`。
 
-P1 做了发现与恢复：列出线程、归项目、判 Kind、给恢复命令。P2 的第一步（cdx-p2-reader）在 core 里从历史库读对话、建消息行、导出（§7）；app 的详情面板、导出按钮和搜索还没接，Codex 行在界面里仍是 `Unsupported`。rollout 正文和用量都不读（P3）。
+P1 做了发现与恢复：列出线程、归项目、判 Kind、给恢复命令。P2 的第一步（cdx-p2-reader）在 core 里从历史库读对话、建消息行、导出（§7）；第二步（cdx-p2-search）接上搜索：文本模式查索引里的 Codex 行，正则模式按页扫历史库（§8）。app 的详情面板和导出按钮还没接，Codex 行在详情里仍是 `Unsupported`。rollout 正文和用量都不读（P3）。
 
 ## 1. 数据源
 
@@ -200,7 +200,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 ### 7.2 阅读顺序与卡片
 
-- **顺序**：回合按 `rollout_ordinal`，回合内的条目按各自的 `rollout_ordinal`。条目归它 `turn_id` 的回合，所以下一回合开始后才写完的命令结果仍留在原回合。条目的回合不在表里时（没有这一行，或它的序号不是整数，§7.1），`HistoryDb::read_view` 补一个回合（`HistoryTurn::placed`）。补出的回合放在这个回合序号最小的有效条目处，条目是什么类型都算（`place_missing`）。这个位置只从回合索引 `(thread_id, turn_id, rollout_ordinal)` 里读，不读正文；只有某段读到了找不到回合的条目时才查。这样索引只读可索引类型、阅读器读全部类型，补出的位置仍然一样，消息顺序、卡片编号、末条输入和导出都一致（返工 r3，D8：原来取的是这次读到的第一条，索引会跳过前面的工具条目，排到后面去）。
+- **顺序**：回合按 `rollout_ordinal`，序号相同时补出的回合在前（它从第一条条目处就开始了），再按回合 ID（`HistoryTurn::order`；表上没有 Codex 的唯一索引时也会有两行同序号）。回合内的条目按各自的 `rollout_ordinal`。索引、阅读、导出、扫描都用这一个顺序（`history::sort_turns`，`turns()`、`place_missing`、`conversation::turns_of` 都按它排），所以并列的两个回合各自的条目挨在一起（返工 D9，schema 16：原来阅读器按回合的第一条条目排、索引按回合序号拼键，两个回合的行在索引里交错）。条目归它 `turn_id` 的回合，所以下一回合开始后才写完的命令结果仍留在原回合。条目的回合不在表里时（没有这一行，或它的序号不是整数，§7.1），`HistoryDb::read_view` 补一个回合（`HistoryTurn::placed`）。补出的回合放在这个回合序号最小的有效条目处，条目是什么类型都算（`place_missing`）。这个位置只从回合索引 `(thread_id, turn_id, rollout_ordinal)` 里读，不读正文；只有某段读到了找不到回合的条目时才查。这样索引只读可索引类型、阅读器读全部类型，补出的位置仍然一样，消息顺序、卡片编号、末条输入和导出都一致（返工 r3，D8：原来取的是这次读到的第一条，索引会跳过前面的工具条目，排到后面去）。
 - **卡片**：
   - 每条 `userMessage` 开一张编号卡，文字为空也开：编号卡数 = 输入条数。
   - 没有 `userMessage` 的 Codex 回合是 AUTO 卡（`automatic`）。
@@ -273,21 +273,21 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 - **哪些条目有行**：每条 `userMessage` 一行 `prompt`（空文字也写，所以 `prompt` 行数 = 编号卡数）；非空 `agentMessage` 一行 `reply`；非空 `reasoning` 摘要一行 `thinking`。工具条目没有行，命令输出不进 FTS。fork 的行含祖先部分的条目。
 - **行上的字段**：
   - `address = 'item'`，`turn_id`、`item_id`、`part` 是逻辑地址（`model::ItemAddress`，`MessageRow::at`）。Claude 的行是 `address = 'offset'`，字节偏移照旧。
-  - `byte_offset` 存阅读顺序键（`items::reading_key`）：`(视图里的部分 << 56) | (回合序号 << 28) | 条目序号`，部分是前缀下标，自己的排在最后。所以按 `byte_offset` 排序就是阅读顺序。
+  - `byte_offset` 存阅读顺序键（`items::reading_key`）：`(视图里的部分 << 56) | (回合在这一部分里的位次 << 28) | 条目序号`，部分是前缀下标，自己的排在最后；位次是这一部分的回合按 §7.2 的顺序排好后的下标（schema 16 起，原来是回合序号）。所以按 `byte_offset` 排序就是阅读顺序，并列的回合的行也不会交错。
   - `byte_len = 0`；`uuid` 是 `item_id`；`ts` 是 `created_at_ms`。
-- **part**：`userMessage` / `agentMessage` / `reasoning` 都是 0；工具条目依次是它的字段、再是输出（`Item::texts`），供以后的扫描搜索用。
+- **part**：`userMessage` / `agentMessage` / `reasoning` 都是 0；工具条目依次是它的字段（`Tool::fields` 的下标）、再是输出（下标 = 字段数），空的文字跳过但不重新编号（`Item::texts`）。正则扫描的命中用同一套编号（`Item::search_texts`，§8）。
 - **命中对到卡片**：`Conversation::codex.anchors` 是每条读到的条目的 `ItemAnchor { turn_id, item_id, place }`，`place` 是卡片下标加 `Part::Prompt` / `Reply` / `Step(i)` / `Summary`（压缩）。空的 reasoning 是 `None`。按 `item_id` 查就能从行或扫描命中找到卡片的位置。
 - **计数**：`Db::stats_for(Some(provider))` 只数那个来源的消息（`messages_counted` 索引加了 `address` 列）；`asm` 和 app 的状态栏都只数 Claude 的。
 
 ### 7.7 增量
 
-`codex_history` 每线程一行 `HistoryMark`（JSON）：读的视图、当时投影的 `next`、前缀各祖先部分当时的状态（`prefix: Vec<PartState>`，§7.4）、自己条目总数、最大阅读键、`prompt` 行数、首末输入、改过的文件、自己的部分有没有补出的回合（`placed`）。扫描在写事务外读（`prepare`），在事务里写，和 Codex 行受同一个 `codex_version` 守卫。
+`codex_history` 每线程一行 `HistoryMark`（JSON）：读的视图、当时投影的 `next`、前缀各祖先部分当时的状态（`prefix: Vec<PartState>`，§7.4）、自己条目总数、最大阅读键、`prompt` 行数、首末输入、改过的文件、自己的部分有没有补出的回合（`placed`）、`next` 之前自己的回合按顺序的摘要（`turns`，FNV-1a，schema 16）。扫描在写事务外读（`prepare`），在事务里写，和 Codex 行受同一个 `codex_version` 守卫。
 
 | 情况 | 做法 |
 |---|---|
 | 视图、`next` 没变，祖先的投影也都没动 | 不读 |
 | `next` 变大 | 只读这个序号起的可索引条目（`userMessage`、`agentMessage`、`reasoning`、`fileChange`，加类型列为空串的）：`rollout_ordinal ≥ 旧 next` 的是新增，`updated_at_ordinal ≥ 旧 next` 且序号更早的是被改。新增的用 `rollout_ordinal` 选，也用它计数，所以用默认更新序号 0 写入的新条目也会选到。追加新行 |
-| 追加时：条目总数对不上（`现在 ≠ 记的 + 新增`，即旧条目没了）、读到被改的旧条目、读到的条目里有补出的回合、上次读时就有补出的回合（记号的 `placed`：回合行后来补上，旧行的阅读键要跟着改）、新行的阅读键不大于已有的最大键（较早回合迟到的回复） | 整条重读 |
+| 追加时：条目总数对不上（`现在 ≠ 记的 + 新增`，即旧条目没了）、读到被改的旧条目、读到的条目里有补出的回合、上次读时就有补出的回合（记号的 `placed`：回合行后来补上，旧行的阅读键要跟着改）、旧 `next` 之前的回合和记号的 `turns` 对不上（那之前多了或少了回合行，位次变了）、新行的阅读键不大于已有的最大键（较早回合迟到的回复） | 整条重读 |
 | `next` 变小、线程不在投影表、视图变了（fork 链变了） | 整条重读 |
 | fork 的祖先投影往前走了（`HistoryDb::check_prefix`）：基点前的条目数或回合数变了，或基点前有条目的 `updated_at_ordinal ≥ 记号里祖先的 next` | 整条重读（多层 fork 的每个祖先都查） |
 | fork 的祖先投影往回退了（恢复了备份）、从投影表消失或新出现 | 整条重读：读时依据的内容可能已不在，被撤回的条目的更新序号还会比记号里的小（返工 r2，D6） |
@@ -319,3 +319,34 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 返工 r2（schema 14）在新的克隆上再跑：D1–D4 结果同上。D6 取最长的 fork 链（一条 4 层的链，4 个 fork 都在上面），先备份最老的两个祖先，再改它们基点前的回答。之后增量与新建索引一致，命中 5 条线程。把备份放回后第一次扫描整读 5 条，命中 0 / 0；下一次扫描什么都不读，命中仍是 0 / 0。冻结副本上的逐线程对账仍是 0 处不符：冷扫 3.8 s，无变化重扫 0.03 s。
 
 返工 r3（schema 15）又在一份新克隆上跑，D1–D6 的结果和上面一样。D8 的做法：给第四条线程加回合 A 和回合 B。A 的序号是 `next + 0.5`，先有一条命令，然后是一条输入；B 在中间，也有一条输入。这条线程整读，增量与新建索引一致。索引和导出的末两条输入都是 A、B，末条输入是 B。改完的克隆做逐线程对账 0 处不符，共 14655 行。冻结副本上也是 0 处不符；冷扫 4.6 s，比 r2 慢的部分在页缓存，无变化重扫 0.03 s。真实数据里没有找不到回合的条目，补位查询一次都没跑。
+
+## 8. 搜索
+
+### 8.1 文本模式
+
+查索引的全文表（§7.6 的行），和 Claude 的行一起，按搜索对象（界面传来的会话）限定，不再按来源过滤。命中会话的第一个命中按 `byte_offset`（阅读顺序键）取最小的那一行，`SessionHit::first_at` 是它的逻辑地址。app 的文本模式不含 `thinking`（和 Claude 一样）。
+
+### 8.2 正则模式（`search::codex`）
+
+- **读什么**：搜索请求带每个 Codex 行的 `HistoryView`。按 `HistoryDb::view_parts` 给出的部分（祖先在基点之前的、自己在投影 `next` 之前的，祖先缺了就丢掉它和更老的，同阅读器）逐页读 `thread_items`：每页 512 条（`CodexSearch::page`），按 `rollout_ordinal` 接着上一页的最后一条，每页一条短查询。页与页之间看一次是否被新搜索取代。
+- **类型**：不带 Tools 范围时 SQL 只取 `userMessage`、`agentMessage`、`reasoning`（加类型列为空串的，同 §7.3），按范围再减（只要用户的只取 `userMessage`）；带 Tools 取全部类型。
+- **匹配**：每条用 `Item::parse` 解析，在 `Item::search_texts` 的每段文字上匹配，文字是 JSON 解码后的（转义符不是文字）。不用 Claude 的字节预过滤（列里的文字是转义过的）。每段最多算一个命中，命中带逻辑地址（回合、条目、段）。段的角色与标签：`userMessage` 是 user、无标签；`agentMessage` 是 assistant、无标签；`reasoning` 是 assistant、`thinking`；工具的字段是 tool、`tool_use:<名字>`（名字同卡片：条目类型，MCP 调用用它自己的工具名），输出是 `tool_result`；损坏的条目（JSON 不是对象）按卡片的样子，原文是 `tool_use:<类型>` 的 `item_json` 字段；不认识的类型按能读出的字符串搜（§7.3）。
+- **片段**：文字段同 Claude（命中前后各若干字）；工具字段给整个调用的各字段（命中的那段标出，过长的非命令字段截到命中附近），表格的预览取标出的那一行，前缀 `$ ` / `key: ` 同 Claude。
+- **顺序与计数**：一条线程的命中全部计数，按阅读顺序排（部分、回合位次 §7.2、条目序号、段），只留第一个给表格；所以第一个命中就是对话里最先能看到的那个，也是索引给的第一个命中（`codex_search.rs` 的 R1 测试逐条比对）。
+- **读不了**：库不存在、打不开（被锁超过 500ms、不是数据库）或表结构不认得时，这次扫描的 Codex 线程都跳过并计数（`SessionScan::unread`），打开失败一次后不再重试；某条线程读到一半出错只跳过它。Claude 的 transcript 照常扫。没有历史库视图的行（被删的线程、读 rollout 的行）不扫。
+- **并行**：和 Claude 的 transcript 一起按会话分批（32 个一批）交给 rayon，每个工作线程从池里取一个只读连接（`Threads`，用完放回，扫描结束全部关闭）。
+
+### 8.3 实测（R4，`codex-fz`，release，3 次中位数）
+
+693 条有对话的线程，历史库 723 MB（条目 JSON 486 MB，其中 `commandExecution` 452 MB；`userMessage` + `agentMessage` + `reasoning` 9.1 MB）。完整的表和测法见 `../sessions/2026-11-24-cdx-p2-search.md`。
+
+| 模式 | 热缓存：首个结果 / 全部 | 第一次读：首个结果 / 全部（磁盘实读） |
+|---|---|---|
+| 文本 | 0.1–3.9 ms | 13 ms（2.2 MB） |
+| 正则，不带 Tools（档 1 + 档 2） | 116–155 ms / 218–233 ms | 0.51 s / 0.78 s（603 MB） |
+| 正则，带 Tools（档 1 + 档 2） | 29–30 ms / 417–471 ms | 60 ms / 1.01 s（720 MB） |
+
+热缓存是 4 个查询各自的中位数的范围，第一次读是 `解析器` 在新的 APFS 克隆上（系统按文件缓存页，克隆的页不在缓存里）。
+
+按类型过滤省不了多少读：`item_type` 存在 `item_json` 之后，要读到这一列 SQLite 就得顺着大条目的溢出页链走（链不连续，指针图猜不中），全表按类型过滤时 SQLite 要读 9.1 万页（375 MB），系统预读再放大到 600 MB 上下。它省的是解析和匹配：热缓存下不带 Tools 只要带 Tools 的一半时间。
+

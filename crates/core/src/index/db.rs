@@ -28,7 +28,9 @@ use crate::model::{
 //     each fork ancestor's part (counts, projection) instead of its projection alone.
 // 14: Codex items and turns whose ordinal is no whole number (2.5) are left out.
 // 15: a Codex turn without a row (or a whole ordinal) is placed at its first item of any type.
-pub const SCHEMA_VERSION: i32 = 15;
+// 16: Codex rows keyed by their turn's place among the part's turns (tied ordinals: a placed
+//     turn first), not by the turn's ordinal, so a turn's rows stay together.
+pub const SCHEMA_VERSION: i32 = 16;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -154,6 +156,19 @@ pub struct ListFilter {
 /// rows to test it again. `?1`: only rows of this address type (`address_of`), all when NULL.
 const COUNT_MESSAGES: &str =
     "SELECT count(*) FROM messages WHERE (kind <> 'thinking' AND NOT (role = 'user' AND text = '')) = 1 AND (?1 IS NULL OR address = ?1)";
+
+/// Where a `messages` row's text is, from its `address, turn_id, item_id, part` columns starting
+/// at column `first` (also for the full-text search's first hit).
+pub(crate) fn message_at(r: &Row, first: usize) -> rusqlite::Result<MessageAt> {
+    Ok(match r.get::<_, String>(first)?.as_str() {
+        "item" => MessageAt::Item(ItemAddress {
+            turn_id: r.get::<_, Option<String>>(first + 1)?.unwrap_or_default(),
+            item_id: r.get::<_, Option<String>>(first + 2)?.unwrap_or_default(),
+            part: r.get::<_, Option<u32>>(first + 3)?.unwrap_or(0),
+        }),
+        _ => MessageAt::Offset,
+    })
+}
 
 /// The address type of a source's message rows: Claude's are lines of a record file, Codex's
 /// items of its thread history database.
@@ -970,14 +985,7 @@ impl Db {
         )?;
         let rows = stmt
             .query_map([session_id.row_key()], |r| {
-                let at = match r.get::<_, String>(12)?.as_str() {
-                    "item" => MessageAt::Item(ItemAddress {
-                        turn_id: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
-                        item_id: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
-                        part: r.get::<_, Option<u32>>(15)?.unwrap_or(0),
-                    }),
-                    _ => MessageAt::Offset,
-                };
+                let at = message_at(r, 12)?;
                 Ok(MessageRow {
                     uuid: r.get(0)?,
                     parent_uuid: r.get(1)?,

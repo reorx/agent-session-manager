@@ -449,6 +449,10 @@ impl AppRoot {
             let more = if summary.total_sessions.is_some() { "" } else { ", more match" };
             found.push_str(&format!(" · newest {MAX_RESULT_SESSIONS} shown{more}"));
         }
+        if summary.unread > 0 {
+            let threads = if summary.unread == 1 { "thread" } else { "threads" };
+            found.push_str(&format!(" · {} Codex {threads} not readable now", summary.unread));
+        }
         let ms = summary.elapsed.as_secs_f64() * 1000.0;
         let took = if ms < 10.0 { format!("search {ms:.1}ms") } else { format!("search {ms:.0}ms") };
         Some((found.into(), took.into()))

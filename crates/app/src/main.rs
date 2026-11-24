@@ -302,13 +302,13 @@ impl AppPaths {
     }
 }
 
-/// No transcript was new, changed or gone, history.jsonl brought nothing, and no Codex row was
-/// written or removed.
+/// No transcript was new, changed or gone, history.jsonl brought nothing, and no Codex row or
+/// conversation row was written or removed.
 fn scan_changed_nothing(report: &ScanReport) -> bool {
     report.files_parsed + report.files_appended + report.files_rebuilt == 0
         && report.files_missing == 0
         && report.history_sessions == 0
-        && !report.codex.as_ref().is_some_and(|c| c.written + c.removed > 0)
+        && !report.codex.as_ref().is_some_and(|c| c.changed())
 }
 
 /// What the status bar says while a scan could not read all of Codex's records; `None` when it
@@ -442,7 +442,7 @@ impl AppRoot {
             }
         });
 
-        let (searcher, search_events) = Searcher::spawn(paths.db);
+        let (searcher, search_events) = Searcher::spawn(paths.db, paths.codex.clone());
         let search_pump = cx.spawn(async move |this, cx| {
             while let Ok(first) = search_events.recv().await {
                 let mut batch = vec![first];

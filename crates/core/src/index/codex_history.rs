@@ -10,7 +10,8 @@
 //! default update ordinal is added all the same); the whole thread again when the ordinal moved
 //! back, the thread left the projection table, items went missing below it (the count of those
 //! added does not add up), an earlier item changed, an item came before rows already indexed,
-//! an item's turn is not in the table, or its view changed (a fork's ancestors). A fork is also
+//! an item's turn is not in the table, the turns below it are not those read (rows are keyed by
+//! their turn's place among them, `reading_key`), or its view changed (a fork's ancestors). A fork is also
 //! read again when an ancestor's part changed (`HistoryDb::check_prefix`: its counts, or an item
 //! of it updated after the ancestor's projection was where the mark has it). So appending never
 //! reorders or rewrites rows, and the rows are always those a full read gives (tests:
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::db::Db;
 use crate::codex::conversation::turns_of;
-use crate::codex::history::{HistoryDb, INDEXED_TYPES, ItemFilter, PartState, PrefixCheck, ThreadRead};
+use crate::codex::history::{HistoryDb, HistoryTurn, INDEXED_TYPES, ItemFilter, PartState, PrefixCheck, ThreadRead};
 use crate::codex::items::{Item, message_rows, reading_key};
 use crate::model::{HistoryView, MessageRow, SessionId, SessionSummary, TextKind};
 
@@ -60,6 +61,11 @@ pub(super) struct HistoryMark {
     /// first item, and a row that comes later moves them, so the next read is a full one.
     #[serde(default)]
     pub placed: bool,
+    /// Its own turns below `next` then, in reading order (`turn_digest`). Rows are keyed by
+    /// their turn's place among the part's turns (`reading_key`), so when the turns below `next`
+    /// are not these any more (a turn row came below it) the next read is a full one.
+    #[serde(default)]
+    pub turns: Option<u64>,
 }
 
 impl HistoryMark {
@@ -225,14 +231,14 @@ fn full(db: &HistoryDb, view: &HistoryView) -> Result<HistoryUpdate> {
     let mut files = BTreeSet::new();
     let mut first_prompt = None;
     for (part, segment) in parts(view, &read) {
-        for (turn, items) in turns_of(&segment.turns, &segment.items) {
+        for (rank, (_, items)) in turns_of(&segment.turns, &segment.items).into_iter().enumerate() {
             for item in items {
                 let parsed = Item::parse(item);
                 if part == own {
                     files.extend(parsed.changed_files().iter().cloned());
                     first_prompt = first_prompt.or_else(|| prompt_text(&parsed));
                 }
-                rows.extend(message_rows(item, &parsed, reading_key(part, turn.ordinal, item.ordinal)));
+                rows.extend(message_rows(item, &parsed, reading_key(part, rank, item.ordinal)));
             }
         }
     }
@@ -248,8 +254,28 @@ fn full(db: &HistoryDb, view: &HistoryView) -> Result<HistoryUpdate> {
         last_prompt: last_prompt(&rows),
         files,
         placed: read.own().turns.iter().any(|t| t.placed),
+        turns: Some(turn_digest(&read.own().turns)),
     };
     Ok(HistoryUpdate::Replace { rows, mark })
+}
+
+/// A digest of turns in reading order (FNV-1a over their ids, ordinals and whether placed):
+/// stable across builds, as it is kept in the index.
+fn turn_digest<'a>(turns: impl IntoIterator<Item = &'a HistoryTurn>) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for t in turns {
+        eat(t.turn_id.as_bytes());
+        eat(&[0xff]);
+        eat(&t.ordinal.to_le_bytes());
+        eat(&[u8::from(t.placed)]);
+    }
+    hash
 }
 
 /// The items added or changed at or after `since`, when they only add to the rows `had` stands
@@ -259,12 +285,19 @@ fn append(db: &HistoryDb, view: &HistoryView, since: i64, had: &HistoryMark, pre
     let filter = ItemFilter { types: Some(INDEXED_TYPES), changed_since: Some(since), ..Default::default() };
     let Some(read) = db.read_view(view, filter, false)? else { return Ok(Some(HistoryUpdate::Clear)) };
     let own = read.own();
-    let turns: HashMap<&str, i64> = own.turns.iter().map(|t| (t.turn_id.as_str(), t.ordinal)).collect();
+    // the turns' places: those below `since` are the ones read then (checked next), the others
+    // begin at or after it and come after them
+    let turns: HashMap<&str, usize> = own.turns.iter().enumerate().map(|(rank, t)| (t.turn_id.as_str(), rank)).collect();
     // an earlier item changed, items went missing below `since` (the added ones are counted and
-    // taken by the same `rollout_ordinal >= since`), or a turn has no row now or had none then
-    // (its place is its first item until a row comes)
+    // taken by the same `rollout_ordinal >= since`), a turn has no row now or had none then (its
+    // place is its first item until a row comes), or the turns below `since` are not those read
     let placed = had.placed || own.turns.iter().any(|t| t.placed);
-    if placed || read.own_items != had.items + read.added || own.items.iter().any(|i| i.ordinal < since || !turns.contains_key(i.turn_id.as_str())) {
+    let same_turns = had.turns == Some(turn_digest(own.turns.iter().filter(|t| t.ordinal < since)));
+    if placed
+        || !same_turns
+        || read.own_items != had.items + read.added
+        || own.items.iter().any(|i| i.ordinal < since || !turns.contains_key(i.turn_id.as_str()))
+    {
         return Ok(None);
     }
     let part = view.prefix.len();
@@ -288,6 +321,7 @@ fn append(db: &HistoryDb, view: &HistoryView, since: i64, had: &HistoryMark, pre
     }
     mark.next = read.next;
     mark.items = read.own_items;
+    mark.turns = Some(turn_digest(&own.turns));
     mark.last_key = rows.last().map(|r| r.byte_offset).or(had.last_key);
     mark.prompts += prompts(&rows);
     mark.last_prompt = last_prompt(&rows).or(mark.last_prompt);

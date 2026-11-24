@@ -2144,9 +2144,9 @@ fn revealing_a_session_hidden_by_a_search_clears_the_search(cx: &mut TestAppCont
 /// The answer of the search `seq` comes: hits on these sessions, then the end.
 fn search_answers(cx: &mut TestAppContext, h: &Harness, seq: u64, ids: &[&str]) {
     use crate::search::{RowHit, SearchEvent, SearchSummary};
-    let hit = || std::sync::Arc::new(RowHit { count: 1, label: "user".into(), snippet: "…".into(), ranges: Vec::new() });
+    let hit = || std::sync::Arc::new(RowHit { count: 1, label: "user".into(), snippet: "…".into(), ranges: Vec::new(), at: None });
     let hits = ids.iter().map(|id| (gpui_kit::SharedString::from(id.to_string()), hit())).collect();
-    let summary = SearchSummary { sessions: ids.len(), total_sessions: Some(ids.len()), matches: ids.len(), truncated: false, elapsed: Duration::ZERO };
+    let summary = SearchSummary { sessions: ids.len(), total_sessions: Some(ids.len()), matches: ids.len(), truncated: false, unread: 0, elapsed: Duration::ZERO };
     h.app.update(cx, |app, cx| app.on_search_events(vec![SearchEvent::Hits { seq, hits }, SearchEvent::Done { seq, summary }], cx));
     cx.run_until_parked();
 }
@@ -2239,9 +2239,9 @@ fn revealing_a_session_while_a_typed_query_waits_ends_the_search(cx: &mut TestAp
 /// results and the rest is cut off, as when more than 200 sessions match.
 fn reveal_then_newer_hits(cx: &mut TestAppContext, h: &Harness, id: &str, newer: &[&str]) {
     use crate::search::{RowHit, SearchEvent, SearchSummary};
-    let hit = || std::sync::Arc::new(RowHit { count: 1, label: "user".into(), snippet: "…".into(), ranges: Vec::new() });
+    let hit = || std::sync::Arc::new(RowHit { count: 1, label: "user".into(), snippet: "…".into(), ranges: Vec::new(), at: None });
     let hits: Vec<_> = newer.iter().map(|id| (gpui_kit::SharedString::from(id.to_string()), hit())).collect();
-    let summary = SearchSummary { sessions: hits.len(), total_sessions: None, matches: hits.len(), truncated: true, elapsed: Duration::ZERO };
+    let summary = SearchSummary { sessions: hits.len(), total_sessions: None, matches: hits.len(), truncated: true, unread: 0, elapsed: Duration::ZERO };
     let app = h.app.clone();
     in_window(cx, h, |window, cx| {
         app.update(cx, |app, cx| {
@@ -3330,17 +3330,69 @@ fn picking_a_source_runs_the_search_again(cx: &mut TestAppContext) {
     in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("parse", window, cx)));
     wait_until(cx, &h, "the search", search_done);
     let found = h.app.read_with(cx, listed_sources);
-    assert!(!found.is_empty() && found.iter().all(|(_, codex)| !codex), "{found:?}");
+    let (codex, claude): (Vec<_>, Vec<_>) = found.iter().cloned().partition(|(_, codex)| *codex);
+    // "fix the parser in alpha" is a Codex thread's prompt
+    assert!(!codex.is_empty() && !claude.is_empty(), "both sources are searched: {found:?}");
 
     let seq = h.app.read_with(cx, |app, _| app.search_seq);
     set_source(cx, &h, Source::Codex);
     wait_until(cx, &h, "the search over Codex's threads", |app, _| app.search_seq > seq && app.search_summary.is_some());
-    assert_eq!(h.app.read_with(cx, listed_sources), Vec::<(String, bool)>::new());
+    assert_eq!(h.app.read_with(cx, listed_sources), codex);
 
     let seq = h.app.read_with(cx, |app, _| app.search_seq);
     set_source(cx, &h, Source::Claude);
     wait_until(cx, &h, "the search over Claude's sessions", |app, _| app.search_seq > seq && app.search_summary.is_some());
-    assert_eq!(h.app.read_with(cx, listed_sources), found);
+    assert_eq!(h.app.read_with(cx, listed_sources), claude);
+}
+
+/// The core's Codex fixture `codex_history` (threads read from Codex's thread history database)
+/// as the harness's Codex home.
+fn copy_codex_history(dir: &std::path::Path) {
+    let root = dir.join("codex");
+    copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/codex_history")), &root);
+    for db in ["state_5.sqlite", "thread_history_1.sqlite"] {
+        let conn = rusqlite::Connection::open(root.join(db)).unwrap();
+        if db.starts_with("state") {
+            conn.execute("UPDATE threads SET rollout_path = replace(rollout_path, '/CODEX_HOME', ?1)", [root.to_string_lossy()]).unwrap();
+        }
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+    }
+}
+
+/// R2: what Codex adds to a thread after a scan shows up in the search's results once the next
+/// scan has it: the index's rows in text mode (the search runs again after the scan,
+/// `refresh_search`), the history database's items in regex mode.
+#[gpui_kit::test]
+fn codex_items_added_after_a_scan_show_up_when_the_search_runs_again(cx: &mut TestAppContext) {
+    let h = launch_with(cx, copy_codex_history);
+    wait_until(cx, &h, "the Codex threads", |app, cx| app.table.read(cx).delegate().rows.iter().any(|r| r.is_codex()));
+    let live = codex_key(&format!("019a{:04x}-c0de-7000-8000-{:012x}", 0x49, 0x49));
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("zqxlater", window, cx)));
+    wait_until(cx, &h, "the search", search_done);
+    assert!(h.app.read_with(cx, listed_sources).is_empty());
+
+    let native = SessionId::from_row_key(&live).native().to_string();
+    let conn = rusqlite::Connection::open(h._dir.path().join("codex/thread_history_1.sqlite")).unwrap();
+    let next: i64 = conn.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = ?1", [&native], |r| r.get(0)).unwrap();
+    conn.execute(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal)
+         VALUES (?1, 'l2', 'l2-later', ?2, 1790000009000, '{\"type\":\"agentMessage\",\"id\":\"l2-later\",\"text\":\"zqxlater answer\",\"phase\":\"final_answer\"}', 'agentMessage', ?2)",
+        rusqlite::params![native, next],
+    )
+    .unwrap();
+    conn.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?2 WHERE thread_id = ?1", rusqlite::params![native, next + 1]).unwrap();
+    drop(conn);
+    let scans = h.app.read_with(cx, |app, _| app.scans_done);
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "the scan", |app, _| app.scans_done > scans);
+    wait_until(cx, &h, "the thread among the results", |app, cx| listed_sources(app, cx) == [(live.clone(), true)]);
+    let at = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().hit(&live).and_then(|h| h.at.clone()));
+    assert_eq!(at.map(|a| a.item_id), Some("l2-later".to_string()), "the hit carries the item's address");
+
+    let seq = h.app.read_with(cx, |app, _| app.search_seq);
+    h.app.update(cx, |app, cx| app.toggle_regex(cx));
+    wait_until(cx, &h, "the regex search", |app, _| app.search_seq > seq && app.search_summary.is_some());
+    assert_eq!(h.app.read_with(cx, listed_sources), [(live.clone(), true)]);
 }
 
 /// A `state.json` from before the Source filter restores as All, the rest as it was; a saved

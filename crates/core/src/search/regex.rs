@@ -15,12 +15,13 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
 use super::Highlighted;
+use super::codex::{CodexSearch, ThreadScan, Threads};
 pub(crate) use super::pyjson::stringify;
 use crate::claude::discover::{TranscriptFile, discover_all};
 use crate::claude::parse::{Content, LineKind, RawRecord, classify, map_file, parse_content};
 use crate::claude::paths::ClaudeDir;
 use crate::format::parse_ts;
-use crate::model::SessionId;
+use crate::model::{HistoryView, ItemAddress, SessionId};
 
 /// Files scanned per rayon batch; the limit is checked between batches, so scanning stops
 /// early like the sequential script does.
@@ -114,14 +115,20 @@ pub struct Match {
     /// `thinking`, `tool_use:<name>`, `tool_result`, or empty.
     pub detail: String,
     pub snippet: Snippet,
+    /// A Codex match's logical address (`search::codex`): the item and which of its texts. `None`
+    /// for a Claude transcript's.
+    pub at: Option<ItemAddress>,
 }
 
+/// The matches of one transcript, or of one Codex thread (`ScanTarget::Codex`).
 #[derive(Clone, Debug)]
 pub struct FileMatches {
-    /// The Claude project directory the transcript is in.
+    /// The Claude project directory the transcript is in (empty for a Codex thread).
     pub encoded_dir: String,
     pub session_id: SessionId,
+    /// The transcript; for a Codex thread, the history database it was read from.
     pub path: PathBuf,
+    /// The transcript's mtime; a Codex thread's last update.
     pub mtime_ms: i64,
     /// Matches found in the file (`matches` may hold fewer once the limit is reached).
     pub match_count: usize,
@@ -207,6 +214,19 @@ pub struct SessionScan {
     /// The session cap ended the scan; later transcripts may match as well.
     pub truncated: bool,
     pub cancelled: bool,
+    /// Codex threads skipped: Codex's thread history database could not be read (not there,
+    /// locked, of another layout, or a read of the thread failed).
+    pub unread: usize,
+}
+
+/// What a scan of sessions goes through.
+#[derive(Clone, Debug)]
+pub enum ScanTarget {
+    /// A Claude transcript, read through its bytes.
+    Transcript(TranscriptFile),
+    /// A Codex thread whose conversation is read from Codex's thread history database
+    /// (`SessionSummary::history_view`), its items page by page (`search::codex`).
+    Codex { session_id: SessionId, view: HistoryView, updated_at: i64 },
 }
 
 /// The interactive variant of `search`: every transcript with a match is reported with its
@@ -220,31 +240,64 @@ pub fn scan_sessions(
     cancelled: &(dyn Fn() -> bool + Sync),
     emit: &mut dyn FnMut(Vec<FileMatches>),
 ) -> SessionScan {
+    let targets: Vec<ScanTarget> = files.iter().cloned().map(ScanTarget::Transcript).collect();
+    scan_targets(query, &targets, None, opts, max_sessions, cancelled, emit)
+}
+
+/// `scan_sessions` over Claude's transcripts and Codex's threads, in the order given (batches in
+/// parallel). A Codex thread is read from `codex`'s history database, its items page by page;
+/// `cancelled` is also looked at between its pages, so a long thread stops part-way. A thread
+/// that cannot be read (no `codex`, the database not there or not readable) is skipped and
+/// counted (`SessionScan::unread`); Claude's byte prefilter is for transcripts only.
+pub fn scan_targets(
+    query: &str,
+    targets: &[ScanTarget],
+    codex: Option<&CodexSearch>,
+    opts: &RegexOptions,
+    max_sessions: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    emit: &mut dyn FnMut(Vec<FileMatches>),
+) -> SessionScan {
     let re = compile_query(query, opts.case_sensitive).expect("escaped query always compiles");
+    let threads = codex.map(Threads::new);
+    let scan_one = |target: &ScanTarget| -> Option<Scanned> {
+        if cancelled() {
+            return None;
+        }
+        Some(match target {
+            ScanTarget::Transcript(f) => {
+                let found = search_path(f, &re, opts, 1);
+                Scanned::Hits { count: found.count, matches: found.matches }
+            }
+            ScanTarget::Codex { view, .. } => match &threads {
+                None => Scanned::Unread,
+                Some(threads) => match threads.scan(view, &re, opts, 1, cancelled)? {
+                    ThreadScan::Found(found) => Scanned::Hits { count: found.count, matches: found.matches },
+                    ThreadScan::Gone => Scanned::Hits { count: 0, matches: Vec::new() },
+                    ThreadScan::Unread => Scanned::Unread,
+                },
+            },
+        })
+    };
     let mut out = SessionScan::default();
-    for batch in files.chunks(BATCH) {
-        let results: Vec<Option<Found>> = batch.par_iter().map(|f| if cancelled() { None } else { Some(search_path(f, &re, opts, 1)) }).collect();
+    for batch in targets.chunks(BATCH) {
+        let results: Vec<Option<Scanned>> = batch.par_iter().map(scan_one).collect();
         if cancelled() || results.iter().any(Option::is_none) {
             out.cancelled = true;
             return out;
         }
         out.scanned += batch.len();
-        let mut hits: Vec<FileMatches> = batch
-            .iter()
-            .zip(results.into_iter().flatten())
-            .filter(|(_, found)| found.count > 0)
-            .map(|(f, found)| FileMatches {
-                encoded_dir: f.encoded_dir.clone(),
-                session_id: f.id(),
-                path: f.path.clone(),
-                mtime_ms: f.mtime_ms,
-                match_count: found.count,
-                matches: found.matches,
-            })
-            .collect();
+        let mut hits = Vec::new();
+        for (target, scanned) in batch.iter().zip(results.into_iter().flatten()) {
+            match scanned {
+                Scanned::Hits { count, matches } if count > 0 => hits.push(target_matches(target, threads.as_ref(), count, matches)),
+                Scanned::Hits { .. } => {}
+                Scanned::Unread => out.unread += 1,
+            }
+        }
         let room = max_sessions.saturating_sub(out.sessions);
         let full = hits.len() >= room;
-        out.truncated = hits.len() > room || (full && out.scanned < files.len());
+        out.truncated = hits.len() > room || (full && out.scanned < targets.len());
         hits.truncate(room);
         out.sessions += hits.len();
         out.matches += hits.iter().map(|h| h.match_count).sum::<usize>();
@@ -256,6 +309,26 @@ pub fn scan_sessions(
         }
     }
     out
+}
+
+/// What a scan found in one target.
+enum Scanned {
+    Hits { count: usize, matches: Vec<Match> },
+    Unread,
+}
+
+fn target_matches(target: &ScanTarget, threads: Option<&Threads>, count: usize, matches: Vec<Match>) -> FileMatches {
+    match target {
+        ScanTarget::Transcript(f) => FileMatches { encoded_dir: f.encoded_dir.clone(), session_id: f.id(), path: f.path.clone(), mtime_ms: f.mtime_ms, match_count: count, matches },
+        ScanTarget::Codex { session_id, updated_at, .. } => FileMatches {
+            encoded_dir: String::new(),
+            session_id: session_id.clone(),
+            path: threads.and_then(Threads::path).unwrap_or_default(),
+            mtime_ms: *updated_at,
+            match_count: count,
+            matches,
+        },
+    }
 }
 
 /// Matches of one transcript: all of them counted, the first `keep` built.
@@ -321,7 +394,7 @@ fn search_line(line: &[u8], re: &Regex, opts: &RegexOptions, out: &mut Found) {
             Some(input) => Snippet::ToolUse(render_tool_use(input, re, opts.context)),
             None => Snippet::Text(make_snippet(&piece.text, m.range(), opts.context)),
         };
-        out.matches.push(Match { role: piece.role, timestamp_ms: ts, detail: piece.detail, snippet });
+        out.matches.push(Match { role: piece.role, timestamp_ms: ts, detail: piece.detail, snippet, at: None });
     }
 }
 

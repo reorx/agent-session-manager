@@ -2,9 +2,12 @@
 //! so a search never queues behind a scan or a `Messages` request of the store thread.
 //!
 //! The UI sends the query together with the sessions that pass the current filters (newest
-//! first); text mode asks FTS5, regex mode scans those sessions' transcripts. Every request
-//! supersedes the previous one: `latest` is bumped on send, a running regex scan sees it and
-//! stops, and events of an old `seq` are dropped by the receiver.
+//! first); text mode asks FTS5 (Claude's and Codex's rows alike), regex mode scans those sessions'
+//! transcripts, and a Codex thread's items in Codex's thread history database page by page
+//! (`search::codex`). Every request supersedes the previous one: `latest` is bumped on send, a
+//! running regex scan sees it and stops (between transcripts, and between a thread's pages), and
+//! events of an old `seq` are dropped by the receiver. A Codex hit carries its first match's
+//! logical address (`RowHit::at`).
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -13,10 +16,12 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use agent_session_core::claude::discover::TranscriptFile;
+use agent_session_core::codex::CodexDir;
 use agent_session_core::index::Db;
-use agent_session_core::model::{Provider, SessionId};
+use agent_session_core::model::{HistoryView, ItemAddress, MessageAt, Provider, SessionId};
+use agent_session_core::search::codex::CodexSearch;
 use agent_session_core::search::fts::{self, FtsQuery, FtsRoles};
-use agent_session_core::search::regex::{FileMatches, Match, RegexOptions, RoleSet, Snippet, ToolLineKind, scan_sessions};
+use agent_session_core::search::regex::{FileMatches, Match, RegexOptions, RoleSet, ScanTarget, Snippet, ToolLineKind, scan_targets};
 use agent_session_core::search::{Highlighted, Matcher};
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
@@ -44,8 +49,10 @@ pub enum SearchMode {
 }
 
 /// Label filters offered in regex mode: (label, hint). A piece is kept when its label contains
-/// one of the picked ones, so `tool_use` covers every tool.
-pub const LABELS: [(&str, &str); 8] = [
+/// one of the picked ones, so `tool_use` covers every tool. Claude's tools by name, then Codex's
+/// by item type (`Item::search_texts`: an MCP call is labelled by its own tool, as Claude's are).
+/// A Codex reasoning summary is `thinking`, a tool's output `tool_result`, as Claude's.
+pub const LABELS: [(&str, &str); 11] = [
     ("thinking", "reasoning"),
     ("tool_use", "any tool call"),
     ("tool_use:Bash", ""),
@@ -53,6 +60,9 @@ pub const LABELS: [(&str, &str); 8] = [
     ("tool_use:Edit", ""),
     ("tool_use:Write", ""),
     ("tool_use:Grep", ""),
+    ("tool_use:commandExecution", "Codex command"),
+    ("tool_use:fileChange", "Codex file change"),
+    ("tool_use:webSearch", "Codex web search"),
     ("tool_result", "tool output"),
 ];
 
@@ -112,8 +122,12 @@ pub struct SearchTarget {
     pub session_id: SessionId,
     /// Claude's encoded project directory of the transcript (empty for other providers).
     pub encoded_dir: String,
-    /// `None` for history-only sessions: nothing to scan in regex mode.
+    /// A Claude session's transcript; `None` for history-only sessions and Codex threads.
     pub path: Option<PathBuf>,
+    /// A Codex thread whose conversation is in Codex's thread history database
+    /// (`SessionSummary::history_view`); `None` for Claude's and for Codex rows read elsewhere
+    /// (a deleted thread's prompts, a rollout): a regex scan does not look into those.
+    pub history: Option<HistoryView>,
     pub updated_at: i64,
 }
 
@@ -125,6 +139,9 @@ pub struct RowHit {
     pub label: SharedString,
     pub snippet: SharedString,
     pub ranges: Vec<Range<usize>>,
+    /// A Codex thread's first match: its item and which of its texts (`ItemAddress::part`). The
+    /// reading's anchors (`CodexReading::anchors`) take it to a card and part. `None` for Claude's.
+    pub at: Option<ItemAddress>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +153,9 @@ pub struct SearchSummary {
     pub matches: usize,
     /// More sessions match than `MAX_RESULT_SESSIONS`.
     pub truncated: bool,
+    /// Codex threads a regex scan could not read (Codex's thread history database missing,
+    /// locked or of another layout): left out of the results.
+    pub unread: usize,
     pub elapsed: Duration,
 }
 
@@ -159,11 +179,13 @@ pub struct Searcher {
 }
 
 impl Searcher {
-    pub fn spawn(db_path: PathBuf) -> (Searcher, Receiver<SearchEvent>) {
+    /// A search thread on the index at `db_path`, reading Codex threads from `codex`'s history
+    /// database in regex mode.
+    pub fn spawn(db_path: PathBuf, codex: CodexDir) -> (Searcher, Receiver<SearchEvent>) {
         let (requests, request_rx) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
         let latest = Arc::new(AtomicU64::new(0));
-        let worker = Worker { db_path, db: None, latest: latest.clone(), events: event_tx };
+        let worker = Worker { db_path, db: None, codex: CodexSearch::new(codex), latest: latest.clone(), events: event_tx };
         std::thread::Builder::new()
             .name("asm-search".into())
             .spawn(move || run(worker, request_rx))
@@ -209,11 +231,19 @@ struct Found {
     total_sessions: Option<usize>,
     matches: usize,
     truncated: bool,
+    unread: usize,
 }
 
 impl Found {
     fn summary(self, elapsed: Duration) -> SearchSummary {
-        SearchSummary { sessions: self.sessions, total_sessions: self.total_sessions, matches: self.matches, truncated: self.truncated, elapsed }
+        SearchSummary {
+            sessions: self.sessions,
+            total_sessions: self.total_sessions,
+            matches: self.matches,
+            truncated: self.truncated,
+            unread: self.unread,
+            elapsed,
+        }
     }
 }
 
@@ -221,6 +251,8 @@ struct Worker {
     db_path: PathBuf,
     /// Opened by the first text search: by then the store thread has created the index.
     db: Option<Db>,
+    /// Where a regex scan reads Codex threads (each scan opens its own read-only connections).
+    codex: CodexSearch,
     latest: Arc<AtomicU64>,
     events: Sender<SearchEvent>,
 }
@@ -249,22 +281,28 @@ impl Worker {
             project: None,
             since_ms: None,
             sessions: Some(request.targets.iter().map(|t| t.session_id.clone()).collect()),
-            // Codex threads' text is indexed, but the detail panel cannot show their hits yet:
-            // searched once it can (P2's search task)
-            provider: Some(Provider::Claude),
+            // both sources: the targets are the rows the filters let through
+            provider: None,
             limit: MAX_RESULT_SESSIONS,
         };
         let outcome = fts::search(db, &query)?;
         let hits: Vec<(SharedString, Arc<RowHit>)> = outcome
             .hits
             .iter()
-            .map(|hit| (hit.session_id.row_key().to_string().into(), Arc::new(row_hit(hit.count, hit.first_role.as_str(), &hit.first))))
+            .map(|hit| {
+                let at = match &hit.first_at {
+                    MessageAt::Item(at) => Some(at.clone()),
+                    MessageAt::Offset => None,
+                };
+                (hit.session_id.row_key().to_string().into(), Arc::new(row_hit(hit.count, hit.first_role.as_str(), &hit.first, at)))
+            })
             .collect();
         let found = Found {
             sessions: hits.len(),
             total_sessions: Some(outcome.total_sessions),
             matches: outcome.total_matches,
             truncated: outcome.total_sessions > hits.len(),
+            unread: 0,
         };
         self.events.send_blocking(SearchEvent::Hits { seq: request.seq, hits })?;
         Ok(found)
@@ -272,13 +310,14 @@ impl Worker {
 
     fn regex_scan(&self, request: &SearchRequest) -> Option<Found> {
         let seq = request.seq;
-        let files: Vec<TranscriptFile> = request.targets.iter().filter_map(transcript_of).collect();
+        let targets: Vec<ScanTarget> = request.targets.iter().filter_map(scan_target).collect();
         let events = self.events.clone();
         // the scan checks from rayon's threads; `self` holds the connection and is not `Sync`
         let latest = self.latest.clone();
-        let scan = scan_sessions(
+        let scan = scan_targets(
             &request.query,
-            &files,
+            &targets,
+            Some(&self.codex),
             &request.options.regex_options(),
             MAX_RESULT_SESSIONS,
             &|| latest.load(Ordering::SeqCst) != seq,
@@ -287,16 +326,27 @@ impl Worker {
                 events.send_blocking(SearchEvent::Hits { seq, hits }).ok();
             },
         );
-        (!scan.cancelled).then_some(Found { sessions: scan.sessions, total_sessions: None, matches: scan.matches, truncated: scan.truncated })
+        (!scan.cancelled).then_some(Found {
+            sessions: scan.sessions,
+            total_sessions: None,
+            matches: scan.matches,
+            truncated: scan.truncated,
+            unread: scan.unread,
+        })
     }
 }
 
-/// Only the path is read by the scan; the file's stat fields are the indexer's business. The scan
-/// reads Claude transcripts only so far.
-fn transcript_of(target: &SearchTarget) -> Option<TranscriptFile> {
-    if target.session_id.provider() != Provider::Claude {
-        return None;
+/// What a regex scan reads of a target: a Claude transcript (only its path is read; the file's
+/// stat fields are the indexer's business), a Codex thread's items in the history database;
+/// nothing of a history-only session or a Codex row read elsewhere.
+fn scan_target(target: &SearchTarget) -> Option<ScanTarget> {
+    match target.session_id.provider() {
+        Provider::Claude => transcript_of(target).map(ScanTarget::Transcript),
+        Provider::Codex => Some(ScanTarget::Codex { session_id: target.session_id.clone(), view: target.history.clone()?, updated_at: target.updated_at }),
     }
+}
+
+fn transcript_of(target: &SearchTarget) -> Option<TranscriptFile> {
     Some(TranscriptFile {
         favorite: false,
         encoded_dir: target.encoded_dir.clone(),
@@ -310,16 +360,16 @@ fn transcript_of(target: &SearchTarget) -> Option<TranscriptFile> {
     })
 }
 
-fn row_hit(count: u32, label: &str, snippet: &Highlighted) -> RowHit {
+fn row_hit(count: u32, label: &str, snippet: &Highlighted, at: Option<ItemAddress>) -> RowHit {
     let shown = focus(snippet, SNIPPET_BEFORE, SNIPPET_CHARS);
-    RowHit { count, label: label.to_string().into(), snippet: shown.text.into(), ranges: shown.ranges }
+    RowHit { count, label: label.to_string().into(), snippet: shown.text.into(), ranges: shown.ranges, at }
 }
 
 fn file_hit(file: &FileMatches) -> RowHit {
     let count = file.match_count.min(u32::MAX as usize) as u32;
     match file.matches.first() {
-        Some(first) => row_hit(count, match_label(first), &match_line(first)),
-        None => row_hit(count, "", &Highlighted::default()),
+        Some(first) => row_hit(count, match_label(first), &match_line(first), first.at.clone()),
+        None => row_hit(count, "", &Highlighted::default(), None),
     }
 }
 
@@ -382,11 +432,14 @@ mod tests {
 
     use agent_session_core::claude::paths::ClaudeDir;
     use agent_session_core::index::{Indexer, ListFilter, Order};
+    use agent_session_core::model::SessionSummary;
 
     use super::*;
 
     const S1: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
     const S3: &str = "33333333-aaaa-4bbb-8ccc-000000000003";
+    /// A Codex home no machine has.
+    const NO_CODEX: &str = "/nonexistent/asm-tests/codex";
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -402,18 +455,72 @@ mod tests {
         let claude = ClaudeDir::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/claude"));
         let mut db = Db::open(&db_path).unwrap();
         Indexer::new(claude, None).scan(&mut db, &mut |_| {}).unwrap();
-        let sessions = db.list_sessions(&ListFilter { order: Order::UpdatedDesc, ..Default::default() }).unwrap();
-        let targets = sessions
-            .iter()
-            .map(|s| SearchTarget {
-                session_id: s.id.clone(),
-                encoded_dir: s.encoded_dir.clone().unwrap_or_default(),
-                path: s.locator().record_file().map(std::path::Path::to_path_buf),
-                updated_at: s.updated_at,
-            })
-            .collect();
-        let (searcher, events) = Searcher::spawn(db_path);
+        let targets = targets_of(&db);
+        let (searcher, events) = Searcher::spawn(db_path, CodexDir::new(NO_CODEX));
         Fixture { _dir: dir, searcher, events, targets }
+    }
+
+    /// As `fixture`, with the core's Codex fixture `codex_history` (threads read from Codex's
+    /// thread history database) copied into the temporary directory and indexed too.
+    fn fixture_with_codex() -> (Fixture, CodexDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.sqlite");
+        let codex = copy_codex(&dir.path().join("codex"));
+        let claude = ClaudeDir::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/claude"));
+        let mut db = Db::open(&db_path).unwrap();
+        Indexer::new(claude, None).with_codex(codex.clone()).scan(&mut db, &mut |_| {}).unwrap();
+        let targets = targets_of(&db);
+        assert!(targets.iter().any(|t| t.history.is_some()), "Codex threads read from the history database");
+        let (searcher, events) = Searcher::spawn(db_path, codex.clone());
+        (Fixture { _dir: dir, searcher, events, targets }, codex)
+    }
+
+    /// The core fixture `codex_history` at `to`: its rollout paths pointing into the copy, its
+    /// databases in WAL mode as Codex leaves them.
+    fn copy_codex(to: &std::path::Path) -> CodexDir {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                match entry.file_type().unwrap().is_dir() {
+                    true => copy(&entry.path(), &to.join(entry.file_name())),
+                    false => drop(std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap()),
+                }
+            }
+        }
+        copy(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/codex_history")), to);
+        for db in ["state_5.sqlite", "thread_history_1.sqlite"] {
+            let conn = rusqlite::Connection::open(to.join(db)).unwrap();
+            if db.starts_with("state") {
+                conn.execute("UPDATE threads SET rollout_path = replace(rollout_path, '/CODEX_HOME', ?1)", [to.to_string_lossy()]).unwrap();
+            }
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+        }
+        CodexDir::new(to)
+    }
+
+    fn target_of(s: &SessionSummary) -> SearchTarget {
+        SearchTarget {
+            session_id: s.id.clone(),
+            encoded_dir: s.encoded_dir.clone().unwrap_or_default(),
+            path: s.locator().record_file().map(std::path::Path::to_path_buf),
+            history: s.history_view(),
+            updated_at: s.updated_at,
+        }
+    }
+
+    /// Every session of the index, newest first, as the table hands them to a search.
+    fn targets_of(db: &Db) -> Vec<SearchTarget> {
+        db.list_sessions(&ListFilter { order: Order::UpdatedDesc, ..Default::default() }).unwrap().iter().map(target_of).collect()
+    }
+
+    fn codex_hits(hits: &[(SharedString, Arc<RowHit>)]) -> Vec<(String, Arc<RowHit>)> {
+        hits.iter().filter(|(id, _)| id.starts_with("codex:")).map(|(id, h)| (id.to_string(), h.clone())).collect()
+    }
+
+    fn main_thread() -> String {
+        // gen_fixtures.py, history_threads: R_MAIN
+        format!("codex:019a{:04x}-c0de-7000-8000-{:012x}", 0x41, 0x41)
     }
 
     fn regex(scope: ScopeSet) -> SearchOptions {
@@ -538,10 +645,78 @@ mod tests {
         assert!(f.searcher.cancel() > old + 1, "every search and every cancel moves the sequence on");
     }
 
+    /// Codex threads are searched with Claude's sessions in both modes, and a Codex hit carries
+    /// its first match's logical address: text mode from the index, regex mode from Codex's
+    /// thread history database, where the Tools scope reaches commands and their output.
+    #[test]
+    fn codex_threads_are_searched_in_both_modes_and_their_hits_carry_the_first_match_s_address() {
+        let (f, _codex) = fixture_with_codex();
+        let first = ItemAddress { turn_id: "t1".into(), item_id: "u1".into(), part: 0 };
+        let (hits, _) = run(&f, "解析器", SearchOptions::default(), f.targets.clone());
+        assert!(hits.iter().any(|(id, h)| id.as_ref() == S3 && h.at.is_none()), "Claude's hit, without an address");
+        let codex = codex_hits(&hits);
+        let main = codex.iter().find(|(id, _)| *id == main_thread()).expect("the main thread");
+        assert_eq!((main.1.count, main.1.label.as_ref(), main.1.at.as_ref()), (2, "user", Some(&first)));
+        assert_eq!(marked(&main.1), ["解析器"]);
+
+        let (hits, _) = run(&f, "解析器", regex(ScopeSet::default()), f.targets.clone());
+        let regex_codex = codex_hits(&hits);
+        assert_eq!(regex_codex.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), codex.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), "the same threads");
+        let main = regex_codex.iter().find(|(id, _)| *id == main_thread()).unwrap();
+        assert_eq!((main.1.count, main.1.label.as_ref(), main.1.at.as_ref()), (2, "user", Some(&first)));
+
+        assert!(codex_hits(&run(&f, r"cat [ab]\.txt", regex(ScopeSet::default()), f.targets.clone()).0).is_empty(), "tool text needs the Tools scope");
+        let (hits, _) = run(&f, r"cat [ab]\.txt", regex(everything()), f.targets.clone());
+        let main = codex_hits(&hits).into_iter().find(|(id, _)| *id == main_thread()).unwrap();
+        assert_eq!((main.1.count, main.1.label.as_ref()), (2, "tool_use:commandExecution"));
+        assert_eq!(main.1.snippet.as_ref(), "$ cat b.txt");
+        assert_eq!(main.1.at.as_ref().map(|a| a.item_id.as_str()), Some("cmd-b"));
+        let (hits, _) = run(&f, "contents of", regex(everything()), f.targets.clone());
+        let main = codex_hits(&hits).into_iter().find(|(id, _)| *id == main_thread()).unwrap();
+        assert_eq!((main.1.label.as_ref(), main.1.at.as_ref().map(|a| a.part)), ("tool_result", Some(2)));
+    }
+
+    /// The Codex tool labels pick Codex's calls by their item type; an MCP call goes by its own
+    /// tool's name, which `tool_use` covers.
+    #[test]
+    fn the_codex_tool_labels_pick_codex_calls() {
+        let (f, _codex) = fixture_with_codex();
+        for label in ["tool_use:commandExecution", "tool_use:fileChange", "tool_use:webSearch"] {
+            assert!(LABELS.iter().any(|(l, _)| *l == label), "{label} is offered");
+            let only = SearchOptions { labels: vec![label.into()], ..regex(ScopeSet::default()) };
+            let (hits, _) = run(&f, ".", only, f.targets.clone());
+            assert!(!hits.is_empty() && hits.iter().all(|(id, h)| id.starts_with("codex:") && h.label == label), "{label}: {hits:?}");
+        }
+        let any = SearchOptions { labels: vec!["tool_use".into()], ..regex(ScopeSet::default()) };
+        let (hits, _) = run(&f, "parser bug", any, f.targets.clone());
+        let main = codex_hits(&hits).into_iter().find(|(id, _)| *id == main_thread()).unwrap();
+        assert_eq!(main.1.label.as_ref(), "tool_use:search_issues");
+    }
+
+    /// A regex scan cannot read Codex's thread history database (here: not a database any
+    /// more): the Codex threads are counted in the summary, Claude's sessions are found as
+    /// ever, and nothing fails. A Codex row read elsewhere (no history view) is not scanned.
+    #[test]
+    fn codex_threads_a_scan_cannot_read_are_counted_and_the_rest_is_found() {
+        let (f, codex) = fixture_with_codex();
+        let threads = f.targets.iter().filter(|t| t.history.is_some()).count();
+        let (_, summary) = run(&f, "parser", regex(ScopeSet::default()), f.targets.clone());
+        assert_eq!(summary.unread, 0);
+        let path = codex.root().join("thread_history_1.sqlite");
+        std::fs::write(&path, b"not a database, not even close to one").unwrap();
+        let (hits, summary) = run(&f, "parser", regex(ScopeSet::default()), f.targets.clone());
+        assert_eq!(summary.unread, threads);
+        assert_eq!(hits.iter().map(|(id, _)| id.as_ref()).collect::<Vec<_>>(), [S1]);
+
+        let elsewhere: Vec<SearchTarget> = f.targets.iter().cloned().map(|t| SearchTarget { history: None, ..t }).collect();
+        let (hits, summary) = run(&f, "parser", regex(ScopeSet::default()), elsewhere);
+        assert_eq!((hits.len(), summary.unread), (1, 0), "only Claude's transcript is scanned");
+    }
+
     #[test]
     fn a_missing_index_is_reported_and_the_next_search_still_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let (searcher, events) = Searcher::spawn(dir.path().join("nope.sqlite"));
+        let (searcher, events) = Searcher::spawn(dir.path().join("nope.sqlite"), CodexDir::new(NO_CODEX));
         let seq = searcher.search("x y z".into(), SearchOptions::default(), Vec::new());
         assert!(matches!(events.recv_blocking().unwrap(), SearchEvent::Failed { seq: s, .. } if s == seq));
         let seq = searcher.search("xyz".into(), regex(ScopeSet::default()), Vec::new());
@@ -557,17 +732,15 @@ mod tests {
         let db_path = PathBuf::from(std::env::var("ASM_BENCH_DB").expect("ASM_BENCH_DB points to an index"));
         let queries = std::env::var("ASM_BENCH_QUERIES").unwrap_or_else(|_| "session table,搜索,ab,罕见,的".into());
         let db = Db::open_read_only(&db_path).unwrap();
-        let sessions = db.list_sessions(&ListFilter { order: Order::UpdatedDesc, ..Default::default() }).unwrap();
-        let targets: Vec<SearchTarget> = sessions
-            .iter()
-            .map(|s| SearchTarget {
-                session_id: s.id.clone(),
-                encoded_dir: s.encoded_dir.clone().unwrap_or_default(),
-                path: s.locator().record_file().map(std::path::Path::to_path_buf),
-                updated_at: s.updated_at,
-            })
-            .collect();
-        let (searcher, events) = Searcher::spawn(db_path);
+        let mut targets = targets_of(&db);
+        // `ASM_BENCH_SOURCE=claude|codex`: only that source's sessions (both by default)
+        match std::env::var("ASM_BENCH_SOURCE").as_deref() {
+            Ok("claude") => targets.retain(|t| t.session_id.provider() == Provider::Claude),
+            Ok("codex") => targets.retain(|t| t.session_id.provider() == Provider::Codex),
+            _ => {}
+        }
+        let codex = std::env::var_os("ASM_BENCH_CODEX").map_or_else(|| CodexDir::new(NO_CODEX), CodexDir::new);
+        let (searcher, events) = Searcher::spawn(db_path, codex);
         let f = Fixture { _dir: tempfile::tempdir().unwrap(), searcher, events, targets };
         let timed = |query: &str, options: SearchOptions| {
             let runs: Vec<String> = (0..5)

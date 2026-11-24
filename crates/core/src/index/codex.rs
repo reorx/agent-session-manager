@@ -102,6 +102,16 @@ pub struct CodexScanReport {
     pub write: Duration,
 }
 
+impl CodexScanReport {
+    /// The scan changed the index's Codex rows: a thread's row, or the message rows of its
+    /// conversation (read in full, appended to, cleared). What Codex added to a conversation
+    /// changes no thread row, but a search of the index finds it.
+    pub fn changed(&self) -> bool {
+        let c = &self.conversations;
+        self.written + self.removed > 0 || (!self.superseded && c.full + c.appended + c.cleared > 0)
+    }
+}
+
 /// How often the index's Codex rows were written, and the Codex ledger recorded in, before a
 /// scan read Codex's files.
 #[derive(Clone, Copy)]

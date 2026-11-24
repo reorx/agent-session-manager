@@ -40,7 +40,7 @@ tags:
 >   - 行上的输入条数、首末输入、改过的文件在算指纹前从记号写上。
 >   - `Db::clear_all` 清空 `codex_history`。
 > - **按来源计数**：`messages_counted` 索引加了 `address` 列，`Db::stats_for(Some(provider))` 只数那个来源的消息，仍只读索引（`the_message_count_reads_its_own_index_and_never_the_rows`）。
-> - **按来源搜索**：`FtsQuery::provider` 按来源过滤，`asm search-old --index` 和 app 这一期都只搜 Claude。
+> - **按来源搜索**：`FtsQuery::provider` 按来源过滤，`asm search-old --index` 只搜 Claude；app 从 cdx-p2-search 起两种来源都搜（`provider: None`），命中带第一个命中的逻辑地址（`SessionHit::first_at`）。
 > - **schema 13（返工 r1）**：
 >   - 类型列为空串的条目按 JSON 的类型进索引，和阅读、导出一致；
 >   - 记号里 fork 的每个祖先部分存 `PartState`（祖先的投影、基点前的条目数和回合数），祖先基点前的条目被改时 fork 整条重读；
@@ -52,8 +52,12 @@ tags:
 > - **schema 15（返工 r3）**：
 >   - 表里没有、或序号不是整数的回合，补在它序号最小的有效条目处，不管这次读的是哪些类型；
 >   - 记号多存 `placed`：自己的部分有补出的回合时，下次整条重读。
+> - **schema 16（cdx-p2-search，D9）**：
+>   - 回合的顺序统一成（序号、补出的在前、回合 ID）（`HistoryTurn::order`），索引、阅读、导出、正则扫描共用；
+>   - 阅读顺序键的中段从回合序号换成回合在这一部分里的位次，同序号的两个回合的行不再交错；
+>   - 记号多存 `turns`：旧 `next` 之前自己的回合的摘要，回合行在那之前多了或少了就整条重读（位次会变）。
 >
-> 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`，行为测试见 `crates/core/tests/codex_history.rs`。
+> 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7、§8，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`、`../sessions/2026-11-24-cdx-p2-search.md`，行为测试见 `crates/core/tests/codex_history.rs`、`codex_search.rs`。
 >
 > **本文是开工前的设计稿，以下两处不要照着写**：§7.2 的 Rust 记录类型用了 `#[serde(tag)]`，实际实现是"大结构体 + `Option` 字段 + 按 `type` 匹配"，因为 `&RawValue` 不能放在 tag 之下；§2.1 提到的 closure 通道与 `Arc<Mutex<Connection>>` 都没有采用，线程划分、事件顺序和搜索连接的现状在 [运行时架构](app-architecture.md)。§2 的选型论证（为什么不用 tantivy、redb）仍然有效。
 

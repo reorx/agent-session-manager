@@ -308,6 +308,7 @@ impl SessionTableDelegate {
                 session_id: r.session_id.clone(),
                 encoded_dir: r.encoded_dir.as_deref().unwrap_or_default().to_string(),
                 path: r.transcript_path.clone(),
+                history: r.codex.as_ref().and_then(|s| s.history_view()),
                 updated_at: r.updated_at,
             })
             .collect()
@@ -713,7 +714,7 @@ mod tests {
     }
 
     fn hit(count: u32) -> Arc<RowHit> {
-        Arc::new(RowHit { count, label: "user".into(), snippet: "…".into(), ranges: Vec::new() })
+        Arc::new(RowHit { count, label: "user".into(), snippet: "…".into(), ranges: Vec::new(), at: None })
     }
 
     fn keys(d: &SessionTableDelegate) -> Vec<String> {
