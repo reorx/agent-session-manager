@@ -66,7 +66,7 @@ tags:
 1. `messages.kind` 继续用 prompt / reply / thinking / other：`userMessage` 是 prompt，`agentMessage` 是 reply，`reasoning` 的摘要是 thinking，真实用户回合、首末预览与搜索共用这个判定。Codex 的锚点是逻辑地址（回合 ID、条目 ID、条目内的段序号），和 Claude 的字节偏移显式区分；`messages` 表为此加地址类型和逻辑地址列。FTS 使用 ASM 的 `messages.id`，点击命中由线程、回合、条目、段解析；重扫使位置失效时重新匹配。
 2. 索引的增量：历史库每条线程有 `thread_history_projection_state.next_rollout_ordinal`，条目有 `updated_at_ordinal`。索引存下每条线程上次读到的序号，只读之后新增或更新过的条目；序号回退或线程在投影表里消失时，整条线程重读。
 3. UI 文本搜索走 `search/fts.rs`，不变。正则走 `app/src/search.rs` 的会话流（core `regex::scan_targets`，两种来源按会话分批并行），CLI 的 `search/sessions.rs` 与 `search/scan.rs` 仍分别处理索引与工具扫描（这一期只答 Claude）。搜索请求带 Codex 行的历史库视图，Codex 线程在 core `search/codex.rs` 里按范围分两条路（决定 19）：
-   - **不带 Tools 范围**：读 ASM 索引里这条线程的 `messages` 行（prompt、reply、thinking，fork 含前缀），行之后、Codex 投影里还没进索引的条目从历史库按序号分页补读，接在行后面。行只在它们仍是「现在读历史库会得到的结果」时才用：索引读的是同一个视图、没有补出的回合、fork 的祖先部分没变，索引读到的序号之前自己的条目数相同、没有条目在那之后改过、回合也相同（`index::codex_history::current_rows`），Codex 的投影也没有退到这个序号之前；补读时遇到属于旧回合的迟到条目也算不成立。不成立、或索引里没有这条线程时，整条线程改读历史库，结果不变，只是慢。真实数据上 693 条线程全部走索引行，7 个查询的结果与读历史库逐条相同。
+   - **不带 Tools 范围**：读 ASM 索引里这条线程的 `messages` 行（prompt、reply、thinking，fork 含前缀），行之后、Codex 投影里还没进索引的条目从历史库按序号分页补读，接在行后面。行只在它们仍是「现在读历史库会得到的结果」时才用：索引读的是同一个视图、没有补出的回合、fork 的祖先部分没变，索引读到的序号之前自己的条目数相同、没有条目在那之后改过、回合也相同（`index::codex_history::current_rows`），Codex 的投影也没有退到这个序号之前；补读时遇到属于旧回合的迟到条目也算不成立。不成立、索引里没有这条线程、或查索引出错（如重建前后缺表）时，整条线程改读历史库，结果不变，只是慢。真实数据上 693 条线程全部走索引行，7 个查询的结果与读历史库逐条相同。
    - **带 Tools 范围**：工具条目不进索引，仍按线程从历史库分页读 `item_json` 再匹配。
    
    两条路都在页与页之间看取消，命中带逻辑地址，顺序是阅读顺序。读不了历史库、或历史库已没有这条线程的计入「读不了」。Claude 的字节预过滤不用于 Codex。app 的固定工具标签加上 Codex 的条目类型。

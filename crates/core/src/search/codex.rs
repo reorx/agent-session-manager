@@ -4,9 +4,10 @@
 //! Without the Tools scope (decision 19) a thread is searched in ASM's index: its message rows
 //! (prompts, replies and thinking, a fork's prefix included, in reading order) when they are what a
 //! read of Codex's history database gives now below the ordinal the index read the thread to
-//! (`index::codex_history::current_rows`), then the items Codex added since, read from the history
-//! database. When the rows may not be that (the index has none of the thread, an earlier item or
-//! turn changed, a late item belongs to an earlier turn), or with the Tools scope (tool items are
+//! (`index::codex_history::indexed_rows`, then `current_rows`), then the items Codex added since,
+//! read from the history database. When the rows may not be that (the index has none of the
+//! thread, or a query of it fails; an earlier item or turn changed, a late item belongs to an
+//! earlier turn), or with the Tools scope (tool items are
 //! not in the index), the thread is read from the history database part by part (a fork's
 //! ancestors' below its base, then its own below the projection's next ordinal:
 //! `HistoryDb::view_parts`, as the reader has them), page by page in ordinal order
@@ -42,7 +43,7 @@ use crate::codex::conversation::{open_history, unavailable};
 use crate::codex::history::{HistoryDb, HistoryItem, ItemFilter, PartRead};
 use crate::codex::items::{Item, SearchText};
 use crate::index::Db;
-use crate::index::codex_history::current_rows;
+use crate::index::codex_history::{current_rows, indexed_rows};
 use crate::model::{HistoryView, ItemAddress, MessageAt, MessageRow, SessionId, TextKind, Unreadable};
 
 /// Items a page by default: a page of user input and replies is well under a megabyte, one of
@@ -339,7 +340,10 @@ fn search_rows(
     if types.is_empty() {
         return Ok(Some(Outcome::Found(ThreadMatches::default())));
     }
-    let Some(current) = current_rows(index, db, id, view)? else { return Ok(None) };
+    // the index is optional (S7 of review-search-r1.md): rows it cannot give, because a query of
+    // it failed (its tables missing around a rebuild), are read from the history database
+    let Ok(Some(indexed)) = indexed_rows(index, id, view) else { return Ok(None) };
+    let Some(current) = current_rows(db, view, indexed)? else { return Ok(None) };
     let own = bounds.parts.last().expect("a view has the thread's own part");
     // the projection went back below where the index read: the rows have items a read has not
     let Some(next) = own.below.filter(|next| *next >= current.since) else { return Ok(None) };
@@ -353,7 +357,9 @@ fn search_rows(
     // item: its place is among them)
     let mut added: Ranked<Place> = Ranked::new(keep.saturating_sub(rows.best.len()));
     let mut turns = TurnPlaces::new(db, &view.thread, Some(next));
-    let filter = ItemFilter { after: Some(current.since - 1), below: Some(next), types: Some(types), ..Default::default() };
+    // from `since` on; at the lowest ordinal there is nothing below it to leave out (S6 of
+    // review-search-r1.md: a damaged projection at i64::MIN must not overflow)
+    let filter = ItemFilter { after: current.since.checked_sub(1), below: Some(next), types: Some(types), ..Default::default() };
     let mut late = false;
     let done = pages(db, &view.thread, filter, page, cancelled, |item| {
         if current.turns.contains(&item.turn_id) {

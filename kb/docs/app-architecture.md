@@ -258,7 +258,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 
 - **文本模式**：两种来源都查全文索引，不再按来源过滤。Codex 的命中带第一个命中的逻辑地址（`SessionHit::first_at` → `RowHit::at`）
 - **正则模式**：Claude 读 transcript（字节预过滤 + 解析）。Codex 线程在 core `search::codex` 里分两条路（决定 19），不用 Claude 的字节预过滤：
-  - 不带 Tools：读本索引里这条线程的 `messages` 行（`Searcher::spawn` 把索引路径交给 `CodexSearch::with_index`），再从历史库补读索引之后 Codex 新加的条目。索引行跟历史库对不上时（索引落后、旧条目或回合变了、索引里没有这条线程），这条线程改读历史库，结果不变。规则见 [Codex 数据格式](codex-session-data-format.md) §8.2
+  - 不带 Tools：读本索引里这条线程的 `messages` 行（`Searcher::spawn` 把索引路径交给 `CodexSearch::with_index`），再从历史库补读索引之后 Codex 新加的条目。索引行跟历史库对不上时（索引落后、旧条目或回合变了、索引里没有这条线程），或查索引出错（重建前后缺表），这条线程改读历史库，结果不变，不计入读不了。规则见 [Codex 数据格式](codex-session-data-format.md) §8.2
   - 带 Tools：从历史库按页读条目（每页 512 条，各自一条短查询），SQL 取全部类型
   
   命中按阅读顺序排（先祖先段、再回合在段内的位置 `HistoryTurn::order`、再条目和段），所以表格里的第一个命中就是对话里第一个能看到的、也是索引给的第一个命中。`RowHit::at` 是它的逻辑地址

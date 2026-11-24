@@ -785,6 +785,71 @@ fn a_projection_behind_the_index_is_read_from_the_history_database() {
     assert!(before.count > 2, "the rows had the later items");
 }
 
+/// A scan of `targets` as comparable values: the batches, the match count, the threads unread.
+fn scan_of(targets: &[ScanTarget], source: &CodexSearch, query: &str) -> (Vec<(String, usize, Vec<Match>)>, usize, usize) {
+    let mut seen = Vec::new();
+    let scan = scan_targets(query, targets, Some(source), &opts(false), 200, &|| false, &mut |b| seen.extend(b));
+    (emitted(&seen), scan.matches, scan.unread)
+}
+
+/// S6 of `review-search-r1.md` (decision 18: a damaged thread does not stop a search): Codex's
+/// projection of a thread at an extreme ordinal (the lowest an SQLite integer holds, the highest),
+/// indexed so. Without the Tools scope the thread finds what a read of the history database finds
+/// in it, and the thread next to it in the same batch is found as before.
+#[test]
+fn a_projection_at_an_extreme_ordinal_neither_stops_the_scan_nor_hides_the_next_thread() {
+    for extreme in [i64::MIN, i64::MAX] {
+        let h = Home::new();
+        let live = r_live();
+        h.history().execute("UPDATE thread_history_projection_state SET next_rollout_ordinal = ?1 WHERE thread_id = ?2", rusqlite::params![extreme, live]).unwrap();
+        let db = h.index();
+        for scope in text_scopes() {
+            assert_eq!(h.found(&db, &live, "^", &scope), h.read_through(&db, &live, "^", &scope), "{extreme} {:?}", scope.roles);
+        }
+        let targets = [codex_target(&db, &live), codex_target(&db, &r_main())];
+        let indexed = scan_of(&targets, &h.indexed(), "live|parser|^");
+        assert_eq!(indexed, scan_of(&targets, &CodexSearch::new(h.codex.clone()), "live|parser|^"), "{extreme}");
+        let main = SessionId::codex(&r_main()).row_key().to_string();
+        assert!(indexed.0.iter().any(|(key, ..)| *key == main), "{extreme}: the thread next to it is found");
+        assert_eq!(indexed.2, 0, "{extreme}");
+    }
+}
+
+/// S7 of `review-search-r1.md`: an index the scan opens but cannot query (around a rebuild its
+/// tables may be missing: the marks', the rows', all of them) is passed over. Every thread is read
+/// from the history database: the same matches at the same addresses, none unread. Only a history
+/// database that cannot be read counts its threads unread, with the index as without it.
+#[test]
+fn an_index_that_cannot_be_queried_is_passed_over_for_the_history_database() {
+    let h = Home::new();
+    let db = h.index();
+    let targets: Vec<ScanTarget> = with_history().iter().map(|id| codex_target(&db, id)).collect();
+    let query = "parser|answer|^";
+    let direct = scan_of(&targets, &CodexSearch::new(h.codex.clone()), query);
+    assert_eq!((direct.0.len(), direct.2), (targets.len(), 0));
+    for (name, damage) in [("no marks", Some("DROP TABLE codex_history;")), ("no rows", Some("DROP TABLE messages;")), ("no tables", None)] {
+        let path = h.sb.tmp.path().join(format!("index-{}.sqlite", name.replace(' ', "-")));
+        match damage {
+            Some(sql) => {
+                rusqlite::Connection::open(h.sb.db_path()).unwrap().execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+                rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            }
+            None => std::fs::write(&path, b"").unwrap(),
+        }
+        let source = CodexSearch::new(h.codex.clone()).with_index(path);
+        assert_eq!(scan_of(&targets, &source, query), direct, "{name}");
+        for id in with_history() {
+            for q in ["解析器", "^"] {
+                assert_eq!(source.thread(&SessionId::codex(&id), &view(&db, &id), q, &opts(false)), Ok(h.read_through(&db, &id, q, &opts(false))), "{name}: {q:?} in {id}");
+            }
+        }
+    }
+    let lock = Locked::on(&h.codex.root().join("thread_history_1.sqlite"));
+    let locked = scan_of(&targets, &h.indexed(), query);
+    drop(lock);
+    assert_eq!((locked.0.len(), locked.2), (0, targets.len()), "the history database locked: unread, index or not");
+}
+
 /// A thread the index has no rows of (not read yet; its rows cleared, as after `codex delete` or a
 /// rebuild) is read from the history database. One the history database no longer has is counted
 /// unread although the index still has its rows (S3).

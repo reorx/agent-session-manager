@@ -11,11 +11,12 @@ tags:
 
 ## 协调者摘要（cdx-p2-search）
 
-- **结果**：完成，含返工 r1（「十」）。core `search/codex.rs` 做 Codex 正则扫描，命中带逻辑地址，页间可取消。不带 Tools 时读本索引里这条线程的 `messages` 行，索引之后的条目从历史库补读，行与历史库对不上就整条读历史库（决定 19）。带 Tools 按页读历史库。app 的文本、正则两种模式都搜到 Codex 行。D9 已修，schema 16（r1 没改 schema）。
-- **S1 已修，这是 Claude 卡片的行为变化（「十」10.2 单列）**：卡片按整段文字的匹配选窗口，跨截断处的命中整段显示并标出，比窗口长的、只有空匹配的也有标记。Claude 的导出、`asm` 输出、Matches 列不变：两版 138 条命令逐字节相同，命中数相同，Python 比对在冻结副本上 21 组一轮全过。S2、S3、S4 都做了。
+- **结果**：完成，含返工 r1（「十」）和 r2（「十一」）。core `search/codex.rs` 做 Codex 正则扫描，命中带逻辑地址，页间可取消。不带 Tools 时读本索引里这条线程的 `messages` 行，索引之后的条目从历史库补读；行与历史库对不上、或查索引出错，就整条读历史库（决定 19）。带 Tools 按页读历史库。app 的文本、正则两种模式都搜到 Codex 行。D9 已修，schema 16（r1、r2 没改 schema）。
+- **Claude 卡片的行为变化（「十」10.2、「十一」11.3 单列）**：卡片按整段原文的匹配选窗口。跨截断处的命中整段显示并标出；放得进窗口的长命中少留前文，也整段显示；比窗口长的从窗口开头标起；只有空匹配的标一个字符。Claude 的导出、`asm` 输出、Matches 列不变：r1、r2 各比一次，138 条命令两版逐字节相同；r1 时 Python 比对在冻结副本上 21 组一轮全过。
+- **r2**：S6（投影序号 `i64::MIN` 时 panic）、S7（查索引出错把健康线程计为读不了）、S5（放得进窗口的匹配被截尾）都修了，各有在 76fd6bf 上失败的测试。
 - **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-search.md`）。
-- **证据**：`$E` = `tmp/2026-11-23-codex-integration/cdx-p2-search/evidence/`，第一轮 `01`–`10`，r1 `11`–`21`。Python 比对在 `../parity-*`，r1 的在 `../parity-r1-*`。
-- **测试**：`make test` 934 通过（core 605、app 329），0 失败，17 ignored。r1 新增 15 个测试，名字见「十」10.5。它们在 ef0c056 上失败或编译不过；7 处变异各有测试抓到。
+- **证据**：`$E` = `tmp/2026-11-23-codex-integration/cdx-p2-search/evidence/`，第一轮 `01`–`10`，r1 `11`–`21`，r2 `22`–`26`。Python 比对在 `../parity-*`，r1 的在 `../parity-r1-*`。
+- **测试**：`make test` 937 通过（core 608、app 329），0 失败，17 ignored。r1、r2 新增和改过的测试见 10.5、11.4；r1、r2 共 9 处变异各有测试抓到。
 - **R4（r1 后，`codex-fz`）**：
   - 不带 Tools：热缓存 43–46 ms，第一次读 96–119 ms，磁盘实读约 52 MB。第一轮是 218–233 ms、0.78 s。
   - 带 Tools：热缓存 385–422 ms，第一次读 1.04 s，按决定 19 留到 P4。
@@ -426,6 +427,74 @@ app 的测试是接线之后写的，所以用变异检查补红（`$E/03-red-ap
 - **规格** `conversation-search.md`：按实现改写了「接到现有入口」第 3 条和「正则搜索的速度」两处正文，勾选没动。
 - **清理**：按字面路径删掉了这次建的冷读克隆 `cold-r1/`、两个导出树的 target、`red-ef0c056/`、Claude-only 索引，以及 r1 比对目录里的索引。冻结副本没动。
 
+## 十一、返工 r2
+
+复核报告是 `../cdx-p2-review/review-search-r1.md`，复现材料在同目录 `search-r1/`。S1–S4 与决定 19 的路径复核通过。S6 阻断；S5、S7 由协调者降为建议。三项都做了，代价都小。r2 的证据是 `$E/22`–`26`。
+
+### 11.1 S6：投影序号取极值时不 panic（决定 18）
+
+- **原因**：补读尾部时，排他下界写成了 `current.since - 1`。记号的 since 是 `i64::MIN` 时：
+  - debug 构建溢出 panic，panic 从 rayon 的线程扫描里冒出，整次扫描中断；
+  - release 构建回绕成 `i64::MAX`，尾部一条都读不到，但行照样用。
+- **改法**：用 `checked_sub(1)`。since 是最小值时下界为「没有」，从头读；since 之前本来就没有条目可排除，所以语义不变。没选「无效水位交回历史库」：`i64::MIN` 是合法整数，历史库路径对它也给出结果（复核实测 `Ok(0)`），两条路结果相同，不需要特殊情况。
+- **测试** `a_projection_at_an_extreme_ordinal_neither_stops_the_scan_nor_hides_the_next_thread`：把 live 线程的投影设为 `i64::MIN`、`i64::MAX`，再建索引。
+  - 4 个不带 Tools 的范围下，结果与读历史库相同；
+  - 同一批的 main 线程照常找到，整批结果与不带索引的扫描相同，`unread` 为 0。
+- Codex 的搜索、索引记号、历史库读取里，没有别的对序号做加减的地方（grep 过）。
+
+### 11.2 S7：查索引出错时改读历史库
+
+- **原因**：`current_rows` 把查索引和查历史库放在一个函数里。查索引的 SQL 错误（如缺 `codex_history` 表）经 `?` 冒出，和历史库读不了混在一起计入 `unread`。
+- **改法**：拆成两个函数。
+  - `index::codex_history::indexed_rows` 只读索引：一个读事务里取记号和消息行。
+  - `current_rows` 只读历史库，做 r1 的那几项核对。
+  - `search_rows` 里 `indexed_rows` 出错，就当作「索引没有可信的行」，整条线程读历史库。`current_rows` 和之后补读的错误仍是历史库的错误，照旧计 `unread`。
+- **测试** `an_index_that_cannot_be_queried_is_passed_over_for_the_history_database`：
+  - 三种坏索引（缺 `codex_history`、缺 `messages`、空库文件）各扫一遍 8 条线程。批次、命中地址、片段、计数都与不带索引的扫描相同，`unread` 为 0；
+  - 逐线程调 `CodexSearch::thread`，结果与读历史库相同；
+  - 历史库被锁时，带着索引也是 8 条都计 `unread`。
+- **没做**：一次扫描里索引出错一次后不再试。缺表时每条线程的查询立刻失败，代价很小；索引是 WAL，读不用等写，锁也不是问题。
+
+### 11.3 S5：放得进窗口的匹配整段显示
+
+- **原因**：窗口移动时固定留 200 字前文。复核的反例是 500 字之后接一个 2900 字的匹配：200 + 2900 超过 3000，匹配的末尾 100 字被截掉。
+- **改法**（`Marked::new`）：前文留 `min(200, 窗口 − 匹配长度)` 字，按字符数算，不按字节。
+  - 放得进窗口的匹配都整段显示；
+  - 比窗口长的匹配，窗口从它的开头开始（r1 是前面留 200 字），标到窗口末尾；
+  - 短匹配和原来一样留 200 字。
+- **测试**：
+  - 新增 `a_match_that_fits_the_window_is_shown_whole_wherever_it_starts`：复核的反例显示 100 字前文和整个匹配；恰好 3000 字的匹配前面不留字；中文再测一组；短匹配仍留 200 字。
+  - 改了 `a_match_longer_than_the_window_is_marked_as_far_as_it_is_shown`：比窗口长的匹配，窗口从匹配开头开始；加了中文一组，查范围落在字符边界上。
+- **又一处 Claude 卡片的显示变化**，接在 r1 的 10.2 之后：
+  - 比窗口长的命中，原来前面有 200 字上下文，现在没有，命中占满窗口；
+  - 长到留不下 200 字前文的命中，原来被截尾，现在整段显示。
+- **Claude 不变的证据**：
+  - 用 76fd6bf 和本版的 `asm` 跑 r1 证据 19 的那 138 条命令，stdout、stderr、退出码逐字节相同（`$E/25-r2-claude-asm-diff.txt`）。脚本 `claude-diff-r1.py` 改成了从参数取两版的 `asm` 和索引，命令没变。
+  - 扫描的计数和片段不走 `Marked::new`，守护测试 `a_tool_output_across_the_cut_is_counted_once_and_exported_as_before` 照常通过。
+  - Python 比对这轮没重跑。任务卡对卡片窗口的改动只要求 19 那套命令；导出和 `asm` 已逐字节相同。
+
+### 11.4 测试（红 → 绿）
+
+| 测试 | 管什么 | 在 76fd6bf 上 |
+|---|---|---|
+| `codex_search.rs` `a_projection_at_an_extreme_ordinal_neither_stops_the_scan_nor_hides_the_next_thread` | S6 | panic：`attempt to subtract with overflow`（`search/codex.rs:356`） |
+| `codex_search.rs` `an_index_that_cannot_be_queried_is_passed_over_for_the_history_database` | S7 | 失败：缺 `codex_history` 时 8 条线程全计 `unread`，结果是 `([], 0, 8)` |
+| `conversation.rs` `a_match_that_fits_the_window_is_shown_whole_wherever_it_starts` | S5 | 失败：前文 200 字，匹配缺末尾 |
+| `conversation.rs` `a_match_longer_than_the_window_is_marked_as_far_as_it_is_shown`（改） | S5 | 失败：窗口前面留了 200 字 |
+
+- **红**：在 76fd6bf 的源码上（只改了测试文件）跑这四个测试，`$E/22-r2-red-on-76fd6bf.txt`。**绿**：改后 `$E/23-r2-green.txt`。
+- **变异检查**（`$E/24-r2-mutations.txt`）：r1 的 7 处，加上 r2 的 2 处（S6 改回 `since - 1`，S7 改回 `?`）。9 处各至少让一个测试失败，跑完都还原了。拆分 `current_rows` 之后，r1 的 7 处仍各有测试抓到。
+- **`make test`**（`$E/26-r2-make-test.txt`）：937 通过（core 608、app 329），0 失败，17 ignored。
+- **R4 没重量**：这轮没改搜索路径的读法，任务卡也说不用。
+
+### 11.5 文档与清理
+
+- `kb/docs/codex-session-data-format.md` §8.2：卡片标记的窗口规则；查索引出错时改读历史库、不计读不了；极值序号。
+- `kb/docs/app-architecture.md`「两种来源」和 `kb/docs/data-layer-design.md`：查索引出错也改读历史库。
+- `kb/docs/product-prd.md`「搜索命中」一条：窗口规则。这是功能描述，不是状态表。
+- 规格 `conversation-search.md`「接到现有入口」第 3 条加上「查索引出错」，勾选没动。
+- 清理：按字面路径删了这轮的 Claude-only 索引和 76fd6bf 的 `asm` 副本。
+
 ## 交给协调者
 
 1. **`kb/known-issues.md`**：按决定 19 记入「带 Tools 范围的 Codex 正则第一次读约 1.0 s」，即历史库的页不在系统缓存里时，`解析器` 要 1.04 s（「十」10.4）。P4 的性能验收再看。档 3 不做。
@@ -436,4 +505,4 @@ app 的测试是接线之后写的，所以用变异检查补红（`$E/03-red-ap
    - 「结构」：`search/` 加上 `codex.rs`。
    - 「各功能要先知道的事」：更新关于搜索的说法。可以加一句：卡片按整段原文的匹配选截断窗口（S1）。
 5. **`kb/docs/product-prd.md` 的状态表**，以及 `conversation-search.md` 的勾选：「量正则搜索并定方案」可以勾上，结果写在规格正文和本文「四」「十」。
-6. **Claude 卡片的行为变化**（S1，「十」10.2）：是否写进下次发版说明由你定。Claude 的导出、`asm` 输出、Matches 列都没变。
+6. **Claude 卡片的行为变化**（S1，「十」10.2；S5，「十一」11.3）：是否写进下次发版说明由你定。Claude 的导出、`asm` 输出、Matches 列都没变。

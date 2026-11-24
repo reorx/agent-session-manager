@@ -168,9 +168,31 @@ fn a_hit_across_the_cut_moves_the_cut_and_is_shown_whole() {
     let m = Marked::new(&inside, RESULT_CHARS, Some(&Matcher::regex("needle", true)));
     assert!(!m.moved && m.hits.len() == 1 && &m.text[m.hits[0].clone()] == "needle");
 }
-/// A match longer than the window is marked from its start as far as the window shows it; the
-/// window begins 200 characters ahead of it when it does not end in the first window. Matches the
-/// cut ends in are marked up to it.
+/// A match that fits the window but does not end in the first one is shown whole, however far
+/// into the text it starts and however long it is: the window keeps up to 200 characters ahead of
+/// it, fewer when the match needs the room (S5 of `review-search-r1.md`: 500 characters, then a
+/// 2900-character match, showed only 2800 of it). Characters, not bytes, are counted.
+#[test]
+fn a_match_that_fits_the_window_is_shown_whole_wherever_it_starts() {
+    let shown = |text: &str, query: &str| {
+        let m = Marked::new(text, RESULT_CHARS, Some(&Matcher::regex(query, true)));
+        assert!(m.moved);
+        assert_eq!(m.hits.len(), 1, "{query}");
+        (m.text[..m.hits[0].start].to_string(), m.text[m.hits[0].clone()].to_string(), m.text[m.hits[0].end..].to_string())
+    };
+    let (before, hit, _) = shown(&format!("{}{}", "p".repeat(500), "A".repeat(2900)), "A+");
+    assert_eq!((before, hit), (format!("…{}", "p".repeat(100)), "A".repeat(2900)));
+    let (before, hit, after) = shown(&format!("{}{}{}", "p".repeat(500), "A".repeat(RESULT_CHARS), "q".repeat(10)), "A+");
+    assert_eq!((before.as_str(), hit, after.as_str()), ("…", "A".repeat(RESULT_CHARS), "…"), "exactly the window: no room ahead");
+    let (before, hit, _) = shown(&format!("{}{}", "中".repeat(500), "文".repeat(2900)), "文+");
+    assert_eq!((before, hit), (format!("…{}", "中".repeat(100)), "文".repeat(2900)));
+    // a short one keeps the 200 characters ahead of it
+    let (before, hit, _) = shown(&format!("{}needle{}", "中".repeat(RESULT_CHARS - 3), "b".repeat(40)), "needle");
+    assert_eq!((before, hit.as_str()), (format!("…{}", "中".repeat(200)), "needle"));
+}
+/// A match longer than the window is marked from its start as far as the window shows it; when it
+/// does not end in the first window, the window begins at it. Matches the cut ends in are marked
+/// up to it.
 #[test]
 fn a_match_longer_than_the_window_is_marked_as_far_as_it_is_shown() {
     let whole = "x".repeat(3435);
@@ -181,8 +203,11 @@ fn a_match_longer_than_the_window_is_marked_as_far_as_it_is_shown() {
     let m = Marked::new(&later, RESULT_CHARS, Some(&Matcher::regex("x{3100}", true)));
     assert!(m.moved);
     assert_eq!(m.hits.len(), 1);
-    assert_eq!(&m.text[..m.hits[0].start], format!("…{}", "a".repeat(200)));
+    assert_eq!(&m.text[..m.hits[0].start], "…", "the window begins at the match");
     assert_eq!(m.hits[0].end, m.text.len() - '…'.len_utf8(), "marked up to the cut");
+    let wide = format!("{}{}", "中".repeat(500), "文".repeat(3400));
+    let m = Marked::new(&wide, RESULT_CHARS, Some(&Matcher::regex("文{3100}", true)));
+    assert_eq!((&m.text[..m.hits[0].start], &m.text[m.hits[0].clone()]), ("…", "文".repeat(RESULT_CHARS).as_str()));
     let words = format!("{} needle needle", "a".repeat(RESULT_CHARS - 10));
     let m = Marked::new(&words, RESULT_CHARS, Some(&Matcher::regex("needle", true)));
     assert!(!m.moved);

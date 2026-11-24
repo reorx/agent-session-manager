@@ -35,18 +35,22 @@ pub fn conversation_from_history(prompts: &[HistoryPrompt], matcher: Option<&Mat
 impl Marked {
     /// At most `cap` characters of `text`, its matches marked. The matches are those of the whole
     /// text, as a scan finds them (S1 of `review-search.md`): when the first one does not end in
-    /// the first `cap` characters, the window begins `HIT_LEAD_CHARS` ahead of it, so a match
-    /// across the cut is shown whole; one longer than the window, and one the cut ends in, are
-    /// marked as far as they are shown. A text the matcher matches only with empty matches (`^`,
-    /// `x*`) is marked at the first of them, one character (the one before it at the end), so a
-    /// text a scan counts always shows a mark; an empty text has none.
+    /// the first `cap` characters, the window begins ahead of it by `HIT_LEAD_CHARS`, or by what
+    /// is left of the window after the match when that is less (S5 of `review-search-r1.md`), so
+    /// a match that fits the window is shown whole; one longer than the window begins it. Matches
+    /// the cut ends in are marked as far as they are shown. A text the matcher matches only with
+    /// empty matches (`^`, `x*`) is marked at the first of them, one character (the one before it
+    /// at the end), so a text a scan counts always shows a mark; an empty text has none.
     pub fn new(text: &str, cap: usize, matcher: Option<&Matcher>) -> Self {
         let chars = text.chars().count();
         let lines = text.lines().count();
         let initial_end = text.char_indices().nth(cap).map_or(text.len(), |(i, _)| i);
         let first = matcher.and_then(|m| first_mark(m.re(), text));
         let start = first.as_ref().filter(|(r, _)| r.end > initial_end).map_or(0, |(r, _)| {
-            text[..r.start].char_indices().rev().nth(HIT_LEAD_CHARS - 1).map_or(0, |(i, _)| i)
+            match HIT_LEAD_CHARS.min(cap.saturating_sub(text[r.clone()].chars().count())) {
+                0 => r.start,
+                lead => text[..r.start].char_indices().rev().nth(lead - 1).map_or(0, |(i, _)| i),
+            }
         });
         let end = text[start..].char_indices().nth(cap).map_or(text.len(), |(i, _)| start + i);
         let mut shown = String::new();

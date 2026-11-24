@@ -371,28 +371,38 @@ pub(crate) struct CurrentRows {
     pub turns: HashSet<String>,
 }
 
-/// The index's rows of thread `id`, when they are what a read of the history database gives now
-/// below the ordinal the index read its own items to: the index read the same view, no turn of its
-/// own was placed (rows keyed by a placed turn move when its row comes), the fork's ancestors'
-/// parts are as read (`HistoryDb::check_prefix`), and below that ordinal its own items are as many
-/// as read, none of them changed since (`ItemFilter::changed_since`), and its turns are those read
-/// (`HistoryMark::turns`). `None` when they may not be, or the index has none of it (not read yet,
-/// cleared): the history database is to be read instead. Mark and rows come from one read
-/// transaction of the index.
-pub(crate) fn current_rows(index: &Db, history: &HistoryDb, id: &SessionId, view: &HistoryView) -> Result<Option<CurrentRows>> {
-    let (mark, rows) = {
-        let tx = index.conn.unchecked_transaction()?;
-        let data: Option<String> =
-            index.conn.prepare_cached("SELECT data FROM codex_history WHERE session_id = ?1")?.query_row([id.row_key()], |r| r.get(0)).optional()?;
-        let Some(mark) = data.and_then(|d| serde_json::from_str::<HistoryMark>(&d).ok()) else { return Ok(None) };
-        if mark.view != *view || mark.placed || mark.turns.is_none() || mark.next.is_none() {
-            return Ok(None);
-        }
-        let rows = index.messages(id)?;
-        tx.commit()?;
-        (mark, rows)
-    };
-    let since = mark.next.expect("looked at above");
+/// What the index has of a thread for a search: its mark and its message rows.
+pub(crate) struct IndexedRows {
+    mark: HistoryMark,
+    rows: Vec<MessageRow>,
+}
+
+/// The index's mark and rows of thread `id`, from one read transaction of the index; only the
+/// index is read. `None` when the index has none of it (not read yet, cleared), or read another
+/// view of it, or a mark the rows cannot stand on (a turn of its own placed: rows keyed by it move
+/// when its row comes; an older mark without the turns' digest or the ordinal read to).
+pub(crate) fn indexed_rows(index: &Db, id: &SessionId, view: &HistoryView) -> Result<Option<IndexedRows>> {
+    let tx = index.conn.unchecked_transaction()?;
+    let data: Option<String> =
+        index.conn.prepare_cached("SELECT data FROM codex_history WHERE session_id = ?1")?.query_row([id.row_key()], |r| r.get(0)).optional()?;
+    let Some(mark) = data.and_then(|d| serde_json::from_str::<HistoryMark>(&d).ok()) else { return Ok(None) };
+    if mark.view != *view || mark.placed || mark.turns.is_none() || mark.next.is_none() {
+        return Ok(None);
+    }
+    let rows = index.messages(id)?;
+    tx.commit()?;
+    Ok(Some(IndexedRows { mark, rows }))
+}
+
+/// The rows `indexed` holds, when they are what a read of the history database gives now below
+/// the ordinal the index read its own items to; only the history database is read. The fork's
+/// ancestors' parts are as read (`HistoryDb::check_prefix`), and below that ordinal its own items
+/// are as many as read, none of them changed since (`ItemFilter::changed_since`), and its turns
+/// are those read (`HistoryMark::turns`). `None` when they may not be: the history database is to
+/// be read instead.
+pub(crate) fn current_rows(history: &HistoryDb, view: &HistoryView, indexed: IndexedRows) -> Result<Option<CurrentRows>> {
+    let IndexedRows { mark, rows } = indexed;
+    let since = mark.next.expect("indexed_rows keeps marks with one");
     if !view.prefix.is_empty() && matches!(history.check_prefix(view, &mark.prefix, &history.projections()?)?, PrefixCheck::Changed) {
         return Ok(None);
     }
