@@ -42,8 +42,26 @@ pub fn read_transcript(dir: &CodexDir, view: &HistoryView) -> Result<TranscriptE
     Ok(transcript_of(&view.thread, &read_all(dir, view)?))
 }
 
+/// A range of numbered turns from the same sequence as the full export.
+pub fn read_transcript_turns(dir: &CodexDir, view: &HistoryView, range: crate::transcript::TurnRange) -> anyhow::Result<TranscriptExport> {
+    let read = read_all(dir, view)?;
+    let assembled = assemble(&read);
+    let total = assembled.entries.iter().filter_map(|entry| match entry {
+        Entry::Card(card) => card.number,
+        Entry::Compact(_) => None,
+    }).last().unwrap_or(0);
+    let past = if range.first > total { Some(range.first) } else { range.last.filter(|last| *last > total) };
+    if let Some(turn) = past {
+        anyhow::bail!("turn {turn} is beyond the last turn ({total})");
+    }
+    Ok(render_transcript(&view.thread, assembled, Some(range)))
+}
+
 /// Every item of `view`, or why it cannot be read.
 fn read_all(dir: &CodexDir, view: &HistoryView) -> Result<ThreadRead, Unreadable> {
+    if view.snapshot.is_some() {
+        return super::snapshot::read(view).map_err(super::snapshot::unreadable);
+    }
     let db = open_history(dir)?;
     db.read_view(view, ItemFilter::default(), true).map_err(unavailable)?.ok_or(Unreadable::Gone)
 }
@@ -104,10 +122,16 @@ fn build_conversation(read: &ThreadRead, marks: Marks<'_>) -> Conversation {
 /// The compact export of a read: each numbered turn's input, the tools of each card, its final
 /// answer or a note that none was recorded.
 pub fn transcript_of(thread: &str, read: &ThreadRead) -> TranscriptExport {
-    let assembled = assemble(read);
+    render_transcript(thread, assemble(read), None)
+}
+
+fn render_transcript(thread: &str, assembled: Assembled, range: Option<crate::transcript::TurnRange>) -> TranscriptExport {
     let mut text = format!("<transcript session_id=\"{}\">\n\n", crate::transcript::xml_attribute(thread));
     for entry in &assembled.entries {
         let Entry::Card(card) = entry else { continue };
+        if range.is_some_and(|range| !card.number.is_some_and(|n| range.contains(n))) {
+            continue;
+        }
         if card.number.is_some() {
             crate::transcript::write_body(&mut text, "user", &card.prompt);
         } else if card.steps.is_empty() && card.reply.is_none() {

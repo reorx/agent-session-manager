@@ -17,7 +17,7 @@ use std::sync::Arc;
 use agent_session_core::claude::paths::{ClaudeDir, home_dir};
 use agent_session_core::codex::CodexDir;
 use agent_session_core::favorites;
-use agent_session_core::model::{Carrier, Reader, ResumeBlocker, SessionSummary};
+use agent_session_core::model::{Carrier, ExportSource, Reader, ResumeBlocker, SessionSummary};
 pub use agent_session_core::session::resume_command;
 use agent_session_core::session::codex_resume_command;
 use gpui_kit::component::WindowExt;
@@ -25,7 +25,6 @@ use gpui_kit::*;
 
 use crate::AppRoot;
 use crate::model::SessionRow;
-use crate::store::ExportSource;
 
 pub const TRANSCRIPT_GONE: &str = "The transcript is gone";
 pub const NO_ID: &str = "This session has no ID";
@@ -35,7 +34,6 @@ pub const FAVORITE_ONLY: &str = "Only the favorite copy is left; restoring from 
 pub const NO_FOLDER: &str = "The project folder no longer exists";
 /// What the reader thread answers for a mismatched session identity and content source.
 pub const UNSUPPORTED: &str = "Sessions of this source cannot be read or exported here yet";
-pub const CODEX_NO_FAVORITE: &str = "Favoriting Codex sessions comes in a later version";
 /// Finder: Codex deleted the thread, only its prompts are left.
 pub const CODEX_DELETED: &str = "Codex deleted this thread; its record file is gone";
 /// Finder: the rollout is in none of the places Codex keeps it.
@@ -101,15 +99,14 @@ pub fn available(row: &SessionRow, original_exists: bool, dir_exists: bool) -> S
 }
 
 /// What Codex thread `s` allows. `dir_exists`: its working directory is there; `rollout`: where
-/// its rollout is now (`CodexDir::locate_rollout`), `None` when it is nowhere. Resume is
-/// core's command or core's reason; a command for a thread whose rollout this check found gone
-/// since the scan is `NoRecord` (Codex cannot resume it; Finder is greyed out by the same
-/// finding), core's own reasons staying the more precise ones. TXT can be exported whenever
-/// the locator provides the history database view.
+/// its rollout is now (`CodexDir::locate_rollout`), `None` when it is nowhere. Resume
+/// requires a live rollout. Finder uses the snapshot directory for a favorite.
 pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<PathBuf>, codex: &CodexDir) -> SessionActions {
     let command = codex_resume_command(s, dir_exists, codex).and_then(|command| if rollout.is_some() { Ok(command) } else { Err(ResumeBlocker::NoRecord) });
     let cwd = s.cwd.as_deref().filter(|c| !c.is_empty());
-    let reveal = match (&rollout, s.locator().carrier) {
+    let locator = s.locator();
+    let reveal_path = locator.snapshot().and_then(|_| locator.reveal_path()).map(Path::to_path_buf).or(rollout);
+    let reveal = match (&reveal_path, locator.carrier) {
         (Some(_), _) => Ok(()),
         (None, Carrier::History) => reason(CODEX_DELETED),
         (None, _) => reason(CODEX_NO_ROLLOUT),
@@ -119,16 +116,17 @@ pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<Pat
         Some(_) if !dir_exists => reason(NO_FOLDER),
         Some(_) => Ok(()),
     };
+    let export: Availability = if locator.can_export() { Ok(()) } else { Err(locator.unreadable().map_or_else(|| UNSUPPORTED.into(), |why| why.reason()).into()) };
     SessionActions {
-        favorite: reason(CODEX_NO_FAVORITE),
+        favorite: export.clone(),
         copy_resume: command.as_ref().map(|_| ()).map_err(|blocker| blocker.reason().into()),
         copy_id: Ok(()),
         reveal,
         folder: open_folder.is_ok().then(|| cwd.map(PathBuf::from)).flatten(),
         open_folder,
-        export: s.locator().unreadable().map_or(Ok(()), |why| Err(why.reason().into())),
+        export,
         resume: command.ok(),
-        reveal_path: rollout,
+        reveal_path,
     }
 }
 
@@ -198,7 +196,7 @@ pub struct HideProject {
 
 impl AppRoot {
     /// The row an action is for, with what it allows as things are on disk now.
-    fn action_target(&self, id: Option<&str>, cx: &App) -> Option<(Arc<SessionRow>, SessionActions)> {
+    pub(crate) fn action_target(&self, id: Option<&str>, cx: &App) -> Option<(Arc<SessionRow>, SessionActions)> {
         let row = match id {
             Some(id) => self.table.read(cx).delegate().rows.iter().find(|r| r.id == id).cloned(),
             None => self.selected.clone(),
@@ -331,10 +329,12 @@ impl AppRoot {
 }
 
 pub(crate) fn export_source(row: &SessionRow) -> Option<ExportSource> {
+    if let Some(summary) = &row.codex {
+        return summary.locator().export_source();
+    }
     match row.reader {
         Reader::Transcript => row.transcript_path.clone().map(ExportSource::Transcript),
-        Reader::CodexHistory => row.codex_history_view().map(ExportSource::Codex),
-        Reader::History | Reader::Unsupported => None,
+        _ => None,
     }
 }
 
@@ -422,11 +422,11 @@ mod tests {
     #[test]
     fn a_codex_thread_resumes_in_its_working_directory_quoted() {
         let a = available_codex(&thread(), true, Some(ROLLOUT.into()), &codex_dir());
-        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
+        assert_eq!(enabled(&a), [true, true, true, true, true, true]);
         assert_eq!(a.resume.as_deref(), Some(r"codex resume -C '/Users/me/My Code/O'\''Brien' 019a0001-c0de-7000-8000-000000000001"));
         assert_eq!(a.reveal_path.as_deref(), Some(Path::new(ROLLOUT)), "Finder shows the rollout where it is now");
         assert_eq!(a.folder.as_deref(), Some(Path::new("/Users/me/My Code/O'Brien")), "the project folder is the working directory");
-        assert_eq!((a.export, a.favorite), (Ok(()), no(CODEX_NO_FAVORITE)));
+        assert_eq!((a.export, a.favorite), (Ok(()), Ok(())));
         // a Codex home of its own is named on the command line
         let other = available_codex(&thread(), true, Some(ROLLOUT.into()), &CodexDir::new("/tmp/codex home").with_home(Path::new("/Users/me")));
         assert!(other.resume.unwrap().starts_with("CODEX_HOME='/tmp/codex home' codex resume -C "));
@@ -453,7 +453,7 @@ mod tests {
         let gone = available_codex(&thread(), false, Some(ROLLOUT.into()), &dir);
         assert_eq!(gone.copy_resume, no(&ResumeBlocker::DirectoryGone.reason()));
         assert_eq!(gone.open_folder, no(NO_FOLDER));
-        assert_eq!(enabled(&gone), [false, false, true, true, false, true]);
+        assert_eq!(enabled(&gone), [true, false, true, true, false, true]);
 
         let mut no_cwd = thread();
         no_cwd.cwd = None;
@@ -465,7 +465,7 @@ mod tests {
         fork.codex.as_mut().unwrap().resume_blocker = Some(ResumeBlocker::ForkAncestorMissing { ancestor: ancestor.clone() });
         let a = available_codex(&fork, true, Some(ROLLOUT.into()), &dir);
         assert_eq!(a.copy_resume, no(&ResumeBlocker::ForkAncestorMissing { ancestor }.reason()));
-        assert_eq!(enabled(&a), [false, false, true, true, true, true], "Finder, the folder and export still work");
+        assert_eq!(enabled(&a), [true, false, true, true, true, true], "Finder, the folder and export still work");
 
         let mut no_record = thread();
         no_record.codex.as_mut().unwrap().resume_blocker = Some(ResumeBlocker::NoRecord);
@@ -509,7 +509,7 @@ mod tests {
         let codex = CodexDir::new(&home);
 
         let a = check(&row, &claude, &codex);
-        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
+        assert_eq!(enabled(&a), [true, true, true, true, true, true]);
         assert_eq!(a.reveal_path, Some(compressed.clone()));
         assert!(a.resume.unwrap().contains(&format!("-C '{}'", cwd.display().to_string().replace('\'', r"'\''"))));
 

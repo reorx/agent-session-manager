@@ -11,6 +11,7 @@
 //! Codex), `usage-codex` (the Usage view with Source = Codex). `ASM_AUTOPLAY_SESSION` (a native
 //! id prefix) picks the thread of the first two steps.
 //! `ASM_CODEX_AUTOPLAY=read` exercises reading, search, a fork gap, history and TXT export.
+//! `favorite-save` saves a selected thread. `favorite-open` reads its snapshot.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,8 +27,11 @@ type Step = Box<dyn FnOnce(&mut AppRoot, &mut Window, &mut Context<AppRoot>) -> 
 
 impl AppRoot {
     pub(crate) fn codex_autoplay(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
-        if std::env::var("ASM_CODEX_AUTOPLAY").as_deref() == Ok("read") {
-            return self.codex_read_autoplay(window, cx);
+        match std::env::var("ASM_CODEX_AUTOPLAY").as_deref() {
+            Ok("read") => return self.codex_read_autoplay(window, cx),
+            Ok("favorite-save") => return self.codex_favorite_autoplay(true, window, cx),
+            Ok("favorite-open") => return self.codex_favorite_autoplay(false, window, cx),
+            _ => {}
         }
         let session = std::env::var("ASM_AUTOPLAY_SESSION").ok().filter(|v| !v.is_empty());
         let steps: Vec<(&str, Step)> = vec![
@@ -161,6 +165,58 @@ impl AppRoot {
                 cx.background_executor().timer(Duration::from_millis(1500)).await;
             }
             println!("autoplay-codex: done");
+        })
+    }
+
+    fn codex_favorite_autoplay(&self, save: bool, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        let session = std::env::var("ASM_AUTOPLAY_SESSION").unwrap_or_default();
+        let query = std::env::var("ASM_AUTOPLAY_QUERY").unwrap_or_default();
+        let export = std::env::var_os("ASM_AUTOPLAY_EXPORT").map(PathBuf::from);
+        cx.spawn_in(window, async move |this, cx| {
+            if session.is_empty() || !autoplay_wait(&this, cx, 6000, |this, _| matches!(this.index_status, IndexStatus::Idle(_)) && !this.scan_in_flight).await {
+                println!("autoplay-codex-favorite: failed waiting for the index or session id");
+                return;
+            }
+            let selected = this.update(cx, |this, cx| {
+                this.set_detail_tab(DetailTab::Conversation, cx);
+                this.tour_select(|row, actions| row.session_id.native() == session && row.favorite != save && actions.export.is_ok(), cx)
+            });
+            if !matches!(selected, Ok(true)) || !autoplay_wait(&this, cx, 200, |this, _| this.detail.has_conversation()).await {
+                println!("autoplay-codex-favorite: failed opening {session}");
+                return;
+            }
+            if save {
+                this.update_in(cx, |_, window, cx| window.dispatch_action(Box::new(crate::ToggleFavorite), cx)).ok();
+            }
+            if !autoplay_wait(&this, cx, 600, |this, _| {
+                this.detail_settled() && this.detail.has_conversation() && this.detail.actions.export.is_ok()
+                    && this.selected.as_ref().is_some_and(|row| row.favorite && row.codex_history_view().is_some_and(|view| view.snapshot.is_some()))
+            }).await {
+                println!("autoplay-codex-favorite: failed loading snapshot {session}");
+                return;
+            }
+            println!("autoplay-codex-favorite: {}", if save { "saved" } else { "opened" });
+            if let Some(destination) = export {
+                if destination.exists() {
+                    println!("autoplay-codex-favorite: failed export destination exists");
+                    return;
+                }
+                this.update_in(cx, |this, window, cx| this.export_transcript_to(None, Some(destination.clone()), window, cx)).ok();
+                if !autoplay_wait(&this, cx, 200, |_, _| destination.metadata().is_ok_and(|m| m.len() > 0)).await {
+                    println!("autoplay-codex-favorite: failed export");
+                    return;
+                }
+                println!("autoplay-codex-favorite: exported");
+            }
+            if !query.is_empty() {
+                this.update_in(cx, |this, window, cx| this.set_query(&query, window, cx)).ok();
+                if !autoplay_wait(&this, cx, 200, |this, _| !this.search_pending && this.detail_settled() && this.detail.hit_position().is_some()).await {
+                    println!("autoplay-codex-favorite: failed search");
+                    return;
+                }
+                println!("autoplay-codex-favorite: searched");
+            }
+            println!("autoplay-codex-favorite: done");
         })
     }
 

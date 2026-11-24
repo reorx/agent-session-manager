@@ -320,9 +320,26 @@ fn web_search(m: &Members) -> Tool {
     Tool { name: "webSearch".into(), arg: one_line(&query), fields: field("query", &query), output: Some(results.join("\n\n")), ..Default::default() }
 }
 
+pub(crate) fn related_threads(item: &HistoryItem) -> Vec<String> {
+    if !matches!(item.item_type.as_str(), "" | "collabAgentToolCall" | "subAgentActivity") {
+        return Vec::new();
+    }
+    let Some(m) = members(&item.json) else { return Vec::new() };
+    let kind = if item.item_type.is_empty() { text(&m, "type").unwrap_or_default() } else { item.item_type.clone() };
+    match kind.as_str() {
+        "collabAgentToolCall" => receivers(&m),
+        "subAgentActivity" => text(&m, "agentThreadId").into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn receivers(m: &Members) -> Vec<String> {
+    raws(m, "receiverThreadIds").into_iter().filter_map(|raw| serde_json::from_str(raw.get()).ok()).collect()
+}
+
 fn collab(m: &Members) -> Tool {
     let tool = text(m, "tool").unwrap_or_default();
-    let receivers: Vec<String> = raws(m, "receiverThreadIds").into_iter().filter_map(|raw| serde_json::from_str(raw.get()).ok()).collect();
+    let receivers = receivers(m);
     let mut fields = field("tool", &tool);
     fields.extend(field("receiverThreadIds", &receivers.join(", ")));
     fields.extend(field("prompt", &text(m, "prompt").unwrap_or_default()));

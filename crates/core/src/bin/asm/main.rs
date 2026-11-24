@@ -223,14 +223,16 @@ impl Refresh {
 
 impl App {
     fn indexer(&self) -> Result<Indexer> {
-        let favorites = agent_session_core::config::favorites_dir(&self.db_path)?.join("claude");
+        let favorites = agent_session_core::config::favorites_dir(&self.db_path)?;
         Ok(self.indexer_with_favorites(favorites))
     }
 
     /// The indexer of Claude's sessions with their favorites in `favorites`, and of the Codex
     /// threads of `ASM_CODEX_DIR` / `CODEX_HOME` / `~/.codex`.
     fn indexer_with_favorites(&self, favorites: PathBuf) -> Indexer {
-        Indexer::new(self.claude.clone(), Some(ClaudeDir::new(favorites))).with_codex(agent_session_core::codex::CodexDir::from_env())
+        Indexer::new(self.claude.clone(), Some(ClaudeDir::new(favorites.join("claude"))))
+            .with_codex(agent_session_core::codex::CodexDir::from_env())
+            .with_codex_favorites(favorites)
     }
 
     /// The index. Opening fails when the index needs building while another process writes it:

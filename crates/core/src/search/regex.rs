@@ -329,10 +329,11 @@ enum Scanned {
 fn target_matches(target: &ScanTarget, threads: Option<&Threads>, count: usize, matches: Vec<Match>) -> FileMatches {
     match target {
         ScanTarget::Transcript(f) => FileMatches { encoded_dir: f.encoded_dir.clone(), session_id: f.id(), path: f.path.clone(), mtime_ms: f.mtime_ms, match_count: count, matches },
-        ScanTarget::Codex { session_id, updated_at, .. } => FileMatches {
+        ScanTarget::Codex { session_id, updated_at, view } => FileMatches {
             encoded_dir: String::new(),
             session_id: session_id.clone(),
-            path: threads.and_then(Threads::path).unwrap_or_default(),
+            path: view.snapshot.as_ref().map(|snapshot| snapshot.path.clone())
+                .or_else(|| threads.and_then(Threads::path)).unwrap_or_default(),
             mtime_ms: *updated_at,
             match_count: count,
             matches,

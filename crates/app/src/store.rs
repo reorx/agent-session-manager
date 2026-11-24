@@ -30,9 +30,9 @@ use agent_session_core::claude::conversation::{conversation_from_history, read_c
 use agent_session_core::claude::history::history_prompts;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::claude::model_catalog::ModelCatalog;
-use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side};
+use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side, snapshot};
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
-use agent_session_core::model::{Conversation, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::model::{Conversation, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
 use anyhow::{Result, anyhow, ensure};
@@ -48,6 +48,7 @@ use crate::search::CodexScope;
 pub enum StoreRequest {
     Favorite(SessionId),
     Unfavorite(SessionId),
+    UnfavoriteConfirmed { id: SessionId, generation: String },
     SetFavoritesDir(Option<PathBuf>),
     /// An incremental scan. `quiet` ones (automatic) show nothing until they are through (no
     /// `Progress`, `Session`s after the commit) and give up without a `Failed` when another
@@ -82,6 +83,7 @@ pub enum StoreEvent {
     /// could not be parsed and were left out, or what went wrong.
     Exported { dest: PathBuf, result: Result<usize, String> },
     FavoriteChanged { id: String, favorite: bool },
+    ConfirmCodexUnfavorite { id: SessionId, generation: String },
     FavoritesDirChanged { dir: PathBuf, moved: usize, skipped: usize },
     RebuildingRoots,
     Failed(String),
@@ -137,11 +139,6 @@ impl Newest {
     fn is_current(&self, seq: u64) -> bool {
         self.lanes.iter().any(|newest| newest.load(Ordering::SeqCst) == seq)
     }
-}
-
-pub enum ExportSource {
-    Transcript(PathBuf),
-    Codex(HistoryView),
 }
 
 enum ReadRequest {
@@ -389,6 +386,7 @@ fn run(claude: ClaudeDir, codex: CodexDir, db_path: PathBuf, favorites: Favorite
 /// A Codex home that is not there only says so in the scan report (`CodexState::NoRoot`).
 fn indexer(claude: &ClaudeDir, codex: &CodexDir, favorites: &FavoritesDir) -> Indexer {
     Indexer::new(claude.clone(), Some(favorites.claude())).with_codex(codex.clone())
+        .with_codex_favorites(favorites.root.clone())
 }
 
 struct Worker {
@@ -415,8 +413,9 @@ impl Worker {
     fn serve(&mut self, request: StoreRequest) {
         let quiet = matches!(request, StoreRequest::Scan { quiet: true });
         let result = match request {
-            StoreRequest::Favorite(id) => self.favorite(id, false),
-            StoreRequest::Unfavorite(id) => self.favorite(id, true),
+            StoreRequest::Favorite(id) => self.favorite(id, false, None),
+            StoreRequest::Unfavorite(id) => self.favorite(id, true, None),
+            StoreRequest::UnfavoriteConfirmed { id, generation } => self.favorite(id, true, Some(&generation)),
             StoreRequest::SetFavoritesDir(dir) => self.set_favorites_dir(dir),
             StoreRequest::Scan { quiet } => self.scan(false, quiet),
             StoreRequest::Rebuild => self.scan(true, false),
@@ -432,18 +431,47 @@ impl Worker {
         self.events.send_blocking(event).ok();
     }
 
-    fn favorite(&mut self, id: SessionId, remove: bool) -> Result<()> {
+    fn favorite(&mut self, id: SessionId, remove: bool, confirmed: Option<&str>) -> Result<()> {
         let s = self.db.session(&id)?.ok_or_else(|| anyhow!("session not found"))?;
-        // favorites mirror Claude's directories; `favorites` refuses other providers' sessions
-        let dir = s.encoded_dir.as_deref().unwrap_or_default();
-        if remove { favorites::remove(&self.favorites.root, dir, &id, &self.favorites.trash)?; }
-        else {
-            ensure!(!s.locator().reads_history(), "cannot favorite a history-only session");
-            favorites::save(&self.favorites.root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &id)?;
+        if id.provider() == Provider::Codex {
+            if remove && !self.unfavorite_codex(&s, confirmed)? {
+                return Ok(());
+            }
+            if !remove {
+                let threads = self.db.list_sessions(&ListFilter { provider: Some(Provider::Codex), ..Default::default() })?;
+                snapshot::save(&self.favorites.root, &self.codex, &s, &threads)?;
+            }
+        } else {
+            self.favorite_claude(&s, remove)?;
         }
         self.scan(false, false)?;
-        self.events.send_blocking(StoreEvent::FavoriteChanged { id: id.native().to_string(), favorite: !remove })?; Ok(())
+        self.events.send_blocking(StoreEvent::FavoriteChanged { id: id.native().to_string(), favorite: !remove })?;
+        Ok(())
     }
+
+    fn favorite_claude(&self, s: &SessionSummary, remove: bool) -> Result<()> {
+        let dir = s.encoded_dir.as_deref().unwrap_or_default();
+        if remove { favorites::remove(&self.favorites.root, dir, &s.id, &self.favorites.trash)?; }
+        else {
+            ensure!(!s.locator().reads_history(), "cannot favorite a history-only session");
+            favorites::save(&self.favorites.root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
+        }
+        Ok(())
+    }
+
+    fn unfavorite_codex(&self, row: &SessionSummary, confirmed: Option<&str>) -> Result<bool> {
+        let view = row.history_view().ok_or_else(|| anyhow!("not a Codex favorite"))?;
+        let generation = &view.snapshot.as_ref().ok_or_else(|| anyhow!("not a Codex favorite"))?.generation;
+        if let Some(confirmed) = confirmed {
+            ensure!(confirmed == generation, "the Codex favorite has changed");
+        } else if !snapshot::original_exists(&self.codex, &view) {
+            self.events.send_blocking(StoreEvent::ConfirmCodexUnfavorite { id: row.id.clone(), generation: generation.clone() })?;
+            return Ok(false);
+        }
+        snapshot::remove_generation(&self.favorites.root, &row.id, generation, &self.favorites.trash)?;
+        Ok(true)
+    }
+
     fn set_favorites_dir(&mut self, dir: Option<PathBuf>) -> Result<()> {
         ensure!(!config::environment_override(), "由环境变量 ASM_FAVORITES_DIR 指定");
         let db_path = self.db.path().unwrap().to_path_buf();

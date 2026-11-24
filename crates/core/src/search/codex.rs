@@ -80,6 +80,9 @@ impl CodexSearch {
     /// or why the thread cannot be read (as the reader says it).
     pub fn thread(&self, id: &SessionId, view: &HistoryView, query: &str, opts: &RegexOptions) -> Result<ThreadMatches, Unreadable> {
         let re = compile_query(query, opts.case_sensitive).expect("escaped query always compiles");
+        if view.snapshot.is_some() {
+            return search_snapshot(view, &re, opts, usize::MAX, self.page, &|| false).map(|found| found.expect("never cancelled"));
+        }
         let conn = Conn { history: open_history(&self.dir)?, index: self.open_index() };
         match conn.scan(self, id, view, &re, opts, usize::MAX, &|| false).map_err(unavailable)? {
             Outcome::Found(found) => Ok(found),
@@ -104,6 +107,9 @@ pub struct ThreadMatches {
 /// reading order; or why the thread cannot be read (as the reader says it).
 pub fn search_thread(dir: &CodexDir, view: &HistoryView, query: &str, opts: &RegexOptions) -> Result<ThreadMatches, Unreadable> {
     let re = compile_query(query, opts.case_sensitive).expect("escaped query always compiles");
+    if view.snapshot.is_some() {
+        return search_snapshot(view, &re, opts, usize::MAX, PAGE, &|| false).map(|found| found.expect("never cancelled"));
+    }
     let db = open_history(dir)?;
     match scan_view(&db, view, &re, opts, usize::MAX, PAGE, &|| false).map_err(unavailable)? {
         Outcome::Found(found) => Ok(found),
@@ -193,6 +199,12 @@ impl<'a> Threads<'a> {
 
     /// The first `keep` matches of thread `id` (`view`) and their count; `None` when cancelled.
     pub(crate) fn scan(&self, id: &SessionId, view: &HistoryView, re: &Regex, opts: &RegexOptions, keep: usize, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<ThreadScan> {
+        if view.snapshot.is_some() {
+            return match search_snapshot(view, re, opts, keep, self.source.page, cancelled) {
+                Ok(found) => found.map(ThreadScan::Found),
+                Err(_) => Some(ThreadScan::Unread),
+            };
+        }
         let Some(conn) = self.connection() else { return Some(ThreadScan::Unread) };
         let out = match conn.scan(self.source, id, view, re, opts, keep, cancelled) {
             Ok(Outcome::Found(found)) => Some(ThreadScan::Found(found)),
@@ -239,6 +251,31 @@ impl<K: Ord> Ranked<K> {
 /// A match's place in reading order: part of the view, its turn's (`HistoryTurn::order`), item
 /// ordinal, text part.
 type Place = (usize, (i64, bool, String), i64, u32);
+
+fn search_snapshot(view: &HistoryView, re: &Regex, opts: &RegexOptions, keep: usize, page: usize, cancelled: &dyn Fn() -> bool) -> Result<Option<ThreadMatches>, Unreadable> {
+    if cancelled() {
+        return Ok(None);
+    }
+    let read = crate::codex::snapshot::read(view).map_err(crate::codex::snapshot::unreadable)?;
+    let types = types_for(opts);
+    if types.is_some_and(|t| t.is_empty()) {
+        return Ok(Some(ThreadMatches::default()));
+    }
+    let mut ranked: Ranked<Place> = Ranked::new(keep);
+    for (part, segment) in read.parts.iter().enumerate() {
+        let turns: HashMap<_, _> = segment.turns.iter().map(|turn| (&turn.turn_id, order_key(&turn.order()))).collect();
+        for chunk in segment.items.chunks(page.max(1)) {
+            if cancelled() {
+                return Ok(None);
+            }
+            for item in chunk.iter().filter(|item| types.is_none_or(|types| item.item_type.is_empty() || types.contains(&item.item_type.as_str()))) {
+                let turn = turns.get(&item.turn_id).cloned().unwrap_or_else(|| (i64::MAX, true, item.turn_id.clone()));
+                offer_item(item, re, opts, &mut ranked, |text| (part, turn.clone(), item.ordinal, text));
+            }
+        }
+    }
+    Ok(Some(ThreadMatches { count: ranked.count, matches: ranked.matches() }))
+}
 
 /// The places of a part's turns (`HistoryTurn::order`), a turn without a row placed at its first
 /// item as `HistoryDb::place_missing` places it; read when the first match of the part needs them.

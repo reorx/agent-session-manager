@@ -172,8 +172,7 @@ pub enum Reader {
     Transcript,
     /// Claude's input history (`history.jsonl`).
     History,
-    /// Codex's thread history database (`codex::conversation`, read through
-    /// `SessionSummary::history_view`).
+    /// Codex's history items, from its history database or a favorite snapshot.
     CodexHistory,
     /// Nothing here can read it (`Locator::unreadable` says why, for a Codex thread).
     Unsupported,
@@ -195,6 +194,8 @@ pub enum Unreadable {
     Unavailable(String),
     /// The history database is not laid out as this version reads it (what is missing).
     Unrecognized(String),
+    /// A favorite's published snapshot can no longer be read.
+    Snapshot(String),
 }
 
 impl Unreadable {
@@ -207,6 +208,7 @@ impl Unreadable {
             Unreadable::Gone => "Codex's thread history database no longer has this thread".into(),
             Unreadable::Unavailable(why) => format!("Codex's thread history database cannot be read now: {why}"),
             Unreadable::Unrecognized(what) => format!("Codex's thread history database is of a layout this version does not read: {what}"),
+            Unreadable::Snapshot(why) => format!("The Codex favorite snapshot cannot be read: {why}"),
         }
     }
 }
@@ -238,13 +240,30 @@ pub enum HistoryGap {
     Cycle { thread: String },
 }
 
-/// What a Codex thread's conversation is read from in Codex's thread history database: its
-/// ancestors' parts, oldest first (empty unless it is a fork with a base), then its own items.
+/// Published package and creation identifier. A different copy at the same path invalidates
+/// the marks of the previous copy.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SnapshotRef {
+    pub path: PathBuf,
+    pub generation: String,
+}
+
+/// A Codex thread's ancestors' parts, oldest first, then its own items. A favorite refers
+/// to its published copy of those parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HistoryView {
     pub thread: String,
     pub prefix: Vec<HistorySegment>,
     pub gap: Option<HistoryGap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotRef>,
+}
+
+/// Which source supplies a session's TXT export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportSource {
+    Transcript(PathBuf),
+    Codex(HistoryView),
 }
 
 /// What a session's content can be reached through, apart from which session it is. Readers,
@@ -253,6 +272,7 @@ pub struct HistoryView {
 pub struct Locator<'a> {
     pub provider: Provider,
     pub carrier: Carrier,
+    id: &'a SessionId,
     file: Option<&'a Path>,
     codex: Option<&'a CodexThread>,
 }
@@ -268,7 +288,7 @@ pub struct CodexHoldings {
     pub archived: bool,
     /// Codex's thread history database has its turns (what P2 reads the conversation from).
     pub history_db: bool,
-    /// A favorite's copy (none yet: favorites of Codex threads come with P2).
+    /// A published favorite snapshot.
     pub favorite: bool,
     /// Prompts typed into it are in Codex's `history.jsonl`.
     pub input_history: bool,
@@ -290,6 +310,7 @@ impl<'a> Locator<'a> {
         match (self.provider, self.carrier, self.file) {
             (Provider::Claude, Carrier::Transcript | Carrier::Favorite, Some(_)) => Reader::Transcript,
             (Provider::Claude, _, _) => Reader::History,
+            (Provider::Codex, Carrier::Favorite, _) if self.snapshot().is_some() => Reader::CodexHistory,
             (Provider::Codex, Carrier::Transcript, _) if self.codex.is_some_and(|t| t.in_history_db) => Reader::CodexHistory,
             _ => Reader::Unsupported,
         }
@@ -321,11 +342,37 @@ impl<'a> Locator<'a> {
     }
 
     pub fn can_export(&self) -> bool {
-        self.record_file().is_some()
+        self.export_source().is_some()
+    }
+
+    pub fn export_source(&self) -> Option<ExportSource> {
+        self.record_file().map(|path| ExportSource::Transcript(path.to_path_buf()))
+            .or_else(|| self.history_view().map(ExportSource::Codex))
+    }
+
+    pub fn snapshot(&self) -> Option<&'a SnapshotRef> {
+        self.codex?.snapshot.as_ref()
+    }
+
+    pub fn history_view(&self) -> Option<HistoryView> {
+        if self.reader() != Reader::CodexHistory {
+            return None;
+        }
+        let thread = self.codex?;
+        Some(HistoryView {
+            thread: self.id.native().to_string(),
+            prefix: thread.history_prefix.clone(),
+            gap: thread.history_gap.clone(),
+            snapshot: thread.snapshot.clone(),
+        })
     }
 
     pub fn can_reveal(&self) -> bool {
-        self.original_file().is_some()
+        self.reveal_path().is_some()
+    }
+
+    pub fn reveal_path(&self) -> Option<&'a Path> {
+        self.snapshot().map(|snapshot| snapshot.path.as_path()).or_else(|| self.original_file())
     }
 
     /// Whether the client can resume it, as far as the record goes. A Codex thread also needs its
@@ -435,6 +482,8 @@ pub enum CodexSource {
 /// content is, and what the Metadata tab shows. Stored with the row (`codex_threads`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexThread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotRef>,
     /// `threads.source` as stored: `cli`, `vscode`, `exec`, or JSON such as `{"subagent":…}`.
     pub source: Option<String>,
     /// `threads.originator`: the client, `codex-tui`, `codex_exec`, an app-server client's name.
@@ -723,17 +772,13 @@ impl SessionSummary {
         } else {
             Carrier::Transcript
         };
-        Locator { provider: self.id.provider(), carrier, file: self.file_path.as_deref(), codex: self.codex.as_ref() }
+        Locator { provider: self.id.provider(), carrier, id: &self.id, file: self.file_path.as_deref(), codex: self.codex.as_ref() }
     }
 
     /// What `codex::conversation` reads this thread's conversation from; `None` unless its
     /// reader is `Reader::CodexHistory`.
     pub fn history_view(&self) -> Option<HistoryView> {
-        if self.locator().reader() != Reader::CodexHistory {
-            return None;
-        }
-        let thread = self.codex.as_ref()?;
-        Some(HistoryView { thread: self.id.native().to_string(), prefix: thread.history_prefix.clone(), gap: thread.history_gap.clone() })
+        self.locator().history_view()
     }
 
     /// Title to display: explicit title, else the first line of the first prompt.

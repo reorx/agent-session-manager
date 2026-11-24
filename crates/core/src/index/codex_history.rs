@@ -150,7 +150,7 @@ pub(super) fn marks(db: &Db) -> Result<HashMap<String, HistoryMark>> {
 
 /// Read what changed of the rows' conversations. Nothing is planned (every thread keeps its
 /// rows) when the history database cannot be read now.
-pub(super) fn prepare(history: Option<&HistoryDb>, rows: &[SessionSummary], stored: &HashMap<String, HistoryMark>) -> Result<HistoryPlan> {
+pub(super) fn prepare(history: Option<&HistoryDb>, rows: &[SessionSummary], stored: &HashMap<String, HistoryMark>, favorites: &HashMap<String, SessionSummary>) -> Result<HistoryPlan> {
     let mut plan = HistoryPlan::default();
     let readable = match history {
         Some(db) => match db.missing_layout()? {
@@ -168,6 +168,9 @@ pub(super) fn prepare(history: Option<&HistoryDb>, rows: &[SessionSummary], stor
     };
     for s in rows {
         let id = s.id.native();
+        if favorites.contains_key(id) {
+            continue;
+        }
         let mark = stored.get(id);
         let Some(view) = s.history_view() else {
             if mark.is_some() {
@@ -226,13 +229,20 @@ fn full(db: &HistoryDb, view: &HistoryView) -> Result<HistoryUpdate> {
     let Some(read) = db.read_view(view, ItemFilter { types: Some(INDEXED_TYPES), ..Default::default() }, true)? else {
         return Ok(HistoryUpdate::Clear);
     };
+    Ok(replace(view, &read))
+}
+
+pub(super) fn replace(view: &HistoryView, read: &ThreadRead) -> HistoryUpdate {
     let own = view.prefix.len();
     let mut rows = Vec::new();
     let mut files = BTreeSet::new();
     let mut first_prompt = None;
-    for (part, segment) in parts(view, &read) {
+    for (part, segment) in parts(view, read) {
         for (rank, (_, items)) in turns_of(&segment.turns, &segment.items).into_iter().enumerate() {
             for item in items {
+                if !item.item_type.is_empty() && !INDEXED_TYPES.contains(&item.item_type.as_str()) {
+                    continue;
+                }
                 let parsed = Item::parse(item);
                 if part == own {
                     files.extend(parsed.changed_files().iter().cloned());
@@ -256,7 +266,7 @@ fn full(db: &HistoryDb, view: &HistoryView) -> Result<HistoryUpdate> {
         placed: read.own().turns.iter().any(|t| t.placed),
         turns: Some(turn_digest(&read.own().turns)),
     };
-    Ok(HistoryUpdate::Replace { rows, mark })
+    HistoryUpdate::Replace { rows, mark }
 }
 
 /// A digest of turns in reading order (FNV-1a over their ids, ordinals and whether placed):

@@ -26,6 +26,7 @@ pub struct Indexer {
     favorites: Option<ClaudeDir>,
     /// Codex's home, when this indexer reads Codex threads too (`index::codex`).
     codex: Option<CodexDir>,
+    codex_favorites: Option<PathBuf>,
 }
 
 /// Scan progress, reported after every file.
@@ -100,13 +101,19 @@ struct Parsed {
 
 impl Indexer {
     pub fn new(claude: ClaudeDir, favorites: Option<ClaudeDir>) -> Self {
-        Indexer { claude, favorites, codex: None }
+        Indexer { claude, favorites, codex: None, codex_favorites: None }
     }
 
     /// The same indexer, reading the Codex threads of `codex` too. The index records the Codex
     /// home it was built from like Claude's; a scan without Codex leaves the Codex rows alone.
     pub fn with_codex(mut self, codex: CodexDir) -> Self {
         self.codex = Some(codex);
+        self
+    }
+
+    /// Read `root/codex` alongside the Codex home, including when that home is absent.
+    pub fn with_codex_favorites(mut self, root: PathBuf) -> Self {
+        self.codex_favorites = Some(root);
         self
     }
 
@@ -166,8 +173,7 @@ impl Indexer {
         report.elapsed_parse = t.elapsed();
         let (sessions, subagents): (Vec<&Parsed>, Vec<&Parsed>) = parsed.iter().partition(|p| p.file.agent.is_empty());
         let codex = match (&self.codex, codex_root) {
-            (Some(dir), Some(Ok(root))) => Some(super::codex::prepare(dir, db, root)?),
-            (Some(_), Some(Err(why))) => Some(super::codex::Prepared::unreachable(why)),
+            (Some(dir), Some(root)) => Some(super::codex::prepare(dir, db, root, self.codex_favorites.as_deref())?),
             _ => None,
         };
 

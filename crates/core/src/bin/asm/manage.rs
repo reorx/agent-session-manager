@@ -30,7 +30,7 @@ impl App {
             }
             favorites::save(&root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
         }
-        self.refresh_with(&self.indexer_with_favorites(root.join("claude")), &mut db)?;
+        self.refresh_with(&self.indexer_with_favorites(root), &mut db)?;
         writeln!(self.out, "{} {}", if remove { "Unfavorited" } else { "Favorited" }, s.id)?; Ok(())
     }
 
@@ -45,7 +45,7 @@ impl App {
             db.set_meta("favorites_root", &config::canonical_root(&new.join("claude"))?.to_string_lossy())?;
             config::set_favorites_dir(&self.db_path, if reset { None } else { Some(&new) })
         }))?;
-        self.refresh_with(&self.indexer_with_favorites(new.join("claude")), &mut db)?;
+        self.refresh_with(&self.indexer_with_favorites(new.clone()), &mut db)?;
         writeln!(self.out, "{} (moved {}, skipped {})", new.display(), report.moved, report.skipped)?; Ok(())
     }
 

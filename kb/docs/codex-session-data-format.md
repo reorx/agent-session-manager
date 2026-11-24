@@ -11,7 +11,7 @@ tags:
 
 本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行、对话从哪里读。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）、`cdx-p2-reader` 的读取器与消息索引（`../sessions/2026-11-24-cdx-p2-reader.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`、`conversation-search.md`。代码在 core `codex/`（读取）、`index/codex.rs`（建行、增量）和 `index/codex_history.rs`（消息行），行为测试是 `crates/core/tests/codex_sessions.rs`、`codex_history.rs`。
 
-P1 接入线程发现和恢复。P2 的 core 从历史库读对话、建消息行和生成 TXT（§7）。文本搜索查索引，正则搜索不带 Tools 时读索引和之后投影的新条目，带 Tools 时按页读历史库（§8）。app 详情和 TXT 导出读历史库，只有输入历史的行从 `history.jsonl` 读卡片。rollout 正文和用量将在 P3 使用。
+P1 接入线程发现和恢复。P2 的 core 从历史库读对话、建消息行和生成 TXT（§7）。文本搜索查索引，正则搜索不带 Tools 时读索引和之后投影的新条目，带 Tools 时按页读历史库（§8）。收藏可独立提供同一套历史条目给阅读、搜索与导出（§9）。只有输入历史的行从 `history.jsonl` 读卡片。rollout 正文和用量将在 P3 使用。
 
 ## 1. 数据源
 
@@ -20,7 +20,8 @@ Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from
 | 位置 | 内容 | ASM 怎么用 |
 |---|---|---|
 | `<库目录>/state_<n>.sqlite` | `threads` 一线程一行；`thread_spawn_edges(parent, child)` 子线程关系 | 线程清单与元数据的主来源 |
-| `<库目录>/thread_history_<n>.sqlite` | `thread_turns`、`thread_items`、`thread_history_projection_state`，对话的分页历史 | 某线程在不在（`thread_turns` 里有没有它的行）；对话、消息行、导出的唯一来源（§7） |
+| `<库目录>/thread_history_<n>.sqlite` | `thread_turns`、`thread_items`、`thread_history_projection_state`，对话的分页历史 | 查询线程是否存在并提供对话、消息行与导出所需的条目（§7），收藏时固化这些条目（§9） |
+| `<收藏根>/codex/<thread-id>/` | 线程的独立收藏包，含历史条目、元数据及已有 rollout | 收藏行的详情、搜索、导出和 Finder 定位（§9） |
 | `<根>/sessions/YYYY/MM/DD/rollout-<时间>-<uuid>.jsonl[.zst]` | 线程的完整记录，首行 `session_meta` | 定位记录在哪、以什么形态；状态库读不了时从首行建行 |
 | `<根>/archived_sessions/rollout-…` | 归档线程的 rollout，**平铺**，不按日期分目录 | 同上 |
 | `<根>/history.jsonl` | 输入历史，一行一条 `{session_id, ts（秒）, text}`；Codex 删线程时**不删**这里的行 | 每线程的首末输入与条数；状态库里没有的线程 = 被 Codex 删掉的线程 |
@@ -106,7 +107,7 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。ASM 读 `history_
 
 **关系**：`parent_id` 依次取 `thread_spawn_edges`、结构化 `source` 里的 `parent_thread_id`、首行的 `parent_thread_id`；父线程的 `subagent_count` 是指向它的子线程数。`forked_from` 来自首行。`thread_spawn_edges` 的两列单独探测，缺表或缺列时没有这部分关系，线程照常读。
 
-**内容在哪**（`Locator::codex_holdings`）：rollout 在不在、什么形态（`Plain` / `Compressed`）、是否在 `archived_sessions/`、历史库有没有它、`history.jsonl` 有没有它的输入、是否收藏（Codex 这一期没有收藏）。`Locator::original_file` 是 rollout 路径（Finder 里显示用）。
+**内容在哪**（`Locator::codex_holdings`）记录 rollout 是否存在、形态（`Plain` / `Compressed`）、是否归档、历史库里是否有该线程、`history.jsonl` 是否有输入，以及有没有收藏。`Locator::original_file` 是原 rollout 路径，`Locator::reveal_path` 优先给出收藏包目录。
 
 **恢复**（`session::codex_resume_command`）：`[CODEX_HOME=<q(根)>] [CODEX_SQLITE_HOME=<q(库目录)>] codex resume -C <q(cwd)> <uuid>`。只有根不是默认的 `~/.codex` 时带 `CODEX_HOME`；只有库目录是从 `CODEX_SQLITE_HOME` 环境变量得来时带它（来自 `config.toml` 的 Codex 自己会读）。归档和压缩的线程可以恢复（Codex 会先问是否取消归档 / 自己解压）。不能恢复时 `ResumeBlocker` 给出原因：
 
@@ -174,7 +175,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 ## 7. 历史库与对话
 
-代码：`codex/history.rs`（读表）、`codex/items.rs`（条目怎么读）、`codex/conversation.rs`（卡片与导出）、`index/codex_history.rs`（消息行与增量）。对话只从历史库读，不读 rollout 正文。
+代码在 `codex/history.rs`（读表）、`codex/items.rs`（条目怎么读）、`codex/conversation.rs`（卡片与导出）和 `index/codex_history.rs`（消息行与增量）。对话数据由历史库提供，收藏包保留可独立读取的副本（§9）。
 
 ### 7.1 读哪些表
 
@@ -357,4 +358,18 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 热缓存是 4 个查询各自的中位数的范围；第一次读是新的 APFS 克隆上（系统按文件缓存页，克隆的页不在缓存里；读索引行时索引也换成克隆），读索引行是 3 个查询的中位数，其余是 `解析器`。「首个结果」是扫描交出第一批结果的时刻，之后还有 app 的事件通道和一帧绘制，没有量。
 
 读历史库时按类型过滤省不了多少读：`item_type` 存在 `item_json` 之后，要读到这一列 SQLite 就得顺着大条目的溢出页链走（链不连续，指针图猜不中），全表按类型过滤时 SQLite 要读 9.1 万页（375 MB），系统预读再放大到 600 MB 上下。它省的是解析和匹配：热缓存下不带 Tools 只要带 Tools 的一半时间。所以不带 Tools 改读索引的行。带 Tools 第一次读仍要 1 s 左右，留到 P4 的性能验收。
+
+## 9. 收藏快照
+
+`codex/snapshot.rs` 在共享收藏根下发布 `codex/<原始线程 ID>/`。包里的 `manifest.json` 记录格式版本（目前是 1）、快照标识、线程身份与冻结的元数据、fork 视图、rollout 形态和子线程 ID。索引使用包路径和快照标识判断是否需要重建消息行。无效的版本或身份会被报告，其他线程继续扫描。
+
+| 包内路径 | 内容 |
+|---|---|
+| `conversation.json` | `ThreadRead` 的回合位置、状态与条目原始 JSON。fork 按阅读顺序保存可见的祖先前缀，再保存线程自己的条目，同时保留已有的前缀缺段信息。 |
+| `rollout.jsonl` 或 `rollout.jsonl.zst` | 当时存在的 rollout 字节。明文和压缩形态各自保留，供 P3 读取用量。搜索和详情使用上面的历史条目。 |
+| `children/<子线程 ID>/` | 按索引里的父子关系和已保存条目里的协作工具引用收集子线程。每个子线程各有 manifest 及可取得的历史条目和 rollout，索引只发现顶层收藏。 |
+
+保存时独立读取线程及所需子线程，完整写入 `codex/.staging/` 下的目录后独占发布。保存失败会清理临时目录，两个保存操作同时到达时只发布一个。迁移冲突保留两处数据。跨卷迁移先复制并发布到新目录，失败时回滚。
+
+收藏目录独立于 Codex 根。即使原状态库、历史库、rollout 和输入历史都消失，冷建索引也会从快照重建会话行和 FTS。阅读、正则搜索和 TXT 导出继续使用 `Item::parse` 与相同的回合和条目标识。Finder 显示收藏包。恢复仍检查原 rollout 和 P1 的约束。移除收藏时如果原历史视图已无法读取，应用会先确认再移到废纸篓。
 

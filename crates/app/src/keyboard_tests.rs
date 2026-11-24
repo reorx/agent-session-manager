@@ -3364,6 +3364,45 @@ fn reading_thread(n: u32) -> String {
 }
 
 #[gpui_kit::test]
+fn command_d_keeps_a_codex_favorite_readable_and_confirms_trashing_the_last_copy(cx: &mut TestAppContext) {
+    let h = launch_with(cx, copy_codex_history);
+    let key = reading_thread(0x42);
+    select(cx, &h, &key);
+    wait_until(cx, &h, "live Codex conversation", |app, _| app.detail.has_conversation());
+    press(cx, &h, "cmd-d");
+    wait_until(cx, &h, "Codex favorite", |app, _| app.selected.as_ref().is_some_and(|r| r.favorite));
+    let path = h.app.read_with(cx, |app, _| app.detail.actions.reveal_path.clone().unwrap());
+    assert!(path.join("manifest.json").is_file());
+    std::fs::rename(h._dir.path().join("codex"), h._dir.path().join("removed-codex")).unwrap();
+
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("解析器", window, cx)));
+    wait_until(cx, &h, "snapshot hits", |app, _| app.detail.hit_position().is_some());
+    press(cx, &h, "cmd-d");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !cx.has_pending_prompt() && std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("取消");
+    cx.run_until_parked();
+    assert!(path.is_dir());
+    assert_eq!(focus(cx, &h), (false, true));
+
+    press(cx, &h, "cmd-d");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !cx.has_pending_prompt() && std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("移到废纸篓");
+    wait_until(cx, &h, "snapshot trashed", |app, _| app.selected.as_ref().is_none_or(|r| !r.favorite));
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(h._dir.path().join("trash")).unwrap().count(), 1);
+}
+
+#[gpui_kit::test]
 fn codex_matches_highlight_and_navigate_each_in_scope_segment(cx: &mut TestAppContext) {
     use agent_session_core::model::{HitPlace, Part};
     use crate::model::ScopeSet;
@@ -3662,7 +3701,7 @@ fn the_header_the_context_menu_and_the_drawer_agree_on_every_row(cx: &mut TestAp
 #[gpui_kit::test]
 fn a_codex_thread_that_cannot_be_resumed_says_why_and_its_other_actions_still_work(cx: &mut TestAppContext) {
     use agent_session_core::model::ResumeBlocker;
-    use crate::actions::{CODEX_DELETED, CODEX_NO_CWD, CODEX_NO_FAVORITE, CODEX_NO_ROLLOUT, NO_FOLDER};
+    use crate::actions::{CODEX_DELETED, CODEX_NO_CWD, CODEX_NO_ROLLOUT, NO_FOLDER};
     let h = launch_codex(cx);
     shows_empty(cx, &h);
     let actions = |cx: &mut TestAppContext, native: &str| {
@@ -3675,7 +3714,7 @@ fn a_codex_thread_that_cannot_be_resumed_says_why_and_its_other_actions_still_wo
     assert_eq!(cli.copy_resume, no(ResumeBlocker::DirectoryGone.reason()));
     assert_eq!((cli.copy_id.clone(), cli.reveal.clone()), (Ok(()), Ok(())), "its id and its rollout are still there");
     assert_eq!(cli.open_folder, no(NO_FOLDER.into()));
-    assert_eq!((cli.export, cli.favorite), (Ok(()), no(CODEX_NO_FAVORITE.into())));
+    assert_eq!((cli.export, cli.favorite), (Ok(()), Ok(())));
 
     let nofile = actions(cx, &c_nofile());
     assert_eq!((nofile.copy_resume, nofile.reveal), (no(ResumeBlocker::NoRecord.reason()), no(CODEX_NO_ROLLOUT.into())));

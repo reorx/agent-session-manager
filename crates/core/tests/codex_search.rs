@@ -456,7 +456,7 @@ fn a_scan_finds_what_codex_added_once_its_projection_has_it() {
 #[test]
 fn a_thread_that_is_not_there_says_why() {
     let h = Home::new();
-    let missing = HistoryView { thread: rid(0x77), prefix: Vec::new(), gap: None };
+    let missing = HistoryView { thread: rid(0x77), ..Default::default() };
     assert_eq!(search_thread(&h.codex, &missing, "x", &opts(true)).unwrap_err(), Unreadable::Gone);
 }
 

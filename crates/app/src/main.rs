@@ -650,6 +650,10 @@ impl AppRoot {
                     }
                 }
                 StoreEvent::Exported { dest, result } => self.exported(&dest, result, window, cx),
+                StoreEvent::ConfirmCodexUnfavorite { id, generation } => {
+                    let request = StoreRequest::UnfavoriteConfirmed { id, generation };
+                    self.confirm_unfavorite(request, "无法从 Codex 读到完整的原对话。取消收藏会把快照移到废纸篓。", window, cx);
+                }
                 StoreEvent::FavoriteChanged { id, favorite } => {
                     use gpui_kit::component::WindowExt;
                     window.push_notification(format!("{} {}", if favorite { "已收藏" } else { "已取消收藏" }, id), cx);

@@ -22,6 +22,7 @@ pub mod ledger;
 pub mod paths;
 pub mod rollout;
 pub mod side;
+pub mod snapshot;
 pub mod store;
 
 pub use paths::CodexDir;

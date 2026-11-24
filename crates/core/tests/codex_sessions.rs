@@ -378,9 +378,11 @@ fn each_thread_says_what_its_content_is_kept_in() {
     assert_eq!(cli.file_path.as_deref(), cli.locator().original_file());
     assert!(cli.locator().can_reveal() && !row(&db, &c_nofile()).locator().can_reveal());
 
-    // Codex threads are not read or exported in this phase (P2)
+    // Codex history supports export even without a rollout. A rollout is never a Claude record.
     for s in rows_of(&db, Provider::Codex) {
-        assert_eq!((s.locator().record_file(), s.locator().can_export()), (None, false), "{}", s.id);
+        let locator = s.locator();
+        assert_eq!(locator.record_file(), None, "{}", s.id);
+        assert_eq!(locator.can_export(), h(s.id.native()).history_db, "{}", s.id);
     }
 }
 

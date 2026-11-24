@@ -23,7 +23,7 @@ tags:
 | 主线程 | 全部行、过滤排序后的顺序、选中、视图状态、内存里的用量（`UsageData`）、菜单栏项（`resident::Resident`，GPUI 全局） | 渲染；过滤与排序；应用后台事件；算今天的费用；定时发起自动扫描；更新菜单栏项、执行它的菜单命令 |
 | `asm-store` | 索引的读写连接（`Db` 自带用量账本的连接）、模型目录 | 读索引、扫描并写索引（同时记账）、读账本、读取模型窗口、收藏与目录迁移 |
 | `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件；Codex 线程不带 Tools 时读本索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页读 Codex 的历史库（每次扫描在 rayon 线程上各开一组只读连接：历史库和索引，扫完即关） |
-| `asm-reader` | 读取 Codex 详情或导出时开的历史库只读连接 | 读 Claude 记录文件、Codex 历史库或相应来源的 `history.jsonl`，转换成回合卡；写导出的 TXT |
+| `asm-reader` | 读取 Codex 原线程详情或导出时开的历史库只读连接 | 读 Claude 记录文件、Codex 历史库或收藏包，以及相应来源的 `history.jsonl`，转换成回合卡并写导出的 TXT |
 | rayon 线程池 | 无 | 扫描时并行解析文件，正则搜索时并行扫文件和 Codex 线程 |
 
 界面向后台线程发请求，后台线程用事件回应。两个方向都是无界队列，发送方不等待接收方。主线程给每条后台线程配一个接收任务。
@@ -58,6 +58,7 @@ store 线程启动后先自己走完一遍固定流程，然后才开始处理�
 | `ScanSkipped` | 安静的扫描等不到索引或账本的锁，回滚了；在它之前这次扫描什么都没发 | 只结束扫描计时，界面没有反应 |
 | `Conversation` | 读取线程读好的回合卡（`ConversationView`）或出错信息，带 `seq` 和读取 / 转换耗时 | 见下文"详情的读取" |
 | `FavoriteChanged` | 收藏 / 取消收藏完成 | 通知提示；行沿 Session / Loaded 更新 |
+| `ConfirmCodexUnfavorite` | 原历史视图读不到，需要确认才移除快照 | 弹原生确认框，确认后用本次快照标识发送 `UnfavoriteConfirmed` |
 | `FavoritesDirChanged` | 新目录、迁移与跳过数 | 更新路径并通知 |
 | `RebuildingRoots` | 配置的根目录变化 | 通知自动重建原因 |
 | `Failed` | 出错信息 | 状态栏显示 |
@@ -147,7 +148,7 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 - **按视图取面板，不另写一套绘制。** 两个视图不会在同一帧渲染，监听器也只在看得见的元素上触发，所以渲染代码用 `AppRoot::shown_session()` / `shown_detail()` / `shown_detail_mut()`：`Sessions` 返回 `selected` 和 `detail`，`Usage` 返回抽屉的 `session` 和 `detail`。`render_detail`、头部和按钮、`render_metadata` / `render_files` / `resume_value`、`turn_cards.rs` 的全部绘制函数和它们的监听器、`set_detail_tab` 都走这组访问器。
 - **跟会话表选中绑定的逻辑继续直接用 `self.detail` / `self.selected`**：`select_row`、`relocate_selection`、`show_conversation`、`sync_projection`（状态栏的换模型预估只看会话表面板）、`step_hit` / `step_turn`、`first_frame_probe`（Usage 下不画）/ `detail_timing`、各 autoplay。抽屉里没有搜索，读对话不传 matcher：没有命中标记、命中导航，`[` / `]` 的提示不显示。
 - **读取走 `ReadLane::Usage`**（见「详情的读取」）。`open_in_drawer(id)`：表格里没有这一行就 `say(GONE_NOTICE)`，抽屉不动；打开的就是抽屉现在这个（且没读失败）就不重读；否则 `begin_loading`、发读取、`actions::check`、`open = true`、打印 `drawer: <短 id>`（测试和导览脚本靠这行）、焦点留在 `usage_view.focus`。`StoreEvent::Conversation` 先按会话表的 `conversation_seq` 匹配，不匹配再按 `usage_drawer.seq` 和 session id 交给抽屉。
-- **数据变了只换行不重读**：`on_store_events` 的 `data_changed`（扫描、收藏）里 `refresh_drawer_row` 用 `row_by_id` 换掉抽屉的 `Arc<SessionRow>` 并重新 `actions::check`；行没了就保留旧的。
+- **数据变化时更新抽屉**。`on_store_events` 的 `data_changed`（扫描、收藏）里 `refresh_drawer_row` 用 `row_by_id` 换掉抽屉的 `Arc<SessionRow>` 并重新调用 `actions::check`。Codex 的读取方式或历史视图变化时重读。行消失后保留原内容。
 - **头部按钮作用于本面板的行**：都显式传 `Some(row.id)`（★ 走 `favorite_session(&row.id)`），不靠 `action_target(None)`（那是会话表选中的行）。抽屉里的提示不写快捷键，`⌘C` / `⇧⌘C` 只在 `DataTable` 的上下文里生效。Copy resume 在两个视图里都只有图标。抽屉头部多一个 ✕（`close_drawer`），标题是链接（悬停 accent 色加下划线，提示 `Show in session table`）。
 - **键盘**：Usage 下 Escape 先关抽屉再退出点开的那一天（`usage_escape`），`⌘\` 开关抽屉；焦点始终在 `usage_view.focus`，关抽屉、开抽屉都调 `focus_view`。
 - **布局**：抽屉挤占内容宽度，不做浮层（宽布局下 session 列表在右栏，浮层会盖住它，用户没法再点别的 session）。`usage-view` 的 div 里放 `h_resizable("usage-main")`，key context 和焦点不变。Usage 内容是否堆叠（`NARROW_W`）按内容区宽度判断（`usage_content_width`：抽屉开着时取 resizable 的第一块尺寸，还没排过版就用窗口宽减 `DETAIL_W`），所以 1440 宽的窗口打开抽屉后内容区 860，会变成堆叠布局。`AppRoot` 观察抽屉的 `ResizableState`，拖动时重新判断。
@@ -237,19 +238,19 @@ Codex 卡片上方可显示 fork 前缀、缺段和运行中的提示。Cost tab
 - **`⌘C` 优先复制 Conversation 的文字选区。** 在会话表里没有文字选区时复制 session ID。Usage 抽屉走组件库的 Copy action，由应用写入选区以保留代码的空白。搜索框处理自己的复制，复制 ID 按钮和行右键继续执行指定的会话操作
 - **能不能做由纯函数 `actions::available(row, 原记录在不在, 项目目录在不在)` 决定**，每项是 `Ok` 或带英文原因的 `Err`。不能做时标题行按钮置灰、悬停提示写原因，菜单项置灰，快捷键弹通知说明原因、什么也不复制
 - **可用性要碰文件系统（`is_dir`、收藏的原记录 `is_file`），只在需要时由 `actions::check` 做**：选中一行时（`select_row`，结果存在 `DetailState::actions`，标题行和 Metadata 的 Resume 一行读它）、打开右键菜单时、执行 action 时各做一次，每次两三个 stat。不放进 `SessionRow::from_summary`：那是整表加载的路径，几千行逐个 stat 不值得。`SessionTableDelegate` 创建时带着 `ClaudeDir`，菜单才能查收藏的原记录
-- **Codex 的行由 `actions::available_codex` 计算。** 复制 ID 用原始 UUID，恢复命令和不可恢复的原因由 core 提供。Finder 用 `CodexDir::locate_rollout` 复查扫描发现的 rollout，支持归档和压缩。rollout 消失时，原先可用的恢复命令也置灰。用 `cwd` 打开项目目录。TXT 可用性来自历史库定位器，收藏仍置灰。`menu_actions`、标题栏和 Usage 抽屉使用同样的判定。
+- **Codex 的行由 `actions::available_codex` 计算。** 复制 ID 用原始 UUID，恢复命令和不可恢复的原因由 core 提供。Finder 优先显示收藏包，否则用 `CodexDir::locate_rollout` 复查原 rollout，支持归档和压缩。rollout 消失时恢复命令置灰。用 `cwd` 打开项目目录。收藏与 TXT 导出使用定位器给出的可用性。`menu_actions`、标题栏和 Usage 抽屉使用同样的判定。
 - **恢复命令**：项目目录在时 `cd '<项目目录>' && claude --resume <id>`（路径总是单引号，里面的单引号写成 `'\''`），目录不在时 `claude --resume <id>`（Claude Code 2.1.223 起按 id 在所有项目里找）；只剩收藏副本时不提供。依据见 `kb/sessions/2026-10-27-asm-m4b-resume.md`
-- **导出**：保存对话框默认打开本次运行上一次导出的目录，第一次是「下载」。默认文件名 `<项目名>-<id 前 8 位>.txt`。读得到 Codex 历史库对话的行可用 TXT 导出，Finder 仍按各行实际的 rollout 定位。选好路径后交给读取线程，收到 `Exported` 后弹通知。
+- **导出**。保存对话框默认打开本次运行上一次导出的目录，第一次是「下载」。默认文件名 `<项目名>-<id 前 8 位>.txt`。定位器的 `export_source` 和 `can_export` 共用同一判定，可用时把 Claude 文件或 Codex 历史视图（含收藏包定位）交给读取线程。收到 `Exported` 后弹通知。
 
 ## 收藏与目录切换
 
-收藏、取消收藏和更换目录都在 store 线程执行，与扫描串行。界面发出 `Favorite`、`Unfavorite` 或 `SetFavoritesDir`，文件操作完成后扫描更新行，再发送完成通知。取消最后一份副本前，界面等待原生确认框；文件选择器和确认框关闭后把焦点还给当前视图。
+收藏、取消收藏和更换目录都在 store 线程执行，与扫描串行。界面发出 `Favorite`、`Unfavorite` 或 `SetFavoritesDir`，文件操作完成后扫描更新行，再发送完成通知。取消最后一份副本前显示原生确认框。对 Codex，store 先尝试打开原历史视图，视图缺失或读不了时由 store 请求确认。确认绑定快照标识，以免误删等待期间换入的收藏。文件选择器和确认框关闭后把焦点还给当前视图。
 
-扫描先发现原目录和收藏目录，再按 session id 去重，收藏始终优先。路径离开本次发现集合后会移除其增量状态；同 id 有另一份胜出时从头重读，避免旧消息或费用重复。所有主文件和 subagent 状态最终只指向胜出的路径。
+扫描先发现原目录和收藏目录，再按来源与原始 ID 去重，收藏优先。Claude 的主文件和 subagent 状态最终只指向胜出的路径。Codex 的收藏包提供对话和冻结的行数据，原件存在时仍单独记录其恢复能力和账本观察。收藏包迁移、被替换或取消时重新确定读取位置并更新消息行。
 
 索引 meta 保存两个根目录。CLI 使用不同根目录扫描同一个索引会拒绝操作，提示指定其他 `--db` 或显式重建；桌面启动遇到根目录变化自动重建。正常迁移先移动文件，再保存共享配置并更新 meta，最后扫描；失败回滚已移动文件。
 
-收藏路径配置保存在索引旁的 `config.json`，只有「仅看收藏」属于 `state.json` 视图状态。
+收藏路径配置保存在索引旁的 `config.json`，只有「仅看收藏」属于 `state.json` 视图状态。桌面和 `asm favorites-dir` 一并迁移 `claude/` 和 `codex/` 下的收藏。`asm favorite`、`asm unfavorite` 和会话查询在 P2 仍然只处理 Claude 会话。
 
 ## 搜索
 

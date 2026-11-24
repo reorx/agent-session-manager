@@ -17,19 +17,26 @@ impl AppRoot {
         if let Some(row) = &self.selected { let id = row.id.to_string(); self.favorite_session(&id, window, cx); }
     }
     pub(crate) fn favorite_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let row = self.table.read(cx).delegate().rows.iter().find(|r| r.id == id).cloned();
-        let Some(row) = row else { return; };
-        if row.transcript_path.is_none() { window.push_notification("无法收藏：没有 transcript", cx); return; }
+        let Some((row, actions)) = self.action_target(Some(id), cx) else { return; };
         let id = row.session_id.clone();
+        if row.is_codex() {
+            if let Err(why) = actions.favorite { window.push_notification(why, cx); return; }
+            self.store.request(if row.favorite { StoreRequest::Unfavorite(id) } else { StoreRequest::Favorite(id) });
+            return;
+        }
+        if row.transcript_path.is_none() { window.push_notification("无法收藏：没有 transcript", cx); return; }
         if !row.favorite { self.store.request(StoreRequest::Favorite(id)); return; }
         if favorites::original_exists(&self.claude, row.encoded_dir.as_deref().unwrap_or_default(), &id) {
             self.store.request(StoreRequest::Unfavorite(id)); return;
         }
-        let answer = window.prompt(PromptLevel::Warning, "这是此会话的最后一份副本", Some("原文件已被清理。取消收藏会把保存的副本移到废纸篓。"), &["移到废纸篓", "取消"], cx);
+        self.confirm_unfavorite(StoreRequest::Unfavorite(id), "原文件已被清理。取消收藏会把保存的副本移到废纸篓。", window, cx);
+    }
+    pub(crate) fn confirm_unfavorite(&mut self, request: StoreRequest, message: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(PromptLevel::Warning, "这是此会话的最后一份副本", Some(message), &["移到废纸篓", "取消"], cx);
         cx.spawn_in(window, async move |this, cx| {
             let confirmed = answer.await == Ok(0);
             this.update_in(cx, |this, window, cx| {
-                if confirmed { this.store.request(StoreRequest::Unfavorite(id)); }
+                if confirmed { this.store.request(request); }
                 this.focus_view(window, cx);
             }).ok();
         }).detach();

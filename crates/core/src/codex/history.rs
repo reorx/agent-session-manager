@@ -49,7 +49,7 @@ pub struct HistoryDb {
 }
 
 /// How a Codex turn ended, as `thread_turns.status` says.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnStatus {
     Completed,
     Failed,
@@ -73,7 +73,7 @@ impl TurnStatus {
 }
 
 /// A row of `thread_turns`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryTurn {
     pub thread_id: String,
     pub turn_id: String,
@@ -106,7 +106,7 @@ pub fn sort_turns(turns: &mut [HistoryTurn]) {
 }
 
 /// A row of `thread_items`, its JSON as written (`codex::items::Item::parse` reads it).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
     /// The thread it is stored under: an ancestor's for a fork's prefix.
     pub thread_id: String,
@@ -183,7 +183,7 @@ pub struct ViewParts {
 
 /// One part of a view as read: a thread's turns (in reading order, `HistoryTurn::order`) and
 /// items (in ordinal order).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PartRead {
     pub thread: String,
     pub turns: Vec<HistoryTurn>,
@@ -191,7 +191,7 @@ pub struct PartRead {
 }
 
 /// A view as one read found it: the ancestors' parts that are there, then the thread's own.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ThreadRead {
     pub parts: Vec<PartRead>,
     /// The view's gap, or the ancestor nearest the thread that the database no longer has (the

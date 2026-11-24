@@ -14,8 +14,8 @@ impl Trash {
 pub struct FavoritesDir { pub root: PathBuf, pub trash: Trash }
 impl FavoritesDir { pub fn claude(&self) -> ClaudeDir { ClaudeDir::new(self.root.join("claude")) } }
 
-fn validate_component(s: &str) -> Result<()> {
-    ensure!(!s.is_empty() && !s.contains('/') && !s.contains("..") && !s.contains('\\'), "invalid session or project id"); Ok(())
+pub(crate) fn validate_component(s: &str) -> Result<()> {
+    ensure!(!s.is_empty() && s != "." && !s.contains('/') && !s.contains("..") && !s.contains('\\') && !s.contains('\0'), "invalid session or project id"); Ok(())
 }
 fn transcript(root: &Path, project: &str, id: &str) -> Result<PathBuf> {
     validate_component(project)?; validate_component(id)?;
@@ -64,12 +64,16 @@ fn stage_and_publish(source: &Path, staging: &Path, target: &Path, id: &str) -> 
     Ok(())
 }
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    copy_tree_with(from, to, copy_file)
+}
+
+pub(crate) fn copy_tree_with(from: &Path, to: &Path, copy: fn(&Path, &Path) -> Result<()>) -> Result<()> {
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         ensure!(!entry.file_type()?.is_symlink(), "snapshot contains symlink: {}", entry.path().display());
         let dest = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() { copy_tree(&entry.path(), &dest)?; } else { copy_file(&entry.path(), &dest)?; }
+        if entry.file_type()?.is_dir() { copy_tree_with(&entry.path(), &dest, copy)?; } else { copy(&entry.path(), &dest)?; }
     }
     File::open(to)?.set_modified(fs::metadata(from)?.modified()?)?;
     Ok(())
@@ -100,6 +104,10 @@ pub fn remove(root: &Path, project: &str, id: &SessionId, trash: &Trash) -> Resu
     ensure!(path.try_exists()?, "not a favorite");
     let dir = path.with_extension("");
     let mut paths = vec![path]; if dir.try_exists()? { paths.push(dir); }
+    trash_paths(id, paths, trash)
+}
+
+pub(crate) fn trash_paths(id: &str, paths: Vec<PathBuf>, trash: &Trash) -> Result<()> {
     match trash {
         Trash::System => {
             #[cfg(target_os = "macos")]
@@ -137,25 +145,47 @@ pub fn migrate_with_commit(old: &Path, new: &Path, claude: &ClaudeDir, commit: i
     validate_migration(old, new, claude)?;
     let existing: std::collections::HashSet<_> = discover_transcripts(&ClaudeDir::new(new.join("claude")))?.into_iter().map(|f| f.session_id).collect();
     let files = discover_transcripts(&ClaudeDir::new(old.join("claude")))?;
-    let mut report = Migration::default(); let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut report = Migration::default();
+    let mut planned = Vec::new();
     for f in files {
         if existing.contains(&f.session_id) { report.skipped += 1; continue; }
-        let target = transcript(new, &f.encoded_dir, &f.session_id)?;
-        if let Err(error) = move_session(&f.path, &target) {
-            for (from, to) in moved.iter().rev() {
-                move_session(to, from).context(format!("migration failed: {error}; rollback failed"))?;
-            }
+        planned.push((f.path, transcript(new, &f.encoded_dir, &f.session_id)?, Provider::Claude));
+    }
+    for (id, path) in crate::codex::snapshot::discover(old)? {
+        let target = new.join("codex").join(id);
+        if crate::codex::snapshot::path_exists(&target)? {
+            report.skipped += 1;
+            continue;
+        }
+        planned.push((path, target, Provider::Codex));
+    }
+    for (i, (from, to, provider)) in planned.iter().enumerate() {
+        if let Err(error) = move_favorite(*provider, from, to) {
+            rollback_migration(&planned[..i]).with_context(|| format!("migration failed: {error}; rollback failed"))?;
             return Err(error);
         }
-        moved.push((f.path, target)); report.moved += 1;
     }
     if let Err(error) = commit() {
-        for (from, to) in moved.iter().rev() {
-            move_session(to, from).context(format!("configuration failed: {error}; rollback failed"))?;
-        }
+        rollback_migration(&planned).with_context(|| format!("configuration failed: {error}; rollback failed"))?;
         return Err(error);
     }
+    report.moved = planned.len();
     Ok(report)
+}
+
+fn rollback_migration(moved: &[(PathBuf, PathBuf, Provider)]) -> Result<()> {
+    let mut failure = Ok(());
+    for (from, to, provider) in moved.iter().rev() {
+        failure = failure.and(move_favorite(*provider, to, from));
+    }
+    failure
+}
+
+fn move_favorite(provider: Provider, from: &Path, to: &Path) -> Result<()> {
+    match provider {
+        Provider::Claude => move_session(from, to),
+        Provider::Codex => crate::codex::snapshot::move_package(from, to),
+    }
 }
 fn move_session(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to.parent().unwrap())?;

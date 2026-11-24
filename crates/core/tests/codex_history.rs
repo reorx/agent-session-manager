@@ -397,7 +397,7 @@ fn codex_rows_in_the_history_database_get_the_codex_reader_and_the_others_a_reas
     let db = h.index();
     let main = row(&db, &r_main());
     assert_eq!((main.locator().reader(), main.locator().unreadable()), (Reader::CodexHistory, None));
-    assert_eq!(main.history_view(), Some(HistoryView { thread: r_main(), prefix: Vec::new(), gap: None }));
+    assert_eq!(main.history_view(), Some(HistoryView { thread: r_main(), ..Default::default() }));
     let only_state = row(&db, &r_nohist());
     assert_eq!((only_state.locator().reader(), only_state.locator().unreadable()), (Reader::Unsupported, Some(Unreadable::NotInHistory)));
     assert_eq!(only_state.history_view(), None);
@@ -415,7 +415,7 @@ fn codex_rows_in_the_history_database_get_the_codex_reader_and_the_others_a_reas
 #[test]
 fn reading_what_is_not_there_gives_the_reason() {
     let h = Home::new();
-    let missing = HistoryView { thread: rid(0x77), prefix: Vec::new(), gap: None };
+    let missing = HistoryView { thread: rid(0x77), ..Default::default() };
     assert_eq!(read_conversation(&h.codex, &missing, None).unwrap_err(), Unreadable::Gone);
     assert_eq!(read_transcript(&h.codex, &missing).unwrap_err(), Unreadable::Gone);
     let old = Home::of("codex_minimal");

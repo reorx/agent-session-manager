@@ -99,7 +99,11 @@ impl ConversationView {
             self.notes.push(format!("Forked from {}: the first {} are its conversation up to the fork.", short(&parent.thread), count(n, "card", "cards")).into());
         }
         if conv.items[reading.own_from..].iter().any(|item| matches!(item, ConvItem::Turn(t) if matches!(t.end, TurnEnd::InProgress))) {
-            self.notes.push("This thread is still running. Its latest messages may take a moment to appear in Codex's history.".into());
+            self.notes.push(if view.snapshot.is_some() {
+                "This thread was still running when the favorite was saved."
+            } else {
+                "This thread is still running. Its latest messages may take a moment to appear in Codex's history."
+            }.into());
         }
     }
 }

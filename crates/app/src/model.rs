@@ -370,9 +370,9 @@ fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
         (None, _) => NONE.into(),
     };
     let tokens = t.tokens_used.map_or(NONE.into(), |n| SharedString::from(format!("{} (Codex's own total; not split or priced)", fmt_tokens(n))));
-    vec![
+    let mut meta = vec![
         ("Source", "Codex".into()),
-        ("Facts from", facts_from(t.facts_from).into()),
+        ("Facts from", if s.favorite { "Favorite snapshot" } else { facts_from(t.facts_from) }.into()),
         ("Kind", SessionKind::of(s).as_str().into()),
         ("source", raw(&t.source)),
         ("originator", raw(&t.originator)),
@@ -392,7 +392,11 @@ fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
         ("Input history", yes_no(t.input_history)),
         ("Codex tokens", tokens),
         ("State updated", t.state_updated_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)).into())),
-    ]
+    ];
+    if let Some(snapshot) = s.locator().snapshot() {
+        meta.push(("Favorite", snapshot.path.display().to_string().into()));
+    }
+    meta
 }
 
 impl SessionRow {
@@ -434,7 +438,7 @@ impl SessionRow {
         };
         SessionRow {
             favorite: s.favorite,
-            favorite_path: if s.favorite { s.file_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into() } else { NONE.into() },
+            favorite_path: if s.favorite { s.locator().snapshot().map(|snapshot| &snapshot.path).or(s.file_path.as_ref()).map(|p| p.display().to_string()).unwrap_or_default().into() } else { NONE.into() },
             id: s.id.row_key().to_string().into(),
             session_id: s.id.clone(),
             id_known: s.id_known,

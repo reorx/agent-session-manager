@@ -36,10 +36,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 
-use super::codex_history::{self, HistoryMark, HistoryPlan, HistoryScan};
+use super::codex_history::{self, HistoryMark, HistoryPlan, HistoryScan, HistoryUpdate};
 use super::db::{CODEX_ROOT_BEFORE_REBUILD, CODEX_VERSION, CodexStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
-use crate::codex::CodexDir;
+use crate::codex::{CodexDir, snapshot};
 use crate::codex::history::HistoryDb;
 use crate::codex::ledger::LedgerThread;
 use crate::codex::paths::RolloutFiles;
@@ -146,6 +146,9 @@ pub(super) struct Prepared {
     history: HistoryPlan,
     /// How far the index had read each thread's conversation.
     marks: HashMap<String, HistoryMark>,
+    /// Favorite rows use frozen metadata. Ledger observations still come from their live rows.
+    favorite_originals: HashMap<String, SessionSummary>,
+    favorites_scanned: bool,
 }
 
 impl Prepared {
@@ -163,12 +166,9 @@ impl Prepared {
             ledger: HashMap::new(),
             history: HistoryPlan::default(),
             marks: HashMap::new(),
+            favorite_originals: HashMap::new(),
+            favorites_scanned: false,
         }
-    }
-
-    /// The Codex part of a scan that could not resolve the Codex home (why).
-    pub(super) fn unreachable(why: String) -> Prepared {
-        Prepared::nothing_read(None, CodexState::Unreachable(why), Instant::now())
     }
 }
 
@@ -248,7 +248,115 @@ impl Inputs<'_> {
 
 /// Read Codex's data (outside the write transaction). `root`: the Codex home as the index
 /// records it.
-pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared> {
+pub(super) fn prepare(dir: &CodexDir, db: &Db, root: std::result::Result<String, String>, favorites_root: Option<&Path>) -> Result<Prepared> {
+    let started = Instant::now();
+    let index_version = codex_version(db)?;
+    let other_home = match &root {
+        Ok(root) => db.meta(CODEX_ROOT_BEFORE_REBUILD)?.is_some_and(|before| before != *root),
+        Err(_) => false,
+    };
+    let marks = if other_home { HashMap::new() } else { codex_history::marks(db)? };
+    let (mut favorites, favorite_history) = match favorites_root {
+        Some(path) => prepare_favorites(path, &marks)?,
+        None => (HashMap::new(), HistoryPlan::default()),
+    };
+    let mut p = match root {
+        Ok(root) => prepare_live(dir, db, root, index_version, other_home, &marks, &favorites)?,
+        Err(why) => Prepared::nothing_read(None, CodexState::Unreachable(why), started),
+    };
+    let mut stored = HashMap::new();
+    if p.counts.is_none() && favorites_root.is_some() {
+        stored = db.codex_rows()?;
+        if !favorites.is_empty() || stored.values().any(|row| row.thread.snapshot.is_some()) {
+            p.counts = Some(Counts { index: index_version, ledger: None });
+        }
+    }
+    p.only_new |= p.report.state != CodexState::Read;
+    p.favorites_scanned = favorites_root.is_some();
+    for row in &mut p.rows {
+        if let Some(favorite) = favorites.remove(row.id.native()) {
+            let favorite = favorite_with_original(favorite, row.codex.as_ref());
+            let original = std::mem::replace(row, favorite);
+            p.favorite_originals.insert(original.id.native().to_string(), original);
+        }
+    }
+    // A locked or unreachable home is not evidence that its originals were deleted.
+    if !other_home && !favorites.is_empty() && matches!(p.report.state, CodexState::Locked | CodexState::Unreachable(_) | CodexState::Degraded(_)) {
+        if stored.is_empty() { stored = db.codex_rows()?; }
+    } else {
+        stored.clear();
+    }
+    p.rows.extend(favorites.into_iter().map(|(id, row)| favorite_with_original(row, stored.get(&id).map(|entry| &entry.thread))));
+    p.history.updates.extend(favorite_history.updates);
+    p.report.conversations.full += favorite_history.report.full;
+    p.report.conversations.rows += favorite_history.report.rows;
+    if let Some(unread) = favorite_history.report.unread {
+        match &mut p.report.conversations.unread {
+            Some(previous) => previous.push_str(&format!("; {unread}")),
+            None => p.report.conversations.unread = Some(unread),
+        }
+    }
+    p.marks = marks;
+    p.read = started.elapsed();
+    Ok(p)
+}
+
+fn prepare_favorites(path: &Path, marks: &HashMap<String, HistoryMark>) -> Result<(HashMap<String, SessionSummary>, HistoryPlan)> {
+    let mut favorites = HashMap::new();
+    let mut plan = HistoryPlan::default();
+    for (id, path) in snapshot::discover(path)? {
+        match index_favorite(&id, path.clone(), marks) {
+            Ok((row, update)) => {
+                if let Some(update) = update {
+                    if let HistoryUpdate::Replace { rows, .. } = &update {
+                        plan.report.full += 1;
+                        plan.report.rows += rows.len();
+                    }
+                    plan.updates.insert(id.clone(), update);
+                }
+                favorites.insert(id, row);
+            }
+            Err(error) => {
+                let reason = plan.report.unread.get_or_insert_with(String::new);
+                if !reason.is_empty() { reason.push_str("; "); }
+                reason.push_str(&format!("{}: {error:#}", path.display()));
+            }
+        }
+    }
+    Ok((favorites, plan))
+}
+
+fn index_favorite(id: &str, path: PathBuf, marks: &HashMap<String, HistoryMark>) -> Result<(SessionSummary, Option<HistoryUpdate>)> {
+    let manifest = snapshot::manifest(&path, id)?;
+    let row = manifest.into_row(path);
+    let view = row.history_view().expect("a favorite has a view");
+    let update = if marks.get(id).is_some_and(|mark| mark.view == view) && snapshot::conversation_exists(&view) {
+        None
+    } else {
+        let read = snapshot::read(&view)?;
+        Some(codex_history::replace(&view, &read))
+    };
+    Ok((row, update))
+}
+
+fn favorite_with_original(mut favorite: SessionSummary, original: Option<&CodexThread>) -> SessionSummary {
+    let thread = favorite.codex.as_mut().expect("a Codex favorite has metadata");
+    thread.rollout = original.and_then(|t| t.rollout.clone());
+    thread.rollout_form = original.and_then(|t| t.rollout_form);
+    thread.in_history_db = original.is_some_and(|t| t.in_history_db);
+    thread.input_history = original.is_some_and(|t| t.input_history);
+    thread.archived = original.is_some_and(|t| t.archived);
+    thread.resume_blocker = match original {
+        Some(t) => t.resume_blocker.clone(),
+        None => Some(ResumeBlocker::Deleted),
+    };
+    favorite
+}
+
+fn prepare_live(
+    dir: &CodexDir, db: &Db, root: String, index_version: i64, other_home: bool,
+    marks: &HashMap<String, HistoryMark>, favorites: &HashMap<String, SessionSummary>,
+) -> Result<Prepared> {
     let started = Instant::now();
     // nothing of Codex to read, so nothing of the Codex ledger to read either: another process
     // holding the ledger locked has no say in a Claude-only scan
@@ -260,9 +368,8 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), CodexState::Locked, started)),
         result => result?,
     };
-    let counts = Counts { index: codex_version(db)?, ledger: ledger_count };
+    let counts = Counts { index: index_version, ledger: ledger_count };
     // the rows a rebuild kept are of another home: this scan starts from none (`settle_rebuild`)
-    let other_home = db.meta(CODEX_ROOT_BEFORE_REBUILD)?.is_some_and(|before| before != root);
     let stored = match other_home {
         true => HashMap::new(),
         false => db.codex_rows()?,
@@ -319,13 +426,9 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
     };
     let authoritative = state == CodexState::Read && inputs.prompts.is_some();
     drop(inputs);
-    let marks = match other_home {
-        true => HashMap::new(),
-        false => codex_history::marks(db)?,
-    };
     // the conversations of the rows only a full read of the state database lists
     let (history, unread) = match state {
-        CodexState::Read => match codex_history::prepare(history.as_ref(), &built.rows, &marks) {
+        CodexState::Read => match codex_history::prepare(history.as_ref(), &built.rows, marks, favorites) {
             Ok(plan) => (plan, None),
             // it could not be read now: every thread keeps its rows
             Err(e) => (HistoryPlan::default(), Some(format!("{e:#}"))),
@@ -346,7 +449,9 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         authoritative,
         ledger,
         history,
-        marks,
+        marks: HashMap::new(),
+        favorite_originals: HashMap::new(),
+        favorites_scanned: false,
     })
 }
 
@@ -461,6 +566,7 @@ fn state_row(
     let nickname = pick("agent_nickname", &t.agent_nickname, meta.agent_nickname.clone());
     let prompts = inputs.prompt_facts(&t.id);
     let thread = CodexThread {
+        snapshot: None,
         source,
         originator: pick("originator", &t.originator, meta.originator.clone()),
         thread_source: pick("thread_source", &t.thread_source, meta.thread_source.clone()),
@@ -556,7 +662,7 @@ fn rows_from_rollouts(inputs: &Inputs) -> Built {
     let found = ids.len();
     let new: Vec<(&str, PathBuf, RolloutForm)> = ids
         .iter()
-        .filter(|id| !inputs.stored.contains_key(**id))
+        .filter(|id| inputs.stored.get(**id).is_none_or(|row| row.thread.snapshot.is_some()))
         .filter_map(|id| inputs.files.get(id).map(|(path, form)| (*id, path, form)))
         .collect();
     let metas: Vec<Option<SessionMeta>> = new.par_iter().map(|(_, path, form)| read_session_meta(path, *form).ok().flatten()).collect();
@@ -574,7 +680,7 @@ fn rows_from_rollouts(inputs: &Inputs) -> Built {
         None => rows.iter().map(|s| s.id.native().to_string()).collect(),
     };
     let on_disk: HashSet<&str> = ids.into_iter().collect();
-    let history_only = add_history_rows(&mut rows, inputs, |id| !on_disk.contains(id) && !inputs.stored.contains_key(id));
+    let history_only = add_history_rows(&mut rows, inputs, |id| !on_disk.contains(id) && inputs.stored.get(id).is_none_or(|row| row.thread.snapshot.is_some()));
     relate(&mut rows, inputs);
     Built { rows, meta_paths, titles_unread, threads: found, history_only }
 }
@@ -582,6 +688,7 @@ fn rows_from_rollouts(inputs: &Inputs) -> Built {
 fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, inputs: &Inputs) -> SessionSummary {
     let prompts = inputs.prompt_facts(id);
     let thread = CodexThread {
+        snapshot: None,
         source: meta.source,
         originator: meta.originator,
         thread_source: meta.thread_source,
@@ -752,7 +859,8 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
         let id = s.id.native().to_string();
         listed.insert(id.clone());
         let now = current.get(&id);
-        if p.only_new && now.is_some() {
+        let had_snapshot = now.is_some_and(|c| c.thread.snapshot.is_some());
+        if p.only_new && now.is_some() && !had_snapshot && !s.favorite {
             continue;
         }
         let project = match s.project_path.take() {
@@ -762,12 +870,12 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
         s.project_key = project.clone().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         s.project_path = project;
         // its prompts and changed files are its conversation's, when the index has read it
-        if let Some(mark) = p.history.mark(&id, &p.marks) {
+        if let Some(mark) = p.history.mark(&id, &p.marks).filter(|mark| mark.view.snapshot.is_some() == s.favorite) {
             mark.apply_to(&mut s);
         }
         let fingerprint = fingerprint(&s)?;
-        let meta_path = p.meta_paths.get(&id);
-        let update = p.history.updates.get(&id);
+        let meta_path = p.meta_paths.get(&id).filter(|_| !s.favorite);
+        let update = p.history.updates.get(&id).or_else(|| (had_snapshot && !s.favorite).then_some(&HistoryUpdate::Clear));
         let changed = now.is_none_or(|c| c.fingerprint != fingerprint || c.meta_path.as_ref() != meta_path);
         if changed {
             let project_id = db.codex_project(s.project_path.as_deref())?;
@@ -780,19 +888,27 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<C
             emit_session(db, &s.id, emit)?;
             report.written += 1;
         }
-        let seen = s.codex.as_ref().is_some_and(|t| matches!(t.facts_from, CodexSource::State | CodexSource::Rollout));
-        let mut kept = ledger_row(&s);
+        let original = if s.favorite { p.favorite_originals.get(&id) } else { Some(&s) };
+        let Some(original) = original.filter(|row| row.codex.as_ref().is_some_and(|t| matches!(t.facts_from, CodexSource::State | CodexSource::Rollout))) else { continue };
+        let mut kept = ledger_row(original);
+        kept.project_path = if s.favorite {
+            kept.project_path.as_deref().map(|path| projects.resolve(db, path)).transpose()?
+        } else {
+            s.project_path.clone()
+        };
         // a name kept for want of the names file is no observation: the ledger keeps its own
         if let Some(had) = p.ledger.get(&id).filter(|_| p.titles_unread.contains(&id)) {
             kept.title = had.title.clone();
             kept.facts.named_in_index = had.facts.named_in_index;
         }
-        if seen && p.ledger.get(&id) != Some(&kept) {
+        if p.ledger.get(&id) != Some(&kept) {
             ledger_rows.push(kept);
         }
     }
-    if p.authoritative {
-        let mut gone: Vec<&String> = current.keys().filter(|id| !listed.contains(*id)).collect();
+    if p.authoritative || p.favorites_scanned {
+        let mut gone: Vec<&String> = current.iter()
+            .filter(|(id, row)| !listed.contains(*id) && (p.authoritative || row.thread.snapshot.is_some()))
+            .map(|(id, _)| id).collect();
         gone.sort();
         for id in gone {
             db.delete_session(&SessionId::codex(id.as_str()))?;
