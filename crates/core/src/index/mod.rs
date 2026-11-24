@@ -12,4 +12,4 @@ mod cache_query;
 
 mod codex;
 
-mod codex_history;
+pub(crate) mod codex_history;

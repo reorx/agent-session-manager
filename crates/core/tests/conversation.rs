@@ -154,6 +154,111 @@ fn a_hit_past_the_cut_moves_the_cut() {
     assert!(m.moved); assert!(m.text.starts_with('…')); assert_eq!(&m.text[m.hits[0].clone()], "needle");
     assert_eq!(m.chars, ENTRY_CHARS + 108);
 }
+/// S1 of `review-search.md`, its minimal case: a plain phrase half on each side of the cut. A scan
+/// matches the whole text, so the window moves to the match (200 characters ahead of it, as for a
+/// match past the cut) and the card shows it whole and marked. A match inside the first window
+/// leaves the window where it was.
+#[test]
+fn a_hit_across_the_cut_moves_the_cut_and_is_shown_whole() {
+    let text = format!("{}straddling phrase{}", "a".repeat(RESULT_CHARS - 8), "b".repeat(427));
+    let m = Marked::new(&text, RESULT_CHARS, Some(&Matcher::regex("straddling phrase", true)));
+    assert!(m.moved && m.text.starts_with(&format!("…{}straddling", "a".repeat(200))), "{:?}", &m.text[..240]);
+    assert_eq!(m.hits.iter().map(|r| &m.text[r.clone()]).collect::<Vec<_>>(), ["straddling phrase"]);
+    let inside = format!("{}needle{}", "a".repeat(100), "b".repeat(5000));
+    let m = Marked::new(&inside, RESULT_CHARS, Some(&Matcher::regex("needle", true)));
+    assert!(!m.moved && m.hits.len() == 1 && &m.text[m.hits[0].clone()] == "needle");
+}
+/// A match longer than the window is marked from its start as far as the window shows it; the
+/// window begins 200 characters ahead of it when it does not end in the first window. Matches the
+/// cut ends in are marked up to it.
+#[test]
+fn a_match_longer_than_the_window_is_marked_as_far_as_it_is_shown() {
+    let whole = "x".repeat(3435);
+    let m = Marked::new(&whole, RESULT_CHARS, Some(&Matcher::regex("(?s)^.{3100}", true)));
+    assert!(!m.moved);
+    assert_eq!(m.hits, vec![0..RESULT_CHARS]);
+    let later = format!("{}{}", "a".repeat(500), "x".repeat(3400));
+    let m = Marked::new(&later, RESULT_CHARS, Some(&Matcher::regex("x{3100}", true)));
+    assert!(m.moved);
+    assert_eq!(m.hits.len(), 1);
+    assert_eq!(&m.text[..m.hits[0].start], format!("…{}", "a".repeat(200)));
+    assert_eq!(m.hits[0].end, m.text.len() - '…'.len_utf8(), "marked up to the cut");
+    let words = format!("{} needle needle", "a".repeat(RESULT_CHARS - 10));
+    let m = Marked::new(&words, RESULT_CHARS, Some(&Matcher::regex("needle", true)));
+    assert!(!m.moved);
+    assert_eq!(m.hits.iter().map(|r| &m.text[r.clone()]).collect::<Vec<_>>(), ["needle", "ne"], "the second one up to the cut");
+}
+/// A text the query matches only with empty matches (`^`, `$`, `q*`) is marked at the first of
+/// them, one character (the one before it at the end of the text): a scan counts the text, so its
+/// card shows a mark. A text with a real match is marked only there; an empty text has nothing to
+/// mark (and a scan does not search it).
+#[test]
+fn a_text_matched_only_with_empty_matches_is_marked_at_the_first_of_them() {
+    let marked = |text: &str, query: &str| {
+        let m = Marked::new(text, RESULT_CHARS, Some(&Matcher::regex(query, true)));
+        m.hits.iter().map(|r| m.text[r.clone()].to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(marked("hello", "^"), ["h"]);
+    assert_eq!(marked("hello", "q*"), ["h"]);
+    assert_eq!(marked("héllo", "$"), ["o"]);
+    assert_eq!(marked("abxx", "x*"), ["xx"]);
+    assert!(marked("", "^").is_empty());
+    let long = format!("{}z", "a".repeat(5000));
+    let m = Marked::new(&long, RESULT_CHARS, Some(&Matcher::regex("$", true)));
+    assert!(m.moved);
+    assert_eq!(m.hits.iter().map(|r| &m.text[r.clone()]).collect::<Vec<_>>(), ["z"]);
+}
+/// A transcript whose Bash output has `straddling phrase` across the card's cut.
+fn straddling_transcript(dir: &Path) -> (std::path::PathBuf, String) {
+    let output = format!("{}straddling phrase{}", "o".repeat(RESULT_CHARS - 8), "p".repeat(427));
+    let rows = [
+        json!({"type":"user","uuid":"u1","timestamp":"2026-09-01T10:00:00Z","message":{"role":"user","content":"print the big file"}}),
+        json!({"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-09-01T10:00:01Z","message":{"id":"m1","role":"assistant","model":"claude-opus-4-1","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cat big.txt"}}]}}),
+        json!({"type":"user","uuid":"r1","parentUuid":"a1","timestamp":"2026-09-01T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":output}]}}),
+        json!({"type":"assistant","uuid":"a2","parentUuid":"r1","timestamp":"2026-09-01T10:00:03Z","message":{"id":"m2","role":"assistant","model":"claude-opus-4-1","content":[{"type":"text","text":"printed"}]}}),
+    ];
+    let path = dir.join("11111111-aaaa-4bbb-8ccc-0000000000aa.jsonl");
+    let text = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+    std::fs::write(&path, &text).unwrap();
+    (path, text)
+}
+/// The minimal case through a transcript: the phrase across the cut of a Bash output is on the
+/// card whole and marked.
+#[test]
+fn a_tool_output_phrase_across_the_cut_is_on_the_card_whole_and_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = straddling_transcript(dir.path());
+    let matcher = Matcher::regex("straddling phrase", false);
+    let c = read_conversation(&path, Some(&matcher)).unwrap();
+    let call = c.items.iter().find_map(|i| match i {
+        ConvItem::Turn(t) => t.steps.iter().find_map(|s| match &s.kind { StepKind::Tool(call) => Some(call.clone()), _ => None }),
+        _ => None,
+    }).unwrap();
+    let shown = &call.result.as_ref().unwrap().output;
+    assert_eq!(shown.hits.iter().map(|r| &shown.text[r.clone()]).collect::<Vec<_>>(), ["straddling phrase"]);
+    assert!(c.hit_places().iter().any(|h| matches!(h.part, Part::Step(_))), "the step is a hit place");
+}
+/// What never reads the card stays as it was for the same transcript (passes before and after the
+/// card's fix): the scan counts the output once (the Matches column, `asm search`) with the whole
+/// phrase in its snippet; the export has the turn and no tool output.
+#[test]
+fn a_tool_output_across_the_cut_is_counted_once_and_exported_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, text) = straddling_transcript(dir.path());
+    use agent_session_core::claude::discover::TranscriptFile;
+    use agent_session_core::search::regex::{search, RegexOptions, Snippet};
+    let file = TranscriptFile {
+        favorite: false, encoded_dir: "-tmp".into(), session_id: "11111111-aaaa-4bbb-8ccc-0000000000aa".into(), agent: String::new(),
+        path: path.clone(), size: text.len() as u64, mtime_ms: 0, mtime_ns: 0, inode: 0,
+    };
+    let found = search("straddling phrase", &[file], &RegexOptions::default());
+    assert_eq!((found.total, found.files[0].match_count), (1, 1), "one output, one match");
+    let first = &found.files[0].matches[0];
+    let Snippet::Text(snippet) = &first.snippet else { panic!("{:?}", first.snippet) };
+    assert_eq!(&snippet.text[snippet.ranges[0].clone()], "straddling phrase");
+    let export = agent_session_core::transcript::read_transcript(&path).unwrap().text;
+    assert!(export.contains("print the big file") && export.contains("printed") && !export.contains("straddling"), "{export}");
+}
 #[test]
 fn hit_places_list_every_part_with_a_hit_in_file_order() {
     let c = fixture(Some(&Matcher::regex("needle", true)));

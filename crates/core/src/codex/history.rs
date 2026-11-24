@@ -510,7 +510,8 @@ impl HistoryDb {
     }
 
     /// Items of `thread` (all types) below `below`, and at or after `since` when given.
-    fn count(&self, thread: &str, since: Option<i64>, below: Option<i64>) -> Result<i64> {
+    /// Items of `thread` (all types) from `since` up to `below`.
+    pub(crate) fn count(&self, thread: &str, since: Option<i64>, below: Option<i64>) -> Result<i64> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT count(*) FROM thread_items WHERE thread_id = ?1 AND {WHOLE} AND rollout_ordinal >= ?2 AND rollout_ordinal < ?3"
         ))?;

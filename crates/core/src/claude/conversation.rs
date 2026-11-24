@@ -33,21 +33,57 @@ pub fn conversation_from_history(prompts: &[HistoryPrompt], matcher: Option<&Mat
 }
 
 impl Marked {
+    /// At most `cap` characters of `text`, its matches marked. The matches are those of the whole
+    /// text, as a scan finds them (S1 of `review-search.md`): when the first one does not end in
+    /// the first `cap` characters, the window begins `HIT_LEAD_CHARS` ahead of it, so a match
+    /// across the cut is shown whole; one longer than the window, and one the cut ends in, are
+    /// marked as far as they are shown. A text the matcher matches only with empty matches (`^`,
+    /// `x*`) is marked at the first of them, one character (the one before it at the end), so a
+    /// text a scan counts always shows a mark; an empty text has none.
     pub fn new(text: &str, cap: usize, matcher: Option<&Matcher>) -> Self {
         let chars = text.chars().count();
         let lines = text.lines().count();
         let initial_end = text.char_indices().nth(cap).map_or(text.len(), |(i, _)| i);
-        let first = matcher.and_then(|m| m.re().find_iter(text).find(|m| !m.is_empty())).map(|m| m.start());
-        let start = first.filter(|&i| i >= initial_end).map_or(0, |i| {
-            text[..i].char_indices().rev().nth(HIT_LEAD_CHARS - 1).map_or(0, |(i, _)| i)
+        let first = matcher.and_then(|m| first_mark(m.re(), text));
+        let start = first.as_ref().filter(|(r, _)| r.end > initial_end).map_or(0, |(r, _)| {
+            text[..r.start].char_indices().rev().nth(HIT_LEAD_CHARS - 1).map_or(0, |(i, _)| i)
         });
         let end = text[start..].char_indices().nth(cap).map_or(text.len(), |(i, _)| start + i);
         let mut shown = String::new();
         if start > 0 { shown.push('…'); }
+        let shift = shown.len();
         shown.push_str(&text[start..end]);
         if end < text.len() { shown.push('…'); }
-        let hits = matcher.map_or_else(Vec::new, |m| m.ranges(&shown));
+        let in_window = |r: std::ops::Range<usize>| r.start.max(start) - start + shift..r.end.min(end) - start + shift;
+        let hits = match (matcher, first) {
+            (Some(m), Some((_, true))) => m.re().find_iter(text)
+                .filter(|m| !m.is_empty())
+                .skip_while(|m| m.end() <= start)
+                .take_while(|m| m.start() < end)
+                .map(|m| in_window(m.range()))
+                .collect(),
+            (_, Some((mark, false))) => vec![in_window(mark)],
+            _ => Vec::new(),
+        };
         Self { text: shown, hits, chars, lines, kept: text[start..end].chars().count(), moved: start > 0 }
+    }
+}
+
+/// Where `re` first marks `text`: its first non-empty match (`true`); without one, the character
+/// at its first empty match, or the one before it at the end (`false`). `None` when it does not
+/// match, or the text is empty.
+fn first_mark(re: &regex::Regex, text: &str) -> Option<(std::ops::Range<usize>, bool)> {
+    let mut empty = None;
+    for m in re.find_iter(text) {
+        if !m.is_empty() {
+            return Some((m.range(), true));
+        }
+        empty.get_or_insert(m.start());
+    }
+    let at = empty?;
+    match text[at..].chars().next() {
+        Some(c) => Some((at..at + c.len_utf8(), false)),
+        None => text[..at].chars().next_back().map(|c| (at - c.len_utf8()..at, false)),
     }
 }
 

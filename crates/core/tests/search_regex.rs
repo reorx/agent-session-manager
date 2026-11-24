@@ -181,7 +181,7 @@ fn scan(sb: &Sandbox, query: &str, max_sessions: usize, cancelled: &(dyn Fn() ->
 fn a_session_scan_reports_every_session_with_its_match_count_and_first_match() {
     let sb = sandbox();
     let (seen, summary) = scan(&sb, "parser", 200, &|| false);
-    assert_eq!(summary, SessionScan { sessions: 1, matches: 3, scanned: 4, truncated: false, cancelled: false, unread: 0 });
+    assert_eq!(summary, SessionScan { sessions: 1, matches: 3, scanned: 4, truncated: false, cancelled: false, unread: 0, codex_connections: 0 });
     assert_eq!(seen.len(), 1);
     assert_eq!((seen[0].session_id.row_key(), seen[0].match_count), (S1, 3));
     assert_eq!(seen[0].matches.len(), 1, "only the first match is kept for the preview");

@@ -11,7 +11,7 @@ tags:
 
 本文记录 Codex（codex-cli 0.171）在本机保存线程的位置、ASM 读哪些字段、怎么把它们变成会话表的一行、对话从哪里读。Claude 的对应文档是 [Claude 数据格式](claude-session-data-format.md)。依据：`cdx-p1-probe` 的隔离实验（`../sessions/2026-11-23-cdx-p1-probe.md`）、`cdx-p1-core` 在冻结副本上的实测（`../sessions/2026-11-24-cdx-p1-core.md`）、`cdx-p2-reader` 的读取器与消息索引（`../sessions/2026-11-24-cdx-p2-reader.md`）；方案见 `../plans/2026-11-23-codex-integration/sessions.md`、`conversation-search.md`。代码在 core `codex/`（读取）、`index/codex.rs`（建行、增量）和 `index/codex_history.rs`（消息行），行为测试是 `crates/core/tests/codex_sessions.rs`、`codex_history.rs`。
 
-P1 做了发现与恢复：列出线程、归项目、判 Kind、给恢复命令。P2 的第一步（cdx-p2-reader）在 core 里从历史库读对话、建消息行、导出（§7）；第二步（cdx-p2-search）接上搜索：文本模式查索引里的 Codex 行，正则模式按页扫历史库（§8）。app 的详情面板和导出按钮还没接，Codex 行在详情里仍是 `Unsupported`。rollout 正文和用量都不读（P3）。
+P1 做了发现与恢复：列出线程、归项目、判 Kind、给恢复命令。P2 的第一步（cdx-p2-reader）在 core 里从历史库读对话、建消息行、导出（§7）；第二步（cdx-p2-search）接上搜索：文本模式查索引里的 Codex 行，正则模式不带 Tools 时也读索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页扫历史库（§8）。app 的详情面板和导出按钮还没接，Codex 行在详情里仍是 `Unsupported`。rollout 正文和用量都不读（P3）。
 
 ## 1. 数据源
 
@@ -328,13 +328,20 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 ### 8.2 正则模式（`search::codex`）
 
-- **读什么**：搜索请求带每个 Codex 行的 `HistoryView`。按 `HistoryDb::view_parts` 给出的部分（祖先在基点之前的、自己在投影 `next` 之前的，祖先缺了就丢掉它和更老的，同阅读器）逐页读 `thread_items`：每页 512 条（`CodexSearch::page`），按 `rollout_ordinal` 接着上一页的最后一条，每页一条短查询。页与页之间看一次是否被新搜索取代。
-- **类型**：不带 Tools 范围时 SQL 只取 `userMessage`、`agentMessage`、`reasoning`（加类型列为空串的，同 §7.3），按范围再减（只要用户的只取 `userMessage`）；带 Tools 取全部类型。
-- **匹配**：每条用 `Item::parse` 解析，在 `Item::search_texts` 的每段文字上匹配，文字是 JSON 解码后的（转义符不是文字）。不用 Claude 的字节预过滤（列里的文字是转义过的）。每段最多算一个命中，命中带逻辑地址（回合、条目、段）。段的角色与标签：`userMessage` 是 user、无标签；`agentMessage` 是 assistant、无标签；`reasoning` 是 assistant、`thinking`；工具的字段是 tool、`tool_use:<名字>`（名字同卡片：条目类型，MCP 调用用它自己的工具名），输出是 `tool_result`；损坏的条目（JSON 不是对象）按卡片的样子，原文是 `tool_use:<类型>` 的 `item_json` 字段；不认识的类型按能读出的字符串搜（§7.3）。
+- **不带 Tools 范围：读索引里的行**（决定 19，`search_rows`）。搜索请求带每个 Codex 行的 `HistoryView` 和会话 ID。先在索引的一个读事务里取这条线程的记号和 `messages` 行（§7.6，fork 含前缀，按 `byte_offset` 即阅读顺序），再到历史库核对这些行是不是「现在读历史库会得到的」（`index::codex_history::current_rows`）：
+  - 记号的视图与请求的相同，没有补出的回合（`placed`），有 `turns` 摘要和 `next`；
+  - fork 的祖先部分没变（`check_prefix` 不是 `Changed`）；
+  - 记号的 `next`（下称 since）之前，自己的条目数等于记号的 `items`，没有条目在 since 之后改过（`ItemFilter::changed_since`，类型同 §7.6），回合摘要相同；
+  - 投影的 `next` 不小于 since。
+  
+  都成立时，在行上匹配，再从历史库按序号分页补读 since 到投影 `next` 之间、本范围类型的条目，补读的命中按回合顺序排在所有行之后；补读到属于 since 之前某个回合的迟到条目（它的位置在行中间），或上面任何一条不成立、索引没有这条线程，整条线程改读历史库（下一条）。结果与读历史库逐条相同（`codex_search.rs` 的决定 19 测试；真实数据 693 条线程 7 个查询逐条相同，全部走索引行）。
+- **带 Tools 范围，或索引行不能用：读历史库**（`scan_view`）。按 `HistoryDb::view_parts` 给出的部分（祖先在基点之前的、自己在投影 `next` 之前的，祖先缺了就丢掉它和更老的，同阅读器）逐页读 `thread_items`：每页 512 条（`CodexSearch::page`），按 `rollout_ordinal` 接着上一页的最后一条，每页一条短查询。页与页之间看一次是否被新搜索取代。类型：不带 Tools 范围时 SQL 只取 `userMessage`、`agentMessage`、`reasoning`（加类型列为空串的，同 §7.3），按范围再减（只要用户的只取 `userMessage`）；带 Tools 取全部类型。
+- **匹配**：每条用 `Item::parse` 解析，在 `Item::search_texts` 的每段文字上匹配，文字是 JSON 解码后的（转义符不是文字），空的文字不搜（同 Claude 的扫描）。不用 Claude 的字节预过滤（列里的文字是转义过的）。每段最多算一个命中，命中带逻辑地址（回合、条目、段）。段的角色与标签：`userMessage` 是 user、无标签；`agentMessage` 是 assistant、无标签；`reasoning` 是 assistant、`thinking`；工具的字段是 tool、`tool_use:<名字>`（名字同卡片：条目类型，MCP 调用用它自己的工具名），输出是 `tool_result`；损坏的条目（JSON 不是对象）按卡片的样子，原文是 `tool_use:<类型>` 的 `item_json` 字段；不认识的类型按能读出的字符串搜（§7.3）。
 - **片段**：文字段同 Claude（命中前后各若干字）；工具字段给整个调用的各字段（命中的那段标出，过长的非命令字段截到命中附近），表格的预览取标出的那一行，前缀 `$ ` / `key: ` 同 Claude。
-- **顺序与计数**：一条线程的命中全部计数，按阅读顺序排（部分、回合位次 §7.2、条目序号、段），只留第一个给表格；所以第一个命中就是对话里最先能看到的那个，也是索引给的第一个命中（`codex_search.rs` 的 R1 测试逐条比对）。
-- **读不了**：库不存在、打不开（被锁超过 500ms、不是数据库）或表结构不认得时，这次扫描的 Codex 线程都跳过并计数（`SessionScan::unread`），打开失败一次后不再重试；某条线程读到一半出错只跳过它。Claude 的 transcript 照常扫。没有历史库视图的行（被删的线程、读 rollout 的行）不扫。
-- **并行**：和 Claude 的 transcript 一起按会话分批（32 个一批）交给 rayon，每个工作线程从池里取一个只读连接（`Threads`，用完放回，扫描结束全部关闭）。
+- **顺序与计数**：一条线程的命中全部计数，按阅读顺序排（部分、回合位次 §7.2、条目序号、段），只留第一个给表格；所以第一个命中就是对话里最先能看到的那个，也是索引给的第一个命中（`codex_search.rs` 的 R1 测试逐条比对）。片段只给排进前几名的命中现做（`Ranked`），其余只计数。
+- **卡片上的标记**：扫描在整段文字上匹配，卡片只保留前若干字（同 Claude：正文 2 万字，工具字段 2000 字，工具输出 3000 字）。卡片按整段文字的匹配选窗口（core `Marked::new`，Claude 和 Codex 共用）：第一个匹配不完整地落在开头的窗口里时，窗口从它前 200 字开始，跨过截断处的命中整段显示；比窗口还长的匹配从它的开头标到窗口末尾；窗口边上的匹配标出窗口里的那部分；整段只有空匹配（`^`、`$`、`x*`）时标出第一个空匹配处的一个字符（在文末时是前一个字符）。所以扫描数到的每段文字，卡片上都有标记。
+- **读不了**：库不存在、打不开（被锁超过 500ms、不是数据库）或表结构不认得时，这次扫描的 Codex 线程都跳过并计数（`SessionScan::unread`），打开失败一次后不再重试；某条线程读到一半出错只跳过它；请求发出后历史库里已经没有的线程也计数（不算没命中）。Claude 的 transcript 照常扫。没有历史库视图的行（被删的线程、读 rollout 的行）不扫。索引打不开时不带 Tools 的线程改读历史库。
+- **并行**：和 Claude 的 transcript 一起按会话分批（32 个一批）交给 rayon，每个工作线程从池里取一组只读连接（历史库，加上索引；`Threads`，用完放回，扫描结束全部关闭）。本机默认池 10 个线程，一次扫描开 10 组（`SessionScan::codex_connections`）。
 
 ### 8.3 实测（R4，`codex-fz`，release，3 次中位数）
 
@@ -342,11 +349,12 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 | 模式 | 热缓存：首个结果 / 全部 | 第一次读：首个结果 / 全部（磁盘实读） |
 |---|---|---|
-| 文本 | 0.1–3.9 ms | 13 ms（2.2 MB） |
-| 正则，不带 Tools（档 1 + 档 2） | 116–155 ms / 218–233 ms | 0.51 s / 0.78 s（603 MB） |
-| 正则，带 Tools（档 1 + 档 2） | 29–30 ms / 417–471 ms | 60 ms / 1.01 s（720 MB） |
+| 文本 | 0.1–3.3 ms | 13 ms（2.2 MB） |
+| 正则，不带 Tools，读索引行（决定 19，档 2） | 18–27 ms / 43–46 ms | 44–56 ms / 101–105 ms（约 52 MB） |
+| 正则，不带 Tools，读历史库（决定 19 之前） | 116–155 ms / 218–233 ms | 0.51 s / 0.78 s（603 MB） |
+| 正则，带 Tools（档 1 + 档 2） | 30–31 ms / 385–422 ms | 67 ms / 1.04 s（720 MB） |
 
-热缓存是 4 个查询各自的中位数的范围，第一次读是 `解析器` 在新的 APFS 克隆上（系统按文件缓存页，克隆的页不在缓存里）。
+热缓存是 4 个查询各自的中位数的范围；第一次读是新的 APFS 克隆上（系统按文件缓存页，克隆的页不在缓存里；读索引行时索引也换成克隆），读索引行是 3 个查询的中位数，其余是 `解析器`。「首个结果」是扫描交出第一批结果的时刻，之后还有 app 的事件通道和一帧绘制，没有量。
 
-按类型过滤省不了多少读：`item_type` 存在 `item_json` 之后，要读到这一列 SQLite 就得顺着大条目的溢出页链走（链不连续，指针图猜不中），全表按类型过滤时 SQLite 要读 9.1 万页（375 MB），系统预读再放大到 600 MB 上下。它省的是解析和匹配：热缓存下不带 Tools 只要带 Tools 的一半时间。
+读历史库时按类型过滤省不了多少读：`item_type` 存在 `item_json` 之后，要读到这一列 SQLite 就得顺着大条目的溢出页链走（链不连续，指针图猜不中），全表按类型过滤时 SQLite 要读 9.1 万页（375 MB），系统预读再放大到 600 MB 上下。它省的是解析和匹配：热缓存下不带 Tools 只要带 Tools 的一半时间。所以不带 Tools 改读索引的行。带 Tools 第一次读仍要 1 s 左右，留到 P4 的性能验收。
 

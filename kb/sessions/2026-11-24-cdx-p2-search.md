@@ -11,17 +11,17 @@ tags:
 
 ## 协调者摘要（cdx-p2-search）
 
-- **结果**：完成。core 新增 `search/codex.rs`，按线程、每页 512 条从历史库读条目做正则扫描，带 Tools 范围时也读工具文字；页与页之间可取消，命中带逻辑地址（回合、条目、段）。`regex::scan_targets` 把两种来源放在一起扫；app 的文本、正则两种模式都会搜到 Codex 行。D9 已修，schema 16。
+- **结果**：完成，含返工 r1（「十」）。core `search/codex.rs` 做 Codex 正则扫描，命中带逻辑地址，页间可取消。不带 Tools 时读本索引里这条线程的 `messages` 行，索引之后的条目从历史库补读，行与历史库对不上就整条读历史库（决定 19）。带 Tools 按页读历史库。app 的文本、正则两种模式都搜到 Codex 行。D9 已修，schema 16（r1 没改 schema）。
+- **S1 已修，这是 Claude 卡片的行为变化（「十」10.2 单列）**：卡片按整段文字的匹配选窗口，跨截断处的命中整段显示并标出，比窗口长的、只有空匹配的也有标记。Claude 的导出、`asm` 输出、Matches 列不变：两版 138 条命令逐字节相同，命中数相同，Python 比对在冻结副本上 21 组一轮全过。S2、S3、S4 都做了。
 - **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-24-cdx-p2-search.md`）。
-- **证据**：`$E` = `tmp/2026-11-23-codex-integration/cdx-p2-search/evidence/`：红 `01`–`04`，R4 `06`、`07`，自检 `08`，Claude-only 对比 `09`，`make test` `10`；Python 比对在 `../parity-*`。
-- **测试**：`make test` 919 通过（core 590、app 329），0 失败，17 ignored。先写的测试名见「一」。Python 比对的 21 组每组都至少通过一次，失败的几次都是正在写入的会话造成的，冻结副本上单独核过（「九」）。
-- **R4**：选档 1 加档 2（按类型过滤，每个 rayon 线程一个只读连接）。热缓存全部低于 500 ms：不带 Tools 218–233 ms，带 Tools 417–471 ms，文本 ≤ 4 ms。第一次读超过 500 ms：不带 Tools 0.78 s、带 Tools 1.0 s，因为按 `item_type` 过滤仍要从磁盘读 603 MB（「四」）。Claude-only 没有变慢：正则 324 → 329 ms，文本各查询差 ≤ 2 ms。
-- **自己的决定**：
-  - 回合顺序是（序号、补出的在前、回合 ID）；阅读键改用回合位次，记号存回合摘要；
-  - 打开失败一次后，这次扫描不再重试；
-  - 修了一个漏洞：扫描只改了 Codex 对话行时，表格不重读、搜索不重跑（`CodexScanReport::changed`）。
-- **未验证**：界面没有实机走过，详情面板仍是 `Unsupported`（归 cdx-p2-app）；没在正在写的真实 `~/.codex` 上跑；第一次读只量了 `解析器` 一个查询。
-- **交给协调者**：见文末，共 6 条。第 1 条要问用户：第一次读超过 500 ms 怎么处理。
+- **证据**：`$E` = `tmp/2026-11-23-codex-integration/cdx-p2-search/evidence/`，第一轮 `01`–`10`，r1 `11`–`21`。Python 比对在 `../parity-*`，r1 的在 `../parity-r1-*`。
+- **测试**：`make test` 934 通过（core 605、app 329），0 失败，17 ignored。r1 新增 15 个测试，名字见「十」10.5。它们在 ef0c056 上失败或编译不过；7 处变异各有测试抓到。
+- **R4（r1 后，`codex-fz`）**：
+  - 不带 Tools：热缓存 43–46 ms，第一次读 96–119 ms，磁盘实读约 52 MB。第一轮是 218–233 ms、0.78 s。
+  - 带 Tools：热缓存 385–422 ms，第一次读 1.04 s，按决定 19 留到 P4。
+  - 文本 ≤ 3.3 ms。Claude-only 索引上前后没有可测的变化。
+- **未验证**：界面没有实机走过（详情面板归 cdx-p2-app）；没在正在写的真实 `~/.codex` 上跑；「首个结果」是批次回调，上屏时间没量。
+- **交给协调者**：见文末，共 6 条，都不用问用户。
 
 ## 一、先写的行为测试（红 → 绿）
 
@@ -284,16 +284,156 @@ app 的测试是接线之后写的，所以用变异检查补红（`$E/03-red-ap
 - **结论**：21 组每组都至少通过一次，差异只来自比对期间正在写入的会话。
 - **`make test`**（最终版本跑一次，`$E/10-make-test.txt`）：919 通过（core 590、app 329），0 失败，17 ignored。
 
+## 十、返工 r1
+
+审阅报告是 `../cdx-p2-review/review-search.md`：S1 阻断，S2–S4 是建议。用户对上一轮「交给协调者」第 1 条选了做法 A（brief 决定 19）。r1 的证据是 `$E/11`–`21`。
+
+### 10.1 决定 19：不带 Tools 的正则读索引的行
+
+- **入口**：`CodexSearch::with_index(path)`。app 的搜索线程用 `CodexSearch::new(codex).with_index(db_path)`。连接池里每一组是历史库加索引（`Db::open_read_only`），索引打不开时这组只有历史库，不带 Tools 的线程也读历史库。
+- **怎么读**（`search::codex::search_rows`）：
+  1. `index::codex_history::current_rows` 在索引的一个读事务里取记号和这条线程的 `messages` 行（fork 含前缀），再到历史库核对这些行是否仍是「现在读历史库会得到的」。要满足的条件有：记号的视图与请求相同；没有补出的回合；fork 的祖先部分没变（`check_prefix`）。在记号的 `next`（since）之前，自己的条目数、有没有条目改过（`updated_at_ordinal >= since`）、回合摘要，都要与记号相同。
+  2. Codex 投影的 `next` 不能小于 since，否则说明投影退回去了，行里有读历史库看不到的条目。
+  3. 在行上匹配。`kind` 定角色和标签：prompt 是 user；reply 是 assistant；thinking 是 assistant，标签 `thinking`。`ts = 0` 当作没有时间。
+  4. 从历史库按序号分页补读 since 到投影 `next` 之间、本范围类型的条目，命中排在行之后。补读到旧回合的迟到条目时，它的位置在行中间，所以整条改读历史库。
+  5. 任何一条不成立，或索引里没有这条线程，就整条线程读历史库（`scan_view`），结果相同，只是慢。
+- **为什么这样核对**：行是上次索引扫描时的样子。索引的增量扫描本来就靠记号里的这几个量判断要不要重读（`items`、`turns`、`next`、更新序号、fork 的 `PartState`），这里复用同一组判断，没有另立规则。
+- **真实数据**：
+  - `codex-fz` 的 693 条线程全部走了索引行。这是临时加打点数出来的（`$E/14-r1-real-fallbacks.txt`），打点已删。
+  - 7 个查询（`解析器`、`搜索`、`parser`、`worktree`、`Compiling`、`^`、`e`）逐线程比对索引行和读历史库的结果，0 处不同（`$E/13-r1-real-rows-vs-history.txt`）。这项比对已加进自检测试 `real_scan_and_index_find_the_same_sessions`。
+- **改的文件**：
+  - `search/codex.rs`：`Conn`、`search_rows`、`offer_row`；
+  - `index/codex_history.rs`：`current_rows`，模块改为 `pub(crate)`；
+  - `codex/history.rs`：`count` 改为 `pub(crate)`；
+  - app 的 `search.rs`。
+- **Codex 的空文字不再搜**，和 Claude 一样。这只影响能匹配空串的正则（如 `^`）在 Codex 线程上的计数。Codex 的搜索还没发布。
+
+### 10.2 S1：截断处的命中（Claude 卡片的行为变化，单列）
+
+规则在 core 的 `Marked::new`，Claude 和 Codex 的卡片共用：
+
+- 先在**整段原文**上找第一个匹配：取第一个非空匹配，没有非空的就取第一个空匹配。它没有完整落在开头的窗口里时，窗口从它前 200 字开始。「没有完整落在」指它在截断之后，或者跨过截断处。
+- 标记是整段原文上的全部非空匹配，裁到窗口里。跨过窗口边的匹配标出窗口里那部分；比窗口还长的从开头标到窗口末尾。
+- 整段只有空匹配（`^`、`$`、`x*`）时，标出第一个空匹配处的一个字符；空匹配在文末时标前一个字符。
+- 空的文字不标。扫描也不搜空的文字，所以扫描数到的每段文字，卡片上都有标记。
+
+**Claude 卡片的行为变化。** 下面几处问题 Claude 原来也有，这次一起改了：
+
+| 情况 | 原来（ef0c056，与 1.0 相同） | 现在 |
+|---|---|---|
+| 命中跨过截断处，如工具输出第 2992–3009 字的短语，截在 3000 字 | 窗口不动，命中被截掉一半，没有标记 | 窗口移到命中前 200 字，命中整段显示并标出 |
+| 命中比窗口还长 | 没有标记 | 从开头标到窗口末尾 |
+| 正则只能空匹配（`^`） | 没有标记 | 标一个字符 |
+| 标记怎么算 | 在截断后的文字上重新匹配，截断处可能凑出原文没有的匹配（如 `foo$`） | 在整段原文上匹配，再裁到窗口 |
+
+下面这些没变，各有证据：
+
+- **Claude 的导出和 `asm` 输出**：用 ef0c056 和本版的 `asm`，在冻结的 Claude 副本上跑同样的 138 条命令（`claude-diff-r1.py`）。stdout、stderr、退出码都逐字节相同（`$E/19-r1-claude-asm-diff.txt`）。卡片不在导出里。这 138 条包括：
+  - 30 个会话，各跑 `transcript`、`--outline`、`--grep` 和 `session-old`；
+  - 6 个模式的 `search-old`，文本和 `--index` 各一次；
+  - 3 组 `search`，文本和 `--json` 各一次。
+- **Matches 列**：扫描的计数没有动。
+  - 守护测试 `a_tool_output_across_the_cut_is_counted_once_and_exported_as_before` 在 ef0c056 和本版都通过。
+  - 在只有 Claude 数据的索引上，两版 app 搜索的 7 组查询命中数相同（`$E/16-*`）。
+- **Python 比对**：
+  - 真实 `~/.claude`：16 组通过，5 组失败（`../parity-r1-20261124-174013/`）。差异全在比对期间正在写入的会话，它们的更新时间在 17:41–17:43。
+  - 冻结副本：21 组一轮全部通过（`../parity-r1-frozen21-175127/`，`parity-frozen-r1.sh`）。Python 读指向副本的 `HOME`，`asm` 读 `ASM_CLAUDE_DIR`。
+  - 上一轮被指出「并非同一轮 21 组全绿」，这次补上了。
+
+### 10.3 S2–S4
+
+- **S2 做了**：`Ranked` 收集器对每个命中计数，但只给排进前 `keep` 名的命中做片段（工具字段或正文片段），其余只留位置。交互路径的 `keep` 是 1。单元测试是 `search::codex::tests::only_the_first_matches_by_place_are_built`。峰值内存没量。
+- **S3 做了**：请求发出后已从历史库消失的线程（`Unreadable::Gone`），批量扫描现在计入 `unread`，不再当成零命中。测试是 `a_thread_codex_lost_after_the_request_is_counted_unread`。
+- **S4 做了**：
+  - `SessionScan::codex_connections` 记这次扫描开了几组连接。池只在借不到时才开新的，所以这个数就是同时借出的峰值。
+  - 本机 10 核，rayon 默认池 10 个线程：档 1 是 1 组，档 2 是 10 组。R4 输出里打印成 `conns N`。
+  - 测量的文档注释和数据格式 §8.3 都写明：「首个结果」是扫描交出第一批的回调时刻。之后的 app 事件通道和一帧绘制没有量；上屏时间要在 app 里打点，没做。
+
+### 10.4 R4 新表
+
+条件：`codex-fz`，693 条线程，release，取中位数。
+
+| 模式 | 热缓存：首个 / 全部 | 第一次读：首个 / 全部（磁盘实读） |
+|---|---|---|
+| 文本 | 0.1–3.3 ms | 没重量（第一轮 13 ms） |
+| 正则不带 Tools，读索引行，档 2（新） | 18–27 / 43–46 ms | 44–56 / 101–105 ms（51–53 MB） |
+| 正则不带 Tools，读索引行，档 1 | 14–23 / 39–41 ms | 166–222 / 386–391 ms |
+| 正则不带 Tools，读历史库，档 2（第一轮） | 116–155 / 218–233 ms | 0.51 s / 0.78 s（603 MB） |
+| 正则带 Tools，档 2（没变） | 30–31 / 385–422 ms | 67 ms / 1.04 s（720 MB） |
+| 正则带 Tools，档 1 | 73–80 / 1278–1398 ms | 233 ms / 3.75 s |
+
+- **热缓存**：4 个查询（`解析器`、`session table`、`cargo test`、`zqxnothing`）各跑 3 次（去掉第 0 次），表里是各查询中位数的范围（`$E/11-r1-r4-warm.txt`，汇总在 `$E/21-r1-r4-medians.txt`）。
+- **第一次读**：每次都读索引和历史库的新 APFS 克隆（`r4-cold-r1.sh`）。读索引行的量了 3 个查询（`解析器`、`cargo test`、`zqxnothing`），各 3 次，9 次全部落在 96–119 ms。带 Tools 只量了 `解析器`（`$E/12-r1-r4-cold-*.txt`）。
+- **取消**：带 Tools 的扫描被取代后 3.4–6.4 ms 返回。
+- 带 Tools 第一次读 1.04 s，超过 500 ms。按决定 19 记入 known-issues，留到 P4（交给协调者第 1 条）。
+
+**Claude-only 前后对比。** 两版的 `asm` 各在冻结 Claude 副本上建一份只有 Claude 的索引（`ASM_CODEX_DIR` 指向不存在的目录）：3686 个会话，57495 条消息，大小都是 343.9M（`$E/15`）。然后用 app 的 `real_index_timings`（debug 构建，和 app 相同）两版交替跑，每项 5 次（`$E/16-*`）。
+
+| 查询 | 本期前（e0261be） | 本期 |
+|---|---|---|
+| `session table` | 9.1 ms | 9.2 ms |
+| `搜索` | 45.3 ms | 43.5 ms |
+| `ab` | 35.5 ms | 32.5 ms |
+| `罕见` | 43.8 ms | 41.8 ms |
+| `的` | 32.2 ms | 30.5 ms |
+| 正则 `worktree` | 297 ms（第一组 316） | 309 ms（第一组 319） |
+| 正则 `worktree`，带 Tools | 325 ms（第一组 337） | 328 ms（第一组 394） |
+
+- 第一组是 3 轮，每项 14 次。之后又只跑正则，交替 4 轮，本版先跑，每项 20 次。表里正则两行的主数字取第二组。
+- 第一组带 Tools 的 394 ms 来自本版的几次离群值（444、520、533 ms）。第二组同样交替跑，结果是 328 对 325 ms。两版的命中数在每个查询上都相同。
+
+### 10.5 测试（先写，红 → 绿）
+
+| 测试 | 管什么 | 在 ef0c056 上 |
+|---|---|---|
+| `conversation.rs` `a_hit_across_the_cut_moves_the_cut_and_is_shown_whole` | 正文里跨截断处的短语：窗口移动，整段标出 | 失败（没有标记） |
+| `conversation.rs` `a_match_longer_than_the_window_is_marked_as_far_as_it_is_shown` | 比窗口长的匹配标到窗口末尾 | 失败 |
+| `conversation.rs` `a_text_matched_only_with_empty_matches_is_marked_at_the_first_of_them` | `^`、`$`、`q*` 只有空匹配时标一个字符；`$` 在文末时标最后一个字符，长文字的窗口随之移到末尾；`x*` 有非空匹配时只标那一段；空文字不标 | 失败 |
+| `conversation.rs` `a_tool_output_phrase_across_the_cut_is_on_the_card_whole_and_marked` | S1 的最小例：Claude Bash 输出第 2992–3009 字的短语，在卡片上整段标出 | 失败 |
+| `conversation.rs` `a_tool_output_across_the_cut_is_counted_once_and_exported_as_before` | 守护：扫描数到一次，片段含整句，导出与原来相同 | 通过（应当通过） |
+| `codex_search.rs` `a_phrase_across_a_card_s_cut_is_found_and_shown_whole_and_marked` | Codex 命令输出里跨截断处的短语：扫描给的地址（t9 / cmd-big / 段 2）在卡片上整段标出 | 失败 |
+| `codex_search.rs` `long_and_empty_matches_are_counted_where_a_card_marks_them` | `(?s)^.{3100}`、`^`、`$`：扫描数到的每段文字卡片上都有标记，只有图片的输入不数 | 失败 |
+| `codex_search.rs` `a_thread_codex_lost_after_the_request_is_counted_unread` | S3 | 失败 |
+| `codex_search.rs` `without_the_tools_scope_a_thread_is_searched_in_the_index_rows_as_in_the_history_database` | 11 个查询 × 4 个范围 × 8 条线程：索引行与读历史库的命中（地址、片段、时间、顺序）相同；整次扫描发出的批次相同 | 编译不过（没有 `with_index`） |
+| `codex_search.rs` `without_the_tools_scope_the_index_rows_are_searched_not_the_items` | 证明读的是行：历史库里被原地改写的条目，仍按索引里的样子命中；带 Tools 读历史库 | 编译不过 |
+| `codex_search.rs` `items_codex_added_after_the_index_read_are_read_from_the_history_database` | 索引落后时尾部补读，排在行之后。迟到条目、旧条目改动、多出回合行、条目消失，这四种改读历史库。迟到条目排在它的回合的位置 | 编译不过 |
+| `codex_search.rs` `a_thread_the_index_lacks_is_read_from_the_history_database_and_one_codex_lost_is_unread` | 索引里没有这条线程就读历史库；历史库里也没有了就计入 `unread` | 编译不过 |
+| `codex_search.rs` `a_fork_whose_ancestor_changed_before_its_base_is_read_from_the_history_database` | fork 前缀：祖先在基点之前的条目被改写，fork 改读历史库 | 编译不过 |
+| `codex_search.rs` `a_projection_behind_the_index_is_read_from_the_history_database` | 投影退到索引读到的序号之前 | 编译不过 |
+| `search::codex::tests::only_the_first_matches_by_place_are_built` | S2 | 新类型，ef0c056 上没有 |
+
+- **在 ef0c056 上跑的方法**：把 ef0c056 用 `git archive` 导出，放进新的测试文件，用单独的 `CARGO_TARGET_DIR` 构建。
+  - `$E/17-r1-red-on-ef0c056.txt`：`codex_search` 的 S1、S3 共 3 个失败，其余 11 个通过。跑之前去掉了决定 19 那一段，那一段在 ef0c056 上编译不过。
+  - `$E/17-r1-red-on-ef0c056-conversation.txt`：4 个失败，守护测试通过。
+  - `$E/17-r1-red-d19-compile-on-ef0c056.txt`：编译错误。
+- **变异检查**（`mutate-r1.py`，`$E/18-r1-mutations.txt`）：每次只放松一条规则，跑 `codex_search`，跑完还原。7 处变异各至少让一个测试失败：
+  - 不用索引；
+  - 不查 fork 前缀；
+  - 不查条目数；
+  - 不查回合摘要；
+  - 不查改过的条目；
+  - 不认迟到条目；
+  - 不认投影退回。
+- **说明**：第一次跑变异检查时，「不查 fork 前缀」「不认投影退回」两处没有任何测试失败。表里最后两个 Codex 测试是这时补的，补完再跑，7 处都能抓到。这两个测试写在实现之后，它们的红只有变异检查这一个证据。
+
+### 10.6 文档与清理
+
+- **文档**：
+  - `kb/docs/codex-session-data-format.md`：§8.2 写两条路、核对条件、卡片标记、读不了的计数；§8.3 换新表。
+  - `kb/docs/app-architecture.md`：「两种来源」「新搜索取代旧搜索」两节。
+  - `kb/docs/data-layer-design.md`：Codex 的消息行也是正则扫描的数据源。
+  - `kb/docs/product-prd.md`：「搜索命中」一条。这是功能描述，不是状态表。
+- **规格** `conversation-search.md`：按实现改写了「接到现有入口」第 3 条和「正则搜索的速度」两处正文，勾选没动。
+- **清理**：按字面路径删掉了这次建的冷读克隆 `cold-r1/`、两个导出树的 target、`red-ef0c056/`、Claude-only 索引，以及 r1 比对目录里的索引。冻结副本没动。
+
 ## 交给协调者
 
-1. **R4 第一次读超过 500 ms，要问用户怎么处理。** 档 1 加档 2 在热缓存下达标，第一次读时不带 Tools 0.78 s、带 Tools 1.0 s。按类型过滤省不下读盘，原因见「四」。两个可选做法，都没做：
-   - **A（不带 Tools，代价小，我推荐先做）**：不带 Tools 时，Codex 的正则不读历史库，改读索引里这条线程的 `messages` 行。这些行就是 prompt、回复和 thinking，地址和顺序已由 R1 测试证明与扫描一致。投影 `next` 之后还没进索引的条目，再从历史库按序号补读，这一段很短，走 `(thread_id, rollout_ordinal)` 索引。预计第一次读和热缓存都在几十毫秒，索引不变大。它改的是 `conversation-search.md` 写的「正则从历史库读」，所以没有自己定。
-   - **B（带 Tools，即档 3）**：把工具文字存进索引旁文件，第一次读也能到 500 ms 以内，代价是索引明显变大（工具 JSON 有 452 MB，去掉 JSON 外壳后多少要再量）。
-2. **漏洞已修，供复核留意**：扫描只改了 Codex 对话行时，表格不重读、搜索不重跑，状态栏写「index up to date」。这个漏洞 cdx-p2-reader 起就有，接上搜索后才看得出来。现在用 `CodexScanReport::changed()` 判断。
-3. **界面上的过渡状态**：现在 Codex 行能出现在搜索结果里，但选中后详情面板仍是 `Unsupported`，命中导航也没有，要等 cdx-p2-app。状态栏的消息数仍只数 Claude（`store.rs` 的注释写着由 cdx-p2-app 改）。
+1. **`kb/known-issues.md`**：按决定 19 记入「带 Tools 范围的 Codex 正则第一次读约 1.0 s」，即历史库的页不在系统缓存里时，`解析器` 要 1.04 s（「十」10.4）。P4 的性能验收再看。档 3 不做。
+2. **漏洞已修，供复核留意**：扫描只改了 Codex 对话行时，原来表格不重读、搜索不重跑，状态栏写「index up to date」。这个漏洞从 cdx-p2-reader 起就有，接上搜索后才看得出来。现在用 `CodexScanReport::changed()` 判断。
+3. **界面上的过渡状态**：Codex 行能出现在搜索结果里，但选中后详情面板仍是 `Unsupported`，也没有命中导航，要等 cdx-p2-app。状态栏的消息数仍只数 Claude，`store.rs` 的注释写着由 cdx-p2-app 改。
 4. **根 `AGENTS.md` 要更新**：
-   - 「当前状态」里写 P2 的搜索已接上，正则按页扫历史库，schema 16；
-   - 「结构」里 `search/` 加上 `codex.rs`；
-   - 「各功能要先知道的事」里关于搜索的说法。
-5. **`kb/docs/product-prd.md`**：搜索功能的描述（标签列表、Codex 也被搜索）和状态表。`kb/plans/2026-11-23-codex-integration/conversation-search.md` 的「量正则搜索并定方案」可以勾上，选档结果写在本文「四」。
-6. **`kb/known-issues.md` 候选**：Codex 的正则搜索第一次读要 0.8–1.0 s（历史库的页不在系统缓存里时）。是否记入由你定，它和第 1 条是同一件事。
+   - 「当前状态」：P2 的搜索已接上。文本查索引；正则不带 Tools 读索引里的 Codex 行，尾部从历史库补读，对不上就读历史库；带 Tools 按页读历史库。schema 16。
+   - 「结构」：`search/` 加上 `codex.rs`。
+   - 「各功能要先知道的事」：更新关于搜索的说法。可以加一句：卡片按整段原文的匹配选截断窗口（S1）。
+5. **`kb/docs/product-prd.md` 的状态表**，以及 `conversation-search.md` 的勾选：「量正则搜索并定方案」可以勾上，结果写在规格正文和本文「四」「十」。
+6. **Claude 卡片的行为变化**（S1，「十」10.2）：是否写进下次发版说明由你定。Claude 的导出、`asm` 输出、Matches 列都没变。

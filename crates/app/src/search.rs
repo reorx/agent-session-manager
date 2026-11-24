@@ -3,8 +3,10 @@
 //!
 //! The UI sends the query together with the sessions that pass the current filters (newest
 //! first); text mode asks FTS5 (Claude's and Codex's rows alike), regex mode scans those sessions'
-//! transcripts, and a Codex thread's items in Codex's thread history database page by page
-//! (`search::codex`). Every request supersedes the previous one: `latest` is bumped on send, a
+//! transcripts, and a Codex thread's rows in this index (without the Tools scope; what Codex added
+//! since and threads the index may be behind on are read from Codex's thread history database) or
+//! its items in the history database page by page (`search::codex`). Every request supersedes the
+//! previous one: `latest` is bumped on send, a
 //! running regex scan sees it and stops (between transcripts, and between a thread's pages), and
 //! events of an old `seq` are dropped by the receiver. A Codex hit carries its first match's
 //! logical address (`RowHit::at`).
@@ -185,7 +187,7 @@ impl Searcher {
         let (requests, request_rx) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
         let latest = Arc::new(AtomicU64::new(0));
-        let worker = Worker { db_path, db: None, codex: CodexSearch::new(codex), latest: latest.clone(), events: event_tx };
+        let worker = Worker { codex: CodexSearch::new(codex).with_index(db_path.clone()), db_path, db: None, latest: latest.clone(), events: event_tx };
         std::thread::Builder::new()
             .name("asm-search".into())
             .spawn(move || run(worker, request_rx))
@@ -251,7 +253,8 @@ struct Worker {
     db_path: PathBuf,
     /// Opened by the first text search: by then the store thread has created the index.
     db: Option<Db>,
-    /// Where a regex scan reads Codex threads (each scan opens its own read-only connections).
+    /// Where a regex scan reads Codex threads: this index's rows without the Tools scope, the
+    /// history database otherwise (each scan opens its own read-only connections).
     codex: CodexSearch,
     latest: Arc<AtomicU64>,
     events: Sender<SearchEvent>,

@@ -1,38 +1,49 @@
 //! Regex search of Codex threads (plan `2026-11-23-codex-integration`, P2
-//! `conversation-search.md` "直接扫描"): a thread's items are read from Codex's thread history
-//! database part by part (a fork's ancestors' below its base, then its own below the projection's
-//! next ordinal: `HistoryDb::view_parts`, as the reader has them), page by page in ordinal order
+//! `conversation-search.md` "接到现有入口" 3).
+//!
+//! Without the Tools scope (decision 19) a thread is searched in ASM's index: its message rows
+//! (prompts, replies and thinking, a fork's prefix included, in reading order) when they are what a
+//! read of Codex's history database gives now below the ordinal the index read the thread to
+//! (`index::codex_history::current_rows`), then the items Codex added since, read from the history
+//! database. When the rows may not be that (the index has none of the thread, an earlier item or
+//! turn changed, a late item belongs to an earlier turn), or with the Tools scope (tool items are
+//! not in the index), the thread is read from the history database part by part (a fork's
+//! ancestors' below its base, then its own below the projection's next ordinal:
+//! `HistoryDb::view_parts`, as the reader has them), page by page in ordinal order
 //! (`HistoryDb::items`, `CodexSearch::page` items a page), each page its own short query on a
 //! read-only connection. A scan looks at `cancelled` between pages, so a new search stops a long
 //! thread part-way.
 //!
 //! An item is searched by the texts the index and the reader take from it (`Item::search_texts`,
-//! from `Item::texts`: what was decoded from the JSON, so an escape is no text), each at its
-//! logical address (turn, item, part). Without the Tools scope only user input, agent messages
-//! and reasoning are read (the type column filters them in SQLite: tool items, most of the
-//! bytes, are not read at all). Unknown types are searched by the text found in them, damaged
-//! items by their JSON, as the reader shows them; neither fails the search. Claude's byte
-//! prefilter is not used: an item's text is JSON-escaped in the column.
+//! from `Item::texts`: what was decoded from the JSON, so an escape is no text; an empty one is not
+//! searched), each at its logical address (turn, item, part). Read from the history database
+//! without the Tools scope, only user input, agent messages and reasoning are read (the type column
+//! filters them in SQLite). Unknown types are searched by the text found in them, damaged items by
+//! their JSON, as the reader shows them; neither fails the search. Claude's byte prefilter is not
+//! used: an item's text is JSON-escaped in the column.
 //!
 //! Matches come out in reading order: by part, then by turn (`HistoryTurn::order`: the place the
 //! index keys rows by and the reader puts cards in), then by item and part. So a thread's first
 //! match is the first one its conversation shows, and the index's first hit for the same text.
+//! Every match is counted; only those among the first `keep` so far get a snippet (`Ranked`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use regex::Regex;
 
 use super::Highlighted;
-use super::regex::{MAX_FIELD_CHARS, Match, RegexOptions, Snippet, ToolLine, ToolLineKind, compile_query, highlight_all, make_snippet};
+use super::regex::{MAX_FIELD_CHARS, Match, MatchRole, RegexOptions, Snippet, ToolLine, ToolLineKind, compile_query, highlight_all, make_snippet};
 use crate::codex::CodexDir;
 use crate::codex::conversation::{open_history, unavailable};
 use crate::codex::history::{HistoryDb, HistoryItem, ItemFilter, PartRead};
 use crate::codex::items::{Item, SearchText};
-use crate::model::{HistoryView, ItemAddress, Unreadable};
+use crate::index::Db;
+use crate::index::codex_history::current_rows;
+use crate::model::{HistoryView, ItemAddress, MessageAt, MessageRow, SessionId, TextKind, Unreadable};
 
 /// Items a page by default: a page of user input and replies is well under a megabyte, one of
 /// commands a few (their output is in the JSON).
@@ -47,13 +58,37 @@ const TEXT_TYPES: &[&str] = &["userMessage", "agentMessage", "reasoning"];
 #[derive(Clone, Debug)]
 pub struct CodexSearch {
     pub dir: CodexDir,
+    /// ASM's index: without the Tools scope a thread is searched in its rows there (decision 19);
+    /// `None`, or an index that cannot be opened: always in the history database.
+    pub index: Option<PathBuf>,
     /// Items read a page (at least 1).
     pub page: usize,
 }
 
 impl CodexSearch {
     pub fn new(dir: CodexDir) -> CodexSearch {
-        CodexSearch { dir, page: PAGE }
+        CodexSearch { dir, index: None, page: PAGE }
+    }
+
+    /// Search threads without the Tools scope in the index at `path`.
+    pub fn with_index(self, path: PathBuf) -> CodexSearch {
+        CodexSearch { index: Some(path), ..self }
+    }
+
+    /// Every match of `query` in thread `id` (`view`), in reading order, read as a scan reads it;
+    /// or why the thread cannot be read (as the reader says it).
+    pub fn thread(&self, id: &SessionId, view: &HistoryView, query: &str, opts: &RegexOptions) -> Result<ThreadMatches, Unreadable> {
+        let re = compile_query(query, opts.case_sensitive).expect("escaped query always compiles");
+        let conn = Conn { history: open_history(&self.dir)?, index: self.open_index() };
+        match conn.scan(self, id, view, &re, opts, usize::MAX, &|| false).map_err(unavailable)? {
+            Outcome::Found(found) => Ok(found),
+            Outcome::Gone => Err(Unreadable::Gone),
+            Outcome::Cancelled => unreachable!("never cancelled"),
+        }
+    }
+
+    fn open_index(&self) -> Option<Db> {
+        self.index.as_deref().and_then(|path| Db::open_read_only(path).ok())
     }
 }
 
@@ -64,8 +99,8 @@ pub struct ThreadMatches {
     pub matches: Vec<Match>,
 }
 
-/// Every match of `query` in the thread `view` stands for, in reading order; or why the thread
-/// cannot be read (as the reader says it).
+/// Every match of `query` in the thread `view` stands for, read from the history database, in
+/// reading order; or why the thread cannot be read (as the reader says it).
 pub fn search_thread(dir: &CodexDir, view: &HistoryView, query: &str, opts: &RegexOptions) -> Result<ThreadMatches, Unreadable> {
     let re = compile_query(query, opts.case_sensitive).expect("escaped query always compiles");
     let db = open_history(dir)?;
@@ -79,9 +114,8 @@ pub fn search_thread(dir: &CodexDir, view: &HistoryView, query: &str, opts: &Reg
 /// What a scan of one thread found.
 pub(crate) enum ThreadScan {
     Found(ThreadMatches),
-    /// The database has no turn of it any more: no match.
-    Gone,
-    /// The database could not be read (not there, locked, of another layout).
+    /// The database could not be read (not there, locked, of another layout), or has no turn of
+    /// the thread any more.
     Unread,
 }
 
@@ -91,19 +125,39 @@ enum Outcome {
     Cancelled,
 }
 
-/// The connections a scan's workers share, one per worker at a time, opened as needed. Once the
-/// database fails to open, the scan's other threads are counted unread without trying again
-/// (each try may wait for a lock).
+/// A worker's connections: the history database, and the index when the source has one that
+/// opens.
+struct Conn {
+    history: HistoryDb,
+    index: Option<Db>,
+}
+
+impl Conn {
+    fn scan(&self, source: &CodexSearch, id: &SessionId, view: &HistoryView, re: &Regex, opts: &RegexOptions, keep: usize, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Outcome> {
+        let page = source.page.max(1);
+        if let (Some(index), Some(types)) = (&self.index, types_for(opts)) {
+            if let Some(out) = search_rows(&self.history, index, id, view, re, opts, types, keep, page, cancelled)? {
+                return Ok(out);
+            }
+        }
+        scan_view(&self.history, view, re, opts, keep, page, cancelled)
+    }
+}
+
+/// The connections a scan's workers share, one set per worker at a time, opened as needed. Once
+/// the history database fails to open, the scan's other threads are counted unread without trying
+/// again (each try may wait for a lock).
 pub(crate) struct Threads<'a> {
     source: &'a CodexSearch,
-    idle: Mutex<Vec<HistoryDb>>,
+    idle: Mutex<Vec<Conn>>,
     path: Mutex<Option<PathBuf>>,
     broken: AtomicBool,
+    opened: AtomicUsize,
 }
 
 impl<'a> Threads<'a> {
     pub(crate) fn new(source: &'a CodexSearch) -> Threads<'a> {
-        Threads { source, idle: Mutex::new(Vec::new()), path: Mutex::new(None), broken: AtomicBool::new(false) }
+        Threads { source, idle: Mutex::new(Vec::new()), path: Mutex::new(None), broken: AtomicBool::new(false), opened: AtomicUsize::new(0) }
     }
 
     /// The history database's path, once a connection opened it.
@@ -111,17 +165,23 @@ impl<'a> Threads<'a> {
         self.path.lock().unwrap().clone()
     }
 
-    fn connection(&self) -> Option<HistoryDb> {
-        if let Some(db) = self.idle.lock().unwrap().pop() {
-            return Some(db);
+    /// Sets of connections opened so far: the most workers that read a thread at once.
+    pub(crate) fn opened(&self) -> usize {
+        self.opened.load(Ordering::Relaxed)
+    }
+
+    fn connection(&self) -> Option<Conn> {
+        if let Some(conn) = self.idle.lock().unwrap().pop() {
+            return Some(conn);
         }
         if self.broken.load(Ordering::Relaxed) {
             return None;
         }
         match open_history(&self.source.dir) {
-            Ok(db) => {
-                self.path.lock().unwrap().get_or_insert_with(|| db.path.clone());
-                Some(db)
+            Ok(history) => {
+                self.path.lock().unwrap().get_or_insert_with(|| history.path.clone());
+                self.opened.fetch_add(1, Ordering::Relaxed);
+                Some(Conn { history, index: self.source.open_index() })
             }
             Err(_) => {
                 self.broken.store(true, Ordering::Relaxed);
@@ -130,82 +190,213 @@ impl<'a> Threads<'a> {
         }
     }
 
-    /// The first `keep` matches of `view`'s thread and their count; `None` when cancelled.
-    pub(crate) fn scan(&self, view: &HistoryView, re: &Regex, opts: &RegexOptions, keep: usize, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<ThreadScan> {
-        let Some(db) = self.connection() else { return Some(ThreadScan::Unread) };
-        let out = match scan_view(&db, view, re, opts, keep, self.source.page.max(1), cancelled) {
+    /// The first `keep` matches of thread `id` (`view`) and their count; `None` when cancelled.
+    pub(crate) fn scan(&self, id: &SessionId, view: &HistoryView, re: &Regex, opts: &RegexOptions, keep: usize, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<ThreadScan> {
+        let Some(conn) = self.connection() else { return Some(ThreadScan::Unread) };
+        let out = match conn.scan(self.source, id, view, re, opts, keep, cancelled) {
             Ok(Outcome::Found(found)) => Some(ThreadScan::Found(found)),
-            Ok(Outcome::Gone) => Some(ThreadScan::Gone),
+            // gone since the search was asked for (S3 of review-search.md): not a thread without a match
+            Ok(Outcome::Gone) => Some(ThreadScan::Unread),
             Ok(Outcome::Cancelled) => None,
             // a read of this thread failed (a lock held past the timeout): the others go on
             Err(_) => Some(ThreadScan::Unread),
         };
-        self.idle.lock().unwrap().push(db);
+        self.idle.lock().unwrap().push(conn);
         out
     }
 }
 
-/// A match found in a page, with its place in reading order.
-struct Hit {
-    /// (part of the view, item ordinal, text part); the turn's place is known once the part is
-    /// read (`HistoryDb::place_missing`).
-    part: usize,
-    ordinal: i64,
-    text_part: u32,
-    turn_id: String,
-    found: Match,
+/// The first `keep` matches by place, every one counted. A match's snippet is built only when it
+/// is among the first `keep` so far (S2 of review-search.md: a broad query over long outputs
+/// builds one snippet, not one per match).
+struct Ranked<K> {
+    keep: usize,
+    count: usize,
+    best: Vec<(K, Match)>,
 }
 
+impl<K: Ord> Ranked<K> {
+    fn new(keep: usize) -> Ranked<K> {
+        Ranked { keep, count: 0, best: Vec::new() }
+    }
+
+    fn offer(&mut self, key: K, build: impl FnOnce() -> Match) {
+        self.count += 1;
+        if self.keep == 0 || (self.best.len() >= self.keep && self.best.last().is_some_and(|(last, _)| *last <= key)) {
+            return;
+        }
+        let at = self.best.partition_point(|(k, _)| *k <= key);
+        self.best.insert(at, (key, build()));
+        self.best.truncate(self.keep);
+    }
+
+    fn matches(self) -> Vec<Match> {
+        self.best.into_iter().map(|(_, m)| m).collect()
+    }
+}
+
+/// A match's place in reading order: part of the view, its turn's (`HistoryTurn::order`), item
+/// ordinal, text part.
+type Place = (usize, (i64, bool, String), i64, u32);
+
+/// The places of a part's turns (`HistoryTurn::order`), a turn without a row placed at its first
+/// item as `HistoryDb::place_missing` places it; read when the first match of the part needs them.
+struct TurnPlaces<'a> {
+    db: &'a HistoryDb,
+    thread: &'a str,
+    below: Option<i64>,
+    known: Option<HashMap<String, (i64, bool, String)>>,
+}
+
+impl<'a> TurnPlaces<'a> {
+    fn new(db: &'a HistoryDb, thread: &'a str, below: Option<i64>) -> TurnPlaces<'a> {
+        TurnPlaces { db, thread, below, known: None }
+    }
+
+    fn of(&mut self, item: &HistoryItem) -> Result<(i64, bool, String)> {
+        if self.known.is_none() {
+            let turns = self.db.turns(self.thread, self.below)?;
+            self.known = Some(turns.iter().map(|t| (t.turn_id.clone(), order_key(&t.order()))).collect());
+        }
+        let known = self.known.as_mut().expect("read above");
+        if let Some(key) = known.get(&item.turn_id) {
+            return Ok(key.clone());
+        }
+        let mut part = PartRead { thread: self.thread.to_string(), turns: Vec::new(), items: vec![HistoryItem { turn_id: item.turn_id.clone(), ..Default::default() }] };
+        self.db.place_missing(&mut part, self.below)?;
+        let key = part.turns.first().map_or((i64::MAX, true, item.turn_id.clone()), |t| order_key(&t.order()));
+        known.insert(item.turn_id.clone(), key.clone());
+        Ok(key)
+    }
+}
+
+fn order_key(order: &(i64, bool, &str)) -> (i64, bool, String) {
+    (order.0, order.1, order.2.to_string())
+}
+
+/// A view read from the history database, part by part, page by page.
 fn scan_view(db: &HistoryDb, view: &HistoryView, re: &Regex, opts: &RegexOptions, keep: usize, page: usize, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Outcome> {
     let Some(bounds) = db.view_parts(view, true)? else { return Ok(Outcome::Gone) };
     let types = types_for(opts);
     if types.is_some_and(|t| t.is_empty()) {
         return Ok(Outcome::Found(ThreadMatches::default()));
     }
-    let mut count = 0;
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut parts: Vec<PartRead> = Vec::new();
+    let mut ranked: Ranked<Place> = Ranked::new(keep);
     for bound in &bounds.parts {
-        let mut after = None;
-        loop {
-            if cancelled() {
-                return Ok(Outcome::Cancelled);
-            }
-            let filter = ItemFilter { after, below: bound.below, types, ..Default::default() };
-            let items = db.items(&bound.thread, filter, Some(page))?;
-            let Some(last) = items.last() else { break };
-            after = Some(last.ordinal);
-            let full = items.len() == page;
-            for item in items {
-                for (text_part, found) in matches_of(&item, re, opts) {
-                    count += 1;
-                    hits.push(Hit { part: bound.place, ordinal: item.ordinal, text_part, turn_id: item.turn_id.clone(), found });
-                }
-            }
-            if !full {
-                break;
+        let mut turns = TurnPlaces::new(db, &bound.thread, bound.below);
+        let filter = ItemFilter { below: bound.below, types, ..Default::default() };
+        if !pages(db, &bound.thread, filter, page, cancelled, |item| {
+            let turn = turns.of(item)?;
+            offer_item(item, re, opts, &mut ranked, |text| (bound.place, turn.clone(), item.ordinal, text));
+            Ok(true)
+        })? {
+            return Ok(Outcome::Cancelled);
+        }
+    }
+    Ok(Outcome::Found(ThreadMatches { count: ranked.count, matches: ranked.matches() }))
+}
+
+/// Go through the items of `thread` that `filter` lets through, `page` at a time, in ordinal
+/// order; `cancelled` is looked at before each page. `false` when cancelled, or when `each` says
+/// to stop.
+fn pages(db: &HistoryDb, thread: &str, mut filter: ItemFilter, page: usize, cancelled: &(dyn Fn() -> bool + Sync), mut each: impl FnMut(&HistoryItem) -> Result<bool>) -> Result<bool> {
+    loop {
+        if cancelled() {
+            return Ok(false);
+        }
+        let items = db.items(thread, filter, Some(page))?;
+        for item in &items {
+            if !each(item)? {
+                return Ok(false);
             }
         }
-        // the turns of the part's matched items, for their order (a placed turn only needs the
-        // turn id of an item of it)
-        let mut part = PartRead { thread: bound.thread.clone(), turns: db.turns(&bound.thread, bound.below)?, items: Vec::new() };
-        part.items = hits.iter().filter(|h| h.part == bound.place).map(|h| HistoryItem { turn_id: h.turn_id.clone(), ..Default::default() }).collect();
-        db.place_missing(&mut part, bound.below)?;
-        part.items.clear();
-        parts.push(part);
+        match items.last() {
+            Some(last) if items.len() == page => filter.after = Some(last.ordinal),
+            _ => return Ok(true),
+        }
     }
-    let rank: HashMap<(usize, &str), usize> =
-        bounds.parts.iter().zip(&parts).flat_map(|(b, p)| p.turns.iter().enumerate().map(move |(r, t)| ((b.place, t.turn_id.as_str()), r))).collect();
-    let mut ordered: Vec<(usize, usize, i64, u32, Match)> = hits
-        .into_iter()
-        .map(|h| {
-            let turn = rank.get(&(h.part, h.turn_id.as_str())).copied().unwrap_or(usize::MAX);
-            (h.part, turn, h.ordinal, h.text_part, h.found)
-        })
-        .collect();
-    ordered.sort_by_key(|(part, turn, ordinal, text_part, _)| (*part, *turn, *ordinal, *text_part));
-    let matches = ordered.into_iter().take(keep).map(|(.., m)| m).collect();
-    Ok(Outcome::Found(ThreadMatches { count, matches }))
+}
+
+/// Decision 19: the thread in the index's rows, then the items Codex added since (`None` when
+/// the rows may not stand for what the history database has: read it instead).
+#[allow(clippy::too_many_arguments)]
+fn search_rows(
+    db: &HistoryDb,
+    index: &Db,
+    id: &SessionId,
+    view: &HistoryView,
+    re: &Regex,
+    opts: &RegexOptions,
+    types: &[&str],
+    keep: usize,
+    page: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Outcome>> {
+    if cancelled() {
+        return Ok(Some(Outcome::Cancelled));
+    }
+    let Some(bounds) = db.view_parts(view, true)? else { return Ok(Some(Outcome::Gone)) };
+    if types.is_empty() {
+        return Ok(Some(Outcome::Found(ThreadMatches::default())));
+    }
+    let Some(current) = current_rows(index, db, id, view)? else { return Ok(None) };
+    let own = bounds.parts.last().expect("a view has the thread's own part");
+    // the projection went back below where the index read: the rows have items a read has not
+    let Some(next) = own.below.filter(|next| *next >= current.since) else { return Ok(None) };
+
+    // the rows, in reading order: before anything Codex added since
+    let mut rows: Ranked<usize> = Ranked::new(keep);
+    for (n, row) in current.rows.iter().enumerate() {
+        offer_row(row, re, opts, &mut rows, n);
+    }
+    // the items added since, in their turns' places after the rows (a turn of the rows' is a late
+    // item: its place is among them)
+    let mut added: Ranked<Place> = Ranked::new(keep.saturating_sub(rows.best.len()));
+    let mut turns = TurnPlaces::new(db, &view.thread, Some(next));
+    let filter = ItemFilter { after: Some(current.since - 1), below: Some(next), types: Some(types), ..Default::default() };
+    let mut late = false;
+    let done = pages(db, &view.thread, filter, page, cancelled, |item| {
+        if current.turns.contains(&item.turn_id) {
+            late = true;
+            return Ok(false);
+        }
+        let turn = turns.of(item)?;
+        offer_item(item, re, opts, &mut added, |text| (own.place, turn.clone(), item.ordinal, text));
+        Ok(true)
+    })?;
+    match (done, late) {
+        (_, true) => Ok(None),
+        (false, false) => Ok(Some(Outcome::Cancelled)),
+        (true, false) => {
+            let count = rows.count + added.count;
+            let mut matches = rows.matches();
+            matches.extend(added.matches());
+            Ok(Some(Outcome::Found(ThreadMatches { count, matches })))
+        }
+    }
+}
+
+/// A message row's match, if it has one, as `offer_item` gives its item's.
+fn offer_row(row: &MessageRow, re: &Regex, opts: &RegexOptions, ranked: &mut Ranked<usize>, n: usize) {
+    let (role, label) = match row.kind {
+        TextKind::Prompt => (MatchRole::User, ""),
+        TextKind::Reply => (MatchRole::Assistant, ""),
+        TextKind::Thinking => (MatchRole::Assistant, "thinking"),
+        TextKind::Other => return,
+    };
+    let MessageAt::Item(at) = &row.at else { return };
+    if row.text.is_empty() || !opts.roles.contains(role) || !labelled(label, &opts.labels) {
+        return;
+    }
+    let Some(m) = re.find(&row.text) else { return };
+    ranked.offer(n, || Match {
+        role,
+        // `message_rows` writes an item without a creation time as 0
+        timestamp_ms: (row.ts != 0).then_some(row.ts),
+        detail: label.to_string(),
+        snippet: Snippet::Text(make_snippet(&row.text, m.range(), opts.context)),
+        at: Some(at.clone()),
+    });
 }
 
 /// The item types a scan reads; `None`: all of them (the Tools scope).
@@ -219,24 +410,24 @@ fn types_for(opts: &RegexOptions) -> Option<&'static [&'static str]> {
     }
 }
 
-/// The matches in one item, each with its text part: one per text that matches.
-fn matches_of(item: &HistoryItem, re: &Regex, opts: &RegexOptions) -> Vec<(u32, Match)> {
+/// Offer each text of `item` that matches (one match a text) at its place `place(text part)`.
+fn offer_item<K: Ord>(item: &HistoryItem, re: &Regex, opts: &RegexOptions, ranked: &mut Ranked<K>, place: impl Fn(u32) -> K) {
     let parsed = Item::parse(item);
     let texts = parsed.search_texts();
-    let mut out = Vec::new();
     for text in &texts {
-        if !opts.roles.contains(text.role) || !labelled(&text.label, &opts.labels) {
+        if text.text.is_empty() || !opts.roles.contains(text.role) || !labelled(&text.label, &opts.labels) {
             continue;
         }
         let Some(m) = re.find(text.text) else { continue };
-        let snippet = match &text.field {
-            Some(_) => Snippet::ToolUse(tool_lines(&texts, text.part, re, opts.context)),
-            None => Snippet::Text(make_snippet(text.text, m.range(), opts.context)),
-        };
-        let at = ItemAddress { turn_id: item.turn_id.clone(), item_id: item.item_id.clone(), part: text.part };
-        out.push((text.part, Match { role: text.role, timestamp_ms: item.created_ms, detail: text.label.clone(), snippet, at: Some(at) }));
+        ranked.offer(place(text.part), || {
+            let snippet = match &text.field {
+                Some(_) => Snippet::ToolUse(tool_lines(&texts, text.part, re, opts.context)),
+                None => Snippet::Text(make_snippet(text.text, m.range(), opts.context)),
+            };
+            let at = ItemAddress { turn_id: item.turn_id.clone(), item_id: item.item_id.clone(), part: text.part };
+            Match { role: text.role, timestamp_ms: item.created_ms, detail: text.label.clone(), snippet, at: Some(at) }
+        });
     }
-    out
 }
 
 /// The labels filter as `search_line` applies it: a label containing one of them, ignoring case.
@@ -277,7 +468,7 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
-    use crate::search::regex::{MatchRole, RoleSet};
+    use crate::search::regex::RoleSet;
 
     fn opts(user: bool, assistant: bool, tool: bool) -> RegexOptions {
         RegexOptions { roles: RoleSet { user, assistant, tool }, ..Default::default() }
@@ -304,5 +495,27 @@ mod tests {
         assert!(lines[1].text.text.starts_with('…') && lines[1].text.text.len() < 40 && lines[1].text.ranges.len() == 1, "{:?}", lines[1]);
         let other = tool_lines(&texts, 0, &Regex::new("ls").unwrap(), 10);
         assert_eq!(other[1].text.text.chars().count(), MAX_FIELD_CHARS + 1);
+    }
+
+    /// Only the first `keep` matches by place get built, whatever order they are offered in; all
+    /// are counted.
+    #[test]
+    fn only_the_first_matches_by_place_are_built() {
+        let built = std::cell::Cell::new(0);
+        let m = |n: i64| {
+            built.set(built.get() + 1);
+            Match { role: MatchRole::User, timestamp_ms: Some(n), detail: String::new(), snippet: Snippet::Text(Highlighted::plain("x")), at: None }
+        };
+        let mut ranked = Ranked::new(1);
+        for n in [5, 7, 3, 9, 3, 1] {
+            ranked.offer(n, || m(n));
+        }
+        assert_eq!((ranked.count, built.get()), (6, 3), "5, then 3, then 1");
+        assert_eq!(ranked.matches().iter().map(|m| m.timestamp_ms).collect::<Vec<_>>(), [Some(1)]);
+        let mut all = Ranked::new(usize::MAX);
+        for n in [2, 1, 3] {
+            all.offer(n, || m(n));
+        }
+        assert_eq!(all.matches().iter().map(|m| m.timestamp_ms).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
     }
 }

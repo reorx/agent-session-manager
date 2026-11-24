@@ -65,7 +65,11 @@ tags:
 
 1. `messages.kind` 继续用 prompt / reply / thinking / other：`userMessage` 是 prompt，`agentMessage` 是 reply，`reasoning` 的摘要是 thinking，真实用户回合、首末预览与搜索共用这个判定。Codex 的锚点是逻辑地址（回合 ID、条目 ID、条目内的段序号），和 Claude 的字节偏移显式区分；`messages` 表为此加地址类型和逻辑地址列。FTS 使用 ASM 的 `messages.id`，点击命中由线程、回合、条目、段解析；重扫使位置失效时重新匹配。
 2. 索引的增量：历史库每条线程有 `thread_history_projection_state.next_rollout_ordinal`，条目有 `updated_at_ordinal`。索引存下每条线程上次读到的序号，只读之后新增或更新过的条目；序号回退或线程在投影表里消失时，整条线程重读。
-3. UI 文本搜索走 `search/fts.rs`，不变。正则走 `app/src/search.rs` 的会话流，CLI 的 `search/sessions.rs` 与 `search/scan.rs` 仍分别处理索引与工具扫描；搜索请求携带会话定位器，Codex 会话按线程从历史库分页读 `item_json` 再匹配，支持取消。Claude 的字节预过滤不用于 Codex。扩展 app 的固定工具标签以支持 Codex 的条目类型。
+3. UI 文本搜索走 `search/fts.rs`，不变。正则走 `app/src/search.rs` 的会话流（core `regex::scan_targets`，两种来源按会话分批并行），CLI 的 `search/sessions.rs` 与 `search/scan.rs` 仍分别处理索引与工具扫描（这一期只答 Claude）。搜索请求带 Codex 行的历史库视图，Codex 线程在 core `search/codex.rs` 里按范围分两条路（决定 19）：
+   - **不带 Tools 范围**：读 ASM 索引里这条线程的 `messages` 行（prompt、reply、thinking，fork 含前缀），行之后、Codex 投影里还没进索引的条目从历史库按序号分页补读，接在行后面。行只在它们仍是「现在读历史库会得到的结果」时才用：索引读的是同一个视图、没有补出的回合、fork 的祖先部分没变，索引读到的序号之前自己的条目数相同、没有条目在那之后改过、回合也相同（`index::codex_history::current_rows`），Codex 的投影也没有退到这个序号之前；补读时遇到属于旧回合的迟到条目也算不成立。不成立、或索引里没有这条线程时，整条线程改读历史库，结果不变，只是慢。真实数据上 693 条线程全部走索引行，7 个查询的结果与读历史库逐条相同。
+   - **带 Tools 范围**：工具条目不进索引，仍按线程从历史库分页读 `item_json` 再匹配。
+   
+   两条路都在页与页之间看取消，命中带逻辑地址，顺序是阅读顺序。读不了历史库、或历史库已没有这条线程的计入「读不了」。Claude 的字节预过滤不用于 Codex。app 的固定工具标签加上 Codex 的条目类型。
 4. `app/src/store.rs` 的 reader 接受会话定位器，表格和 Usage 继续使用独立 ReadLane、seq 与 Matcher；`conversation.rs`、`turn_cards.rs` 维持回合行表、文本选择与命中切换。导出和范围阅读从同一条目流生成 `TranscriptExport`，保持 Claude 的无选项逐字输出。纯 history 输入保留现有 History 的搜索范围与卡片行为。
 5. `favorites.rs` 现有路径及迁移依赖 `FavoritesDir::claude`。保留已有 `favorites/claude/`；新增 `favorites/codex/<thread-id>/`，以 staging 原子发布带版本的 manifest 和自包含内容：该线程在历史库里的回合与条目（fork 固化可见前缀，需要的子线程按身份保存）、元数据、rollout 文件的副本（明文或压缩原样复制，留作 P3 的用量依据）。禁止复制整个历史库。快照供阅读，读取器对快照和历史库用同一套条目解释。迁移、冲突处理、失败回滚、最后副本提示、移到废纸篓按来源和原始 ID 工作，复用现有入口。
 
@@ -73,13 +77,12 @@ tags:
 
 Claude 的正则靠 mmap、字节预过滤和并行，2 GB 记录文件 260–530ms。Codex 的条目在 SQLite 里：本机 486 MB 条目 JSON，单连接顺序读一遍 2.3 秒（实测，大半是磁盘读），其中 449 MB 是 `commandExecution` 的输出。照搬「全读一遍」达不到 500ms。
 
-本期先量再定，候选做法按代价从低到高：
+候选做法按代价从低到高是：(1) 不带 Tools 范围只读 `userMessage`、`agentMessage`、`reasoning`；(2) 多个只读连接按线程分片并行读；(3) 把工具条目的文本存进 ASM 自己的索引旁文件。实测（`codex-fz`，693 条有对话的线程，历史库 723 MB，release，详见 `kb/sessions/2026-11-24-cdx-p2-search.md`「四」「十」）：
 
-1. 不带 Tools 范围的正则只读 `userMessage`、`agentMessage`、`reasoning`（共约 8 MB），带 Tools 范围才读工具条目。历史库的 `idx_thread_items_user_messages` 之外没有按类型的索引，要量按 `item_type` 过滤的实际读量。
-2. 多个只读连接按线程分片并行读。
-3. 以上都不够时，把工具条目的文本存进 ASM 自己的索引旁文件，换来更大的索引。这一步要先和用户确认，因为索引会明显变大。
-
-量的结果、选了哪一档、带 Tools 范围的实际耗时写进本期的 session 记录，P4 的性能验收引用它。
+- (1) 省不下读盘：`item_type` 存在 `item_json` 之后，按类型过滤时 SQLite 仍要顺着大条目的溢出页走，第一次读（页不在系统缓存里）磁盘实读 603 MB。(1) + (2) 热缓存 218–233 ms，第一次读 0.78 s，超过 500 ms。
+- 所以不带 Tools 范围改读 ASM 索引的消息行（决定 19，见上一节第 3 条），第一次读的磁盘实读降到约 52 MB：热缓存 43–46 ms（4 个查询的中位数），第一次读 96–119 ms（3 个查询各 3 次，每次是索引和历史库的新克隆），都在 500 ms 内。
+- 带 Tools 范围仍是 (1) + (2)（每个 rayon 工作线程一组只读连接，本机 10 组）：热缓存 385–422 ms（4 个查询的中位数），第一次读 1.04 s（`解析器`，首个结果 67 ms 就交给界面）。第一次读超过 500 ms 记入 known-issues，留到 P4 的性能验收再看；(3) 不做。
+- Claude-only 的搜索耗时在本期前后没有可测的变化：在只有 Claude 数据的索引上，两版交替量（app 的 debug 构建，中位数，本期对本期前的 e0261be），文本 5 个查询 9–44 ms 对 9–45 ms，正则 309 ms 对 297 ms、带 Tools 328 ms 对 325 ms，差别在两版各自的波动之内，命中数相同。
 
 ### 实施与验证
 

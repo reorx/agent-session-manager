@@ -56,6 +56,7 @@ tags:
 >   - 回合的顺序统一成（序号、补出的在前、回合 ID）（`HistoryTurn::order`），索引、阅读、导出、正则扫描共用；
 >   - 阅读顺序键的中段从回合序号换成回合在这一部分里的位次，同序号的两个回合的行不再交错；
 >   - 记号多存 `turns`：旧 `next` 之前自己的回合的摘要，回合行在那之前多了或少了就整条重读（位次会变）。
+> - **正则也读这些行（cdx-p2-search 返工 r1，决定 19，schema 不变）**：不带 Tools 范围的正则扫描读索引里这条线程的 `messages` 行，记号之后的条目从历史库补读；记号与历史库对不上时（`index::codex_history::current_rows` 的条件）改读历史库。所以 Codex 的消息行除了全文搜索，也是正则扫描的数据源，改它们的内容或顺序时两条搜索路径一起看。
 >
 > 规则与实测见 [Codex 数据格式](codex-session-data-format.md) §7、§8，实现与取舍见 `../sessions/2026-11-24-cdx-p2-reader.md`、`../sessions/2026-11-24-cdx-p2-search.md`，行为测试见 `crates/core/tests/codex_history.rs`、`codex_search.rs`。
 >

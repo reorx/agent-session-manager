@@ -24,7 +24,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::db::Db;
@@ -356,6 +356,58 @@ fn prompts(rows: &[MessageRow]) -> u32 {
 
 fn last_prompt(rows: &[MessageRow]) -> Option<String> {
     rows.iter().rev().find(|r| r.kind == TextKind::Prompt && !r.text.trim().is_empty()).map(|r| r.text.clone())
+}
+
+/// The index's rows of a thread a scan searches instead of its items (decision 19, `search::codex`).
+#[derive(Debug)]
+pub(crate) struct CurrentRows {
+    /// Its rows in reading order: what a read of the history database gives now, below `since`
+    /// for its own items (all of its ancestors' parts).
+    pub rows: Vec<MessageRow>,
+    /// The ordinal the index read its own items to (the mark's `next`).
+    pub since: i64,
+    /// Its own turns below `since` (their ids): an item at or after `since` of one of them came
+    /// late, and belongs among the rows.
+    pub turns: HashSet<String>,
+}
+
+/// The index's rows of thread `id`, when they are what a read of the history database gives now
+/// below the ordinal the index read its own items to: the index read the same view, no turn of its
+/// own was placed (rows keyed by a placed turn move when its row comes), the fork's ancestors'
+/// parts are as read (`HistoryDb::check_prefix`), and below that ordinal its own items are as many
+/// as read, none of them changed since (`ItemFilter::changed_since`), and its turns are those read
+/// (`HistoryMark::turns`). `None` when they may not be, or the index has none of it (not read yet,
+/// cleared): the history database is to be read instead. Mark and rows come from one read
+/// transaction of the index.
+pub(crate) fn current_rows(index: &Db, history: &HistoryDb, id: &SessionId, view: &HistoryView) -> Result<Option<CurrentRows>> {
+    let (mark, rows) = {
+        let tx = index.conn.unchecked_transaction()?;
+        let data: Option<String> =
+            index.conn.prepare_cached("SELECT data FROM codex_history WHERE session_id = ?1")?.query_row([id.row_key()], |r| r.get(0)).optional()?;
+        let Some(mark) = data.and_then(|d| serde_json::from_str::<HistoryMark>(&d).ok()) else { return Ok(None) };
+        if mark.view != *view || mark.placed || mark.turns.is_none() || mark.next.is_none() {
+            return Ok(None);
+        }
+        let rows = index.messages(id)?;
+        tx.commit()?;
+        (mark, rows)
+    };
+    let since = mark.next.expect("looked at above");
+    if !view.prefix.is_empty() && matches!(history.check_prefix(view, &mark.prefix, &history.projections()?)?, PrefixCheck::Changed) {
+        return Ok(None);
+    }
+    if history.count(&view.thread, None, Some(since))? != mark.items {
+        return Ok(None);
+    }
+    let turns = history.turns(&view.thread, Some(since))?;
+    if mark.turns != Some(turn_digest(&turns)) {
+        return Ok(None);
+    }
+    let changed = ItemFilter { below: Some(since), changed_since: Some(since), types: Some(INDEXED_TYPES), ..Default::default() };
+    if !history.items(&view.thread, changed, Some(1))?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(CurrentRows { rows, since, turns: turns.into_iter().map(|t| t.turn_id).collect() }))
 }
 
 /// Write a thread's update (inside the scan's write transaction, its row written).

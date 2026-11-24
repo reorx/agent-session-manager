@@ -22,7 +22,7 @@ tags:
 |---|---|---|
 | 主线程 | 全部行、过滤排序后的顺序、选中、视图状态、内存里的用量（`UsageData`）、菜单栏项（`resident::Resident`，GPUI 全局） | 渲染；过滤与排序；应用后台事件；算今天的费用；定时发起自动扫描；更新菜单栏项、执行它的菜单命令 |
 | `asm-store` | 索引的读写连接（`Db` 自带用量账本的连接）、模型目录 | 读索引、扫描并写索引（同时记账）、读账本、读取模型窗口、收藏与目录迁移 |
-| `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件，Codex 线程按页读 Codex 的历史库（每次扫描在 rayon 线程上各开只读连接，扫完即关） |
+| `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件；Codex 线程不带 Tools 时读本索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页读 Codex 的历史库（每次扫描在 rayon 线程上各开一组只读连接：历史库和索引，扫完即关） |
 | `asm-reader` | 无（不碰索引） | 给详情面板直接读一个 session 的记录文件（或 History session 在 `history.jsonl` 里的 prompt），转换成回合卡；写导出的 TXT |
 | rayon 线程池 | 无 | 扫描时并行解析文件，正则搜索时并行扫文件和 Codex 线程 |
 
@@ -257,14 +257,18 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 搜索对象里 Claude 和 Codex 的行混在一起，按更新时间从新到旧（`SearchTarget` 带 `history`：Codex 行在历史库里的视图，`SessionSummary::history_view`）。
 
 - **文本模式**：两种来源都查全文索引，不再按来源过滤。Codex 的命中带第一个命中的逻辑地址（`SessionHit::first_at` → `RowHit::at`）
-- **正则模式**：Claude 读 transcript（字节预过滤 + 解析）；Codex 线程从历史库按页读条目（core `search::codex`，每页 512 条，各自一条短查询），不用 Claude 的字节预过滤。不带 Tools 时 SQL 只取 `userMessage` / `agentMessage` / `reasoning`，带 Tools 才取工具条目。命中按阅读顺序排（先祖先段、再回合在段内的位置 `HistoryTurn::order`、再条目和段），所以表格里的第一个命中就是对话里第一个能看到的、也是索引给的第一个命中。`RowHit::at` 是它的逻辑地址
+- **正则模式**：Claude 读 transcript（字节预过滤 + 解析）。Codex 线程在 core `search::codex` 里分两条路（决定 19），不用 Claude 的字节预过滤：
+  - 不带 Tools：读本索引里这条线程的 `messages` 行（`Searcher::spawn` 把索引路径交给 `CodexSearch::with_index`），再从历史库补读索引之后 Codex 新加的条目。索引行跟历史库对不上时（索引落后、旧条目或回合变了、索引里没有这条线程），这条线程改读历史库，结果不变。规则见 [Codex 数据格式](codex-session-data-format.md) §8.2
+  - 带 Tools：从历史库按页读条目（每页 512 条，各自一条短查询），SQL 取全部类型
+  
+  命中按阅读顺序排（先祖先段、再回合在段内的位置 `HistoryTurn::order`、再条目和段），所以表格里的第一个命中就是对话里第一个能看到的、也是索引给的第一个命中。`RowHit::at` 是它的逻辑地址
 - 没有历史库视图的 Codex 行（被删的线程只剩 `history.jsonl` 的 prompt、读 rollout 的行）不做正则扫描；History 行照旧不参与搜索
-- 历史库打不开（不存在、被锁、表结构不认得）时这些线程跳过并计数（`SearchSummary::unread`），状态栏写 `N Codex threads not readable now`，Claude 照常出结果；这次扫描里打开失败一次就不再重试（每次重试可能要等 500ms 的锁）。某条线程读到一半失败只跳过它
+- 历史库打不开（不存在、被锁、表结构不认得）时这些线程跳过并计数（`SearchSummary::unread`），状态栏写 `N Codex threads not readable now`，Claude 照常出结果；这次扫描里打开失败一次就不再重试（每次重试可能要等 500ms 的锁）。某条线程读到一半失败只跳过它；请求发出后 Codex 删掉的线程（历史库里没了）也算读不了，不算没命中
 - 标签：Claude 的工具按名字（`tool_use:Bash` 等），Codex 的按条目类型（`tool_use:commandExecution` / `fileChange` / `webSearch`）；MCP 调用按它自己的工具名（`tool_use:<tool>`），所以只有 `tool_use` 能一起选中。Codex 的推理摘要是 `thinking`，工具输出是 `tool_result`，和 Claude 一样
 
 ### 新搜索取代旧搜索
 
-每次搜索都有一个递增的序号。发起新搜索时序号加一，正在进行的正则扫描每处理一个文件（Codex 线程是每读一页）检查一次，发现自己过期就停下；已经发出的旧事件到了界面也会因为序号不符被丢弃。没有排队，也没有"等上一次搜完"。真实数据上带 Tools 的扫描被取代后 4–11ms 内返回（`kb/sessions/2026-11-24-cdx-p2-search.md`）。
+每次搜索都有一个递增的序号。发起新搜索时序号加一，正在进行的正则扫描每处理一个文件（Codex 线程是读索引行之前和每读一页）检查一次，发现自己过期就停下；已经发出的旧事件到了界面也会因为序号不符被丢弃。没有排队，也没有"等上一次搜完"。真实数据上带 Tools 的扫描被取代后 3–11ms 内返回（`kb/sessions/2026-11-24-cdx-p2-search.md`）。
 
 新搜索的第一条事件到达之前，表格保留上一次的结果。每敲一个字就清空表格的话，输入过程中表格会一直闪。
 

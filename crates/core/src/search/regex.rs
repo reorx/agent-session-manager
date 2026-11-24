@@ -215,8 +215,11 @@ pub struct SessionScan {
     pub truncated: bool,
     pub cancelled: bool,
     /// Codex threads skipped: Codex's thread history database could not be read (not there,
-    /// locked, of another layout, or a read of the thread failed).
+    /// locked, of another layout, or a read of the thread failed), or no longer has the thread.
     pub unread: usize,
+    /// Sets of connections the scan opened to read Codex threads (the history database, and the
+    /// index): the most of its workers that read a thread at once.
+    pub codex_connections: usize,
 }
 
 /// What a scan of sessions goes through.
@@ -224,8 +227,9 @@ pub struct SessionScan {
 pub enum ScanTarget {
     /// A Claude transcript, read through its bytes.
     Transcript(TranscriptFile),
-    /// A Codex thread whose conversation is read from Codex's thread history database
-    /// (`SessionSummary::history_view`), its items page by page (`search::codex`).
+    /// A Codex thread whose conversation is in Codex's thread history database
+    /// (`SessionSummary::history_view`): searched in the index's rows or the database's items
+    /// (`search::codex`).
     Codex { session_id: SessionId, view: HistoryView, updated_at: i64 },
 }
 
@@ -245,10 +249,12 @@ pub fn scan_sessions(
 }
 
 /// `scan_sessions` over Claude's transcripts and Codex's threads, in the order given (batches in
-/// parallel). A Codex thread is read from `codex`'s history database, its items page by page;
-/// `cancelled` is also looked at between its pages, so a long thread stops part-way. A thread
-/// that cannot be read (no `codex`, the database not there or not readable) is skipped and
-/// counted (`SessionScan::unread`); Claude's byte prefilter is for transcripts only.
+/// parallel). A Codex thread is searched as `search::codex` says: without the Tools scope in the
+/// rows of `codex`'s index, else (and when those may be behind) in its history database, its items
+/// page by page; `cancelled` is also looked at between its pages, so a long thread stops part-way.
+/// A thread that cannot be read (no `codex`, the database not there, not readable, or without the
+/// thread now) is skipped and counted (`SessionScan::unread`); Claude's byte prefilter is for
+/// transcripts only.
 pub fn scan_targets(
     query: &str,
     targets: &[ScanTarget],
@@ -269,22 +275,25 @@ pub fn scan_targets(
                 let found = search_path(f, &re, opts, 1);
                 Scanned::Hits { count: found.count, matches: found.matches }
             }
-            ScanTarget::Codex { view, .. } => match &threads {
+            ScanTarget::Codex { session_id, view, .. } => match &threads {
                 None => Scanned::Unread,
-                Some(threads) => match threads.scan(view, &re, opts, 1, cancelled)? {
+                Some(threads) => match threads.scan(session_id, view, &re, opts, 1, cancelled)? {
                     ThreadScan::Found(found) => Scanned::Hits { count: found.count, matches: found.matches },
-                    ThreadScan::Gone => Scanned::Hits { count: 0, matches: Vec::new() },
                     ThreadScan::Unread => Scanned::Unread,
                 },
             },
         })
     };
     let mut out = SessionScan::default();
+    let finish = |mut out: SessionScan| {
+        out.codex_connections = threads.as_ref().map_or(0, Threads::opened);
+        out
+    };
     for batch in targets.chunks(BATCH) {
         let results: Vec<Option<Scanned>> = batch.par_iter().map(scan_one).collect();
         if cancelled() || results.iter().any(Option::is_none) {
             out.cancelled = true;
-            return out;
+            return finish(out);
         }
         out.scanned += batch.len();
         let mut hits = Vec::new();
@@ -305,10 +314,10 @@ pub fn scan_targets(
             emit(hits);
         }
         if full {
-            return out;
+            return finish(out);
         }
     }
-    out
+    finish(out)
 }
 
 /// What a scan found in one target.
