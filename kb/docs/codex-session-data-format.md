@@ -41,6 +41,13 @@ Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from
 
 `payload` 里 ASM 读：`id`、`timestamp`、`cwd`、`originator`、`cli_version`、`source`、`model_provider`、`thread_source`、`parent_thread_id`（或结构化 `source` 里的 `parent_thread_id`）、`agent_nickname` / `agent_role` / `agent_path`、`forked_from_id`、`git.{branch, commit_hash, repository_url}`（`codex/rollout.rs`）。`.zst` 用 zstd 流式解压，只读到第一个换行，首行上限 8 MiB。
 
+首行按对象成员读（`rollout.rs::members`）。每个成员先原样取成 JSON 文本，再把用到的字段一个个单独解析。所以：
+- 一个字段坏了（类型不对，或者数字大到读不了，如 310 位整数、`1e400`），只有这个字段算未知；
+- 没用到的成员里的数字不会被转换；
+- 同一个键写了两次，取最后一个值，和整行读成 `serde_json::Value` 的结果一样，其他字段照常。
+
+`type` 是 `session_meta`、但 `payload` 不是对象（缺失、`null`、数字、字符串、数组）的首行，算什么都没读到。扫描不会把它记成「首行已读」，下次扫描会再读。空对象 `{}` 算读到了。（返工 r1 的 C22、r2 的 C23 / C24，测试在 `rollout.rs` 和 `tests/codex_sessions.rs`。）
+
 fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork 不互斥：冻结副本里 fork 7 个、子线程 22 个，其中 3 个两者都是（都在 `.zst` 里；probe 说有 18 个压缩文件同时是两者，按首行逐个核对只有 3 个带 `forked_from_id`，18 是压缩子线程文件的总数）。
 
 ## 2. 会变的东西

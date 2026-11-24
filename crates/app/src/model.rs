@@ -831,6 +831,72 @@ pub enum CallsInRange {
     Picked,
 }
 
+/// Which projects each directory name stands for, from every row of the table, Claude's and
+/// Codex's alike (`SessionRow::dir_name`: a Claude session's `encoded_dir`, a Codex thread's path
+/// encoded). A name the saved state keeps then covers whole projects: a Codex thread answers to
+/// every name its project is known by, Claude's truncated-and-hashed directory of a long path
+/// too, which its own encoded path is not (A7). Built from all rows, never from filtered or
+/// hidden ones; a project of Codex threads only is known by its encoded path alone.
+#[derive(Default)]
+pub struct ProjectAliases {
+    keys_of: HashMap<SharedString, BTreeSet<SharedString>>,
+    names_of: HashMap<SharedString, BTreeSet<SharedString>>,
+}
+
+impl ProjectAliases {
+    pub fn of_rows<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> ProjectAliases {
+        let mut out = ProjectAliases::default();
+        for row in rows {
+            let Some(name) = &row.dir_name else { continue };
+            out.keys_of.entry(name.clone()).or_default().insert(row.project_key.clone());
+            out.names_of.entry(row.project_key.clone()).or_default().insert(name.clone());
+        }
+        out
+    }
+
+    /// Project `key` is (one of) what `name`, a project key or a directory name, stands for.
+    pub fn covers(&self, name: &str, key: &str) -> bool {
+        key == name || self.keys_of.get(name).is_some_and(|keys| keys.contains(key))
+    }
+
+    /// The projects directory name `name` stands for.
+    pub fn keys_of(&self, name: &str) -> impl Iterator<Item = &SharedString> {
+        self.keys_of.get(name).into_iter().flatten()
+    }
+
+    /// The directory names project `key` is known by.
+    pub fn names_of(&self, key: &str) -> impl Iterator<Item = &SharedString> {
+        self.names_of.get(key).into_iter().flatten()
+    }
+
+    /// Give each Project dropdown entry every name of its project, not only those of the rows it
+    /// was counted from (which leave out empty sessions while those are not shown).
+    pub fn fill(&self, entries: &mut [ProjectEntry]) {
+        for entry in entries {
+            entry.aliases.extend(self.names_of(&entry.key).cloned());
+        }
+    }
+}
+
+/// The table's `ProjectAliases` riding in a `Filter`: `SessionTableDelegate` puts its own in
+/// whenever its rows change and on every `set_filter`, so each copy of the table's filter matches
+/// names as the table does. Not a pick: two filters that differ only in it are equal, and it is
+/// never saved.
+#[derive(Clone, Default)]
+pub struct TableAliases(pub Arc<ProjectAliases>);
+
+impl PartialEq for TableAliases {
+    fn eq(&self, _: &TableAliases) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for TableAliases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TableAliases({} names)", self.0.keys_of.len())
+    }
+}
+
 /// Filter applied to the table rows before sorting.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Filter {
@@ -854,6 +920,8 @@ pub struct Filter {
     pub active: Option<ActiveRange>,
     /// Which client's sessions show.
     pub source: Source,
+    /// What the names in `project` and `hidden_projects` stand for (`TableAliases`).
+    pub aliases: TableAliases,
 }
 
 impl Filter {
@@ -873,13 +941,21 @@ impl Filter {
     }
 
     fn project_ok(&self, row: &SessionRow) -> bool {
-        self.project.as_ref().is_none_or(|p| row.in_project(p))
+        self.project.as_ref().is_none_or(|p| self.in_project(row, p))
     }
 
-    /// `row`'s project is hidden: by its key, or by its directory name (`SessionRow::dir_name`) as
-    /// the saved state keeps it, Codex's rows as Claude's.
+    /// `row` belongs to `project` as a filter names it: by its own key or directory name
+    /// (`SessionRow::in_project`), or by any name its project is known by (`aliases`).
+    pub fn in_project(&self, row: &SessionRow, project: &str) -> bool {
+        row.in_project(project) || self.aliases.0.covers(project, &row.project_key)
+    }
+
+    /// `row`'s project is hidden: by its key, by its directory name as the saved state keeps it,
+    /// or by any other name of its project (a Codex thread by the Claude directory of its path).
     pub fn hides(&self, row: &SessionRow) -> bool {
-        self.hidden_projects.contains(&row.project_key) || row.dir_name.as_ref().is_some_and(|dir| self.hidden_projects.contains(dir))
+        self.hidden_projects.contains(&row.project_key)
+            || row.dir_name.as_ref().is_some_and(|dir| self.hidden_projects.contains(dir))
+            || self.aliases.0.names_of(&row.project_key).any(|name| self.hidden_projects.contains(name))
     }
 
     fn updated_ok(&self, row: &SessionRow) -> bool {
@@ -955,27 +1031,28 @@ impl Filter {
     pub fn hide_project<'a>(&mut self, key: SharedString, rows: impl Iterator<Item = &'a Arc<SessionRow>>) {
         self.hidden_projects.insert(key.clone());
         let Some(picked) = self.project.clone() else { return };
-        let mut of_picked = rows.filter(|r| r.in_project(&picked)).peekable();
+        let mut of_picked = rows.filter(|r| self.in_project(r, &picked)).peekable();
         if picked == key || (of_picked.peek().is_some() && of_picked.all(|r| self.hides(r))) {
             self.project = None;
         }
     }
 
     /// Show project `key` again. A directory name hidden by an older saved state that covers it
-    /// (`SessionRow::in_project`) stops hiding; the other projects of that directory stay hidden,
-    /// now by their own keys.
+    /// (a name of a row of it, or of the project in `aliases`) stops hiding; the other projects
+    /// of that directory stay hidden, now by their own keys.
     pub fn show_project<'a>(&mut self, key: &str, rows: impl Iterator<Item = &'a Arc<SessionRow>> + Clone) {
         self.hidden_projects.remove(key);
+        let aliases = self.aliases.0.clone();
         let covering: Vec<SharedString> = self
             .hidden_projects
             .iter()
-            .filter(|name| rows.clone().any(|r| r.project_key.as_ref() == key && r.dir_name.as_ref() == Some(*name)))
+            .filter(|name| aliases.covers(name, key) || rows.clone().any(|r| r.project_key.as_ref() == key && r.dir_name.as_ref() == Some(*name)))
             .cloned()
             .collect();
         for name in covering {
             self.hidden_projects.remove(&name);
-            let others: Vec<SharedString> =
-                rows.clone().filter(|r| r.dir_name.as_ref() == Some(&name) && r.project_key.as_ref() != key).map(|r| r.project_key.clone()).collect();
+            let of_rows = rows.clone().filter(|r| r.dir_name.as_ref() == Some(&name)).map(|r| r.project_key.clone());
+            let others: BTreeSet<SharedString> = aliases.keys_of(&name).cloned().chain(of_rows).filter(|k| k.as_ref() != key).collect();
             self.hidden_projects.extend(others);
         }
     }
@@ -1416,6 +1493,80 @@ pub mod tests {
         let mut hide = Filter { hidden_projects: [SharedString::from("-Users-me-Code-alpha")].into(), ..Default::default() };
         hide.show_project("/Users/me/Code.alpha", rows.into_iter());
         assert!(!hide.hides(&second_path) && hide.hides(&codex) && hide.hides(&claude));
+    }
+
+    /// A Claude session of `project_path` in Claude's directory `dir`, which need not be the
+    /// path encoded (Claude truncates a long path and adds a hash).
+    pub fn claude_in(id: &str, project_path: &str, dir: &str) -> Arc<SessionRow> {
+        let mut s = SessionSummary::transcript(id, dir, Path::new("/tmp/x.jsonl"));
+        s.project_path = Some(project_path.to_string());
+        s.project_key = project_path.to_string();
+        s.user_msg_count = 1;
+        s.updated_at = 10_000;
+        Arc::new(builtin_row(&s))
+    }
+
+    /// The filter as the table holds it: its aliases from all of `rows`.
+    fn with_aliases<'a>(filter: Filter, rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> Filter {
+        Filter { aliases: TableAliases(Arc::new(ProjectAliases::of_rows(rows))), ..filter }
+    }
+
+    /// A7: Claude keeps a long path's sessions in a directory whose name is not the path
+    /// encoded (`-…-1a2b3c`). Picked or hidden by that name, as the saved state names the project,
+    /// the project's Codex threads go with its Claude sessions: they answer to every name their
+    /// project is known by in the table, not to their own encoded path only. The Project
+    /// dropdown's entry covers the name; showing the project again drops the name.
+    #[test]
+    fn a_name_of_the_project_its_path_does_not_encode_to_covers_its_codex_threads() {
+        let path = "/Users/me/Code/a-very-long-project";
+        let dir = "-Users-me-Code-a-very-lo-1a2b3c";
+        let claude = claude_in("c", path, dir);
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some(path), 10_000)));
+        let other = Arc::new(builtin_row(&codex_summary("o", Some("/Users/me/Code/other"), 10_000)));
+        assert_ne!(codex.dir_name.as_deref(), Some(dir), "the case: its own name is another");
+        let rows = [&claude, &codex, &other];
+        let pick = with_aliases(Filter { project: Some(dir.into()), ..Default::default() }, rows.into_iter());
+        let hide = with_aliases(Filter { hidden_projects: [SharedString::from(dir)].into(), ..Default::default() }, rows.into_iter());
+        for r in rows {
+            let inside = !Arc::ptr_eq(r, &other);
+            assert_eq!((pick.matches(r), hide.hides(r), hide.matches(r)), (inside, inside, !inside), "{}", r.id);
+        }
+        assert!(Filter { source: Source::Codex, ..hide.clone() }.matches(&other) && !Filter { source: Source::Codex, ..hide.clone() }.matches(&codex));
+        let mut entries = project_entries([&codex, &other].into_iter());
+        hide.aliases.0.fill(&mut entries);
+        let (listed, hidden) = split_hidden(entries, &hide.hidden_projects);
+        assert_eq!((listed.len(), hidden.iter().map(|e| e.key.as_ref()).collect::<Vec<_>>()), (1, vec![path]), "the dropdown lists it as hidden");
+        assert!(entry_for(&hidden, dir).is_some_and(|e| e.key.as_ref() == path));
+        assert_eq!(saved_project_name(path, rows.into_iter()), dir, "saved by Claude's name, as before");
+        let mut shown = hide.clone();
+        shown.show_project(path, rows.into_iter());
+        assert!(shown.hidden_projects.is_empty() && !shown.hides(&codex) && !shown.hides(&claude), "{:?}", shown.hidden_projects);
+        // without the table's aliases a Codex row knows its own name only
+        assert!(!Filter { hidden_projects: [SharedString::from(dir)].into(), ..Default::default() }.hides(&codex));
+    }
+
+    /// A7: one directory name behind two paths (`/a/b_c`, `/a/b.c`), each with Claude and Codex
+    /// rows, covers all four; showing one path again keeps the other hidden by its own key, its
+    /// Codex threads too.
+    #[test]
+    fn a_name_behind_two_paths_covers_the_codex_threads_of_both() {
+        let dir = "-Users-me-x-1a2b3c";
+        let (p1, p2) = ("/Users/me/long_one", "/Users/me/long.one");
+        let rows = [
+            claude_in("c1", p1, dir),
+            claude_in("c2", p2, dir),
+            Arc::new(builtin_row(&codex_summary("x1", Some(p1), 10_000))),
+            Arc::new(builtin_row(&codex_summary("x2", Some(p2), 10_000))),
+        ];
+        let hide = with_aliases(Filter { hidden_projects: [SharedString::from(dir)].into(), ..Default::default() }, rows.iter());
+        assert!(rows.iter().all(|r| hide.hides(r)));
+        let pick = with_aliases(Filter { project: Some(dir.into()), ..Default::default() }, rows.iter());
+        assert!(rows.iter().all(|r| pick.matches(r)));
+        let mut shown = hide.clone();
+        shown.show_project(p1, rows.iter());
+        assert_eq!(shown.hidden_projects, [SharedString::from(p2)].into());
+        let hidden: Vec<(&str, bool)> = rows.iter().map(|r| (r.id.as_ref(), shown.hides(r))).collect();
+        assert_eq!(hidden, [("c1", false), ("c2", true), ("codex:x1", false), ("codex:x2", true)]);
     }
 
     /// A2: a Codex thread has no usage to rank its models by; its main model is the one Codex

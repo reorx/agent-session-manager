@@ -3722,6 +3722,72 @@ fn a_1_0_state_hiding_a_project_by_directory_name_hides_its_codex_threads(cx: &m
     assert_eq!(codex_shown.len(), codex_all - codex_alpha, "Source = Codex: {codex_shown:?}");
 }
 
+/// A7: Claude's directory of alpha under a name alpha's path does not encode to, as Claude
+/// keeps a long path (truncated, a hash added).
+const ALPHA_ALIAS: &str = "-Users-me-Code-alph-1a2b3c";
+
+/// The app on the Codex fixture with alpha's Claude directory renamed to `ALPHA_ALIAS`, started
+/// on `state` (a state file's text); waits for the start-up scan, rows listed or not.
+fn launch_alpha_renamed(cx: &mut TestAppContext, state: String) -> Harness {
+    let h = start_on(
+        cx,
+        |dir| {
+            copy_codex(dir);
+            std::fs::write(dir.join("state.json"), state).unwrap();
+        },
+        |claude| std::fs::rename(claude.join("projects").join(ALPHA), claude.join("projects").join(ALPHA_ALIAS)).unwrap(),
+        |dir| dir.join("index.sqlite"),
+    );
+    wait_until(cx, &h, "the start-up scan", |app, cx| {
+        matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().rows.iter().any(|r| r.is_codex())
+    });
+    h
+}
+
+/// A7 (A1 where the name is not the path encoded): a 1.0 state file hides, or picks, alpha by
+/// Claude's directory name of it, which alpha's Codex threads (named by their path encoded) do
+/// not carry. They go with alpha's Claude sessions all the same, under Source = Codex too, and
+/// the dropdown lists alpha as hidden; picked, alpha lists both sources. Against the same tree
+/// with nothing hidden.
+#[gpui_kit::test]
+fn a_1_0_state_naming_a_project_by_a_claude_directory_its_path_does_not_encode_to_covers_its_codex_threads(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let alpha = |shown: &[(String, bool)], codex: bool| shown.iter().filter(|(p, c)| p == ALPHA_PATH && *c == codex).count();
+    let open = launch_alpha_renamed(cx, STATE_1_0.replace("{HIDDEN}", ""));
+    let all = open.app.read_with(cx, listed_projects);
+    let (claude_alpha, codex_alpha) = (alpha(&all, false), alpha(&all, true));
+    assert!(claude_alpha > 0 && codex_alpha > 0, "alpha lists both sources: {all:?}");
+    open.app.read_with(cx, |app, cx| {
+        let rows = &app.table.read(cx).delegate().rows;
+        let of_alpha = |codex: bool| rows.iter().filter(move |r| r.is_codex() == codex && r.project_key.as_ref() == ALPHA_PATH);
+        assert!(of_alpha(false).any(|r| r.dir_name.as_deref() == Some(ALPHA_ALIAS)), "Claude's rows carry the other name");
+        assert!(of_alpha(true).all(|r| r.dir_name.as_deref() == Some(ALPHA)), "Codex's their path encoded");
+    });
+    set_source(cx, &open, Source::Codex);
+    let codex_all = open.app.read_with(cx, listed_projects).len();
+
+    let hidden = launch_alpha_renamed(cx, STATE_1_0.replace("{HIDDEN}", &format!("\"{ALPHA_ALIAS}\"")));
+    let shown = hidden.app.read_with(cx, listed_projects);
+    assert_eq!((alpha(&shown, false), alpha(&shown, true)), (0, 0), "{shown:?}");
+    assert_eq!(shown.len(), all.len() - claude_alpha - codex_alpha);
+    hidden.app.read_with(cx, |app, _| {
+        assert!(app.hidden_projects.iter().any(|e| e.key.as_ref() == ALPHA_PATH && e.covers(ALPHA_ALIAS)), "listed as hidden");
+        assert!(!app.projects.iter().any(|e| e.key.as_ref() == ALPHA_PATH), "and not among the listed");
+    });
+    set_source(cx, &hidden, Source::Codex);
+    assert_eq!(hidden.app.read_with(cx, listed_projects).len(), codex_all - codex_alpha, "Source = Codex");
+
+    let picked = launch_alpha_renamed(cx, STATE_1_0.replace("{HIDDEN}", "").replace("\"project_key\": null", &format!("\"project_key\": \"{ALPHA_ALIAS}\"")));
+    let shown = picked.app.read_with(cx, listed_projects);
+    assert_eq!((alpha(&shown, false), alpha(&shown, true), shown.len()), (claude_alpha, codex_alpha, claude_alpha + codex_alpha), "{shown:?}");
+    picked.app.read_with(cx, |app, cx| {
+        let entry = crate::model::entry_for(&app.projects, app.current_filter(cx).project.as_deref().unwrap());
+        assert_eq!(entry.map(|e| e.key.as_ref()), Some(ALPHA_PATH), "the dropdown checks alpha");
+    });
+    set_source(cx, &picked, Source::Codex);
+    assert_eq!(picked.app.read_with(cx, listed_projects).len(), codex_alpha, "Source = Codex");
+}
+
 /// A1 (S1), two launches: a project picked in the first (delta, Codex only; then alpha, both
 /// sources) is saved by directory name; the second picks its Codex threads too, under Source =
 /// Codex as under All, and the dropdown checks the project.

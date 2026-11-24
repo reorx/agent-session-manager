@@ -353,6 +353,8 @@ impl AppRoot {
             // a jump from Usage is not kept across a restart: its range came from that moment
             active: None,
             source: saved.source,
+            // the table's own, from its rows (`set_filter` keeps them)
+            aliases: Default::default(),
         });
         // before the sort: a hidden column is not sorted by
         delegate.set_hidden_columns(saved.hidden_columns.iter().cloned());
@@ -704,8 +706,11 @@ impl AppRoot {
         let delegate = self.table.read(cx).delegate();
         let (show_empty, hidden) = (delegate.filter().show_empty, &delegate.filter().hidden_projects);
         let listed = || delegate.rows.iter().filter(|r| show_empty || r.has_input);
-        (self.projects, self.hidden_projects) = split_hidden(project_entries(listed()), hidden);
         let filter = delegate.filter();
+        // each entry answers to every name of its project, as the filter does
+        let mut entries = project_entries(listed());
+        filter.aliases.0.fill(&mut entries);
+        (self.projects, self.hidden_projects) = split_hidden(entries, hidden);
         self.source_counts = source_counts(listed().filter(|r| !filter.hides(r)));
         // the kinds of the picked source: Source = Claude offers Claude's kinds only
         self.kind_counts = kind_counts(listed().filter(|r| !filter.hides(r) && filter.source.matches(r.provider())));

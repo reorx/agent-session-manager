@@ -886,6 +886,57 @@ fn a_rollout_first_line_read_too_early_is_read_again() {
     assert_eq!(rows_of(&db, Provider::Codex), scanned);
 }
 
+/// C23: a first line that says it is the `session_meta` but holds no payload object (none, null,
+/// a number, a string, an array) is not a first line read: the scan keeps nothing of it, and once
+/// the rollout is whole again at the same path the next scan reads it, as a rebuild does: the
+/// fork's missing ancestor blocks its resume.
+#[test]
+fn a_first_line_without_a_payload_object_is_read_again() {
+    for payload in [None, Some("null"), Some("5"), Some(r#""x""#), Some("[1]")] {
+        let b = Both::new();
+        let rollout = b.rollout(&c_orphan());
+        let bytes = std::fs::read(&rollout).unwrap();
+        let line = match payload {
+            None => r#"{"type":"session_meta"}"#.to_string(),
+            Some(p) => format!(r#"{{"type":"session_meta","payload":{p}}}"#),
+        };
+        std::fs::write(&rollout, format!("{line}\n")).unwrap();
+        let mut db = b.open();
+        b.scan(&mut db);
+        assert_eq!(row(&db, &c_orphan()).codex.unwrap().forked_from, None, "{payload:?}: nothing to tell");
+        std::fs::write(&rollout, &bytes).unwrap();
+        b.scan(&mut db);
+        let missing = Some(ResumeBlocker::ForkAncestorMissing { ancestor: gone() });
+        assert_eq!(row(&db, &c_orphan()).codex.unwrap().resume_blocker, missing, "{payload:?}: read again");
+        let scanned = rows_of(&db, Provider::Codex);
+        b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+        assert_eq!(rows_of(&db, Provider::Codex), scanned, "{payload:?}");
+    }
+}
+
+/// C24: a key written twice in the first line counts with its last value, as a JSON reader of
+/// the whole line takes it, and spoils no other field: a payload with two `cwd`s (and two
+/// `type`s, two `forked_from_id`s) still says what the thread was forked from, the last one.
+#[test]
+fn a_repeated_key_in_the_first_line_keeps_its_last_value_and_the_other_fields() {
+    let b = Both::new();
+    let rollout = b.rollout(&c_orphan());
+    let line = format!(
+        r#"{{"type":"turn_context","type":"session_meta","payload":{{"id":"{id}","cwd":"/before","cwd":"/after","forked_from_id":"{first}","forked_from_id":"{gone}","source":"cli"}}}}"#,
+        id = c_orphan(),
+        // a thread that is there: taken, the fork would resume
+        first = c_cli(),
+        gone = gone()
+    );
+    let whole: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(whole["payload"]["forked_from_id"].as_str(), Some(gone().as_str()), "the last one, read whole");
+    std::fs::write(&rollout, format!("{line}\n")).unwrap();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let thread = row(&db, &c_orphan()).codex.unwrap();
+    assert_eq!((thread.forked_from, thread.resume_blocker), (Some(gone()), Some(ResumeBlocker::ForkAncestorMissing { ancestor: gone() })));
+}
+
 /// A relation table without the columns this build reads loses only the relations it held: every
 /// thread of the state database is still a row, as with the table intact.
 #[test]

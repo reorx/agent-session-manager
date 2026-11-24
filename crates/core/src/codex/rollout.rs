@@ -2,11 +2,11 @@
 //! what it was forked from, which no column of the state database has. Only that line is read in
 //! this phase; the conversation is P2's.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use anyhow::Result;
-use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -56,99 +56,57 @@ fn first_line(reader: impl Read) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-/// The line read field by field (C22): each field's JSON is taken whole as raw text, then read
-/// apart (`text`), so a value of another type, or a number no JSON reader holds (310 digits,
-/// `1e400`), is that one field not known; fields not named here are skipped without their
-/// numbers being converted. Read as one `Value`, such a number anywhere lost the whole line.
-#[derive(Deserialize)]
-struct Line<'a> {
-    #[serde(rename = "type", default, deserialize_with = "text")]
-    kind: Option<String>,
-    #[serde(borrow, default)]
-    payload: Option<&'a RawValue>,
+/// The members of a JSON object, each value as its raw JSON text, read apart later (C22): a value
+/// of another type, or a number no JSON reader holds (310 digits, `1e400`), is then that one field
+/// not known, and a number of a member not read is never converted. A key written twice counts
+/// with its last value, as a reader of the whole object takes it (C24); read into a struct, a
+/// repeated key failed the whole object. `None` when `json` is no object.
+type Members<'a> = HashMap<String, &'a RawValue>;
+
+fn members(json: &str) -> Option<Members<'_>> {
+    serde_json::from_str(json).ok()
 }
 
-#[derive(Deserialize, Default)]
-struct Payload<'a> {
-    #[serde(default, deserialize_with = "text")]
-    id: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    timestamp: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    cwd: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    originator: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    cli_version: Option<String>,
-    #[serde(borrow, default)]
-    source: Option<&'a RawValue>,
-    #[serde(default, deserialize_with = "text")]
-    model_provider: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    thread_source: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    parent_thread_id: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    agent_nickname: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    agent_role: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    agent_path: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    forked_from_id: Option<String>,
-    #[serde(borrow, default)]
-    git: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize, Default)]
-struct Git {
-    #[serde(default, deserialize_with = "text")]
-    branch: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    commit_hash: Option<String>,
-    #[serde(default, deserialize_with = "text")]
-    repository_url: Option<String>,
-}
-
-/// A string field; any other value is not known.
-fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<String>, D::Error> {
-    let raw = <&RawValue>::deserialize(deserializer)?;
-    Ok(serde_json::from_str(raw.get()).ok())
+/// Member `key` when it is a string; any other value is not known.
+fn text(members: &Members, key: &str) -> Option<String> {
+    members.get(key).and_then(|raw| serde_json::from_str(raw.get()).ok())
 }
 
 fn parse_session_meta(line: &[u8]) -> Option<SessionMeta> {
-    let line: Line = serde_json::from_slice(line).ok()?;
-    if line.kind.as_deref() != Some("session_meta") {
+    let line = std::str::from_utf8(line).ok()?;
+    let record = members(line)?;
+    if text(&record, "type").as_deref() != Some("session_meta") {
         return None;
     }
-    // a payload that is no object is a line that says nothing
-    let p: Payload = line.payload.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default();
-    let git: Git = p.git.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default();
+    // no payload object, nothing read (C23): `None` keeps the scan from taking the line as the
+    // rollout's first line read, so the next one reads it again
+    let p = members(record.get("payload")?.get())?;
+    let git = p.get("git").and_then(|raw| members(raw.get())).unwrap_or_default();
     // a word, or JSON as the state database keeps it: re-serialized when it reads as JSON, as
     // written when it holds a number no reader holds
-    let source = p.source.filter(|raw| raw.get() != "null").map(|raw| match serde_json::from_str::<Value>(raw.get()) {
+    let source = p.get("source").filter(|raw| raw.get() != "null").map(|raw| match serde_json::from_str::<Value>(raw.get()) {
         Ok(Value::String(s)) => s,
         Ok(other) => other.to_string(),
         Err(_) => raw.get().to_string(),
     });
-    let parent = p.parent_thread_id.or_else(|| source.as_deref().and_then(structured_parent));
+    let parent = text(&p, "parent_thread_id").or_else(|| source.as_deref().and_then(structured_parent));
     Some(SessionMeta {
-        id: p.id,
-        created_ms: p.timestamp.as_deref().and_then(crate::format::parse_ts),
-        cwd: p.cwd,
-        originator: p.originator.filter(|o| !o.is_empty()),
-        cli_version: p.cli_version,
+        id: text(&p, "id"),
+        created_ms: text(&p, "timestamp").as_deref().and_then(crate::format::parse_ts),
+        cwd: text(&p, "cwd"),
+        originator: text(&p, "originator").filter(|o| !o.is_empty()),
+        cli_version: text(&p, "cli_version"),
         source,
-        model_provider: p.model_provider,
-        thread_source: p.thread_source,
+        model_provider: text(&p, "model_provider"),
+        thread_source: text(&p, "thread_source"),
         parent_thread_id: parent,
-        agent_nickname: p.agent_nickname,
-        agent_role: p.agent_role,
-        agent_path: p.agent_path,
-        forked_from: p.forked_from_id,
-        git_branch: git.branch,
-        git_sha: git.commit_hash,
-        git_origin_url: git.repository_url,
+        agent_nickname: text(&p, "agent_nickname"),
+        agent_role: text(&p, "agent_role"),
+        agent_path: text(&p, "agent_path"),
+        forked_from: text(&p, "forked_from_id"),
+        git_branch: text(&git, "branch"),
+        git_sha: text(&git, "commit_hash"),
+        git_origin_url: text(&git, "repository_url"),
     })
 }
 
@@ -207,9 +165,38 @@ mod tests {
             assert_eq!((meta.git_branch.as_deref(), meta.git_sha), (Some("main"), None), "{timestamp:.12}");
             assert_eq!(meta.source.as_deref(), Some(r#"{"subagent":{"thread_spawn":{"parent_thread_id":"p","depth":1}}}"#));
         }
+        // a field of a member not read, at any depth, is never converted
+        let line = format!(r#"{{"type":"session_meta","payload":{{"id":"t","base_instructions":{{"a":[{wide}],"b":{{"c":1e400}}}},"cwd":"/p"}}}}"#);
+        assert_eq!(parse_session_meta(line.as_bytes()).map(|m| (m.id, m.cwd)), Some((Some("t".into()), Some("/p".into()))));
         // a source holding a number no reader holds: kept as written, its parent not known
         let line = format!(r#"{{"type":"session_meta","payload":{{"id":"t","source":{{"custom":{wide}}}}}}}"#);
         let meta = parse_session_meta(line.as_bytes()).unwrap();
         assert_eq!((meta.id.as_deref(), meta.source, meta.parent_thread_id), (Some("t"), Some(format!(r#"{{"custom":{wide}}}"#)), None));
+    }
+
+    /// C24: a key written twice counts with its last value, as a reader of the whole line takes
+    /// it (`serde_json::Value`), at the top, in the payload and in `git`, and the other fields
+    /// stay: the line is read as before, not lost.
+    #[test]
+    fn a_repeated_key_counts_with_its_last_value_and_spoils_nothing_else() {
+        let line = br#"{"type":"event_msg","type":"session_meta","payload":{"id":"old"},"payload":{"id":"t","cwd":"/before","cwd":"/after","forked_from_id":"f","git":{"branch":"a","branch":"main"},"git":{"branch":"x","branch":"dev","commit_hash":"c"}}}"#;
+        let meta = parse_session_meta(line).expect("the line is read");
+        assert_eq!((meta.id.as_deref(), meta.cwd.as_deref(), meta.forked_from.as_deref()), (Some("t"), Some("/after"), Some("f")));
+        assert_eq!((meta.git_branch.as_deref(), meta.git_sha.as_deref()), (Some("dev"), Some("c")));
+        let whole: Value = serde_json::from_slice(line).unwrap();
+        assert_eq!((whole["payload"]["cwd"].as_str(), whole["payload"]["git"]["branch"].as_str()), (Some("/after"), Some("dev")), "as read whole");
+        // the last `type` decides whether it is the session_meta at all
+        assert_eq!(parse_session_meta(br#"{"type":"session_meta","type":"turn_context","payload":{"id":"t"}}"#), None);
+    }
+
+    /// C23: a `session_meta` line without a payload object says nothing (`None`), so the scan does
+    /// not take it as the first line read; an object, even an empty one, is a payload read.
+    #[test]
+    fn a_first_line_without_a_payload_object_says_nothing() {
+        for payload in ["", r#","payload":null"#, r#","payload":5"#, r#","payload":"x""#, r#","payload":[{"id":"t"}]"#] {
+            let line = format!(r#"{{"type":"session_meta"{payload}}}"#);
+            assert_eq!(parse_session_meta(line.as_bytes()), None, "{line}");
+        }
+        assert_eq!(parse_session_meta(br#"{"type":"session_meta","payload":{}}"#), Some(SessionMeta::default()));
     }
 }

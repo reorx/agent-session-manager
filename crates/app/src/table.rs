@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use crate::actions::{self, CopyResume, CopySessionId, ExportTranscript, HideProject, OpenProjectFolder, RevealTranscript};
 use crate::favorites::FavoriteSession;
-use crate::model::{DisplayMode, Filter, SessionRow};
+use crate::model::{DisplayMode, Filter, ProjectAliases, SessionRow, TableAliases};
 use agent_session_core::cost::compare;
 use crate::search::{RowHit, SearchTarget};
 use crate::style::{self, FluentBuilder};
@@ -155,7 +155,14 @@ impl SessionTableDelegate {
     pub fn set_rows(&mut self, rows: Vec<Arc<SessionRow>>) {
         self.by_id = rows.iter().enumerate().map(|(i, r)| (r.id.clone(), i)).collect();
         self.rows = rows;
+        self.refresh_aliases();
         self.recompute();
+    }
+
+    /// The filter's project names stand for what all rows now say (`TableAliases`): a Claude
+    /// session that arrives after the Codex threads of its path brings its directory name to them.
+    fn refresh_aliases(&mut self) {
+        self.filter.aliases = TableAliases(Arc::new(ProjectAliases::of_rows(self.rows.iter())));
     }
 
     /// Add new sessions and replace changed ones by id (rows streamed by a scan).
@@ -169,6 +176,7 @@ impl SessionTableDelegate {
                 }
             }
         }
+        self.refresh_aliases();
         self.recompute();
     }
 
@@ -371,8 +379,10 @@ impl SessionTableDelegate {
         &self.filter
     }
 
-    /// Re-run filter + current sort. Returns true if the filter changed.
-    pub fn set_filter(&mut self, filter: Filter) -> bool {
+    /// Re-run filter + current sort. Returns true if the filter changed. The table's own
+    /// aliases stay (a filter made apart, from the saved state, has none).
+    pub fn set_filter(&mut self, mut filter: Filter) -> bool {
+        filter.aliases = self.filter.aliases.clone();
         if self.filter == filter {
             return false;
         }
@@ -1056,5 +1066,27 @@ mod tests {
         assert_eq!(ids(&d), ["b"]);
         d.set_active_ids(None);
         assert!(ids(&d).is_empty());
+    }
+
+    /// A7: the Codex threads of a long path come in before any Claude session of it (a scan
+    /// streams Claude's rows after the index's), hidden by Claude's directory name of that
+    /// path, which their own encoded path is not: they show until a Claude session brings the
+    /// name, then go. A filter set from the saved state (no aliases of its own) keeps the
+    /// table's.
+    #[test]
+    fn a_claude_name_arriving_after_the_codex_threads_hides_them_too() {
+        use crate::model::tests::{claude_in, codex_summary};
+        let (path, dir) = ("/Users/me/Code/a-very-long-project", "-Users-me-Code-a-very-lo-1a2b3c");
+        let mut d = delegate();
+        d.set_rows(vec![Arc::new(builtin_row(&codex_summary("x", Some(path), 200))), row("o", "/p/other", 100)]);
+        assert!(d.set_filter(Filter { hidden_projects: [SharedString::from(dir)].into(), show_empty: true, ..Default::default() }));
+        assert_eq!(ids(&d), ["codex:x", "o"], "no row says the name yet");
+        d.upsert(vec![claude_in("c", path, dir)]);
+        assert_eq!(ids(&d), ["o"]);
+        // the same filter again changes nothing; a reload keeps the name's reach
+        assert!(!d.set_filter(Filter { hidden_projects: [SharedString::from(dir)].into(), show_empty: true, ..Default::default() }));
+        let rows = d.rows.clone();
+        d.set_rows(rows);
+        assert_eq!(ids(&d), ["o"]);
     }
 }
