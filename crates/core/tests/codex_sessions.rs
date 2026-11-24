@@ -847,7 +847,8 @@ fn an_odd_rollout_file_name_is_skipped_and_the_scan_goes_on() {
 }
 
 /// A time no date can have (seconds that overflow as milliseconds) is not known: the history line
-/// does not count, the state row falls back to its other time, and the scan goes on.
+/// still counts for its thread, with no time; the state row falls back to its other time; the
+/// scan goes on.
 #[test]
 fn a_time_out_of_range_is_not_known_and_the_scan_goes_on() {
     use std::io::Write;
@@ -858,7 +859,9 @@ fn a_time_out_of_range_is_not_known_and_the_scan_goes_on() {
     let mut db = b.open();
     let report = b.scan(&mut db);
     assert_eq!(report.codex.unwrap().state, CodexState::Read);
-    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 1, "the line with no time is no thread");
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 2, "the line with no time is a thread's prompt");
+    let timeless = row(&db, &cid(50));
+    assert_eq!((timeless.first_prompt.as_str(), timeless.started_at, timeless.updated_at), ("a time no clock has", None, 0));
     let probe = row(&db, &c_probe());
     assert_eq!(Some(probe.updated_at), probe.codex.as_ref().unwrap().state_updated_at, "the state database's other time");
     assert_claude_unchanged(&db, &b.sb);
@@ -1187,7 +1190,8 @@ fn rename_and_scan(b: &Both, index: &Path) {
 
 /// Two scans of one index at once (the app and `asm`, two `asm`): one has read Codex's files when
 /// the user renames a thread and the other reads and writes; then the first writes. The later
-/// read stands, in the row and in the Codex ledger: the thread deleted afterwards keeps the name.
+/// read, committed first, stands in the row and in the Codex ledger: the earlier one writes
+/// nothing of Codex, and the thread deleted afterwards keeps the new name.
 #[cfg(unix)]
 #[test]
 fn of_two_scans_at_once_the_later_read_stands() {
@@ -1205,7 +1209,7 @@ fn of_two_scans_at_once_the_later_read_stands() {
 }
 
 /// The same with two indexes beside each other (the app's and `asm`'s), which share the Codex
-/// ledger: the ledger keeps the later read whichever index commits last, and the thread deleted
+/// ledger: the earlier read, committed last, records nothing there, and the thread deleted
 /// afterwards has the newer name in both.
 #[cfg(unix)]
 #[test]
@@ -1220,6 +1224,177 @@ fn two_indexes_scanning_at_once_leave_the_ledger_with_the_later_read() {
         let s = row(&db, &c_cli());
         assert_eq!((s.origin, s.display_title()), (Origin::History, "Fresh name"), "{}", index.display());
     }
+}
+
+fn rename(b: &Both, native: &str, name: &str) {
+    b.state().execute("UPDATE threads SET name = ?1 WHERE id = ?2", rusqlite::params![name, native]).unwrap();
+}
+
+/// Two indexes beside each other, the Codex ledger already holding a thread's name. Index A reads
+/// the thread renamed; index B reads it renamed back, the name the ledger has, and so writes no
+/// row; then A writes. B's later read stops A's in the ledger all the same: the thread deleted
+/// afterwards has the name B read, through either index.
+#[cfg(unix)]
+#[test]
+fn a_later_read_that_changes_nothing_in_the_ledger_still_stops_an_earlier_one() {
+    let b = Both::new();
+    let other = b.sb.tmp.path().join("other-index.sqlite");
+    let mut beside = Db::open(&other).unwrap();
+    b.scan(&mut beside);
+    let original = row(&beside, &c_cli()).display_title().to_string();
+    drop(beside);
+    rename(&b, &c_cli(), "Intermediate");
+    with_a_scan_paused(&b, b.sb.db_path(), || {
+        rename(&b, &c_cli(), &original);
+        let mut beside = Db::open(&other).unwrap();
+        b.scan(&mut beside);
+        assert_eq!(row(&beside, &c_cli()).display_title(), original);
+    });
+    codex_delete(&b, &c_cli());
+    let mut db = b.open();
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    let mut beside = Db::open(&other).unwrap();
+    b.scan(&mut beside);
+    for (index, db) in [("A, rebuilt", &db), ("B", &beside)] {
+        let s = row(db, &c_cli());
+        assert_eq!((s.origin, s.display_title()), (Origin::History, original.as_str()), "{index}");
+    }
+}
+
+/// `session_index.jsonl` gone for a while from a home whose names the index has takes no name
+/// away: the row and the Codex ledger keep it, so the thread deleted meanwhile is a history row
+/// with that name after a rebuild, and in another index beside it. A first scan of a home that
+/// never had one lists its threads as usual.
+#[test]
+fn a_names_file_gone_for_a_while_takes_no_name_away() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let rows = rows_of(&db, Provider::Codex);
+    let ledger = db.codex_ledger_threads().unwrap();
+    std::fs::rename(b.root().join("session_index.jsonl"), b.root().join("names-away")).unwrap();
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_vscode()).title.as_deref(), Some("Index only name"));
+    assert_eq!(rows_of(&db, Provider::Codex), rows, "no row changed");
+    assert_eq!(db.codex_ledger_threads().unwrap(), ledger, "nor the Codex ledger");
+    codex_delete_but_the_name(&b, &c_vscode());
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    let s = row(&db, &c_vscode());
+    assert_eq!((s.origin, s.title.as_deref()), (Origin::History, Some("Index only name")));
+    let mut beside = Db::open(&b.sb.tmp.path().join("other-index.sqlite")).unwrap();
+    b.scan(&mut beside);
+    assert_eq!(row(&beside, &c_vscode()).title.as_deref(), Some("Index only name"), "from the Codex ledger");
+
+    let first = Both::new();
+    std::fs::remove_file(first.root().join("session_index.jsonl")).unwrap();
+    let mut db = first.open();
+    assert_eq!(first.scan(&mut db).codex.unwrap().state, CodexState::Read);
+    assert_eq!(rows_of(&db, Provider::Codex).len(), STATE_THREADS + 1);
+    assert_eq!(row(&db, &c_vscode()).title, None, "no name to keep");
+}
+
+/// An index that cannot read the names file, holding a name another index has since read newer,
+/// writes no older name into the Codex ledger: the thread deleted afterwards keeps the newer one.
+/// Its own row shows the ledger's name meanwhile.
+#[test]
+fn an_index_that_cannot_read_the_names_file_leaves_the_ledger_s_newer_name() {
+    let b = Both::new();
+    let mut older = b.open();
+    b.scan(&mut older);
+    let names = b.root().join("session_index.jsonl");
+    let mut text = std::fs::read_to_string(&names).unwrap();
+    text.push_str(&format!("{{\"id\":\"{}\",\"thread_name\":\"Updated label\",\"updated_at\":\"2026-09-25T00:00:00.000000Z\"}}\n", c_vscode()));
+    std::fs::write(&names, text).unwrap();
+    let other = b.sb.tmp.path().join("other-index.sqlite");
+    b.scan(&mut Db::open(&other).unwrap());
+    std::fs::rename(&names, b.root().join("names-away")).unwrap();
+    std::fs::create_dir(&names).unwrap();
+    b.scan(&mut older);
+    assert_eq!(row(&older, &c_vscode()).title.as_deref(), Some("Updated label"), "the ledger's, newer than its own");
+    codex_delete_but_the_name(&b, &c_vscode());
+    let mut db = Db::open(&other).unwrap();
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    let s = row(&db, &c_vscode());
+    assert_eq!((s.origin, s.title.as_deref()), (Origin::History, Some("Updated label")));
+}
+
+/// Scans made while the clock ran a day fast leave what they recorded dated a day ahead; once the
+/// clock is set right, later scans, one after another, still write the index and the Codex
+/// ledger: the thread deleted afterwards has its newest name.
+#[test]
+fn scans_after_the_clock_is_set_back_still_write() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let ahead = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    db.set_meta("codex_observed_at", &ahead.to_string()).unwrap();
+    let ledger = rusqlite::Connection::open(agent_session_core::claude::paths::codex_ledger_path(&b.sb.db_path())).unwrap();
+    ledger.execute("UPDATE threads SET seen_at = ?1", [ahead]).unwrap();
+    drop(ledger);
+    rename(&b, &c_cli(), "After clock correction");
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_cli()).display_title(), "After clock correction");
+    codex_delete(&b, &c_cli());
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    let s = row(&db, &c_cli());
+    assert_eq!((s.origin, s.display_title()), (Origin::History, "After clock correction"));
+}
+
+/// A read-only directory with a write left half done in rollback-journal mode (its journal beside
+/// it, no `-wal`): not read as an immutable file either, which would take the unfinished pages
+/// for Codex's. The scan reports the database unreadable; the rows and the Codex ledger keep what
+/// they had.
+#[cfg(unix)]
+#[test]
+fn a_read_only_directory_with_a_write_left_half_done_is_not_read_as_immutable() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = rows_of(&db, Provider::Codex);
+    let ledger = db.codex_ledger_threads().unwrap();
+    leave_a_hot_journal(&b);
+    let report = {
+        let _read_only = Mode::set(&b.root(), 0o555);
+        b.scan(&mut db)
+    };
+    assert!(matches!(report.codex.as_ref().unwrap().state, CodexState::Degraded(_)), "{:?}", report.codex);
+    assert_eq!(rows_of(&db, Provider::Codex), before);
+    assert_eq!(db.codex_ledger_threads().unwrap(), ledger);
+}
+
+/// A thread whose every prompt in `history.jsonl` has a time out of range keeps its row: its
+/// prompts count, with no time known, and every other row is as it was.
+#[test]
+fn a_thread_whose_prompt_times_are_out_of_range_keeps_its_row_and_prompts() {
+    let b = Both::new();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let before = row(&db, &h_gone());
+    let others = |db: &Db| rows_of(db, Provider::Codex).into_iter().filter(|s| s.id.native() != h_gone()).collect::<Vec<_>>();
+    let unchanged = others(&db);
+    let history = b.root().join("history.jsonl");
+    let lines: Vec<String> = std::fs::read_to_string(&history)
+        .unwrap()
+        .lines()
+        .map(|line| match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(mut v) if v["session_id"] == h_gone() => {
+                v["ts"] = serde_json::json!(i64::MAX);
+                v.to_string()
+            }
+            _ => line.to_string(),
+        })
+        .collect();
+    std::fs::write(&history, lines.join("\n") + "\n").unwrap();
+    let report = b.scan(&mut db).codex.unwrap();
+    assert_eq!((report.state, report.removed), (CodexState::Read, 0));
+    let gone = row(&db, &h_gone());
+    assert_eq!(
+        (gone.origin, gone.first_prompt.as_str(), gone.last_prompt.as_deref(), gone.user_msg_count),
+        (Origin::History, before.first_prompt.as_str(), before.last_prompt.as_deref(), 2)
+    );
+    assert_eq!((gone.started_at, gone.updated_at), (None, 0), "no time known");
+    assert_eq!(others(&db), unchanged);
+    assert_claude_unchanged(&db, &b.sb);
 }
 
 // ---- the CLI answers from Claude's sessions only in this phase -----------------------------------

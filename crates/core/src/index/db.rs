@@ -27,6 +27,10 @@ pub const SCHEMA_VERSION: i32 = 11;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
+/// The `meta` key of how many times the index's Codex rows were written: a scan reads it before
+/// it reads Codex's files and writes no Codex row if it changed by then (`index::codex`). Only
+/// grows: `Db::clear_all` keeps it, and counts the rebuild.
+pub const CODEX_VERSION: &str = "codex_version";
 
 /// What the index has of a Codex row besides its session columns (`codex_threads`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -367,7 +371,8 @@ impl Db {
     /// they are in and the Codex home they came from (`CODEX_ROOT_BEFORE_REBUILD`): a rebuild that
     /// cannot read Codex's files (locked, out of reach, its `history.jsonl` away) must not empty
     /// them. The next scan that reads Codex settles them (`index::codex`): it reads every
-    /// rollout's first line again, and the scan of another Codex home starts from none.
+    /// rollout's first line again, and the scan of another Codex home starts from none. It counts
+    /// as a write of the Codex rows (`CODEX_VERSION`): a scan that read Codex before it writes none.
     pub fn clear_all(&mut self) -> Result<()> {
         self.conn.execute_batch(&format!(
             "DELETE FROM messages; DELETE FROM session_files; DELETE FROM session_tool_counts;
@@ -375,7 +380,9 @@ impl Db {
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
              DELETE FROM index_state; DELETE FROM api_usage;
              INSERT OR REPLACE INTO meta (key, value) SELECT '{CODEX_ROOT_BEFORE_REBUILD}', value FROM meta WHERE key = 'codex_root';
-             DELETE FROM meta WHERE key NOT IN ('legacy_salvage', '{CODEX_ROOT_BEFORE_REBUILD}');
+             INSERT INTO meta (key, value) VALUES ('{CODEX_VERSION}', '1')
+                 ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
+             DELETE FROM meta WHERE key NOT IN ('legacy_salvage', '{CODEX_ROOT_BEFORE_REBUILD}', '{CODEX_VERSION}');
              DELETE FROM session_model_usage;
              INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');"
         ))?;
@@ -1221,14 +1228,17 @@ impl Db {
         Ok(self.with_codex_ledger(CodexLedger::threads)?.unwrap_or_default())
     }
 
-    /// Record `rows`, read from Codex's files at `seen_at` (unix ms), in ASM's Codex ledger
-    /// (before the index transaction commits, like the usage ledger).
-    pub fn record_codex_threads(&self, rows: &[LedgerThread], seen_at: i64) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        self.with_codex_ledger(|ledger| ledger.write(rows, seen_at))?;
-        Ok(())
+    /// How many scans have recorded in ASM's Codex ledger (`CodexLedger::observed`); `None`
+    /// without one.
+    pub fn codex_ledger_observed(&self) -> Result<Option<i64>> {
+        self.with_codex_ledger(CodexLedger::observed)
+    }
+
+    /// Record what a scan read of Codex in ASM's Codex ledger (`CodexLedger::write`), before the
+    /// index transaction commits like the usage ledger: `rows`, after `codex_ledger_observed`
+    /// gave `read_before`. `false` when another scan recorded since and nothing was written.
+    pub fn record_codex_threads(&self, rows: &[LedgerThread], read_before: i64) -> Result<bool> {
+        Ok(self.with_codex_ledger(|ledger| ledger.write(rows, read_before))?.unwrap_or(false))
     }
 
     /// Run `f` on the Codex ledger, opening it first if need be. A ledger found damaged is moved

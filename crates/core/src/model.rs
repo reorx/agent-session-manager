@@ -371,6 +371,10 @@ pub struct CodexThread {
     pub in_history_db: bool,
     /// Its prompts are in `history.jsonl`.
     pub input_history: bool,
+    /// Its title is the name `session_index.jsonl` gives it (so a scan that finds that file gone
+    /// knows it had names to lose).
+    #[serde(default)]
+    pub named_in_index: bool,
     /// Why it cannot be resumed, as far as the scan knows; `None` when it can (its working
     /// directory is checked when the command is made).
     pub resume_blocker: Option<ResumeBlocker>,

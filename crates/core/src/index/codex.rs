@@ -9,12 +9,18 @@
 //! - what a scan could not read leaves the rows as they are. A state database held locked, or a
 //!   Codex home out of reach, changes no row; a state database missing or unreadable adds the
 //!   threads the index lacks from their rollouts' first lines and changes nothing else; a names
-//!   file or a `history.jsonl` that could not be read leaves each row the name or the prompts it
-//!   had. Only a scan that read both the state database and `history.jsonl` removes the rows of
-//!   the threads gone from both. A rebuild keeps the Codex rows to this end (`Db::clear_all`);
-//! - of two scans that read Codex at once, the later read stands: the write of a scan that read
-//!   before the last one this index committed is dropped (`OBSERVED_AT`), and the Codex ledger,
-//!   which other indexes beside this one share, keeps each thread's facts of its latest read.
+//!   file or a `history.jsonl` that could not be read, or is gone from a home the index has names
+//!   or prompts from, leaves each row the name or the prompts it had. Only a scan that read both
+//!   the state database and `history.jsonl` removes the rows of the threads gone from both. A
+//!   rebuild keeps the Codex rows to this end (`Db::clear_all`). Only what was read goes into the
+//!   Codex ledger: a name kept for want of the names file is not written over the ledger's;
+//! - two scans that read Codex at once do not write over each other, by counts rather than by
+//!   clocks: a scan reads how often the index's Codex rows were written (`CODEX_VERSION`) and how
+//!   often the Codex ledger was recorded in before it reads Codex's files, and writes the rows,
+//!   or records in the ledger (which the app's index and `asm`'s share), only if that count has
+//!   not moved by then. Every scan that records moves the ledger's, rows changed or not. So the
+//!   first to commit stands and the other writes nothing of Codex; when that was the earlier
+//!   read, the next scan puts the later facts in.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,7 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 
-use super::db::{CODEX_ROOT_BEFORE_REBUILD, CodexStored, Db, ListFilter, is_busy};
+use super::db::{CODEX_ROOT_BEFORE_REBUILD, CODEX_VERSION, CodexStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
 use crate::codex::CodexDir;
 use crate::codex::ledger::LedgerThread;
@@ -34,10 +40,6 @@ use crate::codex::store::{self, StateRead, StateThread};
 use crate::model::{
     CodexSource, CodexThread, Origin, Provider, ResumeBlocker, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT,
 };
-
-/// The `meta` key of when the latest scan whose Codex part this index committed began reading
-/// Codex's files (unix ms).
-const OBSERVED_AT: &str = "codex_observed_at";
 
 /// What a scan could make of Codex's state database.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,24 +72,38 @@ pub struct CodexScanReport {
     pub written: usize,
     /// Rows removed: their thread is gone from the state database and from `history.jsonl`.
     pub removed: usize,
-    /// Another scan, which read Codex's files later, committed first: this one wrote nothing of
-    /// Codex (its rows would be older than the index's).
+    /// Another scan wrote this index's Codex rows (or a rebuild emptied it) after this one began
+    /// reading: this one wrote no Codex row, and recorded nothing in the Codex ledger.
     pub superseded: bool,
+    /// Another scan, of this index or another one beside it, recorded in the Codex ledger after
+    /// this one began reading: this one recorded nothing there (its rows were written).
+    pub ledger_superseded: bool,
     pub elapsed: Duration,
+}
+
+/// How often the index's Codex rows were written, and the Codex ledger recorded in, before a
+/// scan read Codex's files.
+#[derive(Clone, Copy)]
+struct Counts {
+    index: i64,
+    /// `None` without a Codex ledger.
+    ledger: Option<i64>,
 }
 
 /// What `prepare` read, for `write`.
 pub(super) struct Prepared {
     report: CodexScanReport,
     started: Instant,
-    /// Unix ms this scan began reading Codex's files; `None` when it read none (no row is
-    /// written then).
-    observed_at: Option<i64>,
+    /// `None` when this scan read none of Codex's files (no row is written then).
+    counts: Option<Counts>,
     /// The Codex home as the index records it; `None` when it could not be resolved.
     root: Option<String>,
     rows: Vec<SessionSummary>,
     /// The rollout each row's first-line facts came from.
     meta_paths: HashMap<String, PathBuf>,
+    /// The rows whose title is not what this scan read (the names file could not be read): the
+    /// Codex ledger keeps the title it has for them.
+    titles_unread: HashSet<String>,
     /// Every Codex row of the index not among `rows` is removed.
     authoritative: bool,
     /// Only the rows the index lacks are written (a degraded read).
@@ -101,10 +117,11 @@ impl Prepared {
         Prepared {
             report: CodexScanReport { state, ..Default::default() },
             started,
-            observed_at: None,
+            counts: None,
             root,
             rows: Vec::new(),
             meta_paths: HashMap::new(),
+            titles_unread: HashSet::new(),
             authoritative: false,
             only_new: false,
             ledger: HashMap::new(),
@@ -123,8 +140,8 @@ struct Inputs<'a> {
     /// The prompts of `history.jsonl` by thread; `None` when it could not be read, or is gone
     /// from a home whose prompts the index has (each row keeps the prompts it had).
     prompts: Option<HashMap<String, Vec<Prompt>>>,
-    /// The names of `session_index.jsonl`; `None` when it could not be read (each row keeps the
-    /// name it had).
+    /// The names of `session_index.jsonl`; `None` when it could not be read, or is gone from a
+    /// home whose names the index or the Codex ledger has (each row keeps the name it had).
     names: Option<HashMap<String, String>>,
     /// The rows the index has, for what could not be read; empty when everything was.
     known: HashMap<String, SessionSummary>,
@@ -141,7 +158,7 @@ struct Inputs<'a> {
 struct PromptFacts {
     first: Option<String>,
     last: Option<String>,
-    /// Unix ms of the last prompt, when known.
+    /// Unix ms of the last prompt of a known time.
     last_at: Option<i64>,
     count: u32,
     /// Whether it has any prompt of the thread.
@@ -156,15 +173,15 @@ impl Inputs<'_> {
         }
     }
 
-    /// The name thread `id` has in `session_index.jsonl`. When that could not be read: the title
-    /// its row had, else the one the Codex ledger kept.
+    /// The name thread `id` has in `session_index.jsonl`. When that could not be read: the name
+    /// from it the Codex ledger keeps (the latest any index recorded), else the one its row had.
     fn indexed_name(&self, id: &str) -> Option<String> {
-        match &self.names {
-            Some(names) => names.get(id).cloned(),
-            None => match self.known.get(id) {
-                Some(s) => s.title.clone(),
-                None => self.ledger.get(id).and_then(|l| l.title.clone()),
-            },
+        if let Some(names) = &self.names {
+            return names.get(id).cloned();
+        }
+        match self.ledger.get(id) {
+            Some(l) => l.title.clone().filter(|_| l.facts.named_in_index),
+            None => self.known.get(id).filter(|s| s.codex.as_ref().is_some_and(|t| t.named_in_index)).and_then(|s| s.title.clone()),
         }
     }
 
@@ -184,7 +201,7 @@ impl Inputs<'_> {
         PromptFacts {
             first: prompts.first().map(|p| p.text.clone()),
             last: prompts.last().map(|p| p.text.clone()),
-            last_at: prompts.last().map(|p| p.ts),
+            last_at: prompts.iter().rev().find_map(|p| p.ts),
             count: prompts.len() as u32,
             any: all.contains_key(id),
         }
@@ -195,7 +212,8 @@ impl Inputs<'_> {
 /// records it.
 pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared> {
     let started = Instant::now();
-    let observed_at = chrono::Utc::now().timestamp_millis();
+    // before any of Codex's files is read (`write` compares them)
+    let counts = Counts { index: codex_version(db)?, ledger: db.codex_ledger_observed()? };
     // the rows a rebuild kept are of another home: this scan starts from none (`settle_rebuild`)
     let other_home = db.meta(CODEX_ROOT_BEFORE_REBUILD)?.is_some_and(|before| before != root);
     let stored = match other_home {
@@ -218,7 +236,13 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         Ok(None) if !had_prompts => Some(HashMap::new()),
         _ => None,
     };
-    let names = read_session_index(&dir.session_index_file()).ok();
+    let had_names = stored.values().any(|s| s.thread.named_in_index) || ledger.values().any(|l| l.facts.named_in_index);
+    let names = match read_session_index(&dir.session_index_file()) {
+        Ok(Some(names)) => Some(names),
+        // no thread renamed yet; unless names from it are known, and it is only away for now
+        Ok(None) if !had_names => Some(HashMap::new()),
+        _ => None,
+    };
     let known = match (prompts.is_none() || names.is_none()) && !other_home {
         true => {
             let rows = db.list_sessions(&ListFilter { provider: Some(Provider::Codex), ..Default::default() })?;
@@ -246,19 +270,27 @@ pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared>
         only_new: state != CodexState::Read,
         report: CodexScanReport { state, threads: built.threads, history_only: built.history_only, ..Default::default() },
         started,
-        observed_at: Some(observed_at),
+        counts: Some(counts),
         root: Some(root),
         rows: built.rows,
         meta_paths: built.meta_paths,
+        titles_unread: built.titles_unread,
         authoritative,
         ledger,
     })
+}
+
+/// How often the index's Codex rows were written (`CODEX_VERSION`).
+fn codex_version(db: &Db) -> Result<i64> {
+    Ok(db.meta(CODEX_VERSION)?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 /// The rows a read built.
 struct Built {
     rows: Vec<SessionSummary>,
     meta_paths: HashMap<String, PathBuf>,
+    /// The rows whose title is not what this read found (`Prepared::titles_unread`).
+    titles_unread: HashSet<String>,
     /// Threads of the state database; the rollouts found when degraded.
     threads: usize,
     history_only: usize,
@@ -287,10 +319,15 @@ fn rows_from_state(state: StateRead, inputs: &Inputs) -> Built {
         });
         rows.push(state_row(t, found, meta.unwrap_or_default(), &state, &parents, inputs));
     }
+    // the state database's own name needs no names file
+    let titles_unread = match inputs.names {
+        Some(_) => HashSet::new(),
+        None => state.threads.iter().filter(|t| non_empty(&t.name).is_none()).map(|t| t.id.clone()).collect(),
+    };
     let in_state: HashSet<&str> = state.threads.iter().map(|t| t.id.as_str()).collect();
     let history_only = add_history_rows(&mut rows, inputs, |id| !in_state.contains(id));
     relate(&mut rows, inputs);
-    Built { rows, meta_paths, threads: state.threads.len(), history_only }
+    Built { rows, meta_paths, titles_unread, threads: state.threads.len(), history_only }
 }
 
 /// A row for each thread `history.jsonl` has that `wanted`; none when it could not be read.
@@ -363,6 +400,7 @@ fn state_row(
         rollout_form: found.as_ref().map(|(_, f)| *f),
         in_history_db: inputs.in_history_db(&t.id),
         input_history: prompts.any,
+        named_in_index: false,
         resume_blocker: None,
         facts_from: CodexSource::State,
         model_provider: t.model_provider.clone(),
@@ -379,7 +417,14 @@ fn state_row(
     let first_message = non_empty(&t.first_user_message);
     // the client's own title, when it set one other than the first message
     let client_title = non_empty(&t.title).filter(|title| Some(title) != first_message.as_ref());
-    s.title = non_empty(&t.name).or_else(|| inputs.indexed_name(&t.id)).or(client_title);
+    let indexed = match non_empty(&t.name) {
+        Some(_) => None,
+        None => inputs.indexed_name(&t.id),
+    };
+    if let Some(facts) = s.codex.as_mut() {
+        facts.named_in_index = indexed.is_some();
+    }
+    s.title = non_empty(&t.name).or(indexed).or(client_title);
     s.first_prompt = first_message.or(prompts.first).unwrap_or_default();
     if s.title.is_none() && s.first_prompt.is_empty() {
         s.title = nickname;
@@ -417,8 +462,9 @@ fn history_row(id: &str, prompts: &[Prompt], ledger: Option<&LedgerThread>, in_h
     s.first_prompt = ledger.map(|l| l.first_prompt.clone()).filter(|p| !p.is_empty()).or_else(|| prompts.first().map(|p| p.text.clone())).unwrap_or_default();
     s.last_prompt = prompts.last().map(|p| p.text.clone());
     s.user_msg_count = prompts.len() as u32;
-    s.started_at = ledger.and_then(|l| l.started_at).or_else(|| prompts.first().map(|p| p.ts));
-    s.updated_at = ledger.map(|l| l.updated_at).into_iter().chain(prompts.last().map(|p| p.ts)).max().unwrap_or(0);
+    // the prompts of a known time: a time out of range tells nothing
+    s.started_at = ledger.and_then(|l| l.started_at).or_else(|| prompts.iter().find_map(|p| p.ts));
+    s.updated_at = ledger.map(|l| l.updated_at).into_iter().chain(prompts.iter().rev().find_map(|p| p.ts)).max().unwrap_or(0);
     if let Some(l) = ledger {
         s.cwd = l.cwd.clone();
         s.cc_version = l.cli_version.clone();
@@ -448,10 +494,15 @@ fn rows_from_rollouts(inputs: &Inputs) -> Built {
         }
         rows.push(rollout_row(id, path, form, meta.unwrap_or_default(), inputs));
     }
+    // a rollout row's title is all from the names file
+    let titles_unread = match inputs.names {
+        Some(_) => HashSet::new(),
+        None => rows.iter().map(|s| s.id.native().to_string()).collect(),
+    };
     let on_disk: HashSet<&str> = ids.into_iter().collect();
     let history_only = add_history_rows(&mut rows, inputs, |id| !on_disk.contains(id) && !inputs.stored.contains_key(id));
     relate(&mut rows, inputs);
-    Built { rows, meta_paths, threads: found, history_only }
+    Built { rows, meta_paths, titles_unread, threads: found, history_only }
 }
 
 fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, inputs: &Inputs) -> SessionSummary {
@@ -467,6 +518,7 @@ fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, in
         rollout_form: Some(form),
         in_history_db: inputs.in_history_db(id),
         input_history: prompts.any,
+        named_in_index: false,
         resume_blocker: None,
         facts_from: CodexSource::Rollout,
         model_provider: meta.model_provider,
@@ -481,6 +533,9 @@ fn rollout_row(id: &str, path: PathBuf, form: RolloutForm, meta: SessionMeta, in
     };
     let mut s = SessionSummary::codex(id, non_empty(&meta.cwd).as_deref(), thread);
     s.title = inputs.indexed_name(id);
+    if let Some(facts) = s.codex.as_mut() {
+        facts.named_in_index = s.title.is_some();
+    }
     s.first_prompt = prompts.first.unwrap_or_default();
     if s.title.is_none() && s.first_prompt.is_empty() {
         s.title = meta.agent_nickname;
@@ -550,23 +605,24 @@ fn relate(rows: &mut [SessionSummary], inputs: &Inputs) {
 }
 
 /// Write what `prepare` read (inside the scan's write transaction); hands out every row written.
-/// Rows are compared with the index as it is now, inside the transaction: another scan may have
-/// written since `prepare` read it.
+/// Nothing of Codex when another scan wrote this index's Codex rows since `prepare` began
+/// (`superseded`); the rows but no Codex ledger record when another scan recorded there
+/// (`ledger_superseded`). Rows are compared with the index as it is now.
 pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<CodexScanReport> {
     let mut report = p.report;
-    let reset = settle_rebuild(db, p.root.as_deref())?;
-    let Some(observed_at) = p.observed_at else {
-        if reset {
+    let Some(counts) = p.counts else {
+        if settle_rebuild(db, p.root.as_deref())? {
             db.drop_empty_projects()?;
         }
         report.elapsed = p.started.elapsed();
         return Ok(report);
     };
-    if db.meta(OBSERVED_AT)?.and_then(|v| v.parse::<i64>().ok()).is_some_and(|latest| latest > observed_at) {
+    if codex_version(db)? != counts.index {
         report.superseded = true;
         report.elapsed = p.started.elapsed();
         return Ok(report);
     }
+    let reset = settle_rebuild(db, p.root.as_deref())?;
     let current = db.codex_rows()?;
     let mut projects = ProjectResolver::default();
     let mut ledger_rows = Vec::new();
@@ -593,7 +649,12 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
             report.written += 1;
         }
         let seen = s.codex.as_ref().is_some_and(|t| matches!(t.facts_from, CodexSource::State | CodexSource::Rollout));
-        let kept = ledger_row(&s);
+        let mut kept = ledger_row(&s);
+        // a name kept for want of the names file is no observation: the ledger keeps its own
+        if let Some(had) = p.ledger.get(&id).filter(|_| p.titles_unread.contains(&id)) {
+            kept.title = had.title.clone();
+            kept.facts.named_in_index = had.facts.named_in_index;
+        }
         if seen && p.ledger.get(&id) != Some(&kept) {
             ledger_rows.push(kept);
         }
@@ -609,8 +670,10 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
     if report.written + report.removed > 0 || reset {
         db.drop_empty_projects()?;
     }
-    db.set_meta(OBSERVED_AT, &observed_at.to_string())?;
-    db.record_codex_threads(&ledger_rows, observed_at)?;
+    db.set_meta(CODEX_VERSION, &(counts.index + 1).to_string())?;
+    if let Some(read_before) = counts.ledger {
+        report.ledger_superseded = !db.record_codex_threads(&ledger_rows, read_before)?;
+    }
     report.elapsed = p.started.elapsed();
     Ok(report)
 }

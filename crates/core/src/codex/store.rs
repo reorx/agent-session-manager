@@ -6,10 +6,12 @@
 //! files named `<prefix>_<n>.sqlite` count, the highest `n` wins; open with
 //! `SQLITE_OPEN_READ_ONLY` and a short busy timeout. Only when that fails for another reason than
 //! a lock, in a directory this process cannot write (where a WAL database cannot get its `-shm`
-//! file, so nobody is writing it through SQLite), with no `-wal` file beside it, is the file read
-//! as immutable. With a `-wal` file it is not: what the log holds would be missed. Nor in a
-//! directory that can be written: there a failed connection may mean a write in progress (a
-//! journal to roll back), which an immutable read would see half done.
+//! file, so nobody is writing it through SQLite), with no `-wal` file beside it and no rollback
+//! journal holding a write to undo, is the file read as immutable. With a `-wal` file it is not:
+//! what the log holds would be missed. With such a journal it is not: an immutable read ignores
+//! the journal and takes the unfinished write's pages for the database's. Nor in a directory that
+//! can be written: there a failed connection may mean a write in progress, which an immutable
+//! read would see half done.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,10 +45,32 @@ pub fn find_db(dir: &Path, prefix: &str) -> Option<PathBuf> {
 /// A read-only connection to a Codex database (see the module's reading rules).
 pub fn open(path: &Path) -> Result<Connection> {
     match try_open(path, false) {
-        Err(e) if !crate::index::is_busy(&e) && !writable(directory_of(path)) && !suffixed(path, "-wal").exists() => {
+        Err(e)
+            if !crate::index::is_busy(&e)
+                && !writable(directory_of(path))
+                && !suffixed(path, "-wal").exists()
+                && !rollback_pending(path) =>
+        {
             try_open(path, true).map_err(|again| again.context(format!("{e:#}")))
         }
         result => result,
+    }
+}
+
+/// Whether a rollback journal beside the database at `path` holds a write to undo: its header
+/// starts with the journal magic. A committed one is gone (`DELETE` mode), empty (`TRUNCATE`) or
+/// has its header zeroed (`PERSIST`). One that cannot be read counts as holding a write.
+fn rollback_pending(path: &Path) -> bool {
+    use std::io::Read;
+    const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    let mut journal = match std::fs::File::open(suffixed(path, "-journal")) {
+        Ok(file) => file,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let mut head = [0u8; 8];
+    match journal.read_exact(&mut head) {
+        Ok(()) => head == MAGIC,
+        Err(e) => e.kind() != std::io::ErrorKind::UnexpectedEof,
     }
 }
 
@@ -284,6 +308,29 @@ pub fn history_threads(conn: &Connection) -> Result<Option<HashSet<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A journal holds a write to undo once its header is SQLite's (written when the journal is
+    /// synced, before the database file is changed); a committed one is gone, empty (`TRUNCATE`)
+    /// or zeroed (`PERSIST`).
+    #[test]
+    fn a_journal_holds_a_write_to_undo_only_with_its_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state_5.sqlite");
+        let journal = tmp.path().join("state_5.sqlite-journal");
+        assert!(!rollback_pending(&db), "none");
+        std::fs::write(&journal, b"").unwrap();
+        assert!(!rollback_pending(&db), "truncated");
+        std::fs::write(&journal, [0u8; 512]).unwrap();
+        assert!(!rollback_pending(&db), "zeroed");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (x); PRAGMA cache_size = 10; PRAGMA cache_spill = 1; BEGIN;").unwrap();
+        for _ in 0..300 {
+            conn.execute("INSERT INTO t VALUES (randomblob(4000))", []).unwrap();
+        }
+        assert!(rollback_pending(&db), "a write that reached the database file");
+        conn.execute_batch("ROLLBACK;").unwrap();
+        assert!(!rollback_pending(&db), "rolled back");
+    }
 
     #[test]
     fn the_highest_numbered_regular_file_is_the_database() {

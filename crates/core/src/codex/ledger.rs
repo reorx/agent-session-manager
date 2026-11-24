@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::model::{CodexSource, CodexThread};
 
@@ -137,16 +137,26 @@ impl CodexLedger {
         Ok(out)
     }
 
-    /// Write `rows`, read from Codex's files at `seen_at` (unix ms), in one transaction. A row the
-    /// state database told replaces one a rollout told, and one the state database told at the
-    /// same time or earlier: of two scans that read Codex at once, the later read stands whichever
-    /// commits last (the app's index and `asm`'s share this file). One a rollout told (the state
-    /// database could not be read) is only added.
-    pub fn write(&self, rows: &[LedgerThread], seen_at: i64) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
+    /// How many scans have recorded what they read of Codex here: read before a scan reads
+    /// Codex's files, handed back to `write`.
+    pub fn observed(&self) -> Result<i64> {
+        let value: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [OBSERVED], |r| r.get(0)).optional()?;
+        Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// Record what a scan read of Codex: `rows`, those that differ from what it read here, after
+    /// `observed` gave `read_before`. Written only when no other scan recorded since (the app's
+    /// index and `asm`'s share this file): returns `false` and writes nothing when one did, as its
+    /// read may be the later one, whether it wrote rows or found them as they were. Otherwise
+    /// counts this observation, rows or none, so that a scan which read before it writes nothing
+    /// either. A row the state database told replaces any; one a rollout told (the state database
+    /// could not be read) is only added.
+    pub fn write(&self, rows: &[LedgerThread], read_before: i64) -> Result<bool> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if self.observed()? != read_before {
+            return Ok(false);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
         {
             let mut stmt = tx.prepare(UPSERT)?;
             for t in rows {
@@ -167,23 +177,30 @@ impl CodexLedger {
                     t.git_branch,
                     serde_json::to_string(&t.facts)?,
                     from,
-                    seen_at
+                    now
                 ])?;
             }
         }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![OBSERVED, (read_before + 1).to_string()],
+        )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 }
 
-/// `CodexLedger::write`'s rule in one statement.
+/// The `meta` key of `CodexLedger::observed`.
+const OBSERVED: &str = "observed";
+
+/// `CodexLedger::write`'s rule for a row in one statement.
 const UPSERT: &str = "INSERT INTO threads (id, project_path, cwd, title, first_prompt, started_at, updated_at, model, cli_version,
         git_branch, facts, facts_from, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
     ON CONFLICT (id) DO UPDATE SET project_path = excluded.project_path, cwd = excluded.cwd, title = excluded.title,
         first_prompt = excluded.first_prompt, started_at = excluded.started_at, updated_at = excluded.updated_at,
         model = excluded.model, cli_version = excluded.cli_version, git_branch = excluded.git_branch, facts = excluded.facts,
         facts_from = excluded.facts_from, seen_at = excluded.seen_at
-    WHERE excluded.facts_from = 'state' AND (threads.facts_from <> 'state' OR excluded.seen_at >= threads.seen_at)";
+    WHERE excluded.facts_from = 'state'";
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
@@ -216,25 +233,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("usage-ledger-codex.sqlite");
         let ledger = CodexLedger::open(&path).unwrap();
-        ledger.write(&[thread("a", CodexSource::Rollout, "from rollout"), thread("b", CodexSource::State, "b1")], 10).unwrap();
-        ledger.write(&[thread("a", CodexSource::State, "from state"), thread("b", CodexSource::Rollout, "b2")], 5).unwrap();
-        ledger.write(&[thread("a", CodexSource::Rollout, "rollout again")], 20).unwrap();
+        let write = |rows: &[LedgerThread]| assert!(ledger.write(rows, ledger.observed().unwrap()).unwrap());
+        write(&[thread("a", CodexSource::Rollout, "from rollout"), thread("b", CodexSource::State, "b1")]);
+        write(&[thread("a", CodexSource::State, "from state"), thread("b", CodexSource::Rollout, "b2")]);
+        write(&[thread("a", CodexSource::Rollout, "rollout again")]);
         let rows = CodexLedger::open(&path).unwrap().threads().unwrap();
-        assert_eq!(rows["a"].title.as_deref(), Some("from state"), "over a rollout's, though read earlier");
+        assert_eq!(rows["a"].title.as_deref(), Some("from state"), "over a rollout's");
         assert_eq!(rows["b"].title.as_deref(), Some("b1"));
         assert_eq!(rows["a"].facts.facts_from, CodexSource::State);
     }
 
-    /// Two scans read the state database at 10 and at 20; whichever writes last, the read at 20
-    /// stands.
+    /// Two scans read the ledger's count before reading Codex; the first to record stands, and
+    /// the other writes nothing, as its read may be the later one. A scan that finds nothing to
+    /// change records all the same.
     #[test]
-    fn of_two_reads_of_the_state_database_the_later_stands() {
+    fn a_scan_that_read_before_another_recorded_writes_nothing() {
         let ledger = CodexLedger::open_in_memory().unwrap();
-        ledger.write(&[thread("a", CodexSource::State, "read at 20")], 20).unwrap();
-        ledger.write(&[thread("a", CodexSource::State, "read at 10")], 10).unwrap();
-        assert_eq!(ledger.threads().unwrap()["a"].title.as_deref(), Some("read at 20"));
-        ledger.write(&[thread("a", CodexSource::State, "read at 30")], 30).unwrap();
-        assert_eq!(ledger.threads().unwrap()["a"].title.as_deref(), Some("read at 30"));
+        let read = ledger.observed().unwrap();
+        assert!(ledger.write(&[thread("a", CodexSource::State, "first to record")], read).unwrap());
+        assert!(!ledger.write(&[thread("a", CodexSource::State, "second")], read).unwrap());
+        assert_eq!(ledger.threads().unwrap()["a"].title.as_deref(), Some("first to record"));
+        let read = ledger.observed().unwrap();
+        assert!(ledger.write(&[], read).unwrap(), "nothing changed, still an observation");
+        assert!(!ledger.write(&[thread("a", CodexSource::State, "read before it")], read).unwrap());
+        assert_eq!(ledger.threads().unwrap()["a"].title.as_deref(), Some("first to record"));
     }
 
     #[test]
