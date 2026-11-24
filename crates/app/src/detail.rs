@@ -59,7 +59,16 @@ pub enum Load {
     Loading,
     Failed(SharedString),
     Ready,
+    /// A session of a source this version has no reader for (Codex until P2): not a failure,
+    /// the note says when it comes.
+    Unsupported,
 }
+
+/// The Conversation tab of a Codex thread.
+pub const CODEX_CONVERSATION_LATER: &str =
+    "Reading Codex conversations comes in a later version. The first and last prompts are in the Metadata tab.";
+/// The Cost tab of a Codex thread.
+pub const CODEX_USAGE_LATER: &str = "Codex usage is not read yet; costs and tokens of Codex sessions come in a later version. Codex's own token total is in the Metadata tab.";
 
 pub struct DetailState {
     pub tab: DetailTab,
@@ -127,6 +136,12 @@ impl DetailState {
     pub fn fail(&mut self, message: impl Into<SharedString>) {
         self.forget();
         self.load = Load::Failed(message.into());
+    }
+
+    /// The session's source has no reader here yet.
+    pub fn unsupported(&mut self) {
+        self.forget();
+        self.load = Load::Unsupported;
     }
 
     fn forget(&mut self) {
@@ -417,13 +432,21 @@ fn hint<'a>(drawer: bool, action: &'a dyn Action, context: Option<&'a str>) -> O
 }
 
 fn meta_pair(label: &'static str, value: AnyElement) -> Div {
+    meta_pair_w(64., label, value)
+}
+
+/// A Codex thread's labels are longer (`thread_source`, `State updated`): one wider column for
+/// all its rows, so they line up and no label wraps into the next row.
+const CODEX_LABEL_W: f32 = 96.;
+
+fn meta_pair_w(label_w: f32, label: &'static str, value: AnyElement) -> Div {
     h_flex()
         .flex_1()
         .min_w_0()
         .h(px(22.))
         .items_center()
         .gap(px(8.))
-        .child(div().w(px(64.)).flex_none().text_size(px(11.)).text_color(style::muted()).child(label))
+        .child(div().w(px(label_w)).flex_none().text_size(px(11.)).text_color(style::muted()).truncate().child(label))
         .child(div().flex_1().min_w_0().truncate().child(value))
 }
 
@@ -480,6 +503,7 @@ impl AppRoot {
             .bg(style::white())
             .child(self.render_detail_header(&row, cx))
             .child(match self.shown_detail().tab {
+                DetailTab::Metadata if row.is_codex() => self.render_codex_metadata(&row, cx).into_any_element(),
                 DetailTab::Metadata => self.render_metadata(&row, cx).into_any_element(),
                 DetailTab::Conversation => self.render_conversation(cx).into_any_element(),
                 DetailTab::Cost => self.render_cost(&row, cx).into_any_element(),
@@ -509,7 +533,11 @@ impl AppRoot {
 
     fn render_detail_header(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let dot = || div().text_color(style::dot_sep()).child("·");
-        let summary = format!("{} prompts · {} tools · {}", row.prompts, row.tools, row.size_fmt);
+        // a Codex thread's tools are not read yet: its prompts as history.jsonl counts them
+        let summary = match row.is_codex() {
+            true => format!("{} prompts · {}", row.prompts_fmt, row.size_fmt),
+            false => format!("{} prompts · {} tools · {}", row.prompts, row.tools, row.size_fmt),
+        };
         let tab_ix = DetailTab::ALL.iter().position(|t| *t == self.shown_detail().tab).unwrap_or(0);
         v_flex()
             .flex_none()
@@ -537,7 +565,9 @@ impl AppRoot {
                     .child(row.project.clone())
                     .child(dot())
                     .child(row.branch.clone())
-                    .children(style::kind_badge(row.kind, cx)),
+                    .children(style::kind_badge(row.kind, cx))
+                    .when(row.is_codex(), |el| el.child(style::codex_badge(cx)))
+                    .when(row.archived, |el| el.child(style::archived_badge(cx))),
             )
             .child(
                 h_flex()
@@ -572,6 +602,7 @@ impl AppRoot {
             false => icon(IconName::Star),
         };
         let favorite_tip = if row.favorite { "Unfavorite" } else { "Favorite" };
+        let reveal_tip = if row.is_codex() { "Reveal record file in Finder" } else { "Reveal transcript in Finder" };
         let id = row.id.clone();
         let shortcut = |action, context| hint(drawer, action, context);
         let on = |act: fn(&mut AppRoot, Option<&str>, &mut Window, &mut Context<AppRoot>)| {
@@ -581,15 +612,15 @@ impl AppRoot {
         h_flex()
             .flex_none()
             .gap(px(4.))
-            .child(tip(action_button("favorite-session", star, None, a.favorite, cx), a.favorite, favorite_tip, shortcut(&crate::ToggleFavorite, None)).on_click({
+            .child(tip(action_button("favorite-session", star, None, a.favorite.clone(), cx), a.favorite.clone(), favorite_tip, shortcut(&crate::ToggleFavorite, None)).on_click({
                 let id = id.clone();
                 cx.listener(move |this, _, window, cx| this.favorite_session(&id, window, cx))
             }))
-            .child(tip(action_button("copy-resume", icon(IconName::SquareTerminal), None, a.copy_resume, cx), a.copy_resume, "Copy resume command", shortcut(&CopyResume { id: None }, Some("DataTable"))).on_click(on(AppRoot::copy_resume)))
-            .child(tip(action_button("copy-id", icon(IconName::Copy), None, a.copy_id, cx), a.copy_id, "Copy session ID", shortcut(&CopySessionId { id: None }, Some("DataTable"))).on_click(on(AppRoot::copy_session_id)))
-            .child(tip(action_button("reveal-transcript", icon(IconName::FileSearch), None, a.reveal, cx), a.reveal, "Reveal transcript in Finder", None).on_click(on(AppRoot::reveal_transcript)))
-            .child(tip(action_button("open-folder", icon(IconName::FolderOpen), None, a.open_folder, cx), a.open_folder, "Open project folder", None).on_click(on(AppRoot::open_project_folder)))
-            .child(tip(action_button("export-txt", icon(IconName::Download), None, a.export, cx), a.export, "Export transcript as TXT…", None).on_click(on(AppRoot::export_transcript)))
+            .child(tip(action_button("copy-resume", icon(IconName::SquareTerminal), None, a.copy_resume.clone(), cx), a.copy_resume.clone(), "Copy resume command", shortcut(&CopyResume { id: None }, Some("DataTable"))).on_click(on(AppRoot::copy_resume)))
+            .child(tip(action_button("copy-id", icon(IconName::Copy), None, a.copy_id.clone(), cx), a.copy_id.clone(), "Copy session ID", shortcut(&CopySessionId { id: None }, Some("DataTable"))).on_click(on(AppRoot::copy_session_id)))
+            .child(tip(action_button("reveal-transcript", icon(IconName::FileSearch), None, a.reveal.clone(), cx), a.reveal.clone(), reveal_tip, None).on_click(on(AppRoot::reveal_transcript)))
+            .child(tip(action_button("open-folder", icon(IconName::FolderOpen), None, a.open_folder.clone(), cx), a.open_folder.clone(), "Open project folder", None).on_click(on(AppRoot::open_project_folder)))
+            .child(tip(action_button("export-txt", icon(IconName::Download), None, a.export.clone(), cx), a.export.clone(), "Export transcript as TXT…", None).on_click(on(AppRoot::export_transcript)))
             .when(drawer, |el| {
                 el.child(
                     div().debug_selector(|| DRAWER_CLOSE_SELECTOR.into()).child(
@@ -675,6 +706,43 @@ impl AppRoot {
             )
     }
 
+    /// A Codex thread's Metadata: what it shares with Claude's sessions (project, working
+    /// directory, its own id, times, prompts, branch, version, models), then what only Codex
+    /// records (`SessionRow::codex_meta`: the raw values its Kind came from, where its facts and
+    /// its content are, Codex's own token total), its resume command or why it has none, and
+    /// its prompts. Nothing of its usage: P1 does not read it.
+    fn render_codex_metadata(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pair_row = |a, b| h_flex().w_full().gap(px(8.)).child(a).child(b);
+        let mono = |value: &SharedString, cx: &App| mono_value(value.clone(), cx).into_any_element();
+        let meta_pair = |label, value| meta_pair_w(CODEX_LABEL_W, label, value);
+        let codex = row.codex_meta.iter().map(|(label, value)| meta_pair(label, mono(value, cx)));
+        div()
+            .id("metadata")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .pb(px(16.))
+                    .child(pair_row(
+                        meta_pair("Project", div().child(row.project.clone()).into_any_element()),
+                        meta_pair("Branch", mono(&row.branch, cx)),
+                    ))
+                    .child(meta_pair("Path", mono(&row.project_path, cx)))
+                    .child(meta_pair("ID", mono(&SharedString::from(row.session_id.native().to_string()), cx)))
+                    .child(pair_row(meta_pair("Started", mono(&row.started_full, cx)), meta_pair("Updated", mono(&row.updated_full, cx))))
+                    .child(pair_row(meta_pair("Prompts", mono(&row.prompts_fmt, cx)), meta_pair("Size", mono(&row.size_fmt, cx))))
+                    .child(pair_row(meta_pair("Version", mono(&row.version, cx)), meta_pair("Subagents", mono(&row.subagents_fmt, cx))))
+                    .child(meta_pair("Models", mono(&row.models, cx)))
+                    .children(codex)
+                    .child(meta_pair("Resume", self.resume_value(cx)))
+                    .child(section("First prompt", row.first_prompt_full.clone()))
+                    .child(section("Last prompt", row.last_prompt_full.clone())),
+            )
+    }
+
     /// Under `Files`: what the session changed, the first `FILES_SHOWN` until Show all.
     fn render_files(&self, row: &SessionRow, cx: &mut Context<Self>) -> Option<Div> {
         if row.files_touched.is_empty() {
@@ -714,9 +782,9 @@ impl AppRoot {
     /// The command Copy resume copies, or why there is none.
     fn resume_value(&self, cx: &App) -> AnyElement {
         let actions = &self.shown_detail().actions;
-        match (&actions.resume, actions.copy_resume) {
+        match (&actions.resume, &actions.copy_resume) {
             (Some(command), _) => mono_value(command.clone().into(), cx).text_color(style::text_secondary()).into_any_element(),
-            (None, Err(reason)) => div().truncate().text_size(px(11.)).text_color(style::muted()).child(reason).into_any_element(),
+            (None, Err(reason)) => div().truncate().text_size(px(11.)).text_color(style::muted()).child(reason.clone()).into_any_element(),
             (None, Ok(())) => mono_value("—".into(), cx).into_any_element(),
         }
     }

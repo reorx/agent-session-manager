@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_session_core::claude::paths::ClaudeDir;
+use agent_session_core::codex::CodexDir;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -79,6 +80,8 @@ pub struct SessionTableDelegate {
     pub last_filter_ms: u128,
     /// The context menu checks whether a favorite's original transcript is still there.
     claude: ClaudeDir,
+    /// And where a Codex rollout is now.
+    codex: CodexDir,
 }
 
 fn col(key: &'static str, name: &'static str, width: f32) -> Column {
@@ -101,7 +104,7 @@ pub struct ToggleColumn {
 pub struct ShowAllColumns;
 
 impl SessionTableDelegate {
-    pub fn new(claude: ClaudeDir) -> Self {
+    pub fn new(claude: ClaudeDir, codex: CodexDir) -> Self {
         let all_columns = vec![
             col("project", "Project", PROJECT_W).sortable(),
             col("preview", "Preview", 460.).resizable(false),
@@ -134,11 +137,18 @@ impl SessionTableDelegate {
             projection: None,
             last_filter_ms: 0,
             claude,
+            codex,
         }
     }
 
     pub fn row(&self, row_ix: usize) -> &Arc<SessionRow> {
         &self.rows[self.ix[row_ix]]
+    }
+
+    /// What the context menu of row `row_ix` offers, as things are on disk now: the detail
+    /// header's rule (`actions::check`).
+    pub fn menu_actions(&self, row_ix: usize) -> actions::SessionActions {
+        actions::check(self.row(row_ix), &self.claude, &self.codex)
     }
 
     /// Replace every row (a load from the index).
@@ -471,6 +481,20 @@ pub struct Projection {
 }
 
 /// A context menu label with its shortcut on the right.
+/// The Preview cell's first line: ★ for a favorite, the source mark of a Codex thread and its
+/// archived mark, then the title. A Claude session carries no mark, as before Codex.
+pub fn title_line(row: &SessionRow, cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .line_height(px(15.))
+        .when(row.favorite, |el| el.child(div().text_color(style::favorite()).child("★")))
+        .when(row.is_codex(), |el| el.child(style::codex_badge(cx)))
+        .when(row.archived, |el| el.child(style::archived_badge(cx)))
+        .child(div().truncate().child(row.title.clone()))
+}
+
 fn menu_line(label: &'static str, shortcut: &'static str) -> Div {
     h_flex().w_full().gap(px(12.)).items_center().justify_between().child(label).child(div().text_size(px(11.)).text_color(style::muted()).child(shortcut))
 }
@@ -526,11 +550,11 @@ impl TableDelegate for SessionTableDelegate {
     /// for `id: None`), so the ones with a shortcut draw its hint.
     fn context_menu(&mut self, row_ix: usize, menu: PopupMenu, _: &mut Window, cx: &mut Context<TableState<Self>>) -> PopupMenu {
         let row = self.row(row_ix).clone();
-        let a = actions::check(&row, &self.claude);
+        let a = self.menu_actions(row_ix);
         let id = || Some(row.id.to_string());
         let favorite = if row.favorite { "Unfavorite" } else { "Favorite" };
         // what Copy Resume Command copies, or why it cannot
-        let preview: SharedString = a.resume.clone().map(Into::into).or(a.copy_resume.err().map(Into::into)).unwrap_or_default();
+        let preview: SharedString = a.resume.clone().map(Into::into).or(a.copy_resume.clone().err()).unwrap_or_default();
         let mono = style::mono(cx);
         menu.min_w(px(MENU_W))
             .max_w(px(MENU_W))
@@ -573,7 +597,7 @@ impl TableDelegate for SessionTableDelegate {
                     .h(px(ROW_H))
                     .justify_center()
                     .overflow_hidden()
-                    .child(div().flex().gap(px(4.)).line_height(px(15.)).when(row.favorite, |el| el.child(div().text_color(style::favorite()).child("★"))).child(div().truncate().child(row.title.clone())))
+                    .child(title_line(&row, cx))
                     .child(sub)
                     .into_any_element()
             }
@@ -611,7 +635,7 @@ mod tests {
     use crate::model::{Kind, KindSet};
 
     fn delegate() -> SessionTableDelegate {
-        SessionTableDelegate::new(ClaudeDir::new("/nonexistent"))
+        SessionTableDelegate::new(ClaudeDir::new("/nonexistent"), CodexDir::new("/nonexistent"))
     }
 
     fn ids(d: &SessionTableDelegate) -> Vec<&str> {

@@ -30,6 +30,7 @@ use agent_session_core::claude::conversation::{conversation_from_history, read_c
 use agent_session_core::claude::history::history_prompts;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::claude::model_catalog::ModelCatalog;
+use agent_session_core::codex::CodexDir;
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
 use agent_session_core::model::{Conversation, Provider, Reader, SessionId, SessionSummary, SessionUsage};
 use agent_session_core::search::Matcher;
@@ -160,7 +161,7 @@ impl ReadRequest {
 }
 
 impl Store {
-    pub fn spawn(claude: ClaudeDir, db_path: PathBuf, favorites: FavoritesDir) -> (Store, Receiver<StoreEvent>) {
+    pub fn spawn(claude: ClaudeDir, codex: CodexDir, db_path: PathBuf, favorites: FavoritesDir) -> (Store, Receiver<StoreEvent>) {
         let (requests, request_rx) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
         let (reads, read_rx) = mpsc::channel();
@@ -168,7 +169,7 @@ impl Store {
         let (reader_newest, reader_events, reader_claude) = (newest.clone(), event_tx.clone(), claude.clone());
         std::thread::Builder::new()
             .name("asm-store".into())
-            .spawn(move || run(claude, db_path, favorites, request_rx, event_tx))
+            .spawn(move || run(claude, codex, db_path, favorites, request_rx, event_tx))
             .expect("failed to spawn the store thread");
         std::thread::Builder::new()
             .name("asm-reader".into())
@@ -296,8 +297,8 @@ fn export(session_id: &SessionId, src: PathBuf, dest: PathBuf) -> StoreEvent {
 }
 
 /// Thread body: every failure becomes a `Failed` event instead of taking the thread down.
-fn run(claude: ClaudeDir, db_path: PathBuf, favorites: FavoritesDir, requests: mpsc::Receiver<StoreRequest>, events: Sender<StoreEvent>) {
-    let mut worker = match Worker::open(claude, &db_path, favorites, events.clone()) {
+fn run(claude: ClaudeDir, codex: CodexDir, db_path: PathBuf, favorites: FavoritesDir, requests: mpsc::Receiver<StoreRequest>, events: Sender<StoreEvent>) {
+    let mut worker = match Worker::open(claude, codex, &db_path, favorites, events.clone()) {
         Ok(worker) => worker,
         Err(e) => {
             // refuse requests before saying so: one sent after the app heard of the failure must
@@ -324,8 +325,15 @@ fn run(claude: ClaudeDir, db_path: PathBuf, favorites: FavoritesDir, requests: m
     }
 }
 
+/// The indexer of both sources: Claude's records (and the favorites' copies) and the Codex home.
+/// A Codex home that is not there only says so in the scan report (`CodexState::NoRoot`).
+fn indexer(claude: &ClaudeDir, codex: &CodexDir, favorites: &FavoritesDir) -> Indexer {
+    Indexer::new(claude.clone(), Some(favorites.claude())).with_codex(codex.clone())
+}
+
 struct Worker {
     claude: ClaudeDir,
+    codex: CodexDir,
     catalog: Arc<ModelCatalog>,
     favorites: FavoritesDir,
     db: Db,
@@ -334,11 +342,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn open(claude: ClaudeDir, db_path: &std::path::Path, favorites: FavoritesDir, events: Sender<StoreEvent>) -> Result<Worker> {
+    fn open(claude: ClaudeDir, codex: CodexDir, db_path: &std::path::Path, favorites: FavoritesDir, events: Sender<StoreEvent>) -> Result<Worker> {
         let started = Instant::now();
         let catalog = Arc::new(ModelCatalog::load(&claude));
         log_catalog(&catalog, started.elapsed());
-        Ok(Worker { db: Db::open(db_path)?, indexer: Indexer::new(claude.clone(), Some(favorites.claude())), claude, catalog, favorites, events })
+        let indexer = indexer(&claude, &codex, &favorites);
+        Ok(Worker { db: Db::open(db_path)?, indexer, claude, codex, catalog, favorites, events })
     }
 
     /// One request; a failure becomes `Failed`, or `ScanSkipped` for a quiet scan that found the
@@ -383,7 +392,7 @@ impl Worker {
             db.set_meta("favorites_root", &config::canonical_root(&new.join("claude"))?.to_string_lossy())?;
             config::set_favorites_dir(&db_path, dir.as_ref().map(|_| new.as_path()))
         }))?;
-        self.favorites.root = new.clone(); self.indexer = Indexer::new(self.claude.clone(), Some(self.favorites.claude()));
+        self.favorites.root = new.clone(); self.indexer = indexer(&self.claude, &self.codex, &self.favorites);
         self.scan(false, false)?;
         self.events.send_blocking(StoreEvent::FavoritesDirChanged { dir: new, moved: report.moved, skipped: report.skipped })?; Ok(())
     }
@@ -443,7 +452,10 @@ impl Worker {
         if let Some(sessions) = self.db.ledger_usage(Some(&written))?.filter(|s| !s.is_empty()) {
             self.events.send_blocking(StoreEvent::Usage { sessions, full: false })?;
         }
-        let changed = report.files_seen != report.files_unchanged || report.files_missing > 0 || report.history_sessions > 0;
+        // a Codex thread deleted, or turned into a history row, has no event of its own: the
+        // reload takes it off the table
+        let codex_changed = report.codex.as_ref().is_some_and(|c| c.written + c.removed > 0);
+        let changed = report.files_seen != report.files_unchanged || report.files_missing > 0 || report.history_sessions > 0 || codex_changed;
         self.events.send_blocking(StoreEvent::ScanDone { report, stats: self.db.stats()?, quiet })?;
         let started = Instant::now();
         let catalog = Arc::new(ModelCatalog::load(&self.claude));
@@ -497,7 +509,7 @@ mod tests {
         write_catalog(&claude, 1_000_000, 1);
         let (tx, events) = async_channel::unbounded();
         let favorites = FavoritesDir { root: dir.path().join("favorites"), trash: favorites::Trash::Dir(dir.path().join("trash")) };
-        let mut worker = Worker::open(claude.clone(), &dir.path().join("index.sqlite"), favorites, tx).unwrap();
+        let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.path().join("codex")), &dir.path().join("index.sqlite"), favorites, tx).unwrap();
         worker.scan(false, false).unwrap();
         let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
         assert!(!drain().iter().any(|e| matches!(e, StoreEvent::Loaded { .. })));
@@ -519,7 +531,7 @@ mod tests {
 
     fn spawn(claude: ClaudeDir, db: PathBuf) -> (Store, Receiver<StoreEvent>) {
         let root = db.with_file_name("favorites"); let trash = favorites::Trash::Dir(db.with_file_name("trash"));
-        Store::spawn(claude, db, FavoritesDir { root, trash })
+        Store::spawn(claude, CodexDir::new(db.with_file_name("codex")), db, FavoritesDir { root, trash })
     }
 
     #[test]
@@ -943,7 +955,7 @@ mod tests {
         let (tx, events) = async_channel::unbounded();
         let favorites = FavoritesDir { root: dir.join("favorites"), trash: favorites::Trash::Dir(dir.join("trash")) };
         let claude = fixture_copy(dir);
-        let mut worker = Worker::open(claude.clone(), &dir.join("index.sqlite"), favorites, tx).unwrap();
+        let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.join("codex")), &dir.join("index.sqlite"), favorites, tx).unwrap();
         worker.serve(StoreRequest::Scan { quiet: false });
         let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(seen.iter().any(|e| matches!(e, StoreEvent::ScanDone { .. })), "{seen:?}");

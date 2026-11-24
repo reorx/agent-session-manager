@@ -28,7 +28,7 @@ use gpui_kit::*;
 
 use crate::AppRoot;
 use crate::detail::DETAIL_W;
-use crate::model::{Filter, MainView};
+use crate::model::{Filter, MainView, Source};
 use crate::resident::thousands;
 use crate::settings::ViewState;
 use crate::style::{self, FluentBuilder};
@@ -117,6 +117,8 @@ pub struct UsageQuery {
     pub day: Option<NaiveDate>,
     pub metric: Metric,
     pub filter: UsageFilter,
+    /// The Source filter: the ledger holds Claude's calls only, so Codex shows nothing yet.
+    pub source: Source,
 }
 
 /// Why there is nothing to show, if there is not.
@@ -130,6 +132,8 @@ pub enum Empty {
     NoCalls,
     /// This run has no ledger: the whole view is one sentence.
     Unavailable,
+    /// Source = Codex: Codex's usage is not read yet (P3).
+    CodexUsage,
 }
 
 impl Empty {
@@ -137,6 +141,7 @@ impl Empty {
     pub fn message(self) -> &'static str {
         match self {
             Empty::NoUsage => "No usage recorded yet",
+            Empty::CodexUsage => CODEX_USAGE,
             Empty::Unavailable => UNAVAILABLE,
             Empty::No | Empty::NoCalls => "No calls in this range",
         }
@@ -144,6 +149,7 @@ impl Empty {
 }
 
 pub const UNAVAILABLE: &str = "Usage ledger unavailable: it was written by a newer version of the app";
+pub const CODEX_USAGE: &str = "Codex usage is not read yet; it comes in a later version";
 
 /// How a piece of a card's small text is colored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,9 +484,14 @@ impl UsageSnapshot {
             return UsageSnapshot { empty: Empty::Unavailable, span: Some(span), range_label, chart, ..Default::default() };
         }
         let has_usage = available == Some(true) && data.sessions.values().any(|s| s.hours.iter().any(|h| h.responses > 0));
-        if !has_usage {
+        let empty = match (q.source, has_usage) {
+            (Source::Codex, _) => Some(Empty::CodexUsage),
+            (_, false) => Some(Empty::NoUsage),
+            _ => None,
+        };
+        if let Some(empty) = empty {
             let cards = CARD_LABELS.iter().map(|label| Card { label: (*label).into(), value: "—".into(), sub: Vec::new() }).collect();
-            return UsageSnapshot { empty: Empty::NoUsage, span: Some(span), range_label, cards, chart, ..Default::default() };
+            return UsageSnapshot { empty, span: Some(span), range_label, cards, chart, ..Default::default() };
         }
         let summary = data.summary(span, &q.filter);
         let previous = previous_span(q.range, span, now_ms, tz).map(|p| (p, data.series(&[p], &q.filter).remove(0).totals));
@@ -880,7 +891,8 @@ impl AppRoot {
     /// What the view shows right now.
     pub(crate) fn usage_query(&self, cx: &App) -> UsageQuery {
         let u = &self.usage_view;
-        UsageQuery { range: u.range, custom: u.custom, day: u.day, metric: u.metric, filter: usage_filter(&self.current_filter(cx)) }
+        let filter = self.current_filter(cx);
+        UsageQuery { range: u.range, custom: u.custom, day: u.day, metric: u.metric, filter: usage_filter(&filter), source: filter.source }
     }
 
     /// Build the view again: after new usage, a filter, range or metric change, a new usage day,
@@ -1064,10 +1076,10 @@ impl AppRoot {
         for (ix, (metric, label)) in METRIC_BUTTONS.iter().copied().enumerate() {
             metrics = metrics.child(segment(("usage-metric", ix), label, u.metric == metric).on_click(cx.listener(move |this, _, _, cx| this.set_usage_metric(metric, cx))));
         }
-        let no_usage = u.snapshot.empty == Empty::NoUsage;
+        let no_usage = matches!(u.snapshot.empty, Empty::NoUsage | Empty::CodexUsage);
         let area = div().id(CHART_ID).w_full().h(px(CHART_H)).flex_none();
         let area = if no_usage {
-            area.flex().items_center().justify_center().text_size(px(12.5)).text_color(style::muted()).child(Empty::NoUsage.message())
+            area.flex().items_center().justify_center().text_size(px(12.5)).text_color(style::muted()).child(u.snapshot.empty.message())
         } else {
             // a click on a day's bar opens its hours (`Plot` has no click of its own)
             area.child(div().size_full().font_family(style::mono(cx)).child(UsageChart::new(chart.clone(), u.chart_bounds.clone(), u.hover)))
@@ -1647,6 +1659,7 @@ impl AppRoot {
             Empty::NoUsage => "no-usage",
             Empty::NoCalls => "no-calls",
             Empty::Unavailable => "unavailable",
+            Empty::CodexUsage => "codex",
         };
         let metric = match u.metric {
             Metric::Cost => "cost",
@@ -1677,6 +1690,7 @@ impl AppRoot {
             crate::detail::Load::Loading => "loading",
             crate::detail::Load::Failed(_) => "failed",
             crate::detail::Load::Ready => "ready",
+            crate::detail::Load::Unsupported => "unsupported",
         };
         let usage_sessions = snap.cards.iter().find(|c| c.label == "Sessions").map_or(String::from("-"), |c| c.value.replace(',', ""));
         format!(
@@ -1782,7 +1796,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn query(range: UsageRange) -> UsageQuery {
-        UsageQuery { range, custom: None, day: None, metric: Metric::Cost, filter: UsageFilter::default() }
+        UsageQuery { range, custom: None, day: None, metric: Metric::Cost, filter: UsageFilter::default(), source: Source::All }
     }
 
     pub(crate) fn build(data: &UsageData, q: &UsageQuery) -> UsageSnapshot {
@@ -1864,6 +1878,23 @@ pub(crate) mod tests {
         assert_eq!(snap.range_label, "Mon Nov 16");
         let delta = fmt_delta(cost(OPUS, 3) + cost(SONNET, 1), cost(OPUS, 4)).unwrap().0;
         assert_eq!(snap.cards[0].sub_text(), format!("day before {} · {delta}", fmt_money(cost(OPUS, 4))));
+    }
+
+    /// Source = Codex: the ledger holds Claude's calls only (Codex's usage comes in P3), so the
+    /// view is empty with a note that says so, not that no usage was recorded. Claude's source
+    /// shows what All does.
+    #[test]
+    fn the_codex_source_shows_no_usage_and_says_it_is_not_read_yet() {
+        let mut q = query(UsageRange::Today);
+        q.source = Source::Codex;
+        let codex = build(&two_days(), &q);
+        assert_eq!(codex.empty, Empty::CodexUsage);
+        assert!(codex.cards.iter().all(|c| c.value == "—"), "{:?}", codex.cards);
+        assert_eq!(codex.empty.message(), CODEX_USAGE);
+        assert!(codex.sessions.is_empty() && codex.projects.is_empty());
+        q.source = Source::Claude;
+        let claude = build(&two_days(), &q);
+        assert_eq!((claude.empty, claude.totals.cost.total()), (Empty::No, build(&two_days(), &query(UsageRange::Today)).totals.cost.total()));
     }
 
     #[test]

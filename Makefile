@@ -76,6 +76,9 @@ test-screenshot-resident: ## Behaviour tests for screenshot-resident.sh's verdic
 screenshot-cost: build ## Tour the Cost tab (Opus 5.5 by context as Fable 5.2 and Sonnet 5.5, a session with other models as Haiku 5.5, sorted by In, then by Hit% from the lowest, a lost cache in ASM_AUTOPLAY_CACHE_SESSION, columns hidden) and capture up to 9 screenshots; types and clicks nothing
 	scripts/screenshot-cost.sh "$(BIN)" "$(SHOT_DIR)"
 
+screenshot-codex: build ## Tour Codex's threads (needs ASM_DB outside the real data directory and ASM_CODEX_DIR): the table as it starts, the mixed table, a thread's Metadata, one that cannot be resumed and why, its Cost note, Source = Codex, Usage with Source = Codex; up to 7 screenshots; types and clicks nothing
+	scripts/screenshot-codex.sh "$(BIN)" "$(SHOT_DIR)"
+
 bin: ## Print the path of the debug binary
 	@echo "$(BIN)"
 
@@ -134,5 +137,5 @@ release-local: build-release ## The whole release chain locally into dist/releas
 clean: ## Remove this project's build artifacts only (the target dir is shared across projects)
 	cargo clean -p $(APP) -p $(CORE)
 
-.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident bin asm install-cli parity icon clean \
+.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident bin asm install-cli parity icon clean \
 	build-release notarize-app dmg notarize appcast test-release release-local

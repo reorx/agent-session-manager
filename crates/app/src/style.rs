@@ -218,23 +218,46 @@ pub fn kind_badge(kind: Kind, cx: &App) -> Option<AnyElement> {
         Kind::Sdk => ("SDK", hex(0xe3ecfb), hex(0x1d4fb8), false),
         Kind::Background => ("BG", hex(0xececef), hex(0x5c5c61), false),
         Kind::History => ("HIST", white(), muted_light(), true),
+        // Codex's own kinds: SUB and EXEC fit the Kind column, APP and OTH say the rest
+        Kind::Subagent => ("SUB", hex(0xf1eafb), hex(0x6b3fb3), false),
+        Kind::Exec => ("EXEC", hex(0xe6f4ea), hex(0x1f7a3a), false),
+        Kind::AppServer => ("APP", hex(0xfdf0e1), hex(0x9a5b0f), false),
+        Kind::Other => ("OTH", hex(0xececef), hex(0x5c5c61), false),
     };
-    Some(
-        div()
-            .flex_none()
-            .font_family(mono(cx))
-            .text_size(px(9.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .line_height(px(14.))
-            .h(px(14.))
-            .px(px(4.))
-            .rounded(px(3.))
-            .bg(bg)
-            .text_color(fg)
-            .when(outlined, |el| el.border_1().border_color(hairline()))
-            .child(label)
-            .into_any_element(),
-    )
+    Some(badge(label, bg, fg, outlined, cx))
+}
+
+/// The mark of a Codex session before its title (Claude's carry none, the table's default):
+/// black on white like Codex's own mark, so it reads apart from the Kind badges.
+pub fn codex_badge(cx: &App) -> AnyElement {
+    badge("CODEX", hex(0x1f1f23), white(), false, cx)
+}
+
+/// The mark of a thread Codex archived, next to its source: outlined, apart from Kind.
+pub fn archived_badge(cx: &App) -> AnyElement {
+    badge("ARCHIVED", white(), hex(0x8a6d1c), true, cx)
+}
+
+/// The status bar's note that Codex's records were not all read.
+pub fn codex_notice() -> Hsla {
+    hex(0xa16207)
+}
+
+fn badge(label: &'static str, bg: Hsla, fg: Hsla, outlined: bool, cx: &App) -> AnyElement {
+    div()
+        .flex_none()
+        .font_family(mono(cx))
+        .text_size(px(9.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .line_height(px(14.))
+        .h(px(14.))
+        .px(px(4.))
+        .rounded(px(3.))
+        .bg(bg)
+        .text_color(fg)
+        .when(outlined, |el| el.border_1().border_color(hairline()))
+        .child(label)
+        .into_any_element()
 }
 
 /// Install the mockup palette into the gpui-kit theme. Must run after `gpui_kit::init`.

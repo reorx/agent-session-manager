@@ -22,6 +22,7 @@
 //! or opening the app again from Finder, shows the same window again (`show_window`).
 
 mod actions;
+mod codex_tour;
 mod conversation;
 mod cost_tab;
 mod detail;
@@ -52,7 +53,9 @@ use agent_session_core::claude::paths::{ClaudeDir, default_db_path};
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::format::{fmt_change, fmt_usd, human_size};
 use agent_session_core::pricing::display_name;
-use agent_session_core::index::ScanReport;
+use agent_session_core::codex::CodexDir;
+use agent_session_core::index::{CodexState, ScanReport};
+use agent_session_core::model::Reader;
 use agent_session_core::search::Matcher;
 use agent_session_core::usage::{Totals, UsageData, UsageRange, day_start_ms};
 
@@ -67,7 +70,7 @@ use gpui_kit::*;
 use crate::actions::{CopyResume, CopySessionId, ExportTranscript, HideProject, OpenProjectFolder, RevealTranscript};
 use crate::conversation::{Card, ConversationView};
 use crate::detail::{DETAIL_W, DetailState, DetailTab, Load};
-use crate::model::{DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, SessionRow, kind_counts, model_entries, project_entries, saved_project_name, split_hidden, today_at};
+use crate::model::{DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, SessionRow, Source, kind_counts, model_entries, project_entries, saved_project_name, source_counts, split_hidden, today_at};
 use crate::resident::{Resident, ResidentCommand, ResidentView, ScanRecord};
 use crate::search::{RowHit, SearchMode, SearchOptions, SearchSummary, Searcher};
 use crate::settings::{SortDir, ViewState, default_state_path};
@@ -156,6 +159,9 @@ struct DetailTiming {
 
 pub struct AppRoot {
     claude: ClaudeDir,
+    /// The Codex home the index reads (`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`): resume
+    /// commands name it, Finder looks rollouts up in it.
+    codex: CodexDir,
     catalog: Arc<ModelCatalog>,
     favorites: agent_session_core::favorites::FavoritesDir,
     table: Entity<TableState<SessionTableDelegate>>,
@@ -167,6 +173,11 @@ pub struct AppRoot {
     hidden_projects: Vec<ProjectEntry>,
     /// Sessions per kind (`Kind as usize`), shown in the Kind dropdown.
     kind_counts: [usize; Kind::ALL.len()],
+    /// Sessions per source (`Source::ALL` order), shown in the Source dropdown.
+    source_counts: [usize; Source::ALL.len()],
+    /// Why the last scan could not read all of Codex's records (`CodexState` locked, degraded or
+    /// unreachable), shown in the status bar until a scan reads them again.
+    codex_notice: Option<SharedString>,
     /// Main models of the listed sessions, for the Model dropdown.
     models: Vec<ModelEntry>,
     /// What the Cost tab prices the selected session as (a model with a price).
@@ -261,23 +272,28 @@ pub struct AppRoot {
     session_toolbar: std::rc::Rc<std::cell::Cell<(usize, bool)>>,
     #[cfg(test)]
     selection_event_count: Option<usize>,
-    /// Every notification `say` pushed, in order.
+    /// Every notification `say` pushed, in order (and every reason an action did not run).
     #[cfg(test)]
     notices: Vec<SharedString>,
+    /// What Finder was asked to show (`true`) or open: the test platform has no Finder.
+    #[cfg(test)]
+    handed_to_finder: Vec<(PathBuf, bool)>,
 }
 
 /// Where the app finds its data and keeps its own.
 pub struct AppPaths {
     pub claude: ClaudeDir,
+    pub codex: CodexDir,
     pub db: PathBuf,
     pub state: PathBuf,
     pub favorites: agent_session_core::favorites::FavoritesDir,
 }
 
 impl AppPaths {
-    /// `ASM_CLAUDE_DIR`, `ASM_DB` and `ASM_STATE`, or their defaults.
+    /// `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR` (else `CODEX_HOME`), `ASM_DB` and `ASM_STATE`, or their
+    /// defaults.
     fn from_env() -> Self {
-        AppPaths { claude: ClaudeDir::from_env(), db: default_db_path(), state: default_state_path(),
+        AppPaths { claude: ClaudeDir::from_env(), codex: CodexDir::from_env(), db: default_db_path(), state: default_state_path(),
             favorites: agent_session_core::favorites::FavoritesDir {
                 root: agent_session_core::config::favorites_dir(&default_db_path()).expect("read favorites config"),
                 trash: agent_session_core::favorites::Trash::from_env(),
@@ -286,9 +302,25 @@ impl AppPaths {
     }
 }
 
-/// No transcript was new, changed or gone, and history.jsonl brought nothing.
+/// No transcript was new, changed or gone, history.jsonl brought nothing, and no Codex row was
+/// written or removed.
 fn scan_changed_nothing(report: &ScanReport) -> bool {
-    report.files_parsed + report.files_appended + report.files_rebuilt == 0 && report.files_missing == 0 && report.history_sessions == 0
+    report.files_parsed + report.files_appended + report.files_rebuilt == 0
+        && report.files_missing == 0
+        && report.history_sessions == 0
+        && !report.codex.as_ref().is_some_and(|c| c.written + c.removed > 0)
+}
+
+/// What the status bar says while a scan could not read all of Codex's records; `None` when it
+/// read them, or there is no Codex home.
+fn codex_notice(report: &ScanReport) -> Option<SharedString> {
+    let why = match &report.codex.as_ref()?.state {
+        CodexState::Read | CodexState::NoRoot => return None,
+        CodexState::Locked => "its database is locked".to_string(),
+        CodexState::Degraded(reason) => format!("read from rollout files only: {reason}"),
+        CodexState::Unreachable(reason) => format!("its folder cannot be read: {reason}"),
+    };
+    Some(format!("Codex records not fully read ({why})").into())
 }
 
 fn scan_summary(report: &ScanReport) -> SharedString {
@@ -306,7 +338,7 @@ impl AppRoot {
         let state_path = paths.state;
         let saved = ViewState::load(&state_path);
         let usage_day = today_at(now_ms());
-        let mut delegate = SessionTableDelegate::new(paths.claude.clone());
+        let mut delegate = SessionTableDelegate::new(paths.claude.clone(), paths.codex.clone());
         delegate.mode = saved.mode;
         let (since_ms, until_ms) = saved.range.bounds_on(usage_day, saved.custom_range);
         delegate.set_filter(Filter {
@@ -320,6 +352,7 @@ impl AppRoot {
             hidden_projects: saved.hidden_projects.iter().cloned().map(Into::into).collect(),
             // a jump from Usage is not kept across a restart: its range came from that moment
             active: None,
+            source: saved.source,
         });
         // before the sort: a hidden column is not sorted by
         delegate.set_hidden_columns(saved.hidden_columns.iter().cloned());
@@ -394,7 +427,7 @@ impl AppRoot {
             }),
         ];
 
-        let (store, events) = Store::spawn(paths.claude.clone(), paths.db.clone(), paths.favorites.clone());
+        let (store, events) = Store::spawn(paths.claude.clone(), paths.codex.clone(), paths.db.clone(), paths.favorites.clone());
         let pump = cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = events.recv().await {
                 let mut batch = vec![first];
@@ -433,6 +466,7 @@ impl AppRoot {
 
         let mut this = Self {
             claude: paths.claude,
+            codex: paths.codex,
             catalog: Arc::new(ModelCatalog::default()),
             favorites: paths.favorites,
             table,
@@ -442,6 +476,8 @@ impl AppRoot {
             projects: Vec::new(),
             hidden_projects: Vec::new(),
             kind_counts: [0; Kind::ALL.len()],
+            source_counts: [0; Source::ALL.len()],
+            codex_notice: None,
             models: Vec::new(),
             compare_model: saved
                 .compare_model
@@ -507,6 +543,8 @@ impl AppRoot {
             selection_event_count: None,
             #[cfg(test)]
             notices: Vec::new(),
+            #[cfg(test)]
+            handed_to_finder: Vec::new(),
         };
         // a fresh window has no focus, and without one no key binding or menu action reaches the app
         this.focus_view(window, cx);
@@ -521,6 +559,8 @@ impl AppRoot {
             this._autoplay = Some(this.detail_autoplay(window, cx));
         } else if std::env::var_os("ASM_COST_AUTOPLAY").is_some() {
             this._autoplay = Some(this.cost_autoplay(window, cx));
+        } else if std::env::var_os("ASM_CODEX_AUTOPLAY").is_some() {
+            this._autoplay = Some(this.codex_autoplay(window, cx));
         } else if let Some(gate) = std::env::var_os("ASM_USAGE_AUTOPLAY").filter(|v| !v.is_empty()) {
             this._autoplay = Some(this.usage_autoplay(PathBuf::from(gate), window, cx));
         } else if let Some(gate) = std::env::var_os("ASM_RESIDENT_AUTOPLAY").filter(|v| !v.is_empty()) {
@@ -561,6 +601,11 @@ impl AppRoot {
                         self.index_status = IndexStatus::Idle(scan_summary(&report));
                     }
                     self.db_info = format!("{} messages · DB {}", stats.messages, human_size(stats.db_bytes)).into();
+                    let notice = codex_notice(&report);
+                    if notice != self.codex_notice {
+                        println!("codex notice: {}", notice.as_deref().unwrap_or("cleared"));
+                        self.codex_notice = notice;
+                    }
                     self.scans_done += 1;
                     self.scan_record.done(Local::now().time());
                     self.scan_ended(cx);
@@ -658,10 +703,12 @@ impl AppRoot {
     fn relocate_selection(&mut self, scroll: bool, cx: &mut Context<Self>) {
         let delegate = self.table.read(cx).delegate();
         let (show_empty, hidden) = (delegate.filter().show_empty, &delegate.filter().hidden_projects);
-        let listed = || delegate.rows.iter().filter(|r| show_empty || r.prompts > 0);
+        let listed = || delegate.rows.iter().filter(|r| show_empty || r.has_input);
         (self.projects, self.hidden_projects) = split_hidden(project_entries(listed()), hidden);
         let filter = delegate.filter();
-        self.kind_counts = kind_counts(listed().filter(|r| !filter.hides(r)));
+        self.source_counts = source_counts(listed().filter(|r| !filter.hides(r)));
+        // the kinds of the picked source: Source = Claude offers Claude's kinds only
+        self.kind_counts = kind_counts(listed().filter(|r| !filter.hides(r) && filter.source.matches(r.provider())));
         self.models = model_entries(listed().filter(|r| !filter.hides(r)));
         let wanted = self.wanted_id.clone().or_else(|| self.selected.as_ref().map(|r| r.id.clone()));
         let position = wanted.as_ref().and_then(|id| delegate.position_of(id));
@@ -706,7 +753,7 @@ impl AppRoot {
                 self.open_conversation(&row);
             }
             // a few stats; the row may also have changed (favorited, the transcript cleaned up)
-            self.detail.actions = actions::check(&row, &self.claude);
+            self.detail.actions = actions::check(&row, &self.claude, &self.codex);
             self.wanted_id = None;
             self.selected = Some(row);
             self.persist(cx);
@@ -725,8 +772,15 @@ impl AppRoot {
     /// A session was selected: nothing of the last one stays in the detail panel while the
     /// reader thread reads its transcript, or the prompts of a history-only session.
     fn open_conversation(&mut self, row: &SessionRow) {
-        self.detail.begin_loading();
-        self.detail_timing = Some(DetailTiming { short_id: row.short_id.clone(), started: Instant::now(), loaded: None });
+        if row.reader == Reader::Unsupported {
+            // nothing to wait for: the note says when it comes (the read below is refused, and
+            // keeps the reads of the panel in order)
+            self.detail.unsupported();
+            self.detail_timing = None;
+        } else {
+            self.detail.begin_loading();
+            self.detail_timing = Some(DetailTiming { short_id: row.short_id.clone(), started: Instant::now(), loaded: None });
+        }
         self.read_conversation(row);
     }
 
@@ -748,6 +802,11 @@ impl AppRoot {
                 }
                 let keep_open = self.detail.has_conversation();
                 self.detail.set_conversation(view, keep_open);
+            }
+            // a source no reader here reads yet: not a failure
+            Err(_) if self.selected.as_ref().is_some_and(|row| row.reader == Reader::Unsupported) => {
+                self.detail_timing = None;
+                self.detail.unsupported();
             }
             Err(message) => {
                 eprintln!("detail: {message}");
@@ -792,6 +851,7 @@ impl AppRoot {
             usage_range: if self.usage_view.range == UsageRange::Day { self.usage_view.back } else { self.usage_view.range },
             usage_custom_range: self.usage_view.custom,
             usage_metric: self.usage_view.metric,
+            source: delegate.filter().source,
         }
     }
 
@@ -1413,7 +1473,7 @@ impl AppRoot {
         let reading = match self.detail.load {
             Load::Loading => true,
             Load::Ready => self.detail.pattern() != self.conversation_pattern.as_deref(),
-            Load::Idle | Load::Failed(_) => false,
+            Load::Idle | Load::Failed(_) | Load::Unsupported => false,
         };
         !searching && !reading
     }
@@ -1694,6 +1754,15 @@ impl AppRoot {
             IndexStatus::Failed(message) => format!("index error: {message}").into(),
         };
         let bar = StatusBar::new().h(px(style::STATUS_BAR_H)).py_0().px(px(10.)).font_family(style::mono(cx)).text_size(px(11.)).text_color(style::head_fg());
+        // quiet, in both views, until a scan reads Codex's records again
+        let codex = self.codex_notice.clone().map(|text| {
+            div()
+                .id("codex-notice")
+                .flex_none()
+                .text_color(style::codex_notice())
+                .child(" · Codex records not fully read")
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx))
+        });
         // `Today $…` opens today's usage, from either view
         let today = (!self.today_label.is_empty()).then(|| {
             div()
@@ -1705,7 +1774,7 @@ impl AppRoot {
                 .on_click(cx.listener(|this, _, window, cx| this.show_todays_usage(window, cx)))
         });
         if self.view == MainView::Usage {
-            return bar.left(h_flex().children(today)).child(index).right(crate::usage_view::BASIS);
+            return bar.left(h_flex().children(today)).child(h_flex().child(index).children(codex)).right(crate::usage_view::BASIS);
         }
         let (found, took) = self.search_status().unwrap_or_default();
         let status = if found.is_empty() { self.status.clone() } else { found };
@@ -1713,7 +1782,7 @@ impl AppRoot {
         let took = if took.is_empty() { String::new() } else { format!("{took} · ") };
         let first_rows = self.first_rows_ms.map(|ms| format!(" · first rows in {ms}ms")).unwrap_or_default();
         let counts = format!("{}{}", self.status_counts(cx), if today.is_some() { " · " } else { "" });
-        bar.left(h_flex().child(counts).children(today)).child(center).right(format!("{took}{}{first_rows}", self.db_info))
+        bar.left(h_flex().child(counts).children(today)).child(h_flex().child(center).children(codex)).right(format!("{took}{}{first_rows}", self.db_info))
     }
 }
 

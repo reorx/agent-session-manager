@@ -339,6 +339,7 @@ impl AppRoot {
     pub(crate) fn render_conversation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let body = match (&self.shown_detail().load, &self.shown_detail().view) {
             (Load::Failed(message), _) => conversation_note(message.clone(), style::error_text()).into_any_element(),
+            (Load::Unsupported, _) => conversation_note(crate::detail::CODEX_CONVERSATION_LATER.into(), style::text_secondary()).into_any_element(),
             (Load::Ready, Some(view)) if view.cards.is_empty() => conversation_note("No messages in this session".into(), style::muted_light()).into_any_element(),
             (Load::Ready, Some(_)) => self.render_list(cx).into_any_element(),
             _ => skeleton().into_any_element(),

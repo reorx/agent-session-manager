@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Launch the app with ASM_CODEX_AUTOPLAY and capture its window after every step of the scripted
+# tour of Codex's threads (crates/app/src/codex_tour.rs): the table as it starts, the mixed table with a Codex thread
+# selected (its Conversation note), its Metadata, a thread that cannot be resumed (Metadata and the
+# reason Copy resume gives), its Cost tab note, Source = Codex, and the Usage view with Source =
+# Codex. Steps with nothing to show (no Codex thread: ASM_CODEX_DIR missing) are skipped.
+# The app drives itself and the window is captured by id, so nothing is typed or clicked, and the
+# clipboard is not written.
+# Needs ASM_DB outside the real data directory (a new file name builds the index cold) and
+# ASM_CODEX_DIR; ASM_CLAUDE_DIR may be the real one or a copy. The view state is always a
+# throwaway one in the output directory. Usage: screenshot-codex.sh <binary> <out-dir>.
+# ASM_AUTOPLAY_SESSION=<native id prefix> picks the thread of the first two steps.
+set -euo pipefail
+
+BIN=$1
+OUT=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+# shellcheck source=shot-lib.sh
+. "$HERE/shot-lib.sh"
+STEPS=(start table metadata cannot-resume cost codex-only usage-codex)
+
+require_db_copy "a new build must not open the real index"
+if [ -z "${ASM_CODEX_DIR:-}" ]; then
+  echo "set ASM_CODEX_DIR (a copy, or a missing directory for Claude's data only)" >&2
+  exit 2
+fi
+mkdir -p "$OUT"
+build_winid
+wake-screen
+
+export ASM_STATE="$OUT/state.json"
+rm -f "$ASM_STATE" "$OUT"/*.png
+ASM_CODEX_AUTOPLAY=1 "$BIN" > "$OUT/app.log" 2>&1 &
+PID=$!
+trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null || true' EXIT
+caffeinate -d -w "$PID" &
+WID=
+for _ in $(seq 1 50); do
+  # by this process: a user's own copy of the app may be open
+  WID=$("$WINID" - --pid "$PID" 2>/dev/null) && [ -n "$WID" ] && break
+  sleep 0.2
+done
+[ -n "$WID" ] || { echo "the app window never showed up; see $OUT/app.log" >&2; exit 1; }
+
+# a cold index first has to be scanned: up to 10 minutes for the first step
+n=0
+for step in "${STEPS[@]}"; do
+  n=$((n + 1))
+  for _ in $(seq 1 6000); do
+    grep -Eq "^autoplay-codex: $step( skipped)?\$" "$OUT/app.log" && break
+    sleep 0.1
+  done
+  if grep -q "^autoplay-codex: $step skipped\$" "$OUT/app.log"; then
+    echo "step '$step' skipped"
+    continue
+  fi
+  if ! grep -q "^autoplay-codex: $step\$" "$OUT/app.log"; then
+    echo "step '$step' never settled; see $OUT/app.log" >&2
+    exit 1
+  fi
+  capture_window "$WID" "$OUT/$n-$step.png"
+done
+
+echo "screenshots written to $OUT"
+grep -E "^(codex-tour|codex notice|notice|autoplay-codex):" "$OUT/app.log" || true

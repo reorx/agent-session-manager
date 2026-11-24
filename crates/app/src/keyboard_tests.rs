@@ -54,6 +54,8 @@ fn start_on(
     more(&claude);
     let paths = AppPaths {
         claude: ClaudeDir::new(claude),
+        // missing unless `prepare` put a Codex home there (`copy_codex`)
+        codex: agent_session_core::codex::CodexDir::new(dir.path().join("codex")),
         db: db(dir.path()),
         state: dir.path().join("state.json"),
         favorites: agent_session_core::favorites::FavoritesDir { root: dir.path().join("favorites"), trash: agent_session_core::favorites::Trash::Dir(dir.path().join("trash")) },
@@ -3137,9 +3139,10 @@ fn a_codex_twin_of_a_listed_session_stays_apart_in_the_app(cx: &mut TestAppConte
     std::thread::sleep(Duration::from_millis(50));
     cx.run_until_parked();
     h.app.read_with(cx, |app, _| {
-        assert_eq!(app.detail.load, Load::Failed(UNSUPPORTED.into()), "not S2's conversation");
+        assert_eq!(app.detail.load, Load::Unsupported, "not S2's conversation, and no failure");
         let a = &app.detail.actions;
-        assert_eq!([a.favorite, a.copy_resume, a.reveal, a.export], [Err(UNSUPPORTED); 4]);
+        let no = || Err::<(), gpui_kit::SharedString>(UNSUPPORTED.into());
+        assert_eq!([a.favorite.clone(), a.copy_resume.clone(), a.reveal.clone(), a.export.clone()], [no(), no(), no(), no()]);
         assert_eq!(a.resume, None);
     });
     select(cx, &h, S1);
@@ -3160,7 +3163,7 @@ fn a_codex_twin_of_a_listed_session_stays_apart_in_the_app(cx: &mut TestAppConte
     wait_until(cx, &h, "the twin in the drawer", |app, _| not_loading(&app.usage_drawer.detail.load));
     std::thread::sleep(Duration::from_millis(50));
     cx.run_until_parked();
-    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Failed(UNSUPPORTED.into()));
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Unsupported);
     open_in_drawer(cx, &h, S1);
     wait_until(cx, &h, "S1 in the drawer", drawer_ready);
 
@@ -3205,4 +3208,400 @@ fn a_project_saved_by_directory_name_is_one_checked_pick_in_both_views(cx: &mut 
     });
     click_on(cx, &h, crate::usage_view::PROJECT_ROW_SELECTOR);
     assert_eq!(h.app.read_with(cx, |app, cx| app.current_filter(cx).project), None, "one click goes back to all projects");
+}
+
+// ---- Codex P1: both sources in the app (cdx-p1-app) ----------------------------------------
+
+/// Threads of core's Codex fixture (`gen_fixtures.py`, `codex_threads`): `019a<n>-c0de-…`.
+fn cid(n: u32) -> String {
+    format!("019a{n:04x}-c0de-7000-8000-{n:012x}")
+}
+/// The terminal client's thread in alpha (its folder is not on this machine).
+fn c_cli() -> String { cid(1) }
+/// A subagent of it.
+fn c_sub() -> String { cid(6) }
+/// A fork whose ancestor Codex no longer has.
+fn c_orphan() -> String { cid(8) }
+/// A thread without any rollout.
+fn c_nofile() -> String { cid(13) }
+/// The thread working in `My Code/O'Brien`, a real folder here (`copy_codex`).
+fn c_quote() -> String { cid(16) }
+/// A thread without a working directory.
+fn c_nocwd() -> String { cid(17) }
+/// A thread Codex deleted that ASM never saw: only its prompts in `history.jsonl`.
+fn h_gone() -> String { cid(20) }
+fn codex_key(native: &str) -> String {
+    format!("codex:{native}")
+}
+
+/// A copy of core's Codex fixture at `<dir>/codex` (the harness's Codex home), its rollout paths
+/// pointing into the copy as Codex wrote them (core's `tests/common::codex_copy`). The thread of
+/// `My Code/O'Brien` works in a real folder of that name under `dir`, returned.
+fn copy_codex(dir: &std::path::Path) -> std::path::PathBuf {
+    let root = dir.join("codex");
+    copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/codex")), &root);
+    let quoted = dir.join("My Code").join("O'Brien");
+    std::fs::create_dir_all(&quoted).unwrap();
+    for db in ["state_5.sqlite", "thread_history_1.sqlite"] {
+        let conn = rusqlite::Connection::open(root.join(db)).unwrap();
+        if db.starts_with("state") {
+            conn.execute("UPDATE threads SET rollout_path = replace(rollout_path, '/CODEX_HOME', ?1)", [root.to_string_lossy()]).unwrap();
+            conn.execute("UPDATE threads SET cwd = ?1 WHERE id = ?2", [quoted.to_string_lossy().into_owned(), c_quote()]).unwrap();
+        }
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+    }
+    quoted
+}
+
+/// The app on the fixture's Claude sessions and Codex threads, once both are listed.
+fn launch_codex(cx: &mut TestAppContext) -> Harness {
+    launch_codex_with(cx, |_| {})
+}
+
+fn launch_codex_with(cx: &mut TestAppContext, prepare: impl FnOnce(&std::path::Path)) -> Harness {
+    let h = launch_with(cx, |dir| {
+        copy_codex(dir);
+        prepare(dir);
+    });
+    wait_until(cx, &h, "the Codex threads", |app, cx| app.table.read(cx).delegate().rows.iter().any(|r| r.is_codex()));
+    h
+}
+
+fn shows_empty(cx: &mut TestAppContext, h: &Harness) {
+    h.app.update(cx, |app, cx| {
+        if !app.current_filter(cx).show_empty {
+            app.toggle_empty_sessions(cx);
+        }
+    });
+}
+
+fn set_source(cx: &mut TestAppContext, h: &Harness, source: crate::model::Source) {
+    h.app.update(cx, |app, cx| app.set_source(source, cx));
+    cx.run_until_parked();
+}
+
+/// The listed rows: (row key, is a Codex thread).
+fn listed_sources(app: &AppRoot, cx: &App) -> Vec<(String, bool)> {
+    let delegate = app.table.read(cx).delegate();
+    (0..delegate.ix.len()).map(|i| (delegate.row(i).id.to_string(), delegate.row(i).is_codex())).collect()
+}
+
+/// S1: both sources in one table, counted per source, one or the other on its own; the pick is
+/// saved in `state.json`.
+#[gpui_kit::test]
+fn the_source_filter_counts_both_sources_and_shows_one_when_picked(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let h = launch_codex(cx);
+    let (counts, all) = h.app.read_with(cx, |app, cx| (app.source_counts, listed_sources(app, cx)));
+    let codex = all.iter().filter(|(_, codex)| *codex).count();
+    assert!(codex > 0 && all.len() > codex, "both sources listed: {all:?}");
+    assert_eq!(counts, [all.len(), all.len() - codex, codex], "All, Claude, Codex");
+    // the same project for both: alpha by its path
+    h.app.read_with(cx, |app, cx| {
+        let rows = &app.table.read(cx).delegate().rows;
+        assert!(rows.iter().any(|r| r.is_codex() && r.project_key == ALPHA_PATH) && rows.iter().any(|r| !r.is_codex() && r.project_key == ALPHA_PATH));
+    });
+
+    set_source(cx, &h, Source::Codex);
+    let only = h.app.read_with(cx, listed_sources);
+    assert_eq!(only.len(), codex);
+    assert!(only.iter().all(|(_, codex)| *codex));
+    let saved = std::fs::read_to_string(h._dir.path().join("state.json")).unwrap();
+    assert!(saved.contains(r#""source": "Codex""#), "{saved}");
+    // the counts are of both sources whatever is picked; the kinds are the picked source's
+    h.app.read_with(cx, |app, _| {
+        assert_eq!(app.source_counts, counts);
+        assert_eq!(app.kind_counts[crate::model::Kind::Sdk as usize], 0, "Codex has no SDK sessions");
+    });
+
+    set_source(cx, &h, Source::Claude);
+    let claude = h.app.read_with(cx, listed_sources);
+    assert_eq!(claude.len(), all.len() - codex);
+    assert!(claude.iter().all(|(_, codex)| !codex));
+    assert_eq!(h.app.read_with(cx, |app, cx| crate::model::offered_kinds(&app.current_filter(cx).kinds, &app.kind_counts)), crate::model::Kind::CLAUDE);
+}
+
+/// A search looks into the sessions the filters let through: picking a source runs it again.
+/// The full text of Codex threads is not indexed yet (P2), so All finds what Claude does.
+#[gpui_kit::test]
+fn picking_a_source_runs_the_search_again(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let h = launch_codex(cx);
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| app.set_query("parse", window, cx)));
+    wait_until(cx, &h, "the search", search_done);
+    let found = h.app.read_with(cx, listed_sources);
+    assert!(!found.is_empty() && found.iter().all(|(_, codex)| !codex), "{found:?}");
+
+    let seq = h.app.read_with(cx, |app, _| app.search_seq);
+    set_source(cx, &h, Source::Codex);
+    wait_until(cx, &h, "the search over Codex's threads", |app, _| app.search_seq > seq && app.search_summary.is_some());
+    assert_eq!(h.app.read_with(cx, listed_sources), Vec::<(String, bool)>::new());
+
+    let seq = h.app.read_with(cx, |app, _| app.search_seq);
+    set_source(cx, &h, Source::Claude);
+    wait_until(cx, &h, "the search over Claude's sessions", |app, _| app.search_seq > seq && app.search_summary.is_some());
+    assert_eq!(h.app.read_with(cx, listed_sources), found);
+}
+
+/// A `state.json` from before the Source filter restores as All, the rest as it was; a saved
+/// pick comes back.
+#[gpui_kit::test]
+fn a_state_saved_before_the_source_filter_restores_both_sources(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let old = r#"{"mode":"Title","show_empty":false,"kinds":{"cli":true,"sdk":true,"bg":true,"history":true},"detail_visible":true,"view":"Sessions"}"#;
+    let h = launch_codex_with(cx, |dir| std::fs::write(dir.join("state.json"), old).unwrap());
+    h.app.read_with(cx, |app, cx| {
+        assert_eq!(app.current_filter(cx).source, Source::All);
+        assert_eq!(app.table.read(cx).delegate().mode, crate::model::DisplayMode::Title);
+        let shown = listed_sources(app, cx);
+        assert!(shown.iter().any(|(_, codex)| *codex) && shown.iter().any(|(_, codex)| !codex), "the kinds it did not know are on");
+    });
+}
+
+#[gpui_kit::test]
+fn a_saved_source_comes_back(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let state = crate::settings::ViewState { source: Source::Codex, ..Default::default() };
+    let h = launch_codex_with(cx, |dir| state.save(&dir.join("state.json")).unwrap());
+    h.app.read_with(cx, |app, cx| {
+        assert_eq!(app.current_filter(cx).source, Source::Codex);
+        let shown = listed_sources(app, cx);
+        assert!(!shown.is_empty() && shown.iter().all(|(_, codex)| *codex), "{shown:?}");
+    });
+}
+
+/// S3: the detail header, the context menu and the Usage drawer offer the same actions on every
+/// row of both sources, each worked out by `actions::check`.
+#[gpui_kit::test]
+fn the_header_the_context_menu_and_the_drawer_agree_on_every_row(cx: &mut TestAppContext) {
+    let h = launch_codex(cx);
+    shows_empty(cx, &h);
+    let ids: Vec<String> = h.app.read_with(cx, listed_sources).into_iter().map(|(id, _)| id).collect();
+    assert!(ids.contains(&codex_key(&h_gone())) && ids.contains(&S1.to_string()));
+    for id in &ids {
+        select(cx, &h, id);
+        let (header, menu) = h.app.read_with(cx, |app, cx| {
+            let delegate = app.table.read(cx).delegate();
+            (app.detail.actions.clone(), delegate.menu_actions(delegate.position_of(id).unwrap()))
+        });
+        assert_eq!(header, menu, "{id}");
+        open_in_drawer(cx, &h, id);
+        assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.actions.clone()), header, "{id} in the drawer");
+    }
+}
+
+/// S3: why each Codex thread that cannot be resumed cannot, in the header (its tooltip) and in
+/// the context menu's line under Copy resume; Claude's rows as before.
+#[gpui_kit::test]
+fn a_codex_thread_that_cannot_be_resumed_says_why_and_its_other_actions_still_work(cx: &mut TestAppContext) {
+    use agent_session_core::model::ResumeBlocker;
+    use crate::actions::{CODEX_DELETED, CODEX_NO_CWD, CODEX_NO_EXPORT, CODEX_NO_FAVORITE, CODEX_NO_ROLLOUT, NO_FOLDER};
+    let h = launch_codex(cx);
+    shows_empty(cx, &h);
+    let actions = |cx: &mut TestAppContext, native: &str| {
+        select(cx, &h, &codex_key(native));
+        h.app.read_with(cx, |app, _| app.detail.actions.clone())
+    };
+    let no = |text: String| Err::<(), gpui_kit::SharedString>(text.into());
+
+    let cli = actions(cx, &c_cli());
+    assert_eq!(cli.copy_resume, no(ResumeBlocker::DirectoryGone.reason()));
+    assert_eq!((cli.copy_id.clone(), cli.reveal.clone()), (Ok(()), Ok(())), "its id and its rollout are still there");
+    assert_eq!(cli.open_folder, no(NO_FOLDER.into()));
+    assert_eq!((cli.export, cli.favorite), (no(CODEX_NO_EXPORT.into()), no(CODEX_NO_FAVORITE.into())));
+
+    let nofile = actions(cx, &c_nofile());
+    assert_eq!((nofile.copy_resume, nofile.reveal), (no(ResumeBlocker::NoRecord.reason()), no(CODEX_NO_ROLLOUT.into())));
+    let orphan = actions(cx, &c_orphan());
+    assert_eq!(orphan.copy_resume, no(ResumeBlocker::ForkAncestorMissing { ancestor: cid(99) }.reason()));
+    let nocwd = actions(cx, &c_nocwd());
+    assert_eq!((nocwd.copy_resume, nocwd.open_folder), (no(ResumeBlocker::NoDirectory.reason()), no(CODEX_NO_CWD.into())));
+    let gone = actions(cx, &h_gone());
+    assert_eq!((gone.copy_resume, gone.reveal), (no(ResumeBlocker::Deleted.reason()), no(CODEX_DELETED.into())));
+    assert_eq!(gone.copy_id, Ok(()));
+
+    // Claude's session: what it was before Codex
+    select(cx, &h, S1);
+    let s1 = h.app.read_with(cx, |app, _| app.detail.actions.clone());
+    assert_eq!(s1.resume.as_deref(), Some(format!("claude --resume {S1}").as_str()));
+    assert!([&s1.favorite, &s1.copy_resume, &s1.copy_id, &s1.reveal, &s1.export].iter().all(|a| a.is_ok()));
+}
+
+/// S3: `⌘C` copies a Codex thread's own id (no `codex:`), `⇧⌘C` its resume command in its
+/// working directory, a space and a quote in it quoted; on a thread that cannot be resumed
+/// `⇧⌘C` copies nothing and says why. Reveal finds the rollout where it is now.
+#[gpui_kit::test]
+fn command_c_and_shift_command_c_on_a_codex_thread(cx: &mut TestAppContext) {
+    let h = launch_codex(cx);
+    let root = h._dir.path().join("codex");
+    let quoted = h._dir.path().join("My Code").join("O'Brien");
+    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+
+    select(cx, &h, &codex_key(&c_quote()));
+    assert_eq!(focus(cx, &h), (false, true));
+    press(cx, &h, "cmd-c");
+    assert_eq!(clipboard(cx), Some(c_quote()), "the thread's own id");
+    press(cx, &h, "cmd-shift-c");
+    let command = format!("CODEX_HOME={} codex resume -C {} {}", quote(&root), quote(&quoted), c_quote());
+    assert_eq!(clipboard(cx), Some(command.clone()));
+    assert!(command.contains(r"/My Code/O'\''Brien'"), "{command}");
+
+    select(cx, &h, &codex_key(&c_cli()));
+    press(cx, &h, "cmd-shift-c");
+    assert_eq!(clipboard(cx), Some(command), "nothing copied");
+    assert_eq!(notices(cx, &h).last().map(String::as_str), Some(agent_session_core::model::ResumeBlocker::DirectoryGone.reason().as_str()));
+    press(cx, &h, "cmd-c");
+    assert_eq!(clipboard(cx), Some(c_cli()));
+
+    // Finder: the rollout as it is now; a thread without one says why
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.reveal_transcript(None, window, cx)));
+    let (path, reveal) = h.app.read_with(cx, |app, _| app.handed_to_finder.last().cloned().unwrap());
+    assert!(reveal && path.starts_with(&root) && path.to_string_lossy().contains(&c_cli()), "{path:?}");
+    select(cx, &h, &codex_key(&c_quote()));
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.open_project_folder(None, window, cx)));
+    assert_eq!(h.app.read_with(cx, |app, _| app.handed_to_finder.last().cloned()), Some((quoted, false)), "the project folder is its working directory");
+}
+
+/// S4: Codex threads a scan brings in (here the Codex home showing up) are added around the
+/// selected session; it stays selected, on its row.
+#[gpui_kit::test]
+fn codex_rows_a_scan_brings_in_do_not_take_the_selection(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    select(cx, &h, S4);
+    let before = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().rows.len());
+    copy_codex(h._dir.path());
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "the Codex threads", |app, cx| app.table.read(cx).delegate().rows.iter().any(|r| r.is_codex()) && !app.scan_in_flight);
+    h.app.read_with(cx, |app, cx| {
+        let table = app.table.read(cx);
+        assert!(table.delegate().rows.len() > before);
+        assert_eq!(app.selected.as_ref().map(|r| r.id.as_ref()), Some(S4));
+        assert_eq!(table.selected_row(), table.delegate().position_of(S4), "on its row");
+    });
+}
+
+/// A thread Codex deleted (no prompt of it in `history.jsonl`) leaves the table with the next
+/// scan, though nothing of Claude's changed: only the reload after the scan takes a row away.
+#[gpui_kit::test]
+fn a_thread_codex_deleted_leaves_the_table_after_a_scan(cx: &mut TestAppContext) {
+    let h = launch_codex(cx);
+    shows_empty(cx, &h);
+    let exec = codex_key(&cid(5));
+    assert!(h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().row_by_id(&exec).is_some()));
+    let root = h._dir.path().join("codex");
+    let conn = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+    let rollout: String = conn.query_row("SELECT rollout_path FROM threads WHERE id = ?1", [cid(5)], |r| r.get(0)).unwrap();
+    conn.execute("DELETE FROM threads WHERE id = ?1", [cid(5)]).unwrap();
+    drop(conn);
+    std::fs::remove_file(rollout).unwrap();
+    let scans = h.app.read_with(cx, |app, _| app.scans_done);
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "the scan", |app, _| app.scans_done > scans);
+    wait_until(cx, &h, "the reload", |app, cx| app.table.read(cx).delegate().row_by_id(&exec).is_none());
+}
+
+/// Codex's usage is not read yet: no cost, token, context or hit cell of a Codex thread says
+/// `$0.00` or `0`, and sorting by cost puts them with the sessions without one.
+#[gpui_kit::test]
+fn codex_threads_show_no_zeros_for_usage_they_do_not_have(cx: &mut TestAppContext) {
+    use gpui_kit::component::table::ColumnSort;
+    let h = launch_codex(cx);
+    h.app.read_with(cx, |app, cx| {
+        for row in app.table.read(cx).delegate().rows.iter().filter(|r| r.is_codex()) {
+            let cells = [&row.cost_fmt, &row.context_fmt, &row.input_fmt, &row.cache_read_fmt, &row.cache_hit_fmt, &row.output_fmt];
+            assert!(cells.iter().all(|c| c.as_ref() == "—"), "{}: {cells:?}", row.id);
+            assert_eq!((row.cost, row.cache_hit), (None, None));
+        }
+        // the subagent: its Kind, the raw values it came from, where its facts are from
+        let sub = app.table.read(cx).delegate().row_by_id(&codex_key(&c_sub())).unwrap();
+        assert_eq!(sub.kind, crate::model::Kind::Subagent);
+        let meta: std::collections::HashMap<&str, &str> = sub.codex_meta.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        assert!(meta["source"].starts_with(r#"{"subagent""#), "{meta:?}");
+        assert_eq!((meta["thread_source"], meta["Facts from"]), ("subagent", "Codex's state database"));
+    });
+    h.app.update(cx, |app, cx| app.table.update(cx, |table, _| table.delegate_mut().set_sort("cost", ColumnSort::Descending)));
+    cx.run_until_parked();
+    h.app.read_with(cx, |app, cx| {
+        let delegate = app.table.read(cx).delegate();
+        let costs: Vec<Option<f64>> = (0..delegate.ix.len()).map(|i| delegate.row(i).cost).collect();
+        let first_missing = costs.iter().position(Option::is_none).unwrap();
+        assert!(costs[first_missing..].iter().all(Option::is_none), "missing costs sort last: {costs:?}");
+    });
+}
+
+/// R5: a Codex thread's Conversation tab says its text comes later, not that a read failed;
+/// in the drawer too.
+#[gpui_kit::test]
+fn a_codex_conversation_says_it_comes_later(cx: &mut TestAppContext) {
+    use crate::detail::Load;
+    let h = launch_codex(cx);
+    select(cx, &h, &codex_key(&c_cli()));
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail.load.clone()), Load::Unsupported);
+    // the refused read comes back: still the note
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(h.app.read_with(cx, |app, _| app.detail.load.clone()), Load::Unsupported);
+    open_in_drawer(cx, &h, &codex_key(&c_cli()));
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.load.clone()), Load::Unsupported);
+}
+
+/// S1 (coordinator's decision: Usage follows the Source pick): Source = Codex empties Usage with a note that Codex's usage is not read yet; the
+/// status bar's Today stays all of Claude's usage.
+#[gpui_kit::test]
+fn usage_with_only_codex_picked_says_its_usage_is_not_read_yet(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    use crate::usage_view::Empty;
+    let h = launch_codex(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    let (today, cost) = h.app.read_with(cx, |app, _| (app.today_label.clone(), app.usage_view.snapshot.totals.cost.total()));
+    assert!(cost > 0.0);
+    set_source(cx, &h, Source::Codex);
+    h.app.read_with(cx, |app, _| {
+        assert_eq!(app.usage_view.snapshot.empty, Empty::CodexUsage);
+        assert_eq!(app.usage_view.snapshot.empty.message(), crate::usage_view::CODEX_USAGE);
+        assert_eq!(app.today_label, today, "Today is everything");
+    });
+    set_source(cx, &h, Source::All);
+    assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.totals.cost.total()), cost);
+}
+
+/// A state database that cannot be read: the status bar says Codex's records are not all read,
+/// until a scan reads them again.
+#[gpui_kit::test]
+fn the_status_bar_says_while_codex_records_cannot_all_be_read(cx: &mut TestAppContext) {
+    let h = launch_codex_with(cx, |dir| std::fs::write(dir.join("codex/state_5.sqlite"), b"not a database").unwrap());
+    let notice = h.app.read_with(cx, |app, _| app.codex_notice.clone());
+    assert!(notice.as_ref().is_some_and(|n| n.contains("rollout files only")), "{notice:?}");
+
+    copy_codex(h._dir.path());
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "a scan that reads the state database", |app, _| app.codex_notice.is_none() && !app.scan_in_flight);
+}
+
+/// With Claude's data only (no Codex home), the app is what it was, plus the Source filter:
+/// no Codex row, mark or kind, no notice; the Kind button reads All over Claude's four kinds.
+#[gpui_kit::test]
+fn with_claude_data_only_the_app_only_gains_the_source_filter(cx: &mut TestAppContext) {
+    use crate::model::{Kind, Source, offered_kinds};
+    let h = launch(cx);
+    h.app.read_with(cx, |app, cx| {
+        let delegate = app.table.read(cx).delegate();
+        assert!(delegate.rows.iter().all(|r| !r.is_codex() && !r.archived && r.codex_meta.is_empty()));
+        assert_eq!(app.source_counts[2], 0);
+        assert_eq!(app.source_counts[0], app.source_counts[1]);
+        let filter = app.current_filter(cx);
+        assert_eq!(filter.source, Source::All);
+        assert_eq!(offered_kinds(&filter.kinds, &app.kind_counts), Kind::CLAUDE);
+        assert_eq!(filter.kinds.label(&Kind::CLAUDE), "All");
+        assert_eq!(app.codex_notice, None);
+    });
+    // the one new control
+    let mut window = gpui_kit::VisualTestContext::from_window(h.window, cx);
+    window.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+    window.run_until_parked();
+    assert!(window.debug_bounds("toolbar-source").is_some());
 }

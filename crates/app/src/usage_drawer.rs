@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use agent_session_core::model::SessionId;
+use agent_session_core::model::{Reader, SessionId};
 use gpui_kit::component::ResizableState;
 use gpui_kit::*;
 
@@ -66,10 +66,13 @@ impl AppRoot {
         };
         let same = self.usage_drawer.shows(id) && !matches!(self.usage_drawer.detail.load, crate::detail::Load::Failed(_));
         if !same {
-            self.usage_drawer.detail.begin_loading();
+            match row.reader {
+                Reader::Unsupported => self.usage_drawer.detail.unsupported(),
+                _ => self.usage_drawer.detail.begin_loading(),
+            }
             self.read_for_drawer(&row);
         }
-        self.usage_drawer.detail.actions = actions::check(&row, &self.claude);
+        self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
         println!("drawer: {}", row.short_id);
         self.usage_drawer.session = Some(row);
         self.usage_drawer.open = true;
@@ -88,8 +91,10 @@ impl AppRoot {
         if seq != self.usage_drawer.seq || !self.usage_drawer.session.as_ref().is_some_and(|row| row.session_id == *session_id) {
             return false;
         }
+        let unsupported = self.usage_drawer.session.as_ref().is_some_and(|row| row.reader == Reader::Unsupported);
         match conversation {
             Ok(view) => self.usage_drawer.detail.set_conversation(view, false),
+            Err(_) if unsupported => self.usage_drawer.detail.unsupported(),
             Err(message) => {
                 eprintln!("drawer: {message}");
                 self.usage_drawer.detail.fail(message);
@@ -104,7 +109,7 @@ impl AppRoot {
     pub(crate) fn refresh_drawer_row(&mut self, cx: &App) {
         let Some(id) = self.usage_drawer.session.as_ref().map(|row| row.id.clone()) else { return };
         let Some(row) = self.table.read(cx).delegate().row_by_id(&id).cloned() else { return };
-        self.usage_drawer.detail.actions = actions::check(&row, &self.claude);
+        self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
         self.usage_drawer.session = Some(row);
     }
 

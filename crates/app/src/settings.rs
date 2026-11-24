@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use agent_session_core::usage::{Metric, UsageRange};
 
-use crate::model::{DisplayMode, KindSet, MainView, RangePreset};
+use crate::model::{DisplayMode, KindSet, MainView, RangePreset, Source};
 use crate::search::SearchOptions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -74,6 +74,9 @@ pub struct ViewState {
     pub usage_custom_range: Option<(NaiveDate, NaiveDate)>,
     /// What the Usage view's chart shows.
     pub usage_metric: Metric,
+    /// The Source filter (both views). An older version ignores it; a file it wrote restores
+    /// as `All`.
+    pub source: Source,
 }
 
 impl Default for ViewState {
@@ -99,6 +102,7 @@ impl Default for ViewState {
             usage_range: UsageRange::default(),
             usage_custom_range: None,
             usage_metric: Metric::default(),
+            source: Source::default(),
         }
     }
 }
@@ -164,12 +168,14 @@ mod tests {
             usage_range: UsageRange::Custom,
             usage_custom_range: Some((NaiveDate::from_ymd_opt(2026, 11, 2).unwrap(), NaiveDate::from_ymd_opt(2026, 11, 8).unwrap())),
             usage_metric: Metric::HitRate,
+            source: Source::Codex,
         };
         state.save(&path).unwrap();
         assert_eq!(ViewState::load(&path), state);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"2026-09-10\""), "dates are stored as YYYY-MM-DD: {text}");
         assert!(!ViewState::load(&path).kinds.contains(Kind::History));
+        assert!(text.contains(r#""source": "Codex""#), "{text}");
     }
 
     #[test]
@@ -192,7 +198,7 @@ mod tests {
         assert_eq!(state.range, RangePreset::Any);
         assert_eq!(state.custom_range, None, "a file written before custom ranges has none");
         assert_eq!(state.kinds, KindSet::default(), "a file written before the Kind filter shows every kind");
-        assert_eq!(state.kinds.label(), "All");
+        assert_eq!(state.kinds.label(&Kind::ALL), "All");
         assert!(state.hidden_projects.is_empty(), "a file written before projects could be hidden hides none");
         assert_eq!(state.search, SearchOptions::default(), "a file written before search: text mode, prompts and replies");
         assert_eq!(state.search.scope.label(), "Both");
@@ -201,6 +207,34 @@ mod tests {
         assert_eq!(state.usage_range, UsageRange::Today);
         assert_eq!(state.usage_custom_range, None);
         assert_eq!(state.usage_metric, Metric::Cost);
+        assert_eq!(state.source, Source::All, "a file written before the Source filter shows both sources");
+    }
+
+    /// The `state.json` of 1.0 as it is on disk: everything else it saved restores as before, the
+    /// Source filter as All, and Codex's kinds, which it does not mention, are on.
+    #[test]
+    fn a_state_saved_before_codex_restores_as_before_with_both_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let old = r#"{"mode":"LastPrompt","sort":["cost","Desc"],"project_key":"-Users-me-Code-alpha","range":"Days7",
+            "custom_range":null,"show_empty":true,"kinds":{"cli":true,"sdk":false,"bg":true,"history":true},"model":"claude-opus-5-5",
+            "compare_model":null,"favorites_only":false,"hidden_projects":["-Users-me-Code-probe"],"hidden_columns":["kind"],
+            "detail_visible":true,"selected_id":"11111111-aaaa-4bbb-8ccc-000000000001","resident_notice_shown":true,"view":"Usage",
+            "usage_range":"Days7","usage_custom_range":null,"usage_metric":"In"}"#;
+        std::fs::write(&path, old).unwrap();
+        let state = ViewState::load(&path);
+        assert_eq!(state.source, Source::All);
+        assert_eq!(state.kinds.label(&Kind::CLAUDE), "CLI, BG, History");
+        assert!([Kind::Subagent, Kind::Exec, Kind::AppServer, Kind::Other].iter().all(|k| state.kinds.contains(*k)));
+        assert_eq!((state.mode, state.range, state.view), (DisplayMode::LastPrompt, RangePreset::Days7, MainView::Usage));
+        assert_eq!(state.sort, Some(("cost".into(), SortDir::Desc)));
+        assert_eq!(state.project_key.as_deref(), Some("-Users-me-Code-alpha"));
+        assert_eq!(state.hidden_projects, ["-Users-me-Code-probe"]);
+        assert_eq!(state.selected_id.as_deref(), Some("11111111-aaaa-4bbb-8ccc-000000000001"));
+        assert_eq!((state.usage_range, state.usage_metric), (UsageRange::Days7, Metric::In));
+        // an older version reading the new file skips what it does not know (serde's default)
+        let saved = serde_json::to_value(&ViewState { source: Source::Codex, ..state.clone() }).unwrap();
+        assert_eq!(saved["source"], "Codex");
     }
 
     #[test]
@@ -208,7 +242,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         std::fs::write(&path, r#"{"kinds":{"history":false}}"#).unwrap();
-        assert_eq!(ViewState::load(&path).kinds.label(), "CLI, SDK, BG");
+        assert_eq!(ViewState::load(&path).kinds.label(&Kind::CLAUDE), "CLI, SDK, BG");
     }
 
     #[test]

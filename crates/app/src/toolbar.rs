@@ -13,7 +13,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
 
-use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, entry_for};
+use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, Source, entry_for, offered_kinds};
 use crate::usage_view::{RANGE_BUTTONS, fmt_day_in};
 use agent_session_core::pricing::{display_name, normalize};
 use agent_session_core::usage::UsageRange;
@@ -241,6 +241,13 @@ impl AppRoot {
         self.apply_filter(filter, cx);
     }
 
+    /// Both sources, or one; the table, its search and Usage all follow it.
+    pub fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
+        let mut filter = self.current_filter(cx);
+        filter.source = source;
+        self.apply_filter(filter, cx);
+    }
+
     pub fn toggle_empty_sessions(&mut self, cx: &mut Context<Self>) {
         let mut filter = self.current_filter(cx);
         filter.show_empty = !filter.show_empty;
@@ -248,8 +255,9 @@ impl AppRoot {
     }
 
     pub(crate) fn apply_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        // Project, Kind and Model are the Usage view's filters too
-        let usage_changed = !crate::usage_view::same_filter(&crate::usage_view::usage_filter(&filter), &crate::usage_view::usage_filter(&self.current_filter(cx)));
+        // Project, Kind, Model and Source are the Usage view's filters too
+        let usage_changed = !crate::usage_view::same_filter(&crate::usage_view::usage_filter(&filter), &crate::usage_view::usage_filter(&self.current_filter(cx)))
+            || filter.source != self.current_filter(cx).source;
         // the sessions of the Active filter's days (and its model) come from the usage data,
         // ready before the filter asks for them
         let current = self.current_filter(cx);
@@ -590,10 +598,11 @@ impl AppRoot {
         let this = cx.entity().downgrade();
         let kinds = self.current_filter(cx).kinds;
         let counts = self.kind_counts;
+        let offered = offered_kinds(&kinds, &counts);
         let favorites_only = self.current_filter(cx).favorites_only;
         move |menu, _, _| {
             let mut menu = menu.min_w(px(160.));
-            for kind in Kind::ALL {
+            for kind in offered.iter().copied() {
                 let this = this.clone();
                 let count = counts[kind as usize].to_string();
                 menu = menu.item(menu_item(kind.short().into(), count.into(), true, kinds.contains(kind), move |cx| {
@@ -605,6 +614,34 @@ impl AppRoot {
                 move |cx| { this.update(cx, |app, cx| app.toggle_favorites_only(cx)).ok(); }
             }))
         }
+    }
+
+    /// All, Claude, Codex, with the sessions of each (as the table lists them, hidden projects
+    /// left out). Shared by both views.
+    fn source_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let this = cx.entity().downgrade();
+        let current = self.current_filter(cx).source;
+        let counts = self.source_counts;
+        move |menu, _, _| {
+            let mut menu = menu.min_w(px(160.));
+            for (ix, source) in Source::ALL.into_iter().enumerate() {
+                let this = this.clone();
+                menu = menu.item(menu_item(source.label().into(), counts[ix].to_string().into(), true, current == source, move |cx| {
+                    this.update(cx, |app, cx| app.set_source(source, cx)).ok();
+                }));
+                if source == Source::All {
+                    menu = menu.separator();
+                }
+            }
+            menu
+        }
+    }
+
+    /// The Kind button's value: over the kinds its dropdown offers, so with Claude's sessions
+    /// only it reads as before Codex.
+    fn kind_label(&self, filter: &Filter) -> SharedString {
+        let offered = offered_kinds(&filter.kinds, &self.kind_counts);
+        format!("{}{}", filter.kinds.label(&offered), if filter.favorites_only { " · ★" } else { "" }).into()
     }
 
     fn model_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -716,8 +753,9 @@ impl AppRoot {
                 )
             })
             .children(filter.active.map(|range| self.active_tag(range, cx)))
-            .child(trigger("kind", "Kind", format!("{}{}", filter.kinds.label(), if filter.favorites_only { " · ★" } else { "" }).into(), cx).dropdown_menu(self.kind_menu(cx)))
+            .child(trigger("kind", "Kind", self.kind_label(&filter), cx).dropdown_menu(self.kind_menu(cx)))
             .child(trigger("model", "Model", filter.model.as_ref().map_or_else(|| "All".into(), |m| display_name(m).into()), cx).dropdown_menu(self.model_menu(cx)))
+            .child(trigger("source", "Source", filter.source.label().into(), cx).dropdown_menu(self.source_menu(cx)))
             .child(
                 div().debug_selector(|| SEARCH_BOX_SELECTOR.into()).ml(px(4.)).flex_basis(px(SEARCH_MIN_W)).flex_grow(1.).max_w(px(SEARCH_W)).child(
                     Input::new(&self.search)
@@ -875,6 +913,7 @@ impl AppRoot {
             .child(trigger("usage-project", "Project", project, cx).dropdown_menu(self.usage_project_menu(cx)))
             .child(trigger("usage-kind", "Kind", usage_kind_label(&filter).into(), cx).dropdown_menu(self.usage_kind_menu(cx)))
             .child(div().debug_selector(|| USAGE_MODEL_SELECTOR.into()).child(trigger("usage-model", "Model", filter.model.as_ref().map_or_else(|| "All".into(), |m| display_name(m).into()), cx).dropdown_menu(self.usage_model_menu(cx))))
+            .child(trigger("usage-source", "Source", filter.source.label().into(), cx).dropdown_menu(self.source_menu(cx)))
             .child(
                 h_flex()
                     .debug_selector(|| USAGE_END_SELECTOR.into())

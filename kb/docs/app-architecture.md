@@ -33,6 +33,7 @@ tags:
 - **一个连接只在一条线程上用，写索引的只有 store 线程。** 写者唯一就不需要锁，也不会出现两个写者互相等待。解析是并行的，写库在 store 线程的单个事务里完成。
 - **搜索有自己的线程和连接。** store 线程一次只做一件事，一次冷扫描要 3–4 秒，搜索排在它后面的话输入时会卡住。索引是 WAL 模式，读和写可以同时进行。
 - **读记录文件也有自己的线程。** 理由同上：冷启动或 Rebuild 期间选中一行，对话不能等扫描结束。它只读文件、不开连接，store 线程在写库也不受影响。线程由 `Store::spawn` 一起启动，事件走 store 的同一条通道。
+- **两个来源在同一张表里。** Claude 的 session 和 Codex 的线程（行键 `codex:<uuid>`）都来自同一个索引，store 线程的 `Indexer` 带着 `CodexDir::from_env()`（`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`）。Source 过滤（All / Claude / Codex）是 `Filter.source`，两个视图共用；工具栏的 Source 下拉带三个计数（`AppRoot.source_counts`，不受 Source 本身影响），Kind 的计数只算选中的来源。Kind 下拉总是列出 Claude 的四种，Codex 的四种（Subagent / Exec / App server / Other）只在有这种线程或它被关掉时列出，所以只有 Claude 数据时界面和以前一样，只多一个 Source 下拉。Codex 的 `history.jsonl` 只记 TUI 的 prompt，exec / app-server / subagent 的 prompt 数常是 0：「没有 prompt」按 `SessionRow.has_input`（prompt 数 > 0，或 Codex 线程有首条 prompt）算，Codex 行 prompt 数为 0 时显示 `—`。没有工作目录的线程和 history-only 的行归进 `(unknown project)`，显示名是 `Unknown project`，不隐藏
 - **过滤和排序留在主线程。** 5488 行过滤加排序 0–1ms，10k 行排序 7ms，送到后台再传回来更慢，还多出一套同步问题。后台只做 SQLite 查询和文件扫描。
 
 ## 启动与扫描
@@ -107,6 +108,8 @@ Rebuild
 
 流式事件只会新增或替换行，从不删除行。重读是表格里的行与索引重新完全一致的唯一时机。
 
+Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed > 0` 和 Claude 的记录改动一样算「有改动」（`store.rs` 的 `changed`、`main.rs` 的 `scan_changed_nothing`）。Codex 删掉的线程（状态库里没了，`history.jsonl` 也没有它的 prompt）只有经过这次重读才会从表格里消失；Claude 那边什么都没变时也一样（`keyboard_tests.rs` 的 `a_thread_codex_deleted_leaves_the_table_after_a_scan`，去掉这条规则它就失败）。
+
 ## 用量与今天的费用
 
 用量账本（core 的 `ledger.rs`，索引同目录的 `usage-ledger.sqlite`）在 `Db` 里接上：store 线程写索引时同时记账，界面不碰账本。账本只增不删，所以界面的 `UsageData` 也只替换、不删除：
@@ -121,7 +124,7 @@ Rebuild
 主窗口有两个视图（`AppRoot::view`，`model.rs` 的 `MainView`）：会话表和 Usage。切换只有一个入口 `AppRoot::set_view`（`⌃1` / `⌃2`、View 菜单、工具栏左端的 `Sessions | Usage`、状态栏的 `Today $…`、菜单栏菜单的 Open Sessions / Open Usage 都走它）。
 
 - **Usage 屏幕上的一切来自一份快照**（`usage_view.rs` 的 `UsageSnapshot`），由纯函数 `UsageSnapshot::build(UsageData, 账本是否可用, 查询, 现在, 用量日, 时区)` 生成，render 只取其中的字符串。快照只在 Usage 显示时重算（`refresh_usage`）：切到 Usage、`roll_day`（收到用量、扫描结束、窗口激活、定时器醒来都会经过它）、过滤变化（`apply_filter`，只在 Project / Kind / Model 变了时）、范围 / 指标 / 点选某天变化。会话表显示时调用它直接返回；内容和上一份相同就不 `notify`，所以没有变化的扫描界面不动。在真实账本副本上重算一次 1.5–4.5ms
-- **过滤与会话表共用**：Project、Kind（CLI / SDK / BG）、Model 就是会话表的那几个，在 Usage 里改了，回到会话表照样生效。Model 存的是去掉日期和 `[1m]` 的名字（`pricing::normalize`，账本就这样记模型），会话行的主模型（`SessionRow::primary_model`）也存成这样，两边才对得上；旧版本存下的带日期的值在比较时同样去掉。隐藏的项目、空 session、收藏、History、会话表的时间范围不影响 Usage（花掉的钱都要算）。Usage 的时间范围是自己的一套（`UsageState::range` / `custom`），和会话表的 Updated 互不影响
+- **过滤与会话表共用**：Project、Kind（CLI / SDK / BG）、Model、Source 就是会话表的那几个，在 Usage 里改了，回到会话表照样生效。Codex 的用量还没接入（P3），Source = Codex 时快照是 `Empty::CodexUsage`（指标卡是 `—`，图的位置写 `CODEX_USAGE`），All 和 Claude 显示的都是 Claude 的用量；状态栏的 Today 不看 Source。Model 存的是去掉日期和 `[1m]` 的名字（`pricing::normalize`，账本就这样记模型），会话行的主模型（`SessionRow::primary_model`）也存成这样，两边才对得上；旧版本存下的带日期的值在比较时同样去掉。隐藏的项目、空 session、收藏、History、会话表的时间范围不影响 Usage（花掉的钱都要算）。Usage 的时间范围是自己的一套（`UsageState::range` / `custom`），和会话表的 Updated 互不影响
 - **Usage 显示时不搜索**：扫描后的整表重读在 Usage 下只记下 `search_stale = Refresh`，在 Usage 里改过滤只记下 `Rerun`（取较重的那个）；回到会话表时 `set_view` 按记下的跑 `refresh_search` 或 `run_search`。原因是 Usage 每分钟扫一次，正则搜索一次可能要几秒，看不见的结果没必要跟着重跑
 - **只属于会话表的动作在 Usage 下直接返回**：收藏（快捷键；抽屉头部的 ★ 是按钮）、Preview 1–4、隐藏项目、显示空 session、命中 / 回合跳转、正则 / 大小写开关。`⌘F` 先切回会话表再聚焦搜索框；Escape 在 Usage 下是 `usage_escape`（抽屉开着先关抽屉，否则 `leave_day` 退出点进去的那一天）；`⌘\` 在 Usage 下开关抽屉（`toggle_drawer`），没打开过 session 时不响应
 - **点选某一天**（`drill_into_day`）只在多天的图上、那天有调用时生效，`range` 变成 `Day`，记下来的 `back` 是点之前的范围；Escape 或小标签的 ✕ 调 `leave_day` 回去。保存视图状态时 `Day` 存成 `back`
@@ -217,6 +220,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 | 收到 `Conversation` | `seq` 等于最新一次请求、`session_id` 是当前选中的才用。屏幕上已经有这个 session 的对话（为新搜索重读）就保留展开状态，否则全部折叠；都停在第一个命中位置，没有搜索时回到顶部 |
 | 搜索重跑（`run_search`；扫描后的 `refresh_search` 不改查询，不读） | 新 `Matcher::pattern()` 和最近一次请求的 pattern 不同才重读；过滤变化、扫描后整表重读引起的重搜 pattern 不变，不读文件（`keyboard_tests.rs` 有测试）。重读期间旧内容留在屏幕上 |
 | 读取失败 | 对话区显示事件里的说明 |
+| 这一行读不了（core 的 `reader()` 是 `Reader::Unsupported`：Codex 的线程，P2 才读正文） | 不进骨架，直接 `DetailState::unsupported()`（`Load::Unsupported`），对话区写「comes in a later version」那句（`CODEX_CONVERSATION_LATER`），不当成失败；请求照常发，store 拒绝后回来的 `Err` 在这一行上仍落成 `Unsupported`。Usage 抽屉相同。Cost tab 对 Codex 行也只写一句说明（`CODEX_USAGE_LATER`） |
 
 每次换 session，第一帧画出对话时 stdout 打一行 `detail: <短 id> <大小> read <ms> build <ms> first frame <ms>`，起点是 `select_row`，终点是这一帧的 paint（列表后面的一个 `canvas` 在 paint 阶段打这行）。debug 下 70MB 的 `5f6eea99` 约 read 21ms、build 0.7ms、first frame 50–70ms。
 
@@ -228,6 +232,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 - **`⌘C` 优先复制 Conversation 的文字选区。** 在会话表里没有文字选区时复制 session ID。Usage 抽屉走组件库的 Copy action，由应用写入选区以保留代码的空白。搜索框处理自己的复制，复制 ID 按钮和行右键继续执行指定的会话操作
 - **能不能做由纯函数 `actions::available(row, 原记录在不在, 项目目录在不在)` 决定**，每项是 `Ok` 或带英文原因的 `Err`。不能做时标题行按钮置灰、悬停提示写原因，菜单项置灰，快捷键弹通知说明原因、什么也不复制
 - **可用性要碰文件系统（`is_dir`、收藏的原记录 `is_file`），只在需要时由 `actions::check` 做**：选中一行时（`select_row`，结果存在 `DetailState::actions`，标题行和 Metadata 的 Resume 一行读它）、打开右键菜单时、执行 action 时各做一次，每次两三个 stat。不放进 `SessionRow::from_summary`：那是整表加载的路径，几千行逐个 stat 不值得。`SessionTableDelegate` 创建时带着 `ClaudeDir`，菜单才能查收藏的原记录
+- **Codex 的行另算**（`actions::available_codex`，`SessionRow.codex` 带着 core 的 `SessionSummary`，直接交给 core 判断）：复制 ID 复制原始 UUID（不带 `codex:`）；复制 resume 用 core `codex_resume_command`（`CODEX_HOME` 不是默认值时带上它，`-C '<cwd>'` 照样单引号），不能恢复时置灰，原因就是 `ResumeBlocker::reason()`；在 Finder 中显示用 `CodexDir::locate_rollout` 现找 rollout（Codex 会把它挪进 `archived_sessions/`），找不到时置灰并说明是被删了（`CODEX_DELETED`，只剩 history）还是没找到（`CODEX_NO_ROLLOUT`）；打开项目目录用 `cwd`；导出和收藏置灰（`CODEX_NO_EXPORT` / `CODEX_NO_FAVORITE`，P2 再做）。`check` 对 Codex 行做的 stat 是 cwd 和 rollout 两处。`SessionTableDelegate` 也带着 `CodexDir`，右键菜单和标题栏算出的是同一份（`menu_actions`，测试逐行比对两者和抽屉）。Claude 的行不变
 - **恢复命令**：项目目录在时 `cd '<项目目录>' && claude --resume <id>`（路径总是单引号，里面的单引号写成 `'\''`），目录不在时 `claude --resume <id>`（Claude Code 2.1.223 起按 id 在所有项目里找）；只剩收藏副本时不提供。依据见 `kb/sessions/2026-10-27-asm-m4b-resume.md`
 - **导出**：保存对话框的默认目录是这次运行里上一次导出的目录（`AppRoot::last_export_dir`，不持久化），第一次是"下载"；默认文件名 `<项目名>-<id 前 8 位>.txt`。选好路径后交给读取线程写，`Exported` 到了再弹通知
 
@@ -327,7 +332,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 |---|---|
 | Preview 模式 | 搜索词 |
 | 排序的列与方向 | 按 Matches 列的排序（离开搜索后这一列就不存在了） |
-| 项目筛选、时间范围（含自定义区间的起止日）、Kind 筛选 | 详情面板当前的 tab |
+| 项目筛选、时间范围（含自定义区间的起止日）、Kind 筛选、Source 筛选（`source`，旧文件没有这个字段时是 All） | 详情面板当前的 tab |
 | 隐藏的项目、是否显示没有 prompt 的 session | 窗口大小与位置、分栏宽度 |
 | 详情面板是否可见 | 滚动位置 |
 | 选中的 session | |
@@ -350,6 +355,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 - 后台线程的顶层把所有错误转成 `Failed` 事件，界面在状态栏显示。单个请求失败不会带走线程
 - 索引打不开时 store 线程先关掉请求通道，再发出 `Failed`，然后结束，表格保持为空。之后的扫描请求（定时、窗口激活、Scan Now、菜单的 Scan / Rebuild）发不出去，`Store::request` 返回 false，`AppRoot::request_scan` 当场按扫描失败处理：不留在扫描中，菜单第三行是 `Scan failed HH:MM`，状态栏保留打不开的原因（之前没有出错信息时显示 `cannot scan: the index is not open, restart the app`）。先关通道再报错，是为了让 app 收到 `Failed` 之后发的请求一定被拒，不会丢在通道里等一个永远不来的结束事件。索引文件损坏、版本不符或 schema 与本版本建出的不一致都不算打不开：打开时会清空重建，之后按冷启动处理
 - 搜索失败时搜索线程丢弃自己的连接，下次搜索重新打开。它的连接在第一次文本搜索时才建立，那时 store 线程已经把索引建好了
+- Codex 的记录没读全时（扫描报告的 `codex.state` 是 `Locked`、`Degraded` 或 `Unreachable`）状态栏中间多一段琥珀色的 ` · Codex records not fully read`，悬停看原因（`main.rs::codex_notice`），两个视图都显示。它不是错误：扫描照常结束，下一次读全的扫描（`Read` 或 `NoRoot`）就把它去掉。日志里打 `codex notice: …` / `codex notice: cleared`
 
 ## 相关文件
 
@@ -366,8 +372,9 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 - `crates/app/src/drilldown.rs` — 从 Usage 回到会话表：`reveal_session`、`show_active_sessions`、`clear_active`、活动集合（`active_ids_for`，带 Model；`sync_active_ids`）、是否保留搜索（`keeps_search`）、通知文字（`unlisted_notice`）
 - `crates/app/src/table.rs` — 全部行与过滤排序后的顺序、活动集合（`set_active_ids`、`passes_filters`）、按 id 找行（`row_by_id`）、搜索对象的生成
 - `crates/app/src/settings.rs` — 视图状态的读写与容错测试
+- `crates/app/src/codex_tour.rs` — `ASM_CODEX_AUTOPLAY` 的导览（`scripts/screenshot-codex.sh` 用）
 - `crates/app/src/resident.rs` — 菜单栏项与菜单（`install`、`Resident`、`MenuTarget`）、隐藏窗口与 activation policy、菜单文字的纯函数（标题取整、三行信息、连续失败的判定）
-- `crates/app/src/keyboard_tests.rs` — 启动焦点与搜索的键盘路径（`cmd-f`、Enter、Escape、`n`、`cmd-g`）、`cmd-c` / `cmd-shift-c` 复制（用测试平台的剪贴板）的行为测试；状态栏的 Today、自动扫描（定时、窗口激活、30 秒节流、不改摘要、不滚回选中行）、跨过 4:00 换日；关窗即隐藏（红色按钮、`cmd-w`）、隐藏时定时扫描与 Scan Now、重开后视图不变且焦点在表格、第一次关窗的说明只弹一次；Usage 视图的切换与焦点、只属于会话表的快捷键在 Usage 下无效、点选某天与 Escape、共用的过滤、每分钟扫描与隐藏后回到十分钟、Usage 下推迟的搜索、重启后恢复视图；从 Usage 跳转（选中与焦点、只放宽挡住的过滤、清空搜索、没有行 / 项目被隐藏时留在 Usage、`↗` 设 Active、通知的计数、标签的 ✕、Active 下的搜索、重启后不恢复 Active、扫描后列表跟着变），以及 `↗` 不冒泡到行、Sessions 卡和标签的鼠标点击；返工补的：新搜索还在路上或搜索词还在防抖时点 session（在同一次 update 里发起搜索再点，然后手动投递那次搜索的结果）、Usage 里放宽过滤或扫描重读表格之后点旧命中（同一次 update 里点完，有搜索在途就投递一个不含它的「更新的 200 个」）、Active 下按调用比的 Model（A / B / C 三个 session）、会话表工具栏和 Usage 指标卡在窄窗口下（`simulate_resize`）、Usage 工具栏的分隔线不落在行末、通知不挡 Sessions 卡的 `↗`
+- `crates/app/src/keyboard_tests.rs` — 启动焦点与搜索的键盘路径（`cmd-f`、Enter、Escape、`n`、`cmd-g`）、`cmd-c` / `cmd-shift-c` 复制（用测试平台的剪贴板）的行为测试；状态栏的 Today、自动扫描（定时、窗口激活、30 秒节流、不改摘要、不滚回选中行）、跨过 4:00 换日；关窗即隐藏（红色按钮、`cmd-w`）、隐藏时定时扫描与 Scan Now、重开后视图不变且焦点在表格、第一次关窗的说明只弹一次；Usage 视图的切换与焦点、只属于会话表的快捷键在 Usage 下无效、点选某天与 Escape、共用的过滤、每分钟扫描与隐藏后回到十分钟、Usage 下推迟的搜索、重启后恢复视图；从 Usage 跳转（选中与焦点、只放宽挡住的过滤、清空搜索、没有行 / 项目被隐藏时留在 Usage、`↗` 设 Active、通知的计数、标签的 ✕、Active 下的搜索、重启后不恢复 Active、扫描后列表跟着变），以及 `↗` 不冒泡到行、Sessions 卡和标签的鼠标点击；返工补的：新搜索还在路上或搜索词还在防抖时点 session（在同一次 update 里发起搜索再点，然后手动投递那次搜索的结果）、Usage 里放宽过滤或扫描重读表格之后点旧命中（同一次 update 里点完，有搜索在途就投递一个不含它的「更新的 200 个」）、Active 下按调用比的 Model（A / B / C 三个 session）、会话表工具栏和 Usage 指标卡在窄窗口下（`simulate_resize`）、Usage 工具栏的分隔线不落在行末、通知不挡 Sessions 卡的 `↗`；Codex（P1，用 core 的 Codex fixture 副本，`copy_codex`）：Source 过滤的计数、搜索重跑、保存与旧文件恢复，标题栏 / 右键菜单 / 抽屉的可用性逐行一致，不能恢复的原因，cwd 带空格和单引号的 `⌘C` / `⇧⌘C`，扫描新增 Codex 行不抢选中、Codex 删掉的线程随重读消失，用量单元格不是 0，Conversation 的说明，Source = Codex 时的 Usage，状态栏的没读全提示，只有 Claude 数据时的界面
 - `crates/core/src/ledger.rs`、`crates/core/src/usage.rs` — 账本与 4:00 分日、`UsageData` 的合计；表结构与迁移规则见 [数据层设计](data-layer-design.md)
 - `crates/core/src/index/indexer.rs` — 流式扫描与单事务写入
 - `kb/notes/2026-09-21-m2-real-data.md`、`kb/notes/2026-09-21-m3-search.md` — 上述数字的来源与当时的取舍

@@ -164,6 +164,16 @@ impl AppRoot {
     }
 
     pub(crate) fn render_cost(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> AnyElement {
+        if row.is_codex() {
+            // the text in a full-width box of its own: a flex item is as wide as its one line
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(div().w_full().px(px(24.)).text_center().text_color(style::muted()).child(crate::detail::CODEX_USAGE_LATER))
+                .into_any_element();
+        }
         let Some(c) = compare(&row.model_usage, &self.compare_model) else {
             return div()
                 .flex_1()

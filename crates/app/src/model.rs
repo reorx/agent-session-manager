@@ -8,7 +8,7 @@ use std::sync::Arc;
 use agent_session_core::format::{fmt_datetime, fmt_time, fmt_tokens, fmt_usd};
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::cost::primary_model;
-use agent_session_core::model::{ModelUsage, Reader, SessionId, SessionSummary};
+use agent_session_core::model::{CodexSource, ModelUsage, Provider, Reader, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT};
 use agent_session_core::pricing::{context_window, display_name, normalize};
 use agent_session_core::session::{SessionKind, project_name};
 use agent_session_core::usage::{day_start_ms, usage_day};
@@ -16,16 +16,29 @@ use chrono::{Datelike, Days, Local, Months, NaiveDate};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+/// How a session was started, or what is left of it. Claude's four come first (their order is
+/// the Kind column's sort); Codex's interactive threads are `Cli` and its deleted ones `History`
+/// too, the other four are Codex's own (`session::codex_kind`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Cli,
     Sdk,
     Background,
     History,
+    /// A Codex thread another thread spawned.
+    Subagent,
+    /// `codex exec`.
+    Exec,
+    /// A Codex thread another client of Codex's app server started (`originator` says which).
+    AppServer,
+    /// A Codex thread nothing above fits.
+    Other,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Cli, Kind::Sdk, Kind::Background, Kind::History];
+    pub const ALL: [Kind; 8] = [Kind::Cli, Kind::Sdk, Kind::Background, Kind::History, Kind::Subagent, Kind::Exec, Kind::AppServer, Kind::Other];
+    /// The kinds the Kind dropdown always lists: Claude's.
+    pub const CLAUDE: [Kind; 4] = [Kind::Cli, Kind::Sdk, Kind::Background, Kind::History];
 
     /// Short name for the Kind filter (button value and menu rows).
     pub fn short(self) -> &'static str {
@@ -34,6 +47,10 @@ impl Kind {
             Kind::Sdk => "SDK",
             Kind::Background => "BG",
             Kind::History => "History",
+            Kind::Subagent => "Subagent",
+            Kind::Exec => "Exec",
+            Kind::AppServer => "App server",
+            Kind::Other => "Other",
         }
     }
 
@@ -43,9 +60,46 @@ impl Kind {
             Kind::Sdk => "SDK (Agent SDK)",
             Kind::Background => "BG (background)",
             Kind::History => "History (record cleaned up)",
+            Kind::Subagent => "Subagent (spawned by another thread)",
+            Kind::Exec => "Exec (codex exec)",
+            Kind::AppServer => "App server (started by another client)",
+            Kind::Other => "Other",
         }
     }
 }
+
+/// Which client's sessions the table and Usage show: both, or one (the Source filter).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Source {
+    #[default]
+    All,
+    Claude,
+    Codex,
+}
+
+impl Source {
+    pub const ALL: [Source; 3] = [Source::All, Source::Claude, Source::Codex];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::All => "All",
+            Source::Claude => "Claude",
+            Source::Codex => "Codex",
+        }
+    }
+
+    pub fn matches(self, provider: Provider) -> bool {
+        match self {
+            Source::All => true,
+            Source::Claude => provider == Provider::Claude,
+            Source::Codex => provider == Provider::Codex,
+        }
+    }
+}
+
+/// What the Project column and dropdown call the project of Codex threads whose working
+/// directory nobody knows (`model::UNKNOWN_PROJECT`).
+pub const UNKNOWN_PROJECT_NAME: &str = "Unknown project";
 
 /// Preview strings are flattened to one line and cut here (the reference script's `PROMPT_LINE_LEN`).
 const PREVIEW_CHARS: usize = 240;
@@ -145,6 +199,17 @@ pub struct SessionRow {
     pub first_prompt_full: SharedString,
     pub last_prompt_full: SharedString,
     pub last_message_full: SharedString,
+    /// Codex only: the thread's summary, what its actions work from (`actions::check`: the
+    /// resume command, the rollout found again). `None` for Claude's sessions.
+    pub codex: Option<Arc<SessionSummary>>,
+    /// Codex archived the thread: marked on its own, apart from Kind and source.
+    pub archived: bool,
+    /// Not an empty session (the Empty sessions toggle): Claude recorded a prompt; for Codex, a
+    /// prompt in `history.jsonl` or a first prompt (threads of `codex exec`, app-server clients
+    /// and subagents have theirs only in the state database).
+    pub has_input: bool,
+    /// Codex only: the Metadata tab's rows beyond the shared ones, label and value.
+    pub codex_meta: Vec<(&'static str, SharedString)>,
 }
 
 fn cut(text: &str, max_chars: usize) -> String {
@@ -266,13 +331,76 @@ impl Kind {
             SessionKind::Background => Kind::Background,
             SessionKind::Sdk => Kind::Sdk,
             SessionKind::Cli => Kind::Cli,
-            // Codex threads: the app lists none until cdx-p1-app gives them Kinds of their own
-            SessionKind::Subagent | SessionKind::Exec | SessionKind::AppServer | SessionKind::Other => Kind::Cli,
+            SessionKind::Subagent => Kind::Subagent,
+            SessionKind::Exec => Kind::Exec,
+            SessionKind::AppServer => Kind::AppServer,
+            SessionKind::Other => Kind::Other,
         }
     }
 }
 
+fn yes_no(on: bool) -> SharedString {
+    if on { "yes".into() } else { "no".into() }
+}
+
+/// Where a Codex row's facts came from (`CodexThread::facts_from`), said for the Metadata tab.
+fn facts_from(from: CodexSource) -> &'static str {
+    match from {
+        CodexSource::State => "Codex's state database",
+        CodexSource::Rollout => "its rollout file (the state database could not be read)",
+        CodexSource::Ledger => "ASM's Codex ledger (Codex deleted the thread)",
+        CodexSource::History => "history.jsonl only (ASM never saw the thread)",
+    }
+}
+
+/// The Metadata rows only a Codex thread has: where its facts came from, the raw values its
+/// Kind was worked out from, the client, git, agent and fork links, where its content is, and
+/// Codex's own token total, which no cost column shows (it is neither split nor priced).
+fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
+    let Some(t) = &s.codex else { return Vec::new() };
+    let raw = |v: &Option<String>| or_none(v.as_deref());
+    let holdings = s.locator().codex_holdings();
+    let rollout = match (&t.rollout, holdings.and_then(|h| h.rollout)) {
+        (Some(path), Some(RolloutForm::Compressed)) => format!("{} (compressed)", path.display()).into(),
+        (Some(path), _) => path.display().to_string().into(),
+        (None, _) => NONE.into(),
+    };
+    let tokens = t.tokens_used.map_or(NONE.into(), |n| SharedString::from(format!("{} (Codex's own total; not split or priced)", fmt_tokens(n))));
+    vec![
+        ("Source", "Codex".into()),
+        ("Facts from", facts_from(t.facts_from).into()),
+        ("Kind", SessionKind::of(s).as_str().into()),
+        ("source", raw(&t.source)),
+        ("originator", raw(&t.originator)),
+        ("thread_source", raw(&t.thread_source)),
+        ("Archived", yes_no(t.archived)),
+        ("Provider", raw(&t.model_provider)),
+        ("Effort", raw(&t.reasoning_effort)),
+        ("Git SHA", raw(&t.git_sha)),
+        ("Origin", raw(&t.git_origin_url)),
+        ("Agent", raw(&t.agent_nickname)),
+        ("Agent role", raw(&t.agent_role)),
+        ("Agent path", raw(&t.agent_path)),
+        ("Parent", raw(&t.parent_id)),
+        ("Forked from", raw(&t.forked_from)),
+        ("Rollout", rollout),
+        ("History DB", yes_no(t.in_history_db)),
+        ("Input history", yes_no(t.input_history)),
+        ("Codex tokens", tokens),
+        ("State updated", t.state_updated_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)).into())),
+    ]
+}
+
 impl SessionRow {
+    pub fn provider(&self) -> Provider {
+        self.session_id.provider()
+    }
+
+    /// A Codex thread (`codex` holds its summary).
+    pub fn is_codex(&self) -> bool {
+        self.provider() == Provider::Codex
+    }
+
     /// The row belongs to `project` as a filter names it: by project key, or by Claude's
     /// directory name, as a saved state from before projects were keyed by path names it. A
     /// directory name behind two paths covers both.
@@ -284,6 +412,14 @@ impl SessionRow {
         let short_id = if s.id_known { s.id.native().chars().take(8).collect() } else { "(unknown)".to_string() };
         let context_pct = s.context_ratio(catalog).map(|r| r as f32);
         let files = files_touched(s);
+        let codex = s.codex.is_some();
+        // P1 reads neither the usage nor the text of a Codex thread: what they would give is
+        // unknown, not 0 (the In / Hit / Out cells already say so without any input)
+        let unread = |known: SharedString| if codex { SharedString::from(NONE) } else { known };
+        let project = match s.project_key.as_str() {
+            UNKNOWN_PROJECT => UNKNOWN_PROJECT_NAME.to_string(),
+            _ => project_name(s),
+        };
         SessionRow {
             favorite: s.favorite,
             favorite_path: if s.favorite { s.file_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into() } else { NONE.into() },
@@ -293,7 +429,7 @@ impl SessionRow {
             short_id: short_id.into(),
             project_key: s.project_key.clone().into(),
             encoded_dir: s.encoded_dir.clone().map(Into::into),
-            project: project_name(s).into(),
+            project: project.into(),
             project_path: or_none(s.project_path.as_deref().or(s.cwd.as_deref())),
             transcript_path: s.locator().record_file().map(Path::to_path_buf),
             reader: s.locator().reader(),
@@ -308,7 +444,8 @@ impl SessionRow {
             started_full: s.started_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)).into()),
             updated_full: fmt_datetime(Some(s.updated_at)).into(),
             prompts: s.user_msg_count,
-            prompts_fmt: s.user_msg_count.to_string().into(),
+            // a Codex count is of history.jsonl's prompts only, which may have none of them
+            prompts_fmt: if codex && s.user_msg_count == 0 { NONE.into() } else { s.user_msg_count.to_string().into() },
             size: s.file_size.unwrap_or(0),
             size_fmt: format_size(s.file_size),
             cost: s.cost_usd,
@@ -317,7 +454,7 @@ impl SessionRow {
             context_pct,
             context_fmt: format_context(context_pct),
             context_detail: context_detail(s, catalog),
-            tokens_fmt: tokens_summary(s),
+            tokens_fmt: unread(tokens_summary(s)),
             input_tokens: s.input_tokens_total(),
             input_fmt: format_tokens(s.input_tokens_total(), s),
             output_tokens: s.tokens_out,
@@ -331,9 +468,9 @@ impl SessionRow {
             unpriced: s.unpriced_models.iter().cloned().collect::<Vec<_>>().join(", ").into(),
             branch: or_none(s.git_branch.as_deref()),
             tools: s.tool_use_count,
-            tools_fmt: s.tool_use_count.to_string().into(),
+            tools_fmt: unread(s.tool_use_count.to_string().into()),
             kind: Kind::of(s),
-            messages_fmt: (s.user_msg_count + s.assistant_msg_count).to_string().into(),
+            messages_fmt: unread((s.user_msg_count + s.assistant_msg_count).to_string().into()),
             duration_fmt: format_duration(s.duration_ms),
             models: if s.models.is_empty() { NONE.into() } else { s.models.iter().cloned().collect::<Vec<_>>().join(", ").into() },
             permission_mode: or_none(s.permission_mode.as_deref()),
@@ -346,6 +483,10 @@ impl SessionRow {
             first_prompt_full: detail_text(Some(&s.first_prompt)),
             last_prompt_full: detail_text(s.last_prompt.as_deref()),
             last_message_full: detail_text(s.last_message.as_deref()),
+            codex: codex.then(|| Arc::new(s.clone())),
+            archived: s.codex.as_ref().is_some_and(|t| t.archived),
+            has_input: s.user_msg_count > 0 || (codex && !s.first_prompt.trim().is_empty()),
+            codex_meta: codex_meta(s),
         }
     }
 }
@@ -471,41 +612,81 @@ pub struct KindSet {
     pub sdk: bool,
     pub bg: bool,
     pub history: bool,
+    pub subagent: bool,
+    pub exec: bool,
+    pub app_server: bool,
+    pub other: bool,
 }
 
 impl Default for KindSet {
     fn default() -> Self {
-        Self { cli: true, sdk: true, bg: true, history: true }
+        Self { cli: true, sdk: true, bg: true, history: true, subagent: true, exec: true, app_server: true, other: true }
     }
 }
 
 impl KindSet {
     pub fn contains(&self, kind: Kind) -> bool {
-        match kind {
-            Kind::Cli => self.cli,
-            Kind::Sdk => self.sdk,
-            Kind::Background => self.bg,
-            Kind::History => self.history,
-        }
+        *self.flag(kind)
     }
 
     pub fn toggle(&mut self, kind: Kind) {
+        let on = self.flag_mut(kind);
+        *on = !*on;
+    }
+
+    fn flag(&self, kind: Kind) -> &bool {
         match kind {
-            Kind::Cli => self.cli = !self.cli,
-            Kind::Sdk => self.sdk = !self.sdk,
-            Kind::Background => self.bg = !self.bg,
-            Kind::History => self.history = !self.history,
+            Kind::Cli => &self.cli,
+            Kind::Sdk => &self.sdk,
+            Kind::Background => &self.bg,
+            Kind::History => &self.history,
+            Kind::Subagent => &self.subagent,
+            Kind::Exec => &self.exec,
+            Kind::AppServer => &self.app_server,
+            Kind::Other => &self.other,
         }
     }
 
-    pub fn label(&self) -> String {
-        let on: Vec<&str> = Kind::ALL.iter().filter(|k| self.contains(**k)).map(|k| k.short()).collect();
+    fn flag_mut(&mut self, kind: Kind) -> &mut bool {
+        match kind {
+            Kind::Cli => &mut self.cli,
+            Kind::Sdk => &mut self.sdk,
+            Kind::Background => &mut self.bg,
+            Kind::History => &mut self.history,
+            Kind::Subagent => &mut self.subagent,
+            Kind::Exec => &mut self.exec,
+            Kind::AppServer => &mut self.app_server,
+            Kind::Other => &mut self.other,
+        }
+    }
+
+    /// The Kind button's value over the kinds the dropdown offers (`offered_kinds`): `All`,
+    /// `None`, or the short names of those on.
+    pub fn label(&self, offered: &[Kind]) -> String {
+        let on: Vec<&str> = offered.iter().filter(|k| self.contains(**k)).map(|k| k.short()).collect();
         match on.len() {
             0 => "None".into(),
-            n if n == Kind::ALL.len() => "All".into(),
+            n if n == offered.len() => "All".into(),
             _ => on.join(", "),
         }
     }
+}
+
+/// The kinds the Kind dropdown lists: Claude's four always, a Codex kind when some listed
+/// session has it or it is off (so it can be turned on again). With Claude's sessions only the
+/// dropdown is what it was before Codex.
+pub fn offered_kinds(kinds: &KindSet, counts: &[usize; Kind::ALL.len()]) -> Vec<Kind> {
+    Kind::ALL.into_iter().filter(|k| Kind::CLAUDE.contains(k) || counts[*k as usize] > 0 || !kinds.contains(*k)).collect()
+}
+
+/// Sessions per source as the Source dropdown counts them, indexed like `Source::ALL`.
+pub fn source_counts<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> [usize; Source::ALL.len()] {
+    let mut counts = [0; Source::ALL.len()];
+    for row in rows {
+        counts[0] += 1;
+        counts[if row.is_codex() { 2 } else { 1 }] += 1;
+    }
+    counts
 }
 
 /// Sessions per kind, indexed by `Kind as usize`.
@@ -655,6 +836,8 @@ pub struct Filter {
     /// picked. `matches` does not look at it: the table holds the sessions that had one
     /// (`SessionTableDelegate::set_active_ids`). Never saved.
     pub active: Option<ActiveRange>,
+    /// Which client's sessions show.
+    pub source: Source,
 }
 
 impl Filter {
@@ -666,6 +849,7 @@ impl Filter {
             && !self.hides(row)
             && self.model_ok(row)
             && self.kinds.contains(row.kind)
+            && self.source.matches(row.provider())
     }
 
     fn favorite_ok(&self, row: &SessionRow) -> bool {
@@ -687,7 +871,7 @@ impl Filter {
     }
 
     fn prompts_ok(&self, row: &SessionRow) -> bool {
-        self.show_empty || row.prompts > 0
+        self.show_empty || row.has_input
     }
 
     /// The Model pick lets `row` through. Under Active the pick is the calls' model and the
@@ -703,7 +887,7 @@ impl Filter {
 
     /// The filter that lets `row` through with as little changed as possible, and the names of
     /// what changed, in toolbar order: Updated → any time, Project → all, Kind → the row's kind
-    /// on, Model → all, Favorites only → off, Empty sessions → shown, Active → off. `calls`
+    /// on, Model → all, Source → all, Favorites only → off, Empty sessions → shown, Active → off. `calls`
     /// says what the row called in the Active days: nothing takes Active off (and the main
     /// model decides the Model pick again), other models than the pick take the pick off.
     /// Hidden projects stay hidden: the caller checks them first.
@@ -730,6 +914,10 @@ impl Filter {
         if model_off {
             out.model = None;
             names.push("Model");
+        }
+        if !self.source.matches(row.provider()) {
+            out.source = Source::All;
+            names.push("Source");
         }
         if !self.favorite_ok(row) {
             out.favorites_only = false;
@@ -896,6 +1084,38 @@ pub mod tests {
         s
     }
 
+    /// A Codex thread of the terminal client, working in `cwd` (`None`: not known), with one
+    /// prompt in `history.jsonl`, as the index reads it back.
+    pub fn codex_summary(native: &str, cwd: Option<&str>, updated_at: i64) -> SessionSummary {
+        let thread = agent_session_core::model::CodexThread {
+            source: Some("cli".into()),
+            originator: Some("codex-tui".into()),
+            thread_source: Some("user".into()),
+            input_history: true,
+            in_history_db: true,
+            ..Default::default()
+        };
+        let mut s = SessionSummary::codex(native, cwd, thread);
+        s.cwd = cwd.map(str::to_string);
+        s.first_prompt = format!("prompt of {native}");
+        s.user_msg_count = 1;
+        s.started_at = Some(updated_at - 1000);
+        s.updated_at = updated_at;
+        s
+    }
+
+    /// A thread Codex deleted, only its prompts left (`index/codex.rs::history_row`), never seen
+    /// by ASM: its project is not known.
+    pub fn codex_history_summary(native: &str, updated_at: i64) -> SessionSummary {
+        let mut s = codex_summary(native, None, updated_at);
+        let thread = s.codex.as_mut().unwrap();
+        thread.facts_from = CodexSource::History;
+        thread.resume_blocker = Some(agent_session_core::model::ResumeBlocker::Deleted);
+        thread.in_history_db = false;
+        s.origin = agent_session_core::model::Origin::History;
+        s
+    }
+
     pub fn row(id: &str, project_path: &str, updated_at: i64) -> Arc<SessionRow> {
         Arc::new(builtin_row(&summary(id, project_path, updated_at)))
     }
@@ -1015,7 +1235,21 @@ pub mod tests {
     }
 
     fn no_kinds() -> KindSet {
-        KindSet { cli: false, sdk: false, bg: false, history: false }
+        KindSet { cli: false, sdk: false, bg: false, history: false, subagent: false, exec: false, app_server: false, other: false }
+    }
+
+    /// A Codex thread whose raw fields give `kind`.
+    fn codex_kind_row(id: &str, kind: Kind) -> SessionSummary {
+        let mut s = codex_summary(id, Some("/p/alpha"), 10_000);
+        let t = s.codex.as_mut().unwrap();
+        match kind {
+            Kind::Subagent => t.thread_source = Some("subagent".into()),
+            Kind::Exec => t.originator = Some("codex_exec".into()),
+            Kind::AppServer => t.originator = Some("vibench_dispatcher".into()),
+            Kind::Other => t.originator = None,
+            _ => unreachable!(),
+        }
+        s
     }
 
     fn kind_row(id: &str, kind: Kind) -> Arc<SessionRow> {
@@ -1025,6 +1259,7 @@ pub mod tests {
             Kind::Sdk => s.entrypoint = Some("sdk-cli".into()),
             Kind::Background => s.is_background = true,
             Kind::History => s.transcript_missing = true,
+            Kind::Subagent | Kind::Exec | Kind::AppServer | Kind::Other => s = codex_kind_row(id, kind),
         }
         let row = builtin_row(&s);
         assert_eq!(row.kind, kind);
@@ -1039,9 +1274,10 @@ pub mod tests {
 
         let mut kinds = KindSet::default();
         kinds.toggle(Kind::History);
+        kinds.toggle(Kind::Exec);
         let no_history = Filter { kinds, ..Default::default() };
         let shown: Vec<&str> = rows.iter().filter(|r| no_history.matches(r)).map(|r| r.id.as_ref()).collect();
-        assert_eq!(shown, ["CLI", "SDK", "BG"]);
+        assert_eq!(shown, ["CLI", "SDK", "BG", "codex:Subagent", "codex:App server", "codex:Other"]);
 
         let none = Filter { kinds: no_kinds(), ..Default::default() };
         assert!(!rows.iter().any(|r| none.matches(r)), "nothing picked, nothing shown");
@@ -1063,23 +1299,149 @@ pub mod tests {
 
     #[test]
     fn the_kind_button_reads_all_none_or_the_short_names() {
+        let claude = &Kind::CLAUDE;
         let mut kinds = KindSet::default();
-        assert_eq!(kinds.label(), "All");
+        assert_eq!(kinds.label(claude), "All");
         kinds.toggle(Kind::Background);
         kinds.toggle(Kind::History);
-        assert_eq!(kinds.label(), "CLI, SDK");
+        assert_eq!(kinds.label(claude), "CLI, SDK");
         assert!(kinds.contains(Kind::Sdk) && !kinds.contains(Kind::History));
         kinds.toggle(Kind::History);
-        assert_eq!(kinds.label(), "CLI, SDK, History");
-        assert_eq!(no_kinds().label(), "None");
+        assert_eq!(kinds.label(claude), "CLI, SDK, History");
+        assert_eq!(no_kinds().label(claude), "None");
+        // over Codex's kinds too, once the dropdown offers them
+        let mut kinds = KindSet::default();
+        kinds.toggle(Kind::Exec);
+        assert_eq!(kinds.label(&Kind::ALL), "CLI, SDK, BG, History, Subagent, App server, Other");
+        assert_eq!(kinds.label(claude), "All", "a Codex kind off is not said where it is not offered");
+    }
+
+    #[test]
+    fn the_kind_dropdown_offers_codex_kinds_only_when_listed_or_turned_off() {
+        let claude_only = kind_counts([kind_row("a", Kind::Cli), kind_row("b", Kind::Sdk)].iter());
+        assert_eq!(offered_kinds(&KindSet::default(), &claude_only), Kind::CLAUDE, "Claude's data only: the dropdown is as before");
+        let mixed = kind_counts([kind_row("a", Kind::Cli), kind_row("x", Kind::Exec), kind_row("s", Kind::Subagent)].iter());
+        assert_eq!(offered_kinds(&KindSet::default(), &mixed), [Kind::Cli, Kind::Sdk, Kind::Background, Kind::History, Kind::Subagent, Kind::Exec]);
+        let mut off = KindSet::default();
+        off.toggle(Kind::Other);
+        assert_eq!(offered_kinds(&off, &claude_only), [Kind::Cli, Kind::Sdk, Kind::Background, Kind::History, Kind::Other], "a kind turned off stays to be turned on");
     }
 
     #[test]
     fn kinds_are_counted_per_kind() {
-        let rows = vec![kind_row("a", Kind::Cli), kind_row("b", Kind::History), kind_row("c", Kind::History), kind_row("d", Kind::Sdk)];
+        let rows = vec![kind_row("a", Kind::Cli), kind_row("b", Kind::History), kind_row("c", Kind::History), kind_row("d", Kind::Sdk), kind_row("e", Kind::AppServer)];
         let counts = kind_counts(rows.iter());
         let got: Vec<(&str, usize)> = Kind::ALL.iter().map(|k| (k.short(), counts[*k as usize])).collect();
-        assert_eq!(got, [("CLI", 1), ("SDK", 1), ("BG", 0), ("History", 2)]);
+        assert_eq!(got, [("CLI", 1), ("SDK", 1), ("BG", 0), ("History", 2), ("Subagent", 0), ("Exec", 0), ("App server", 1), ("Other", 0)]);
+    }
+
+    #[test]
+    fn a_codex_thread_has_its_own_kind_and_a_deleted_one_is_history() {
+        for kind in [Kind::Subagent, Kind::Exec, Kind::AppServer, Kind::Other] {
+            assert_eq!(Kind::of(&codex_kind_row("t", kind)), kind);
+        }
+        assert_eq!(Kind::of(&codex_summary("t", Some("/p/a"), 1)), Kind::Cli, "the terminal client is CLI, as Claude's");
+        assert_eq!(Kind::of(&codex_history_summary("h", 1)), Kind::History);
+    }
+
+    #[test]
+    fn the_source_filter_shows_both_by_default_and_one_when_picked() {
+        let claude = row("c", "/p/alpha", 10_000);
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some("/p/alpha"), 10_000)));
+        assert_eq!(codex.id, "codex:x");
+        assert!(Filter::default().matches(&claude) && Filter::default().matches(&codex));
+        let only = |source| Filter { source, ..Default::default() };
+        assert!(only(Source::Claude).matches(&claude) && !only(Source::Claude).matches(&codex));
+        assert!(!only(Source::Codex).matches(&claude) && only(Source::Codex).matches(&codex));
+        // the same project, by path, for both
+        let alpha = Filter { project: Some("/p/alpha".into()), ..Default::default() };
+        assert!(alpha.matches(&claude) && alpha.matches(&codex));
+        let counts = source_counts([&claude, &codex, &row("d", "/p/beta", 1)].into_iter());
+        assert_eq!(counts, [3, 2, 1], "All, Claude, Codex");
+    }
+
+    #[test]
+    fn a_hidden_project_hides_both_sources() {
+        let claude = row("c", "/p/alpha", 10_000);
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some("/p/alpha"), 10_000)));
+        let mut filter = Filter::default();
+        filter.hide_project("/p/alpha".into(), [&claude, &codex].into_iter());
+        assert!(!filter.matches(&claude) && !filter.matches(&codex));
+        assert!(!Filter { source: Source::Codex, ..filter.clone() }.matches(&codex));
+    }
+
+    #[test]
+    fn revealing_a_codex_row_from_usage_relaxes_the_source_pick() {
+        let codex = builtin_row(&codex_summary("x", Some("/p/alpha"), 10_000));
+        let filter = Filter { source: Source::Claude, ..Default::default() };
+        let (relaxed, names) = filter.relaxed_for(&codex, CallsInRange::Picked);
+        assert_eq!(names, ["Source"]);
+        assert_eq!(relaxed.source, Source::All);
+        assert!(relaxed.matches(&codex));
+    }
+
+    /// Codex's usage and text are not read yet (P1): what they would give is not known, so no
+    /// cell says `$0.00` or `0`, and the sort puts them with the other missing values.
+    #[test]
+    fn a_codex_row_shows_missing_usage_as_dashes_not_zeros() {
+        let mut s = codex_summary("x", Some("/p/alpha"), 10_000);
+        s.codex.as_mut().unwrap().tokens_used = Some(1_234_567);
+        let r = builtin_row(&s);
+        let cells = [&r.cost_fmt, &r.cc_cost_fmt, &r.context_fmt, &r.input_fmt, &r.cache_read_fmt, &r.cache_hit_fmt, &r.output_fmt, &r.tokens_fmt, &r.tools_fmt, &r.messages_fmt];
+        assert!(cells.iter().all(|c| c.as_ref() == "—"), "{cells:?}");
+        assert_eq!((r.cost, r.context_pct, r.cache_hit), (None, None, None), "sorted where missing values are");
+        // Codex's own token total is in Metadata only
+        let tokens: Vec<&SharedString> = r.codex_meta.iter().filter(|(label, _)| *label == "Codex tokens").map(|(_, v)| v).collect();
+        assert_eq!(tokens.len(), 1);
+        assert!(tokens[0].starts_with("1.2M"), "{tokens:?}");
+        // a Claude row keeps its zeros
+        assert_eq!(builtin_row(&summary("c", "/p/a", 1)).tools_fmt, "0");
+    }
+
+    #[test]
+    fn a_codex_prompt_count_history_jsonl_lacks_is_a_dash_and_the_thread_is_not_empty() {
+        let mut s = codex_summary("x", Some("/p/alpha"), 10_000);
+        s.user_msg_count = 0;
+        s.codex.as_mut().unwrap().originator = Some("codex_exec".into());
+        let r = Arc::new(builtin_row(&s));
+        assert_eq!(r.prompts_fmt, "—");
+        assert!(Filter::default().matches(&r), "its first prompt is in the state database: not an empty session");
+        s.first_prompt.clear();
+        let none = Arc::new(builtin_row(&s));
+        assert!(!Filter::default().matches(&none) && Filter { show_empty: true, ..Default::default() }.matches(&none));
+    }
+
+    #[test]
+    fn a_codex_row_carries_its_metadata_with_the_raw_kind_fields_and_where_its_facts_came_from() {
+        let mut s = codex_summary("019a0001-c0de-7000-8000-000000000001", Some("/p/alpha"), 10_000);
+        let t = s.codex.as_mut().unwrap();
+        t.source = Some(r#"{"subagent":{"thread_spawn":{}}}"#.into());
+        t.thread_source = Some("subagent".into());
+        t.archived = true;
+        t.parent_id = Some("019a0002".into());
+        t.reasoning_effort = Some("high".into());
+        let r = builtin_row(&s);
+        let meta: HashMap<&str, &str> = r.codex_meta.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        assert_eq!(meta["Source"], "Codex");
+        assert_eq!(meta["Facts from"], "Codex's state database");
+        assert_eq!(meta["Kind"], "subagent");
+        assert_eq!(meta["source"], r#"{"subagent":{"thread_spawn":{}}}"#);
+        assert_eq!((meta["originator"], meta["thread_source"]), ("codex-tui", "subagent"));
+        assert_eq!((meta["Archived"], meta["Parent"], meta["Effort"]), ("yes", "019a0002", "high"));
+        assert!(r.archived && r.kind == Kind::Subagent, "archived is marked apart from the kind");
+        assert_eq!(r.short_id, "019a0001", "the short id is of the native id");
+        assert!(builtin_row(&summary("c", "/p/a", 1)).codex_meta.is_empty());
+    }
+
+    #[test]
+    fn a_thread_nobody_knows_the_folder_of_is_in_the_unknown_project_by_a_readable_name() {
+        let r = Arc::new(builtin_row(&codex_history_summary("h", 10_000)));
+        assert_eq!(r.project_key, UNKNOWN_PROJECT);
+        assert_eq!(r.project, UNKNOWN_PROJECT_NAME);
+        assert_eq!(r.project_path, "—");
+        assert!(Filter::default().matches(&r), "not hidden");
+        let entries = project_entries([&r].into_iter());
+        assert_eq!((entries[0].key.as_ref(), entries[0].name.as_ref()), (UNKNOWN_PROJECT, UNKNOWN_PROJECT_NAME));
     }
 
     #[test]
@@ -1484,7 +1846,7 @@ pub mod tests {
         }
 
         // the kind turned on is the row's: the other kinds stay as they were
-        let mut sdk_only = KindSet { cli: false, sdk: true, bg: false, history: false };
+        let mut sdk_only = KindSet { sdk: true, ..no_kinds() };
         let (relaxed, _) = relax(&Filter { kinds: sdk_only, ..base.clone() }, &r, Picked);
         sdk_only.cli = true;
         assert_eq!(relaxed.kinds, sdk_only);
