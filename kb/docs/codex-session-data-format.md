@@ -85,7 +85,7 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 
 **标题**：`threads.name` > `session_index.jsonl` 的名字 > 客户端标题（只在它不等于首条消息时）；都没有时界面按首条输入显示；连首条输入都没有的子线程用昵称。标题是 `session_index.jsonl` 给的名字时，`CodexThread::named_in_index` 为真，用来判断这个家目录是否有过名字（§5）。冻结副本里这样的行是 0 个：有名字的线程，名字都已在 `threads.name` 里。首条输入取 `first_user_message`，没有时取 `history.jsonl` 的第一条。末条输入和输入条数来自 `history.jsonl`。
 
-**时间**：开始 = `created_at_ms`；更新 = `recency_at_ms`（没有时 `updated_at`）。不是日期的值按不知道处理：0、负数、9999 年以后，以及乘 1000 会溢出的秒数（`codex::date_ms`）。毫秒列不是日期时退回秒列。`history.jsonl` 里时间不是日期的行照样算它线程的一条输入，只是时间不知道：排在已知时间的输入之后，不参与开始、更新时间。所以输入全都没有日期的线程照样有行。解析不了的行才跳过。降级行（只有 rollout）的更新时间取线程活动的证据：最后一条输入、首行的创建时间，两者取较晚。两者都没有就是不知道（`updated_at = 0`），不用文件修改时间，因为压缩、复制、迁移 rollout 都会改它。历史行取账本记下的时间与最后一条输入的较晚者。
+**时间**：开始 = `created_at_ms`；更新 = `recency_at_ms`（没有时 `updated_at`）。不是日期的值按不知道处理：0、负数、9999 年以后，以及乘 1000 会溢出的秒数（`codex::date_ms`）。毫秒列不是日期时退回秒列。`history.jsonl` 里时间不是日期的行照样算它线程的一条输入，只是时间不知道：排在已知时间的输入之后，不参与开始、更新时间。时间字段单独降级：越界的整数、超出 i64 的整数、小数、字符串、没有这个字段，都算不知道（`side::HistoryLine::ts` 按任意 JSON 读）。所以输入全都没有日期的线程照样有行。只有解析不了的行（不是 JSON 对象，`session_id` 缺失、为空或不是字符串，`text` 不是字符串）才跳过。降级行（只有 rollout）的更新时间取线程活动的证据：最后一条输入、首行的创建时间，两者取较晚。两者都没有就是不知道（`updated_at = 0`），不用文件修改时间，因为压缩、复制、迁移 rollout 都会改它。历史行取账本记下的时间与最后一条输入的较晚者。
 
 **Kind**（`session::codex_kind`，按序第一个成立的）：
 
@@ -119,6 +119,11 @@ fork 还带 `forked_from_ordinal_exclusive`、`history_base`。子线程与 fork
 - 指纹：行按这次建出的样子（`SessionSummary` 的 JSON）算 FNV-1a 64，存 `codex_threads.fingerprint`。指纹不变、读首行的 rollout 也不变的行不写、不发事件。在事务里和索引当时的行比，不和 `prepare` 读到的比，因为中间可能有别的扫描写过。指纹含 rollout 大小，所以正在写的线程每次扫描都会重写一次。
 - rollout 首行：`codex_threads.meta_path` 记首行事实读自哪个 rollout。它与这次定位到的相同就不重读；读失败（文件刚建、首行还没写完、文件损坏）时为空，下次扫描再读，直到读到为止。所以增量扫描和重建得到的 fork 关系一样。
 - 状态库被锁（busy），或 Codex 根解析不了（上层目录不可进入，`CodexState::Unreachable`）：Codex 行这次一律不动（`CodexState::Locked` / `Unreachable`）。根解析不了时 Claude 照常扫描，索引里记的 `codex_root` 也不动；等根能解析了照常比对，换了根仍然拒绝。
+- Codex 根不存在（`NoRoot`）或解析不了时，不打开 Codex 账本：只有 Claude 的扫描不会因为别的进程锁着这个账本而失败。
+- Codex 账本被别的进程锁住，等满 5 s 还拿不到：
+  - 读计数或读账本时（扫描开始读 Codex 前；一个进程第一次打开账本时，要拿一次写锁核对版本、建表）：和状态库被锁一样记 `Locked`，Codex 行一律不动。
+  - 只在记账本时（长期开着账本的进程，读得到、写不进）：这次读到的 Codex 行照写进索引，账本这次不记（`CodexScanReport::ledger_locked`）。下一次扫描把账本与它读到的比，差的照样记上。
+  - 两种情况 Claude 部分都照常提交。
 - 状态库缺失或读不了：只从 rollout 首行补索引里还没有的线程（`CodexState::Degraded`），已有的行不改不删。
 - 名字分三种情况：
   - 读到了名字。

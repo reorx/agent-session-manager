@@ -20,7 +20,10 @@ pub struct Prompt {
 #[derive(Deserialize)]
 struct HistoryLine {
     session_id: String,
-    ts: i64,
+    /// Unix seconds. Taken as JSON of any type: one that is no i64 (wider, a fraction, a string,
+    /// none) is a time not known, not a line to drop.
+    #[serde(default)]
+    ts: serde_json::Value,
     #[serde(default)]
     text: String,
 }
@@ -34,8 +37,8 @@ struct IndexLine {
 
 /// The prompts of `history.jsonl` by thread, oldest first, those of no known time last (in the
 /// file's order); `None` when there is no such file (whether that says anything is the caller's
-/// to decide). Lines that do not parse are skipped; a line whose time is no date still counts for
-/// its thread, with no time.
+/// to decide). Lines that do not parse, or name no thread, are skipped; a line whose time is no
+/// date (out of range, or no i64 at all) still counts for its thread, with no time.
 pub fn read_history(path: &Path) -> Result<Option<HashMap<String, Vec<Prompt>>>> {
     let Some(bytes) = read_if_there(path)? else { return Ok(None) };
     let mut out: HashMap<String, Vec<Prompt>> = HashMap::new();
@@ -44,7 +47,8 @@ pub fn read_history(path: &Path) -> Result<Option<HashMap<String, Vec<Prompt>>>>
         if row.session_id.is_empty() {
             continue;
         }
-        out.entry(row.session_id).or_default().push(Prompt { ts: super::date_ms_of_secs(row.ts), text: row.text });
+        let ts = row.ts.as_i64().and_then(super::date_ms_of_secs);
+        out.entry(row.session_id).or_default().push(Prompt { ts, text: row.text });
     }
     for prompts in out.values_mut() {
         prompts.sort_by_key(|p| p.ts.unwrap_or(i64::MAX));
@@ -113,7 +117,12 @@ mod tests {
                 "not json\n",
                 r#"{"session_id":"b","ts":5,"text":"b"}"#, "\n",
                 r#"{"session_id":"c","ts":9223372036854775807,"text":"no date"}"#, "\n",
-                r#"{"session_id":"c","ts":-5,"text":"no date either"}"#, "\n"
+                r#"{"session_id":"c","ts":-5,"text":"no date either"}"#, "\n",
+                r#"{"session_id":"d","ts":9223372036854775808,"text":"wider than i64"}"#, "\n",
+                r#"{"session_id":"d","ts":1789900200.5,"text":"a fraction"}"#, "\n",
+                r#"{"session_id":"d","ts":"1789900200","text":"a string"}"#, "\n",
+                r#"{"session_id":"d","text":"no time"}"#, "\n",
+                r#"{"ts":10,"text":"no thread"}"#, "\n"
             ),
         )
         .unwrap();
@@ -121,7 +130,9 @@ mod tests {
         assert_eq!(by["a"].iter().map(|p| (p.ts, p.text.as_str())).collect::<Vec<_>>(), [(Some(10_000), "first"), (Some(20_000), "second")]);
         let c: Vec<_> = by["c"].iter().map(|p| (p.ts, p.text.as_str())).collect();
         assert_eq!(c, [(None, "no date"), (None, "no date either")], "a time out of range is not known; the prompt counts");
-        assert_eq!(by.len(), 3, "{by:?}");
+        let d: Vec<_> = by["d"].iter().map(|p| (p.ts, p.text.as_str())).collect();
+        assert_eq!(d, [(None, "wider than i64"), (None, "a fraction"), (None, "a string"), (None, "no time")], "nor is a time of another type");
+        assert_eq!(by.len(), 4, "{by:?}");
         assert_eq!(read_history(&tmp.path().join("none")).unwrap(), None);
     }
 }

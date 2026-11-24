@@ -6,8 +6,11 @@
 //!   still has (Codex deleted it; ASM's Codex ledger gives back what it knew of it);
 //! - a row is rewritten only when what it was built from changed (`codex_threads.fingerprint`):
 //!   a rename, new activity, the rollout compressed or archived (same row, new location);
-//! - what a scan could not read leaves the rows as they are. A state database held locked, or a
-//!   Codex home out of reach, changes no row; a state database missing or unreadable adds the
+//! - what a scan could not read leaves the rows as they are, and Claude's part of the scan goes
+//!   on. A state database or ASM's Codex ledger held locked, or a Codex home out of reach, changes
+//!   no row (with no Codex home the ledger is not even opened); a ledger held locked only when the
+//!   scan comes to record in it leaves the record to the next scan; a state database missing or
+//!   unreadable adds the
 //!   threads the index lacks from their rollouts' first lines and changes nothing else; a names
 //!   file or a `history.jsonl` that could not be read, or is gone from a home the index has names
 //!   or prompts from, leaves each row the name or the prompts it had. Only a scan that read both
@@ -53,7 +56,9 @@ pub enum CodexState {
     /// read, no row changed. Claude's part of the scan goes on as usual, and the index still
     /// refuses another Codex home once this one can be reached again.
     Unreachable(String),
-    /// Codex held it locked past the wait: no row changed; the next scan catches up.
+    /// Codex held its state database locked past the wait, or another process (an `asm`, the
+    /// app, a reader of the file) held ASM's Codex ledger: no row changed; Claude's part of the
+    /// scan goes on, and the next scan catches up.
     Locked,
     /// Missing or unreadable (why): the threads the index lacked were added from their rollouts'
     /// first lines; no other row changed.
@@ -78,6 +83,9 @@ pub struct CodexScanReport {
     /// Another scan, of this index or another one beside it, recorded in the Codex ledger after
     /// this one began reading: this one recorded nothing there (its rows were written).
     pub ledger_superseded: bool,
+    /// Another process held the Codex ledger locked past the wait when this scan came to record
+    /// in it: nothing recorded there (its rows were written); the next scan records what it reads.
+    pub ledger_locked: bool,
     pub elapsed: Duration,
 }
 
@@ -212,23 +220,32 @@ impl Inputs<'_> {
 /// records it.
 pub(super) fn prepare(dir: &CodexDir, db: &Db, root: String) -> Result<Prepared> {
     let started = Instant::now();
+    // nothing of Codex to read, so nothing of the Codex ledger to read either: another process
+    // holding the ledger locked has no say in a Claude-only scan
+    if !dir.root().is_dir() {
+        return Ok(Prepared::nothing_read(Some(root), CodexState::NoRoot, started));
+    }
     // before any of Codex's files is read (`write` compares them)
-    let counts = Counts { index: codex_version(db)?, ledger: db.codex_ledger_observed()? };
+    let ledger_count = match db.codex_ledger_observed() {
+        Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), CodexState::Locked, started)),
+        result => result?,
+    };
+    let counts = Counts { index: codex_version(db)?, ledger: ledger_count };
     // the rows a rebuild kept are of another home: this scan starts from none (`settle_rebuild`)
     let other_home = db.meta(CODEX_ROOT_BEFORE_REBUILD)?.is_some_and(|before| before != root);
     let stored = match other_home {
         true => HashMap::new(),
         false => db.codex_rows()?,
     };
-    if !dir.root().is_dir() {
-        return Ok(Prepared::nothing_read(Some(root), CodexState::NoRoot, started));
-    }
     let (db_dir, _) = dir.db_dir();
     let state = match read_state_db(&db_dir) {
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), CodexState::Locked, started)),
         result => result,
     };
-    let ledger = db.codex_ledger_threads()?;
+    let ledger = match db.codex_ledger_threads() {
+        Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), CodexState::Locked, started)),
+        result => result?,
+    };
     let had_prompts = stored.values().any(|s| s.thread.input_history);
     let prompts = match read_history(&dir.history_file()) {
         Ok(Some(prompts)) => Some(prompts),
@@ -607,7 +624,8 @@ fn relate(rows: &mut [SessionSummary], inputs: &Inputs) {
 /// Write what `prepare` read (inside the scan's write transaction); hands out every row written.
 /// Nothing of Codex when another scan wrote this index's Codex rows since `prepare` began
 /// (`superseded`); the rows but no Codex ledger record when another scan recorded there
-/// (`ledger_superseded`). Rows are compared with the index as it is now.
+/// (`ledger_superseded`), or another process held the ledger locked past the wait
+/// (`ledger_locked`). Rows are compared with the index as it is now.
 pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<CodexScanReport> {
     let mut report = p.report;
     let Some(counts) = p.counts else {
@@ -672,7 +690,12 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
     }
     db.set_meta(CODEX_VERSION, &(counts.index + 1).to_string())?;
     if let Some(read_before) = counts.ledger {
-        report.ledger_superseded = !db.record_codex_threads(&ledger_rows, read_before)?;
+        match db.record_codex_threads(&ledger_rows, read_before) {
+            Ok(recorded) => report.ledger_superseded = !recorded,
+            // another process held it past the wait: the next scan records what it reads
+            Err(e) if is_busy(&e) => report.ledger_locked = true,
+            Err(e) => return Err(e),
+        }
     }
     report.elapsed = p.started.elapsed();
     Ok(report)

@@ -1397,6 +1397,143 @@ fn a_thread_whose_prompt_times_are_out_of_range_keeps_its_row_and_prompts() {
     assert_claude_unchanged(&db, &b.sb);
 }
 
+/// Each `history.jsonl` line of thread `native` with its `ts` replaced (`None`: taken out), the
+/// JSON number written as it is.
+fn set_prompt_times(b: &Both, native: &str, ts: Option<&str>) {
+    let history = b.root().join("history.jsonl");
+    let lines: Vec<String> = std::fs::read_to_string(&history)
+        .unwrap()
+        .lines()
+        .map(|line| match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) if v["session_id"] == native => {
+                let text = serde_json::to_string(&v["text"]).unwrap();
+                match ts {
+                    Some(ts) => format!(r#"{{"session_id":"{native}","ts":{ts},"text":{text}}}"#),
+                    None => format!(r#"{{"session_id":"{native}","text":{text}}}"#),
+                }
+            }
+            _ => line.to_string(),
+        })
+        .collect();
+    std::fs::write(&history, lines.join("\n") + "\n").unwrap();
+}
+
+/// A prompt time that is no whole number Codex could have written (past what i64 holds, a
+/// fraction, a string, none at all) is a time not known, like one out of range: the line still
+/// counts for its thread, which keeps its row, its prompts and their count, in a scan after one
+/// that read the times and in a first scan alike.
+#[test]
+fn a_prompt_time_of_another_type_or_too_wide_is_not_known_and_the_prompt_counts() {
+    for ts in [Some("9223372036854775808"), Some("1789900200.5"), Some(r#""1789900200""#), None] {
+        let b = Both::new();
+        let mut db = b.open();
+        b.scan(&mut db);
+        let before = row(&db, &h_gone());
+        set_prompt_times(&b, &h_gone(), ts);
+        let report = b.scan(&mut db).codex.unwrap();
+        assert_eq!((report.state, report.removed), (CodexState::Read, 0), "{ts:?}");
+        let mut first = Db::open(&b.sb.tmp.path().join("first-scan.sqlite")).unwrap();
+        b.indexer().scan(&mut first, &mut |_| {}).unwrap();
+        for (scan, db) in [("after one that read the times", &db), ("first", &first)] {
+            let s = db.session(&SessionId::codex(h_gone())).unwrap().unwrap_or_else(|| panic!("{ts:?}, {scan} scan: no row"));
+            assert_eq!(
+                (s.origin, s.first_prompt.as_str(), s.last_prompt.as_deref(), s.user_msg_count, s.started_at, s.updated_at),
+                (Origin::History, before.first_prompt.as_str(), before.last_prompt.as_deref(), 2, None, 0),
+                "{ts:?}, {scan} scan"
+            );
+        }
+    }
+}
+
+// ---- ASM's Codex ledger held locked by another process ------------------------------------------
+
+/// Another connection holding ASM's Codex ledger beside `index` (made if need be) in a
+/// transaction for as long as it lives: `BEGIN EXCLUSIVE` keeps readers out of a new one (it is
+/// in rollback-journal mode) and writers out of one already in WAL mode.
+fn hold_codex_ledger(index: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(agent_session_core::claude::paths::codex_ledger_path(index)).unwrap();
+    conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    conn
+}
+
+/// With no Codex home there is nothing of Codex to read, nor its ledger: another process holding
+/// the ledger locked stops neither `asm`'s first build of a Claude index nor a refresh of it.
+#[test]
+fn with_no_codex_home_a_locked_codex_ledger_stops_no_claude_scan() {
+    let sb = sandbox();
+    let index = sb.tmp.path().join("index/index.sqlite");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    let no_home = sb.tmp.path().join("no-codex");
+    let _held = hold_codex_ledger(&index);
+    for scan in ["first build", "refresh"] {
+        let out = asm_with(&sb, &no_home, &index).arg("index").timeout(std::time::Duration::from_secs(30)).output().unwrap();
+        assert!(out.status.success(), "{scan}: {}", String::from_utf8_lossy(&out.stderr));
+        let db = Db::open_read_only(&index).unwrap();
+        assert_eq!(rows_of(&db, Provider::Claude), claude_only(&sb), "{scan}");
+        assert!(rows_of(&db, Provider::Codex).is_empty(), "{scan}");
+    }
+}
+
+/// A Codex ledger another process holds locked past the wait, when a scan reads it: the Codex
+/// part reports it locked and leaves every Codex row as it was, in a first build and in a
+/// refresh; Claude's part goes on. The scan after the lock is gone reads Codex as usual.
+#[test]
+fn a_codex_ledger_locked_when_a_scan_reads_it_leaves_the_codex_rows_and_not_claude_s() {
+    let b = Both::new();
+    let index = b.sb.db_path();
+    {
+        let _held = hold_codex_ledger(&index);
+        let mut db = b.open();
+        let report = b.indexer().scan(&mut db, &mut |_| {}).expect("the first build goes on");
+        assert_eq!(report.codex.unwrap().state, CodexState::Locked);
+        assert!(rows_of(&db, Provider::Codex).is_empty());
+        assert_claude_unchanged(&db, &b.sb);
+    }
+    let mut db = b.open();
+    assert_eq!(b.scan(&mut db).codex.unwrap().state, CodexState::Read);
+    let rows = rows_of(&db, Provider::Codex);
+    assert_eq!(rows.len(), STATE_THREADS + 1);
+    rename(&b, &c_cli(), "Renamed while locked");
+    {
+        let _held = hold_codex_ledger(&index);
+        // a process of its own, opening the ledger anew (`asm`, or the app started again)
+        let mut again = b.open();
+        let report = b.indexer().scan(&mut again, &mut |_| {}).expect("the refresh goes on");
+        assert_eq!(report.codex.unwrap().state, CodexState::Locked);
+        assert_eq!(rows_of(&again, Provider::Codex), rows, "no Codex row changed");
+        assert_claude_unchanged(&again, &b.sb);
+    }
+    b.scan(&mut db);
+    assert_eq!(row(&db, &c_cli()).display_title(), "Renamed while locked");
+}
+
+/// A Codex ledger another process holds locked past the wait only when the scan records in it
+/// (a long-lived index has it open already): the scan writes the Codex rows it read and Claude's
+/// part, and records nothing in the ledger; the next scan records what it reads.
+#[test]
+fn a_codex_ledger_locked_when_a_scan_records_in_it_leaves_it_to_the_next_scan() {
+    let b = Both::new();
+    let index = b.sb.db_path();
+    let mut db = b.open();
+    b.scan(&mut db);
+    let ledger = db.codex_ledger_threads().unwrap();
+    rename(&b, &c_cli(), "Renamed while locked");
+    {
+        let _held = hold_codex_ledger(&index);
+        let report = b.indexer().scan(&mut db, &mut |_| {}).expect("the scan goes on");
+        let codex = report.codex.unwrap();
+        assert_eq!((codex.state.clone(), codex.written), (CodexState::Read, 1), "{codex:?}");
+        assert_eq!(row(&db, &c_cli()).display_title(), "Renamed while locked");
+        assert_claude_unchanged(&db, &b.sb);
+    }
+    assert_eq!(db.codex_ledger_threads().unwrap(), ledger, "nothing recorded under the lock");
+    b.scan(&mut db);
+    assert_eq!(db.codex_ledger_threads().unwrap()[&c_cli()].title.as_deref(), Some("Renamed while locked"));
+    codex_delete(&b, &c_cli());
+    b.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(row(&db, &c_cli()).display_title(), "Renamed while locked");
+}
+
 // ---- the CLI answers from Claude's sessions only in this phase -----------------------------------
 
 fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
