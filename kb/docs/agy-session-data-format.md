@@ -127,7 +127,9 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 ### 6.3 行的事实与增量
 
-- 回合数 = `USER_INPUT` 条数；首末 prompt = 第一条 / 最后一条有文字的输入；`last_message` = 最后一条有文字的回复；`assistant_msg_count` = 有文字的回复条数；工具计数 = 调用按名字计；`files_touched` = 成功的 `edit_file` / `write_file` 的 `args.Path`（失败、还在后台跑、没等到结果的不算，不从命令文本猜路径）；`models` = 回复的 `model`。
+- 回合数 = `USER_INPUT` 条数；首末 prompt = 第一条 / 最后一条有文字的输入；工具计数 = 调用按名字计；`files_touched` = 成功的 `edit_file` / `write_file` 的 `args.Path`（失败、还在后台跑、没等到结果的不算，不从命令文本猜路径）；`models` = `PLANNER_RESPONSE` 的 `model`。
+- `last_message` = 最后一条有文字的 `PLANNER_RESPONSE` 的 `content`，**包括带调用的进度文字**；`assistant_msg_count` = 有文字的 `PLANNER_RESPONSE` 条数（回复和进度文字都算）。回合卡里这段文字是回合的回复还是一个进度步骤，要看它带不带调用、之后还有没有别的步骤；`last_message` 不分这两种。所以一个停在「进度文字 + 调用」的回合（agent 还在干活，或日志到此为止），`last_message` 是那段进度文字，回合卡却没有回复。这和 Claude 的 `last_message`（最后一条 assistant 文字）口径一致。冻结副本 31 份日志里两者都相同。
+- 行的事实由 `LogFacts::line` 逐条累加，不从回合卡推出：回合卡不在两次扫描之间保存，而行的事实要能从读取位置接着读。两边按同样的规则各算一遍，由差分测试保证一致（`index/agy_transcript.rs` 的测试）：每份 fixture 日志，以及用固定种子从 fixture 记录随机拼成的日志，在随机位置（含行中间）切开、接着读。每读一段，回合数、首末 prompt、`last_message`、`assistant_msg_count`、工具计数、`files_touched` 都要等于这一刻文件内容读成的回合卡算出的值。改其中一边的规则，另一边要一起改。
 - 读取位置存在 `agy_transcripts`（`session_id`、`path`、`size`、`mtime_ns`、`inode`、`indexed_offset`、`carry`）。`carry` 是读取位置前 4 KB 的 FNV-1a 和到此为止的事实（含还在等结果的调用及其要写的文件），所以分几次读完与一次读完得到同样的行和事实（测试在每个行尾与每行中间切开比较）。
 - 大小和修改时间都没变的日志不打开。变了：同一个文件（inode 相同）、不短于读取位置、读取位置前 4 KB 也没变，就从读取位置接着读、追加行；否则（被截短、改写、换成另一个文件）从头读、整份替换。没有新的完整行时只更新读取位置。
 - 行的事实在指纹之前写入，日志变了的行才重写；`messages` 行在同一写事务里、会话行之后写。行没有日志了（被删除）就清掉它的 `messages` 行和读取位置。

@@ -2411,7 +2411,7 @@ def agy_request(
 def agy_conv_rich_lines(media_uri: str) -> list:
     """Every record form of a `transcript_full.jsonl` (agy 1.x, `conversation-search.md` §1):
     four turns (one only wrappers), system messages before the first input, mid-turn and between
-    turns, parallel calls, failed / background / media results, an API error the turn goes on
+    turns, parallel calls, failed / background (a command and an edit) / media results, an API error the turn goes on
     after and one it ends on, a record of an unknown type, a result no call waits for, a field
     of another type, a broken line, a call left without its result at the end."""
     at = lambda s: f'2026-11-20T10:{s // 60:02d}:{s % 60:02d}Z'
@@ -2566,7 +2566,12 @@ def agy_conv_rich_lines(media_uri: str) -> list:
                 {
                     'name': 'run_command',
                     'args': {'CommandLine': 'cargo build --release', 'toolSummary': 'Build in background'},
-                }
+                },
+                # an edit still running in the background: no file touched yet
+                {
+                    'name': 'edit_file',
+                    'args': {'Path': f'{ALPHA}/Cargo.toml', 'Target': '[features]', 'Replacement': '[features]\nfast = []'},
+                },
             ],
         },
         {
@@ -2580,13 +2585,21 @@ def agy_conv_rich_lines(media_uri: str) -> list:
         {
             'step_index': 15,
             'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'RUNNING',
+            'created_at': at(22),
+            'content': 'Tool is running as a background task',
+        },
+        {
+            'step_index': 16,
+            'source': 'SYSTEM',
             'type': 'ERROR_MESSAGE',
             'status': 'DONE',
             'created_at': at(23),
             'error': 'API error (attempt 1): 503 overloaded',
         },
         {
-            'step_index': 16,
+            'step_index': 17,
             'source': 'MODEL',
             'type': 'PLANNER_RESPONSE',
             'status': 'DONE',
@@ -2604,7 +2617,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             ],
         },
         {
-            'step_index': 17,
+            'step_index': 18,
             'source': 'SYSTEM',
             'type': 'GENERIC',
             'status': 'DONE',
@@ -2613,7 +2626,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             'media': [{'mime_type': 'image/png', 'uri': media_uri}],
         },
         {
-            'step_index': 18,
+            'step_index': 19,
             'source': 'SYSTEM',
             'type': 'CHECKPOINT',
             'status': 'DONE',
@@ -2621,7 +2634,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             'content': 'Checkpoint saved',
         },
         {
-            'step_index': 19,
+            'step_index': 20,
             'source': 'SYSTEM',
             'type': 'GENERIC',
             'status': 'DONE',
@@ -2629,7 +2642,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             'content': 'orphan output',
         },
         {
-            'step_index': 20,
+            'step_index': 21,
             'source': 'MODEL',
             'type': 'PLANNER_RESPONSE',
             'status': 'DONE',
@@ -2640,7 +2653,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
         },
         'not json {',
         {
-            'step_index': 21,
+            'step_index': 22,
             'source': 'USER_EXPLICIT',
             'type': 'USER_INPUT',
             'status': 'DONE',
@@ -2648,7 +2661,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             'content': 'Ship it',
         },
         {
-            'step_index': 22,
+            'step_index': 23,
             'source': 'MODEL',
             'type': 'PLANNER_RESPONSE',
             'status': 'DONE',
@@ -2660,7 +2673,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             ],
         },
         {
-            'step_index': 23,
+            'step_index': 24,
             'source': 'SYSTEM',
             'type': 'GENERIC',
             'status': 'DONE',
@@ -2668,7 +2681,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             'content': 'Sunny',
         },
         {
-            'step_index': 24,
+            'step_index': 25,
             'source': 'SYSTEM',
             'type': 'ERROR_MESSAGE',
             'status': 'DONE',
@@ -2676,7 +2689,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             'error': 'API error (attempt 3): quota exceeded',
         },
         {
-            'step_index': 25,
+            'step_index': 26,
             'source': 'USER_EXPLICIT',
             'type': 'USER_INPUT',
             'status': 'DONE',
@@ -2684,7 +2697,7 @@ def agy_conv_rich_lines(media_uri: str) -> list:
             'content': agy_request('', metadata='The current local time is: 2026-11-20T10:00:50+00:00.'),
         },
         {
-            'step_index': 26,
+            'step_index': 27,
             'source': 'MODEL',
             'type': 'PLANNER_RESPONSE',
             'status': 'DONE',
@@ -2729,7 +2742,7 @@ def agy_conv_main():
 
     rows = [
         # agy's summary of it, not what the user typed: the log's input is the first prompt
-        row(c_rich, 'Parser work (auto title)', '2026-11-20T10:00:00Z', step_count=27),
+        row(c_rich, 'Parser work (auto title)', '2026-11-20T10:00:00Z', step_count=28),
         row(c_sub, '', '2026-11-20T10:00:05Z', agent_name='self', parent_conversation_id=c_rich, nesting_depth=1),
         row(c_partial, 'Partial log', '2026-11-21T09:00:00Z', status='CASCADE_RUN_STATUS_RUNNING', not_fully_idle=1),
         row(c_empty, 'Typed before the log', '2026-11-21T09:30:00Z', step_count=0),
@@ -2753,7 +2766,7 @@ def agy_conv_main():
         return path
 
     # a path of the agy root it was written in, as agy writes it (the file is not needed)
-    media = f'file:///Users/me/.gemini/antigravity-cli/brain/{c_rich}/.system_generated/logs/media/step_17_media_0.png'
+    media = f'file:///Users/me/.gemini/antigravity-cli/brain/{c_rich}/.system_generated/logs/media/step_18_media_0.png'
     log(c_rich, agy_conv_rich_lines(media))
     log(
         c_sub,
@@ -3260,6 +3273,21 @@ def agy_main():
     print(f'wrote {AGY_MINIMAL_OUT}')
 
 
+def keep_empty_dirs(root: Path):
+    """Put a `.gitkeep` in every empty directory under `root`: git carries no empty directory, and
+    a fresh checkout (the release CI) would lack one a test needs (`agy/brain/<id>` of a
+    conversation without a log, an empty `annotations/`). A directory with its own `.gitignore`
+    (a tool's cache) is skipped. `agy_sessions.rs::the_fixtures_have_no_empty_directory_…`."""
+    if (root / '.gitignore').exists():
+        return
+    children = list(root.iterdir())
+    if not children:
+        (root / '.gitkeep').write_bytes(b'')
+    for child in children:
+        if child.is_dir() and not child.is_symlink():
+            keep_empty_dirs(child)
+
+
 if __name__ == '__main__':
     main()
     codex_main()
@@ -3276,3 +3304,4 @@ if __name__ == '__main__':
     write_jsonl(OUT.parent / 'iterations.jsonl', iteration_rows())
 
     write_jsonl(OUT.parent / 'cache_store.jsonl', cache_store_rows())
+    keep_empty_dirs(OUT.parent)

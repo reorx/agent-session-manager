@@ -576,6 +576,31 @@ fn missing_history_and_annotations_preserve_existing_rows_and_zero_time_falls_ba
     assert_eq!(row(&db, &a_empty()).updated_at, brain_mtime);
 }
 
+/// git carries no empty directory: a fixture directory a test needs (`brain/<id>` of a
+/// conversation without a log, an empty `annotations/`) is missing from a fresh checkout, as in
+/// the release CI, unless the generator puts a file in it (`.gitkeep`). A directory with its own
+/// `.gitignore` (a tool's cache) is no part of the fixtures.
+#[test]
+fn the_fixtures_have_no_empty_directory_a_fresh_checkout_would_lack() {
+    fn empty_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if dir.join(".gitignore").exists() {
+            return;
+        }
+        let entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        if entries.is_empty() {
+            out.push(dir.to_path_buf());
+        }
+        for entry in entries {
+            if entry.file_type().unwrap().is_dir() {
+                empty_dirs(&entry.path(), out);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    empty_dirs(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"), &mut found);
+    assert!(found.is_empty(), "empty fixture directories (gen_fixtures.py should put a .gitkeep in them): {found:#?}");
+}
+
 // ---- S3: agy_resume_command & ResumeBlocker -----------------------------------------------------
 
 #[test]

@@ -23,7 +23,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::AgyDir;
-use super::transcript::{Line, LineKind, Pending, ToolCallRecord, complete_lines, tool_arg};
+use super::transcript::{Line, LineKind, Pending, ToolCallRecord, complete_lines, tool_arg, written_file};
 use crate::claude::conversation::{ENTRY_CHARS, INPUT_FIELD_CHARS, RESULT_CHARS};
 use crate::model::{
     ConvItem, Conversation, HistoryPrompt, Marked, Reply, Step, StepKind, ToolCall, ToolResult, TranscriptExport, Turn, TurnEnd, Unreadable,
@@ -162,12 +162,19 @@ struct ToolStep {
     call: bool,
     /// Whose text its output is, for the search options (`read_conversation_scoped`).
     role: MatchRole,
+    /// The file the call writes when it succeeds (`transcript::written_file`), and whether its
+    /// result came while it still ran in the background: what the index counts as a file touched
+    /// (`index::agy_transcript`'s differential test reads them off the cards).
+    #[cfg_attr(not(test), allow(dead_code))]
+    writes: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    background: bool,
 }
 
 impl ToolStep {
     fn record(name: &str, text: String, failed: bool, role: MatchRole) -> ToolStep {
         let arg = text.lines().next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-        ToolStep { name: name.to_string(), arg, input: Vec::new(), output: Some(text), failed, call: false, role }
+        ToolStep { name: name.to_string(), arg, input: Vec::new(), output: Some(text), failed, call: false, role, writes: None, background: false }
     }
 }
 
@@ -217,7 +224,17 @@ impl Builder {
                 let card = self.out.cards.len() - 1;
                 let mut waiting = Vec::with_capacity(calls.len());
                 for call in calls {
-                    let step = ToolStep { name: call.name.clone(), arg: tool_arg(call), input: tool_input(call), output: None, failed: false, call: true, role: MatchRole::Tool };
+                    let step = ToolStep {
+                        name: call.name.clone(),
+                        arg: tool_arg(call),
+                        input: tool_input(call),
+                        output: None,
+                        failed: false,
+                        call: true,
+                        role: MatchRole::Tool,
+                        writes: written_file(call),
+                        background: false,
+                    };
                     waiting.push((card, self.push(ts, CardStepKind::Tool(step))));
                 }
                 self.pending.planner(waiting);
@@ -229,6 +246,7 @@ impl Builder {
                     if let CardStepKind::Tool(tool) = &mut card.steps[step].kind {
                         tool.output = Some(line.result_text());
                         tool.failed = line.failed();
+                        tool.background = line.running();
                     }
                     if ts.is_some() {
                         card.last_ts = ts.max(card.last_ts);
@@ -442,4 +460,62 @@ fn render_transcript(id: &str, a: &Assembled) -> TranscriptExport {
     }
     text.push_str("</transcript>\n");
     TranscriptExport { text, skipped_lines: a.skipped, tool_hits_hidden: 0 }
+}
+
+/// What the cards of a log say of the facts the index keeps of it (`index::agy_transcript::LogFacts`,
+/// which follows the log record by record on its own so that a scan can read on from a mark):
+/// the numbered turns and their first and last prompts with text; the last text of a response
+/// (a card's reply, or the progress text of a response with calls); the responses with text; the
+/// calls by tool name; the files of edits and writes whose result came, did not fail and was not
+/// still running in the background.
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardFacts {
+    pub turns: u32,
+    pub first_prompt: Option<String>,
+    pub last_prompt: Option<String>,
+    pub last_message: Option<String>,
+    pub replies: u32,
+    pub tools: BTreeMap<String, u32>,
+    pub files: std::collections::BTreeSet<String>,
+}
+
+#[cfg(test)]
+pub(crate) fn card_facts(bytes: &[u8]) -> CardFacts {
+    let mut f = CardFacts::default();
+    for card in assemble(bytes).cards {
+        if card.number.is_some() {
+            f.turns += 1;
+            if !card.prompt.is_empty() {
+                f.first_prompt.get_or_insert_with(|| card.prompt.clone());
+                f.last_prompt = Some(card.prompt.clone());
+            }
+        }
+        for step in &card.steps {
+            match &step.kind {
+                CardStepKind::Text(text) => {
+                    f.replies += 1;
+                    f.last_message = Some(text.clone());
+                }
+                CardStepKind::Thinking(_) => {}
+                CardStepKind::Tool(tool) if tool.call => {
+                    *f.tools.entry(tool.name.clone()).or_default() += 1;
+                    if let Some(file) = &tool.writes
+                        && tool.output.is_some()
+                        && !tool.failed
+                        && !tool.background
+                    {
+                        f.files.insert(file.clone());
+                    }
+                }
+                CardStepKind::Tool(_) => {}
+            }
+        }
+        // a reply is the card's last response: it comes after every step
+        if let Some((_, text)) = &card.reply {
+            f.replies += 1;
+            f.last_message = Some(text.clone());
+        }
+    }
+    f
 }

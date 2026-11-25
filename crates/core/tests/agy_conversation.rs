@@ -178,8 +178,9 @@ fn cards_follow_the_log_record_by_record() {
         [
             "text:Building first.".to_string(),
             "tool:run_command=Build in background -> Tool is running as a background task".into(),
+            format!("tool:edit_file={ALPHA}/Cargo.toml -> Tool is running as a background task"),
             format!("tool:{ERROR_STEP}=API error (attempt 1): 503 overloaded -> ERR API error (attempt 1): 503 overloaded"),
-            format!("tool:edit_file={ALPHA}/tests/parse.rs -> Edited\n[image/png: step_17_media_0.png]"),
+            format!("tool:edit_file={ALPHA}/tests/parse.rs -> Edited\n[image/png: step_18_media_0.png]"),
             "tool:CHECKPOINT=Checkpoint saved -> Checkpoint saved".into(),
             format!("tool:{RESULT_STEP}=orphan output -> orphan output"),
             "thinking:Tests pass now".into(),
@@ -220,7 +221,7 @@ fn the_export_is_the_numbered_turns_of_the_cards() {
          <turn-summary>\nCalled edit_file 1 time, read_file 1 time, run_command 1 time, write_file 1 time.\n</turn-summary>\n\
          <agent>\nFixed: the parser now handles empty input.\n</agent>\n\n\
          <user>\nNow add tests for <b>empty</b> input\n</user>\n\n\
-         <turn-summary>\nCalled edit_file 1 time, run_command 1 time.\n</turn-summary>\n\
+         <turn-summary>\nCalled edit_file 2 times, run_command 1 time.\n</turn-summary>\n\
          <agent>\nTests added.\n</agent>\n\n\
          <user>\nShip it\n</user>\n\n\
          <turn-summary>\nCalled mcp_weather_get_weather 1 time, search_web 1 time.\n</turn-summary>\n\
@@ -286,15 +287,18 @@ fn the_index_counts_the_turns_the_cards_number_and_previews_their_prompts() {
     let last_reply = turns(&conv).iter().rev().find_map(|t| t.reply.as_ref()).map(|r| r.text.text.clone());
     assert_eq!(s.last_message, last_reply);
     assert_eq!(s.assistant_msg_count, 4, "responses with text");
-    assert_eq!(s.tool_use_count, 9);
+    assert_eq!(s.tool_use_count, 10);
     let tools: BTreeMap<String, u32> =
-        [("edit_file", 2), ("mcp_weather_get_weather", 1), ("read_file", 1), ("run_command", 3), ("search_web", 1), ("write_file", 1)]
+        [("edit_file", 3), ("mcp_weather_get_weather", 1), ("read_file", 1), ("run_command", 3), ("search_web", 1), ("write_file", 1)]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect();
     assert_eq!(s.tool_counts, tools);
     let files: BTreeSet<String> = [format!("{ALPHA}/src/parse_new.rs"), format!("{ALPHA}/tests/parse.rs")].into_iter().collect();
     assert_eq!(s.files_touched, files, "only edits and writes that succeeded");
+    // the edit of Cargo.toml was still running in the background when its result was written:
+    // agy reports its end later in a system message, which says nothing of a file
+    assert!(!s.files_touched.contains(&format!("{ALPHA}/Cargo.toml")), "a background edit touched no file yet");
     assert_eq!(s.models, ["gemini-3-flash", "gemini-3-pro"].into_iter().map(String::from).collect());
     assert_eq!(s.file_size, Some(std::fs::metadata(c.log(&id)).unwrap().len()));
 

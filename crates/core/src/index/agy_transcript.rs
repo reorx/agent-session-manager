@@ -12,6 +12,13 @@
 //! - The facts the scan has not finished with (calls still waiting for a result, which decide
 //!   whether an edit touched its file) are carried in the mark, so reading on gives what a whole
 //!   read gives (tests `agy_conversation.rs`).
+//! - `LogFacts::line` keeps the facts the cards show (`agy::conversation`'s `Builder::line`) on
+//!   its own, record by record, because the cards are not carried from scan to scan: a
+//!   `USER_INPUT` is a turn; a `PLANNER_RESPONSE`'s text is a response (the card's reply or its
+//!   progress text) and its calls wait in a `Pending` the same way; a `GENERIC` answers the
+//!   oldest waiting call. A rule changed on one side is changed on the other: the differential
+//!   test below compares the two on every fixture log and on random ones, read on from random
+//!   places.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
@@ -322,4 +329,139 @@ fn write_mark(db: &Db, id: &SessionId, mark: &LogMark) -> Result<()> {
             serde_json::to_string(&mark.carry)?
         ])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agy::conversation::{CardFacts, card_facts};
+
+    /// SplitMix64: random cuts and logs that are the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn shared(f: &LogFacts) -> CardFacts {
+        CardFacts {
+            turns: f.prompts,
+            first_prompt: f.first_prompt.clone(),
+            last_prompt: f.last_prompt.clone(),
+            last_message: f.last_message.clone(),
+            replies: f.replies,
+            tools: f.tools.clone(),
+            files: f.files.clone(),
+        }
+    }
+
+    /// Every conversation log of the fixture agy roots (`gen_fixtures.py`).
+    fn fixture_logs() -> Vec<(String, Vec<u8>)> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut out = Vec::new();
+        for root in std::fs::read_dir(&fixtures).unwrap().map(|e| e.unwrap().path()) {
+            let Ok(brain) = std::fs::read_dir(root.join("brain")) else { continue };
+            for conv in brain.map(|e| e.unwrap().path()) {
+                for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+                    let log = conv.join(".system_generated/logs").join(name);
+                    if let Ok(bytes) = std::fs::read(&log) {
+                        out.push((log.strip_prefix(&fixtures).unwrap().display().to_string(), bytes));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// `bytes` written in pieces that end at `cuts` (the last one at the end), each piece read on
+    /// by `read` from the mark the one before left, the carry stored as JSON the way the index
+    /// stores it. After each piece the facts are the cards' of what the file has so far.
+    fn grow(dir: &Path, what: &str, bytes: &[u8], cuts: &[usize]) {
+        let path = dir.join("transcript_full.jsonl");
+        std::fs::write(&path, b"").unwrap();
+        let (mut mark, mut at): (Option<LogMark>, usize) = (None, 0);
+        for &cut in cuts {
+            std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&bytes[at..cut]).unwrap();
+            at = cut;
+            let read = read(&path, mark.as_ref()).unwrap();
+            match read.update {
+                Some(LogUpdate::Replace { mark: m, .. } | LogUpdate::Append { mark: m, .. } | LogUpdate::Mark(m)) => mark = Some(m),
+                Some(LogUpdate::Clear) => unreachable!("a read never clears"),
+                None => {}
+            }
+            if let Some(m) = &mut mark {
+                m.carry = serde_json::from_str(&serde_json::to_string(&m.carry).unwrap()).unwrap();
+            }
+            assert_eq!(shared(&read.facts), card_facts(&bytes[..cut]), "{what}, read on to {cut} of {} (cuts {cuts:?})", bytes.len());
+        }
+    }
+
+    /// Up to `n` random places in `len` bytes, in order, then the end.
+    fn random_cuts(rng: &mut Rng, len: usize, n: usize) -> Vec<usize> {
+        let mut cuts: Vec<usize> = (0..rng.below(n + 1)).map(|_| rng.below(len.max(1))).collect();
+        cuts.push(len);
+        cuts.sort();
+        cuts.dedup();
+        cuts
+    }
+
+    use std::io::Write;
+
+    #[test]
+    fn the_row_facts_are_the_cards_facts_for_every_fixture_log_read_on_from_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = fixture_logs();
+        assert!(logs.len() >= 8, "the fixture logs: {:?}", logs.iter().map(|(n, _)| n).collect::<Vec<_>>());
+        let mut rng = Rng(0x5eed_a9e1);
+        for (name, bytes) in &logs {
+            // read whole, then on from every line end, then from random places (mid-line too)
+            grow(dir.path(), name, bytes, &[bytes.len()]);
+            let ends: Vec<usize> = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1).chain([bytes.len()]).collect();
+            grow(dir.path(), name, bytes, &{
+                let mut e = ends.clone();
+                e.dedup();
+                e
+            });
+            for _ in 0..30 {
+                grow(dir.path(), name, bytes, &random_cuts(&mut rng, bytes.len(), 6));
+            }
+        }
+    }
+
+    /// Logs no fixture has: records of every fixture log in a random order (an edit's result
+    /// before its call, a system message or an error between a call and its result, a turn that
+    /// begins while calls wait, the same record twice), with an unfinished line now and then.
+    #[test]
+    fn the_row_facts_are_the_cards_facts_for_random_logs_read_on_from_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let records: Vec<Vec<u8>> = fixture_logs()
+            .iter()
+            .flat_map(|(_, bytes)| bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec).collect::<Vec<_>>())
+            .collect();
+        let mut rng = Rng(0xa9e_d1ff);
+        for round in 0..400 {
+            let mut log = Vec::new();
+            for _ in 0..1 + rng.below(40) {
+                log.extend_from_slice(&records[rng.below(records.len())]);
+                log.push(b'\n');
+            }
+            if rng.below(4) == 0 {
+                let unfinished = &records[rng.below(records.len())];
+                log.extend_from_slice(&unfinished[..rng.below(unfinished.len())]);
+            }
+            let cuts = random_cuts(&mut rng, log.len(), 5);
+            grow(dir.path(), &format!("random log {round}"), &log, &cuts);
+        }
+    }
 }
