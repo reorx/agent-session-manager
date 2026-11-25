@@ -38,7 +38,8 @@ use crate::model::{
 // 21: Codex cache context boundaries in the rollout carry.
 // 22: Codex thread rollbacks also reset the cache comparison baseline.
 // 23: Antigravity CLI conversations (agy_sessions).
-pub const SCHEMA_VERSION: i32 = 23;
+// 24: Antigravity CLI transcript prompt-count cache (size + mtime_ns) in agy_sessions.
+pub const SCHEMA_VERSION: i32 = 24;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -62,11 +63,21 @@ pub struct CodexStored {
     pub meta_path: Option<PathBuf>,
 }
 
+/// Cached `USER_INPUT` prompt count for an agy transcript file, keyed by path + size + mtime_ns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgyTranscriptCache {
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub prompts: u32,
+}
+
 /// What the index has of an Antigravity CLI row besides its session columns (`agy_sessions`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgyStored {
     pub fingerprint: String,
     pub session: AgySession,
+    pub transcript: Option<AgyTranscriptCache>,
 }
 
 /// rusqlite's own default, kept for `Db::open`.
@@ -1490,30 +1501,79 @@ impl Db {
 
     /// What the index has of every agy row besides its session columns, by native id.
     pub fn agy_rows(&self) -> Result<HashMap<String, AgyStored>> {
-        let mut stmt = self.conn.prepare_cached("SELECT session_id, fingerprint, data FROM agy_sessions")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT session_id, fingerprint, data, transcript_path, transcript_size, transcript_mtime_ns, transcript_prompts FROM agy_sessions",
+        )?;
         let mut out = HashMap::new();
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<u32>>(6)?,
+            ))
         })?;
         for row in rows {
-            let (key, fingerprint, data) = row?;
+            let (key, fingerprint, data, t_path, t_size, t_mtime_ns, t_prompts) = row?;
             let id = SessionId::from_row_key(&key);
             let session = serde_json::from_str(&data).unwrap_or_default();
-            out.insert(id.native().to_string(), AgyStored { fingerprint, session });
+            let transcript = match (t_path, t_size, t_mtime_ns, t_prompts) {
+                (Some(path), Some(size), Some(mtime_ns), Some(prompts)) if size >= 0 => {
+                    Some(AgyTranscriptCache { path: PathBuf::from(path), size: size as u64, mtime_ns, prompts })
+                }
+                _ => None,
+            };
+            out.insert(id.native().to_string(), AgyStored { fingerprint, session, transcript });
         }
         Ok(out)
     }
 
-    /// Write an agy row in project `project_id`, with its facts and fingerprint.
-    pub fn upsert_agy_session(&self, s: &SessionSummary, project_id: i64, fingerprint: &str) -> Result<()> {
+    /// Write an agy row in project `project_id`, with its facts, fingerprint, and transcript prompt cache.
+    pub fn upsert_agy_session(
+        &self,
+        s: &SessionSummary,
+        project_id: i64,
+        fingerprint: &str,
+        transcript: Option<&AgyTranscriptCache>,
+    ) -> Result<()> {
         self.upsert_session(s, project_id)?;
         let data = serde_json::to_string(&s.agy.clone().unwrap_or_default())?;
+        let t_path = transcript.map(|t| t.path.to_string_lossy().into_owned());
+        let t_size = transcript.map(|t| t.size as i64);
+        let t_mtime_ns = transcript.map(|t| t.mtime_ns);
+        let t_prompts = transcript.map(|t| t.prompts);
         self.conn
             .prepare_cached(
-                "INSERT INTO agy_sessions (session_id, fingerprint, data) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET fingerprint = excluded.fingerprint, data = excluded.data",
+                "INSERT INTO agy_sessions (session_id, fingerprint, data, transcript_path, transcript_size, transcript_mtime_ns, transcript_prompts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    fingerprint = excluded.fingerprint,
+                    data = excluded.data,
+                    transcript_path = excluded.transcript_path,
+                    transcript_size = excluded.transcript_size,
+                    transcript_mtime_ns = excluded.transcript_mtime_ns,
+                    transcript_prompts = excluded.transcript_prompts",
             )?
-            .execute(params![s.id.row_key(), fingerprint, data])?;
+            .execute(params![s.id.row_key(), fingerprint, data, t_path, t_size, t_mtime_ns, t_prompts])?;
+        Ok(())
+    }
+
+    /// Refresh only the transcript prompt-count cache metadata (e.g. mtime changed without changing count).
+    pub fn update_agy_transcript_cache(&self, id: &SessionId, transcript: Option<&AgyTranscriptCache>) -> Result<()> {
+        let t_path = transcript.map(|t| t.path.to_string_lossy().into_owned());
+        let t_size = transcript.map(|t| t.size as i64);
+        let t_mtime_ns = transcript.map(|t| t.mtime_ns);
+        let t_prompts = transcript.map(|t| t.prompts);
+        self.conn
+            .prepare_cached(
+                "UPDATE agy_sessions
+                 SET transcript_path = ?2, transcript_size = ?3, transcript_mtime_ns = ?4, transcript_prompts = ?5
+                 WHERE session_id = ?1",
+            )?
+            .execute(params![id.row_key(), t_path, t_size, t_mtime_ns, t_prompts])?;
         Ok(())
     }
 
@@ -1522,9 +1582,9 @@ impl Db {
         Ok(self.conn.execute("DELETE FROM sessions WHERE provider = 'agy'", [])?)
     }
 
-    /// Every conversation ASM's agy ledger has; none without one.
-    pub fn agy_ledger_conversations(&self) -> Result<HashMap<String, LedgerConversation>> {
-        Ok(self.with_agy_ledger(AgyLedger::conversations)?.unwrap_or_default())
+    /// Every conversation ASM's agy ledger has for `source_root`; none without a ledger.
+    pub fn agy_ledger_conversations(&self, source_root: &str) -> Result<HashMap<String, LedgerConversation>> {
+        Ok(self.with_agy_ledger(|ledger| ledger.conversations_for_root(source_root))?.unwrap_or_default())
     }
 
     /// How many scans have recorded in ASM's agy ledger (`AgyLedger::observed`); `None` without one.

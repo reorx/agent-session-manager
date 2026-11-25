@@ -14,19 +14,20 @@
 //!   from `history.jsonl` do not get rows.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 
-use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, Db, ListFilter, is_busy};
+use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, AgyTranscriptCache, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
 use crate::agy::AgyDir;
 use crate::agy::ledger::LedgerConversation;
-use crate::agy::side::{Prompt, read_annotations, read_history};
+use crate::agy::side::{Prompt, count_user_inputs, read_annotations, read_history};
 use crate::agy::store::{self, SummaryRead, SummaryRow};
 use crate::model::{
     AgySession, AgySource, Origin, Provider, ResumeBlocker, SessionId, SessionSummary, UNKNOWN_PROJECT,
+    agy_resume_blocker_of,
 };
 
 /// What a scan could make of agy's summary database.
@@ -60,6 +61,10 @@ pub struct AgyScanReport {
     pub written: usize,
     /// Rows removed.
     pub removed: usize,
+    /// Individual fields in `conversation_summaries.db` degraded due to invalid UTF-8 or type mismatch.
+    pub degraded_fields: usize,
+    /// Transcript files actually opened and scanned for `USER_INPUT` prompt counts (unchanged files are skipped).
+    pub transcripts_counted: usize,
     /// Another scan wrote this index's agy rows (or a rebuild emptied it) after `prepare` began.
     pub superseded: bool,
     /// Another scan recorded in `usage-ledger-agy.sqlite` after `prepare` began.
@@ -89,6 +94,7 @@ pub(super) struct Prepared {
     counts: Option<Counts>,
     root: Option<String>,
     rows: Vec<SessionSummary>,
+    transcript_caches: HashMap<String, AgyTranscriptCache>,
     /// Rows whose title was preserved because `annotations/` could not be read: ledger keeps its own.
     titles_unread: HashSet<String>,
     authoritative: bool,
@@ -104,6 +110,7 @@ impl Prepared {
             counts: None,
             root,
             rows: Vec::new(),
+            transcript_caches: HashMap::new(),
             titles_unread: HashSet::new(),
             authoritative: false,
             only_new: false,
@@ -114,7 +121,6 @@ impl Prepared {
 
 struct Inputs<'a> {
     dir: &'a AgyDir,
-    root: &'a str,
     /// Follow-up prompts from `history.jsonl`; `None` if unreadable or unexpectedly absent.
     prompts: Option<HashMap<String, Vec<Prompt>>>,
     /// Titles from `annotations/*.pbtxt`; `None` if unreadable or unexpectedly absent.
@@ -122,6 +128,7 @@ struct Inputs<'a> {
     /// Existing agy rows from the index, loaded only when side files could not be read.
     known: HashMap<String, SessionSummary>,
     stored: &'a HashMap<String, AgyStored>,
+    /// Conversations from `usage-ledger-agy.sqlite` already scoped to the current canonical root.
     ledger: &'a HashMap<String, LedgerConversation>,
 }
 
@@ -198,7 +205,7 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), AgyState::Locked, started)),
         result => result,
     };
-    let ledger = match db.agy_ledger_conversations() {
+    let ledger = match db.agy_ledger_conversations(&root) {
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), AgyState::Locked, started)),
         result => result?,
     };
@@ -209,7 +216,7 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         _ => None,
     };
     let had_annotations = stored.values().any(|s| s.session.annotated_title)
-        || ledger.values().any(|l| l.source_root.as_deref().is_none_or(|r| r == root) && l.facts.annotated_title);
+        || ledger.values().any(|l| l.facts.annotated_title);
     let annotations = match read_annotations(&dir.annotations_dir()) {
         Ok(Some(ann)) => Some(ann),
         Ok(None) if !had_annotations => Some(HashMap::new()),
@@ -222,10 +229,13 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         }
         false => HashMap::new(),
     };
-    let inputs = Inputs { dir, root: &root, prompts, annotations, known, stored: &stored, ledger: &ledger };
-    let (built, state) = match state {
-        Ok(read) => (rows_from_summaries(read, &inputs), AgyState::Read),
-        Err(e) => (rows_from_transcripts(&inputs), AgyState::Degraded(format!("{e:#}"))),
+    let inputs = Inputs { dir, prompts, annotations, known, stored: &stored, ledger: &ledger };
+    let (built, state, degraded_fields) = match state {
+        Ok(read) => {
+            let degraded = read.degraded_fields;
+            (rows_from_summaries(read, &inputs), AgyState::Read, degraded)
+        }
+        Err(e) => (rows_from_transcripts(&inputs), AgyState::Degraded(format!("{e:#}")), 0),
     };
     let authoritative = state == AgyState::Read && inputs.prompts.is_some();
     let only_new = state != AgyState::Read;
@@ -235,12 +245,15 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
             state,
             conversations: built.conversations,
             history_only: built.history_only,
+            degraded_fields,
+            transcripts_counted: built.transcripts_counted,
             ..Default::default()
         },
         read: started.elapsed(),
         counts: Some(counts),
         root: Some(root),
         rows: built.rows,
+        transcript_caches: built.transcript_caches,
         titles_unread: built.titles_unread,
         authoritative,
         only_new,
@@ -262,15 +275,23 @@ fn read_summary_db(path: &Path) -> Result<SummaryRead> {
 
 struct Built {
     rows: Vec<SessionSummary>,
+    transcript_caches: HashMap<String, AgyTranscriptCache>,
     titles_unread: HashSet<String>,
     conversations: usize,
     history_only: usize,
+    transcripts_counted: usize,
 }
 
 fn rows_from_summaries(read: SummaryRead, inputs: &Inputs) -> Built {
     let mut rows = Vec::with_capacity(read.conversations.len());
+    let mut transcript_caches = HashMap::new();
+    let mut transcripts_counted = 0usize;
     for c in &read.conversations {
-        rows.push(summary_row(c, &read.parents, inputs));
+        let (row, cache) = summary_row(c, &read.parents, inputs, &mut transcripts_counted);
+        if let Some(cache) = cache {
+            transcript_caches.insert(c.id.clone(), cache);
+        }
+        rows.push(row);
     }
     let titles_unread = match inputs.annotations {
         Some(_) => HashSet::new(),
@@ -278,11 +299,60 @@ fn rows_from_summaries(read: SummaryRead, inputs: &Inputs) -> Built {
     };
     let in_db: HashSet<&str> = read.conversations.iter().map(|c| c.id.as_str()).collect();
     let history_only = add_deleted_rows(&mut rows, inputs, |id| !in_db.contains(id));
-    relate(&mut rows);
-    Built { rows, titles_unread, conversations: read.conversations.len(), history_only }
+    relate(&mut rows, inputs.dir);
+    Built {
+        rows,
+        transcript_caches,
+        titles_unread,
+        conversations: read.conversations.len(),
+        history_only,
+        transcripts_counted,
+    }
 }
 
-fn summary_row(c: &SummaryRow, parents: &HashMap<String, String>, inputs: &Inputs) -> SessionSummary {
+fn resolve_transcript_prompts(
+    id: &str,
+    path: &Path,
+    stored: &HashMap<String, AgyStored>,
+    counted: &mut usize,
+) -> (Option<u32>, Option<AgyTranscriptCache>, Option<u64>) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (None, None, None);
+    };
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_nanos()).ok());
+    if let Some(mtime_ns) = mtime_ns {
+        if let Some(cached) = stored.get(id).and_then(|s| s.transcript.as_ref()) {
+            if cached.path == path && cached.size == size && cached.mtime_ns == mtime_ns {
+                return (Some(cached.prompts), Some(cached.clone()), Some(size));
+            }
+        }
+    }
+    match count_user_inputs(path) {
+        Ok(prompts) => {
+            *counted += 1;
+            let cache = mtime_ns.map(|mtime_ns| AgyTranscriptCache {
+                path: path.to_path_buf(),
+                size,
+                mtime_ns,
+                prompts,
+            });
+            (Some(prompts), cache, Some(size))
+        }
+        Err(_) => (None, None, Some(size)),
+    }
+}
+
+fn summary_row(
+    c: &SummaryRow,
+    parents: &HashMap<String, String>,
+    inputs: &Inputs,
+    transcripts_counted: &mut usize,
+) -> (SessionSummary, Option<AgyTranscriptCache>) {
     let prompts = inputs.prompt_facts(&c.id);
     let transcript_path = inputs.dir.locate_transcript(&c.id);
     let has_conv_db = inputs.dir.has_conv_db(&c.id);
@@ -297,6 +367,19 @@ fn summary_row(c: &SummaryRow, parents: &HashMap<String, String>, inputs: &Input
     };
     let annotated_title = ann_title.is_some();
     let title = db_title.or(ann_title);
+
+    let (transcript_prompts, transcript_cache, file_size) = match transcript_path.as_deref() {
+        Some(path) => resolve_transcript_prompts(&c.id, path, inputs.stored, transcripts_counted),
+        None => (None, None, None),
+    };
+    let user_msg_count = transcript_prompts.unwrap_or_else(|| {
+        inputs
+            .ledger
+            .get(&c.id)
+            .map(|l| l.user_msg_count)
+            .unwrap_or(0)
+            .max(prompts.count)
+    });
 
     let first_prompt = non_empty(&c.preview).or(prompts.first).unwrap_or_default();
     let started_at = c.raw.created_ms.or(c.last_user_input_ms).or(c.last_modified_ms).or(prompts.first_at);
@@ -333,23 +416,24 @@ fn summary_row(c: &SummaryRow, parents: &HashMap<String, String>, inputs: &Input
     s.title = title;
     s.first_prompt = first_prompt;
     s.last_prompt = prompts.last;
-    s.user_msg_count = prompts.count;
+    s.user_msg_count = user_msg_count;
     s.started_at = started_at;
     s.updated_at = updated_at;
     s.cwd = primary_ws;
     s.git_branch = c.raw.git_branch.clone();
-    s.file_size = transcript_path.as_deref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
+    s.file_size = file_size;
     s.file_path = transcript_path;
-    s
+    (s, transcript_cache)
 }
 
-/// Add deleted / history-only rows for every ID in `ledger` OR `history.jsonl` passing `wanted`.
+/// Add deleted / history-only rows for every ID in `ledger` (already scoped to the current root)
+/// OR `history.jsonl` passing `wanted`.
 /// Decision 14: conversations seen by ASM (in `usage-ledger-agy.sqlite`) stay visible after disappearing
 /// from `conversation_summaries.db`, even when `history.jsonl` has no follow-up lines for them.
 fn add_deleted_rows(rows: &mut Vec<SessionSummary>, inputs: &Inputs, wanted: impl Fn(&str) -> bool) -> usize {
     let mut ids: BTreeSet<&str> = BTreeSet::new();
-    for (id, entry) in inputs.ledger {
-        if entry.source_root.as_deref().is_none_or(|r| r == inputs.root) && wanted(id) {
+    for id in inputs.ledger.keys() {
+        if wanted(id) {
             ids.insert(id.as_str());
         }
     }
@@ -362,8 +446,7 @@ fn add_deleted_rows(rows: &mut Vec<SessionSummary>, inputs: &Inputs, wanted: imp
     }
     let count = ids.len();
     for id in ids {
-        let ledger = inputs.ledger.get(id).filter(|l| l.source_root.as_deref().is_none_or(|r| r == inputs.root));
-        rows.push(deleted_row(id, inputs.prompt_facts(id), ledger));
+        rows.push(deleted_row(id, inputs.prompt_facts(id), inputs.ledger.get(id)));
     }
     count
 }
@@ -391,7 +474,7 @@ fn deleted_row(id: &str, prompts: PromptFacts, ledger: Option<&LedgerConversatio
         .or(prompts.first)
         .unwrap_or_default();
     s.last_prompt = prompts.last;
-    s.user_msg_count = prompts.count;
+    s.user_msg_count = ledger.map(|l| l.user_msg_count).unwrap_or(0).max(prompts.count);
     s.started_at = ledger.and_then(|l| l.started_at).or(prompts.first_at);
     s.updated_at = ledger
         .map(|l| l.updated_at)
@@ -414,24 +497,42 @@ fn rows_from_transcripts(inputs: &Inputs) -> Built {
     let found = inputs.dir.brain_transcripts();
     let total = found.len();
     let mut rows = Vec::new();
+    let mut transcript_caches = HashMap::new();
+    let mut transcripts_counted = 0usize;
     let mut on_disk: HashSet<String> = HashSet::new();
     for (id, path) in found {
         on_disk.insert(id.clone());
         if inputs.stored.contains_key(&id) {
             continue;
         }
-        rows.push(transcript_row(&id, path, inputs));
+        let (row, cache) = transcript_row(&id, path, inputs, &mut transcripts_counted);
+        if let Some(cache) = cache {
+            transcript_caches.insert(id.clone(), cache);
+        }
+        rows.push(row);
     }
     let titles_unread = match inputs.annotations {
         Some(_) => HashSet::new(),
         None => rows.iter().map(|s| s.id.native().to_string()).collect(),
     };
     let history_only = add_deleted_rows(&mut rows, inputs, |id| !on_disk.contains(id) && !inputs.stored.contains_key(id));
-    relate(&mut rows);
-    Built { rows, titles_unread, conversations: total, history_only }
+    relate(&mut rows, inputs.dir);
+    Built {
+        rows,
+        transcript_caches,
+        titles_unread,
+        conversations: total,
+        history_only,
+        transcripts_counted,
+    }
 }
 
-fn transcript_row(id: &str, path: std::path::PathBuf, inputs: &Inputs) -> SessionSummary {
+fn transcript_row(
+    id: &str,
+    path: PathBuf,
+    inputs: &Inputs,
+    transcripts_counted: &mut usize,
+) -> (SessionSummary, Option<AgyTranscriptCache>) {
     let prompts = inputs.prompt_facts(id);
     let ledger = inputs.ledger.get(id);
     let ann = inputs.annotation_title(id);
@@ -440,6 +541,9 @@ fn transcript_row(id: &str, path: std::path::PathBuf, inputs: &Inputs) -> Sessio
     let project_path = ledger.and_then(|l| l.project_path.clone()).or_else(|| prompts.workspace.clone());
     let cwd = ledger.and_then(|l| l.cwd.clone()).or(prompts.workspace);
     let workspaces = ledger.map(|l| l.facts.workspaces.clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| cwd.iter().cloned().collect());
+    let (transcript_prompts, transcript_cache, file_size) =
+        resolve_transcript_prompts(id, &path, inputs.stored, transcripts_counted);
+    let user_msg_count = transcript_prompts.unwrap_or_else(|| ledger.map(|l| l.user_msg_count).unwrap_or(0).max(prompts.count));
     let session = AgySession {
         snapshot: None,
         status: None,
@@ -468,7 +572,7 @@ fn transcript_row(id: &str, path: std::path::PathBuf, inputs: &Inputs) -> Sessio
         .or(prompts.first)
         .unwrap_or_default();
     s.last_prompt = prompts.last;
-    s.user_msg_count = prompts.count;
+    s.user_msg_count = user_msg_count;
     s.started_at = ledger.and_then(|l| l.started_at).or(prompts.first_at);
     s.updated_at = prompts
         .last_at
@@ -479,13 +583,14 @@ fn transcript_row(id: &str, path: std::path::PathBuf, inputs: &Inputs) -> Sessio
         .unwrap_or(0);
     s.cwd = cwd;
     s.git_branch = ledger.and_then(|l| l.git_branch.clone());
-    s.file_size = std::fs::metadata(&path).ok().map(|m| m.len());
+    s.file_size = file_size;
     s.file_path = Some(path);
-    s
+    (s, transcript_cache)
 }
 
-/// Compute subagent counts and scan-time `resume_blocker` across rows.
-fn relate(rows: &mut [SessionSummary]) {
+/// Compute subagent counts and scan-time `resume_blocker` across rows using the same check as
+/// `Locator::resumable` and `session::agy_resume_command`.
+fn relate(rows: &mut [SessionSummary], dir: &AgyDir) {
     let mut children: HashMap<String, u32> = HashMap::new();
     for s in rows.iter() {
         if let Some(parent) = s.agy.as_ref().and_then(|a| a.parent_id.as_ref()) {
@@ -494,15 +599,10 @@ fn relate(rows: &mut [SessionSummary]) {
     }
     for s in rows.iter_mut() {
         s.subagent_count = children.get(s.id.native()).copied().unwrap_or(0);
-        let origin = s.origin;
+        let carrier = s.locator().carrier;
         if let Some(agy) = s.agy.as_mut() {
-            agy.resume_blocker = if origin == Origin::History {
-                Some(ResumeBlocker::Deleted)
-            } else if !agy.has_conv_db {
-                Some(ResumeBlocker::NoRecord)
-            } else {
-                None
-            };
+            agy.resume_blocker = None;
+            agy.resume_blocker = agy_resume_blocker_of(carrier, &s.id, agy, Some(dir));
         }
     }
 }
@@ -535,6 +635,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
     let mut projects = ProjectResolver::default();
     let mut ledger_rows = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
+    let source_root = p.root.clone().unwrap_or_default();
     for mut s in p.rows {
         let id = s.id.native().to_string();
         listed.insert(id.clone());
@@ -549,14 +650,17 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
         s.project_key = project.clone().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         s.project_path = project;
         let fp = fingerprint(&s)?;
+        let cache = p.transcript_caches.get(&id);
         if now.is_none_or(|c| c.fingerprint != fp) {
             let project_id = db.codex_project(s.project_path.as_deref())?;
-            db.upsert_agy_session(&s, project_id, &fp)?;
+            db.upsert_agy_session(&s, project_id, &fp, cache)?;
             emit_session(db, &s.id, emit)?;
             report.written += 1;
+        } else if now.is_some_and(|c| c.transcript.as_ref() != cache) {
+            db.update_agy_transcript_cache(&s.id, cache)?;
         }
         if s.agy.as_ref().is_some_and(|a| matches!(a.facts_from, AgySource::SummaryDb | AgySource::Transcript)) {
-            let mut kept = ledger_row(&s, p.root.clone());
+            let mut kept = ledger_row(&s, source_root.clone());
             if let Some(had) = p.ledger.get(&id).filter(|_| p.titles_unread.contains(&id)) {
                 kept.title = had.title.clone();
                 kept.facts.annotated_title = had.facts.annotated_title;
@@ -601,8 +705,9 @@ fn settle_rebuild(db: &Db, root: Option<&str>) -> Result<bool> {
     }
 }
 
-fn ledger_row(s: &SessionSummary, source_root: Option<String>) -> LedgerConversation {
+fn ledger_row(s: &SessionSummary, source_root: String) -> LedgerConversation {
     LedgerConversation {
+        source_root,
         id: s.id.native().to_string(),
         project_path: s.project_path.clone(),
         cwd: s.cwd.clone(),
@@ -612,8 +717,8 @@ fn ledger_row(s: &SessionSummary, source_root: Option<String>) -> LedgerConversa
         updated_at: s.updated_at,
         model: s.models.iter().next().cloned(),
         git_branch: s.git_branch.clone(),
+        user_msg_count: s.user_msg_count,
         facts: s.agy.clone().unwrap_or_default(),
-        source_root,
     }
 }
 

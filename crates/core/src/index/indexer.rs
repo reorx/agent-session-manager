@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -31,6 +32,9 @@ pub struct Indexer {
     codex_favorites: Option<PathBuf>,
     /// Antigravity CLI's data directory, when this indexer reads agy conversations too (`index::agy`).
     agy: Option<AgyDir>,
+    /// Test-only synchronization hook invoked right after `agy::prepare` and before entering the
+    /// write transaction, to test interleaved scans deterministically without sleeping.
+    agy_after_prepare: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Scan progress, reported after every file.
@@ -107,7 +111,7 @@ struct Parsed {
 
 impl Indexer {
     pub fn new(claude: ClaudeDir, favorites: Option<ClaudeDir>) -> Self {
-        Indexer { claude, favorites, codex: None, codex_favorites: None, agy: None }
+        Indexer { claude, favorites, codex: None, codex_favorites: None, agy: None, agy_after_prepare: None }
     }
 
     /// The same indexer, reading the Codex threads of `codex` too. The index records the Codex
@@ -127,6 +131,12 @@ impl Indexer {
     /// the agy root like Claude's and Codex's; a scan without agy leaves the agy rows alone.
     pub fn with_agy(mut self, agy: AgyDir) -> Self {
         self.agy = Some(agy);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_agy_after_prepare(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.agy_after_prepare = Some(hook);
         self
     }
 
@@ -223,6 +233,9 @@ impl Indexer {
             (Some(dir), Some(root)) => Some(super::agy::prepare(dir, db, root)?),
             _ => None,
         };
+        if let Some(hook) = &self.agy_after_prepare {
+            hook();
+        }
 
         let mut done = report.files_unchanged;
         let t = Instant::now();

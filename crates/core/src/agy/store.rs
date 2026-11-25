@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::date_ms;
@@ -63,6 +63,8 @@ pub struct SummaryRead {
     pub parents: HashMap<String, String>,
     /// Columns from `COLUMNS` missing in this database.
     pub missing: BTreeSet<&'static str>,
+    /// Individual cell values that had invalid UTF-8 or unexpected types and were degraded.
+    pub degraded_fields: usize,
 }
 
 const COLUMNS: &[&str] = &[
@@ -91,14 +93,14 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
 
 /// Read every conversation from `conversation_summaries` (probing columns dynamically). Returns
 /// `Ok(None)` when the database has no `conversation_summaries` table or no `conversation_id` column.
+/// Invalid UTF-8 or type-mismatched cells degrade only that field (counted in `degraded_fields`),
+/// never failing the row or the table.
 pub fn read_summaries(conn: &Connection) -> Result<Option<SummaryRead>> {
     if !has_table(conn, "conversation_summaries")? {
         return Ok(None);
     }
-    let have: HashSet<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('conversation_summaries')")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut degraded_fields = 0usize;
+    let have = table_columns(conn, "conversation_summaries", &mut degraded_fields)?;
     if !have.contains("conversation_id") {
         return Ok(None);
     }
@@ -109,102 +111,221 @@ pub fn read_summaries(conn: &Connection) -> Result<Option<SummaryRead>> {
         .collect();
     let sql = format!("SELECT {} FROM conversation_summaries ORDER BY conversation_id", select.join(", "));
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([], |r| {
-            let values: Vec<Value> = (0..COLUMNS.len()).map(|i| r.get::<_, Value>(i)).collect::<rusqlite::Result<_>>()?;
-            Ok(row_of(&values))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let conversations = rows.into_iter().filter(|r| !r.id.is_empty()).collect();
-    Ok(Some(SummaryRead { conversations, parents: read_parents(conn)?, missing }))
+    let mut rows = stmt.query([])?;
+    let mut conversations = Vec::new();
+    while let Some(r) = rows.next()? {
+        let values: Vec<Value> = (0..COLUMNS.len()).map(|i| read_cell(r, i, &mut degraded_fields)).collect();
+        let row = row_of(&values, &mut degraded_fields);
+        if !row.id.is_empty() {
+            conversations.push(row);
+        }
+    }
+    let parents = read_parents(conn, &mut degraded_fields)?;
+    Ok(Some(SummaryRead { conversations, parents, missing, degraded_fields }))
 }
 
-fn read_parents(conn: &Connection) -> Result<HashMap<String, String>> {
+fn table_columns(conn: &Connection, table: &str, degraded: &mut usize) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+    let mut rows = stmt.query([])?;
+    let mut out = HashSet::new();
+    while let Some(r) = rows.next()? {
+        let v = read_cell(r, 0, degraded);
+        if let Some(name) = text_cell(&v, degraded) {
+            out.insert(name);
+        }
+    }
+    Ok(out)
+}
+
+fn read_parents(conn: &Connection, degraded: &mut usize) -> Result<HashMap<String, String>> {
     if !has_table(conn, "conversation_parents")? {
         return Ok(HashMap::new());
     }
-    let have: HashSet<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('conversation_parents')")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let have = table_columns(conn, "conversation_parents", degraded)?;
     if !have.contains("conversation_id") || !have.contains("parent_id") {
         return Ok(HashMap::new());
     }
     let mut out = HashMap::new();
     let mut stmt = conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")?;
-    for row in stmt.query_map([], |r| Ok((text(&r.get(0)?), text(&r.get(1)?))))? {
-        let (child, parent) = row?;
-        if let (Some(c), Some(p)) = (child.filter(|s| !s.is_empty()), parent.filter(|s| !s.is_empty())) {
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let c_val = read_cell(r, 0, degraded);
+        let p_val = read_cell(r, 1, degraded);
+        let child = text_cell(&c_val, degraded).filter(|s| !s.is_empty());
+        let parent = text_cell(&p_val, degraded).filter(|s| !s.is_empty());
+        if let (Some(c), Some(p)) = (child, parent) {
             out.insert(c, p);
         }
     }
     Ok(out)
 }
 
-fn row_of(values: &[Value]) -> SummaryRow {
+fn read_cell(r: &rusqlite::Row<'_>, idx: usize, degraded: &mut usize) -> Value {
+    match r.get_ref(idx) {
+        Ok(ValueRef::Null) => Value::Null,
+        Ok(ValueRef::Integer(n)) => Value::Integer(n),
+        Ok(ValueRef::Real(f)) => Value::Real(f),
+        Ok(ValueRef::Blob(b)) => Value::Blob(b.to_vec()),
+        Ok(ValueRef::Text(b)) => match std::str::from_utf8(b) {
+            Ok(s) => Value::Text(s.to_owned()),
+            Err(_) => {
+                *degraded += 1;
+                Value::Null
+            }
+        },
+        Err(_) => {
+            *degraded += 1;
+            Value::Null
+        }
+    }
+}
+
+fn row_of(values: &[Value], degraded: &mut usize) -> SummaryRow {
     let get = |name: &str| &values[COLUMNS.iter().position(|c| *c == name).unwrap()];
-    let s = |name: &str| text(get(name));
-    let n = |name: &str| int(get(name));
-    let b = |name: &str| flag(get(name));
     let raw = match get("raw_summary") {
-        Value::Blob(bytes) => parse_raw_summary(bytes),
-        _ => RawSummary::default(),
+        Value::Null => RawSummary::default(),
+        Value::Blob(bytes) => {
+            if bytes.is_empty() {
+                RawSummary::default()
+            } else if decode_message(bytes).is_ok() {
+                parse_raw_summary(bytes)
+            } else {
+                *degraded += 1;
+                RawSummary::default()
+            }
+        }
+        _ => {
+            *degraded += 1;
+            RawSummary::default()
+        }
+    };
+    let workspaces = match text_cell(get("workspace_uris"), degraded) {
+        Some(u) if !u.trim().is_empty() => parse_workspace_uris_checked(&u, degraded),
+        _ => Vec::new(),
     };
     SummaryRow {
-        id: s("conversation_id").unwrap_or_default(),
-        title: s("title"),
-        preview: s("preview"),
-        step_count: n("step_count").map(|v| v.clamp(0, u32::MAX as i64) as u32).unwrap_or(0),
-        last_modified_ms: timestamp_value(get("last_modified_time")),
-        last_user_input_ms: timestamp_value(get("last_user_input_time")),
-        workspaces: s("workspace_uris").map(|u| parse_workspace_uris(&u)).unwrap_or_default(),
-        status: s("status"),
-        source: s("source"),
-        project_id: s("project_id"),
-        agent_name: s("agent_name"),
-        parent_conversation_id: s("parent_conversation_id"),
-        nesting_depth: n("nesting_depth").map(|v| v.clamp(0, u32::MAX as i64) as u32).unwrap_or(0),
-        killed: b("killed"),
-        not_fully_idle: b("not_fully_idle"),
-        group_id: s("group_id"),
+        id: text_cell(get("conversation_id"), degraded).unwrap_or_default(),
+        title: text_cell(get("title"), degraded),
+        preview: text_cell(get("preview"), degraded),
+        step_count: non_neg_u32(get("step_count"), degraded),
+        last_modified_ms: timestamp_value(get("last_modified_time"), degraded),
+        last_user_input_ms: timestamp_value(get("last_user_input_time"), degraded),
+        workspaces,
+        status: text_cell(get("status"), degraded),
+        source: text_cell(get("source"), degraded),
+        project_id: text_cell(get("project_id"), degraded),
+        agent_name: text_cell(get("agent_name"), degraded),
+        parent_conversation_id: text_cell(get("parent_conversation_id"), degraded),
+        nesting_depth: non_neg_u32(get("nesting_depth"), degraded),
+        killed: flag(get("killed"), degraded),
+        not_fully_idle: flag(get("not_fully_idle"), degraded),
+        group_id: text_cell(get("group_id"), degraded),
         raw,
     }
 }
 
-fn text(v: &Value) -> Option<String> {
+fn text_cell(v: &Value, degraded: &mut usize) -> Option<String> {
     match v {
         Value::Text(s) => Some(s.clone()),
         Value::Integer(n) => Some(n.to_string()),
         Value::Real(f) => Some(f.to_string()),
-        Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        Value::Blob(_) => {
+            *degraded += 1;
+            None
+        }
         Value::Null => None,
     }
 }
 
-fn int(v: &Value) -> Option<i64> {
+fn non_neg_u32(v: &Value, degraded: &mut usize) -> u32 {
     match v {
-        Value::Integer(n) => Some(*n),
-        Value::Real(f) => Some(*f as i64),
-        Value::Text(s) => s.trim().parse().ok(),
-        _ => None,
+        Value::Null => 0,
+        Value::Integer(n) if *n >= 0 => (*n).min(u32::MAX as i64) as u32,
+        Value::Real(f) if f.is_finite() && *f >= 0.0 => (*f).min(u32::MAX as f64) as u32,
+        Value::Text(s) if s.trim().is_empty() => 0,
+        Value::Text(s) => match s.trim().parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => {
+                *degraded += 1;
+                0
+            }
+        },
+        _ => {
+            *degraded += 1;
+            0
+        }
     }
 }
 
-fn flag(v: &Value) -> bool {
+fn flag(v: &Value, degraded: &mut usize) -> bool {
     match v {
+        Value::Null => false,
         Value::Integer(n) => *n != 0,
         Value::Real(f) => *f != 0.0,
-        Value::Text(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
-        _ => false,
+        Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => true,
+            "0" | "false" | "" => false,
+            _ => {
+                *degraded += 1;
+                false
+            }
+        },
+        Value::Blob(_) => {
+            *degraded += 1;
+            false
+        }
     }
 }
 
-fn timestamp_value(v: &Value) -> Option<i64> {
+fn timestamp_value(v: &Value, degraded: &mut usize) -> Option<i64> {
     match v {
-        Value::Text(s) => parse_agy_timestamp(s),
-        Value::Integer(n) => date_ms(*n),
-        _ => None,
+        Value::Null => None,
+        Value::Text(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.starts_with("0001-01-01") {
+                return None;
+            }
+            let parsed = parse_agy_timestamp(trimmed);
+            if parsed.is_none() {
+                *degraded += 1;
+            }
+            parsed
+        }
+        Value::Integer(n) => {
+            let parsed = date_ms(*n);
+            if parsed.is_none() && *n != 0 {
+                *degraded += 1;
+            }
+            parsed
+        }
+        _ => {
+            *degraded += 1;
+            None
+        }
     }
+}
+
+fn parse_workspace_uris_checked(raw: &str, degraded: &mut usize) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        *degraded += 1;
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        *degraded += 1;
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(uri) = item.as_str() else {
+            *degraded += 1;
+            continue;
+        };
+        let path = decode_file_uri(uri);
+        if !path.is_empty() {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Parse agy's datetime strings (`YYYY-MM-DD HH:MM:SS.ffffff+00:00`, RFC3339, or naive UTC).

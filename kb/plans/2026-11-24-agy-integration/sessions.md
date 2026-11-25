@@ -78,7 +78,7 @@ tags:
   - 命令：单工作区且 `cwd` 存在时给 `cd '<cwd>' && agy --resume <id>`（复用 `shell_quote`），`cwd` 缺失或多工作区（`workspace_uris` ≥ 2，按字母序排列无法确定启动目录）时省略 `cd` 直接给 `agy --resume <id>`。
   - 无法恢复时返回 `ResumeBlocker`：`Deleted`、`NoRecord`（说明 `conversations/<id>.db` 缺失且 `agy` 会静默新开会话）、`NotAThreadId`、`NotDefaultRoot`（说明不在默认数据目录，原因按 `Provider` 生成，不用 `NoDirectory` / `DirectoryGone`）。
 - **Finder 定位文件**：收藏行指向快照目录（P2），普通行优先指向 `brain/<id>/.system_generated/logs/transcript_full.jsonl`，其次 `transcript.jsonl`，绝不指向全局共享的 `conversation_summaries.db`。
-- **标题、时间与计数**：标题优先级 `conversation_summaries.title` > `annotations/<id>.pbtxt` > `preview` 首行 > 首条真实用户输入（P2 更新）。`last_modified_time` / `last_user_input_time` 格式为 `YYYY-MM-DD HH:MM:SS.ffffff+00:00`（UTC），`0001-01-01` 零值视为无，`updated_at` 依次回退 `last_user_input_time`、`raw_summary` 字段 `7`、`brain/<id>` 的 mtime。`step_count` 不当 Prompts 数（实测与 transcript 行数不一致，单存 `AgySession::step_count`，P1 的 `user_msg_count` 来自 `history.jsonl` 可关联行计数，P2 改由正文统计）；空会话（无输入且 `step_count == 0`）受 `show_empty` 控制。
+- **标题、时间与计数**：标题优先级 `conversation_summaries.title` > `annotations/<id>.pbtxt` > `preview` 首行 > 首条真实用户输入（P2 更新）。`last_modified_time` / `last_user_input_time` 格式为 `YYYY-MM-DD HH:MM:SS.ffffff+00:00`（UTC），`0001-01-01` 零值视为无，`updated_at` 依次回退 `last_user_input_time`、`raw_summary` 字段 `7`、`brain/<id>` 的 mtime。`step_count` 不当 Prompts 数（实测与 transcript 行数不一致，单存 `AgySession::step_count`）；P1 起 `user_msg_count` 取 `transcript_full.jsonl`（备选 `transcript.jsonl`）中 `type == "USER_INPUT"` 的行数（只解 `type` 字段，按大小 + `mtime_ns` 增量缓存），无 transcript 时退回 `history.jsonl` 计数并在持久库保留上次的数（决定 15；P2 改为与回合规则同一套解析得出）；空会话（无输入且 `step_count == 0`）受 `show_empty` 控制。
 
 ### 数据变动
 
@@ -89,11 +89,11 @@ tags:
   - `SessionSummary` 新增 `#[serde(default)] pub agy: Option<AgySession>` 与 `SessionSummary::agy(...)` 构造器；`Locator` 携带 `agy: Option<&'a AgySession>`，P1 中 `Reader` 对 `Provider::Agy` 暂返回 `Unsupported`（P2 切为 `Reader::AgyTranscript`），`Unreadable` 文案按来源区分。
 - `crates/core/src/index/schema.sql` 与 `db.rs`：
   - `sessions.provider` 约束改为 `CHECK (provider IN ('claude', 'codex', 'agy'))`。
-  - 新增表 `agy_sessions (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, fingerprint TEXT NOT NULL, data TEXT NOT NULL) WITHOUT ROWID`。
-  - `meta` 新增 `AGY_VERSION = "agy_version"` 与 `AGY_ROOT_BEFORE_REBUILD = "agy_root_before_rebuild"`；提升 `SCHEMA_VERSION`（在 Codex P3/P4 之后的版本号上 +1）。
+  - 新增表 `agy_sessions (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, fingerprint TEXT NOT NULL, data TEXT NOT NULL, transcript_path TEXT, transcript_size INTEGER, transcript_mtime_ns INTEGER, transcript_prompts INTEGER) WITHOUT ROWID`。
+  - `meta` 新增 `AGY_VERSION = "agy_version"` 与 `AGY_ROOT_BEFORE_REBUILD = "agy_root_before_rebuild"`；提升 `SCHEMA_VERSION`（在 Codex P3/P4 之后的版本号上递增）。
   - `Db` 新增 `agy_ledger: RefCell<AgyLedgerSlot>`（同 `codex_ledger` 延迟打开模式）。
 - 新增 `crates/core/src/agy/ledger.sql`（独立持久库 `usage-ledger-agy.sqlite`，位于索引同目录，`PRAGMA user_version = 1`）：
-  - `conversations (id TEXT PRIMARY KEY, project_path TEXT, cwd TEXT, title TEXT, first_prompt TEXT NOT NULL DEFAULT '', started_at INTEGER, updated_at INTEGER NOT NULL DEFAULT 0, model TEXT, git_branch TEXT, facts TEXT NOT NULL, facts_from TEXT NOT NULL, seen_at INTEGER NOT NULL, source_root TEXT) WITHOUT ROWID`
+  - `conversations (source_root TEXT NOT NULL, id TEXT NOT NULL, project_path TEXT, cwd TEXT, title TEXT, first_prompt TEXT NOT NULL DEFAULT '', started_at INTEGER, updated_at INTEGER NOT NULL DEFAULT 0, model TEXT, git_branch TEXT, user_msg_count INTEGER NOT NULL DEFAULT 0, facts TEXT NOT NULL, facts_from TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (source_root, id)) WITHOUT ROWID`
   - `meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`（含 `observed` 单调计数）。
 - `crates/app/src/model.rs` 与 `settings.rs`：
   - `Source` 新增 `Agy`（`label() => "Antigravity"`，serde 序列化 `"Agy"`，旧 `state.json` 不受影响）。

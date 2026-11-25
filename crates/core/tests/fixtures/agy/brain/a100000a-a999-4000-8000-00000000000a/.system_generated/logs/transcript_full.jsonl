@@ -1,1 +1,2 @@
-{"type":"USER_INPUT","step_index":0,"text":"Prompt without workspace"}
+{"type":"USER_INPUT","step_index":0,"content":"Prompt without workspace"}
+{"type":"PLANNER_RESPONSE","step_index":1,"content":"Done"}

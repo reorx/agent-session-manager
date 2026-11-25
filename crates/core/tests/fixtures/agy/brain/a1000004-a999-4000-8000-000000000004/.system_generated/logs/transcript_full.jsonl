@@ -1,1 +1,2 @@
-{"type":"USER_INPUT","step_index":0,"text":"hello"}
+{"type":"USER_INPUT","step_index":0,"content":"hello"}
+{"type":"PLANNER_RESPONSE","step_index":1,"content":"Done"}

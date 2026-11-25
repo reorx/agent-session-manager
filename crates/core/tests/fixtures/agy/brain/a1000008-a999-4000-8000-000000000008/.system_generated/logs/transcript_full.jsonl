@@ -1,1 +1,2 @@
-{"type":"USER_INPUT","step_index":0,"text":"Work in quoted path"}
+{"type":"USER_INPUT","step_index":0,"content":"Work in quoted path"}
+{"type":"PLANNER_RESPONSE","step_index":1,"content":"Done"}

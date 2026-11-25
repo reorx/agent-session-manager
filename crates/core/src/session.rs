@@ -2,9 +2,8 @@
 //! of session it is, which files it wrote. One copy, so the two never disagree.
 
 use crate::agy::AgyDir;
-use crate::agy::paths::is_uuid;
 use crate::codex::CodexDir;
-use crate::model::{Carrier, Provider, ResumeBlocker, SessionId, SessionSummary};
+use crate::model::{Carrier, Provider, ResumeBlocker, SessionId, SessionSummary, agy_resume_blocker_of};
 
 /// `cd '<project>' && claude --resume <id>`, or without the `cd` once the folder is gone (Claude
 /// Code looks the id up in every project). `None` for an id that is not a plain session id, and
@@ -79,22 +78,10 @@ pub fn codex_resume_command(s: &SessionSummary, dir_exists: bool, dir: &CodexDir
 /// is true and the conversation has at most one workspace.
 pub fn agy_resume_command(s: &SessionSummary, dir_exists: bool, dir: &AgyDir) -> Result<String, ResumeBlocker> {
     let Some(agy) = s.agy.as_ref() else { return Err(ResumeBlocker::NotAThreadId) };
-    if s.locator().carrier == Carrier::History {
-        return Err(ResumeBlocker::Deleted);
-    }
-    if let Some(blocker) = &agy.resume_blocker {
-        return Err(blocker.clone());
-    }
-    if !agy.has_conv_db {
-        return Err(ResumeBlocker::NoRecord);
+    if let Some(blocker) = agy_resume_blocker_of(s.locator().carrier, &s.id, agy, Some(dir)) {
+        return Err(blocker);
     }
     let id = s.id.native();
-    if !is_uuid(id) {
-        return Err(ResumeBlocker::NotAThreadId);
-    }
-    if !dir.is_default() {
-        return Err(ResumeBlocker::NotDefaultRoot);
-    }
     let single_ws = agy.workspaces.len() <= 1;
     match (single_ws, dir_exists, s.cwd.as_deref().filter(|c| !c.is_empty())) {
         (true, true, Some(cwd)) => Ok(format!("cd {} && agy --resume {id}", shell_quote(cwd))),

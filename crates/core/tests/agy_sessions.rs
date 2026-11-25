@@ -238,7 +238,7 @@ fn all_agy_session_shapes_and_metadata_are_indexed() {
     assert_eq!(plain.title.as_deref(), Some("Fix the agy parser"));
     assert_eq!(plain.first_prompt, "Fix the parser bug\nwith details");
     assert_eq!(plain.last_prompt.as_deref(), Some("Ship it"));
-    assert_eq!(plain.user_msg_count, 2, "slash commands and no-id lines excluded; 2 follow-up history prompts");
+    assert_eq!(plain.user_msg_count, 3, "counts USER_INPUT lines in transcript_full.jsonl");
     assert_eq!(plain.git_branch.as_deref(), Some("feat/agy-p1"));
     assert_eq!(plain.started_at, Some(ms("2026-11-20T10:00:00Z") + 250));
     assert_eq!(plain.updated_at, ms("2026-11-20T10:05:30Z") + 123);
@@ -252,7 +252,9 @@ fn all_agy_session_shapes_and_metadata_are_indexed() {
     assert_eq!(plain.locator().reader(), Reader::Unsupported);
     assert_eq!(plain.locator().unreadable(), None);
     assert_eq!(plain.locator().reveal_path(), pf.transcript_path.as_deref());
-    assert_eq!(plain.locator().resumable(), Resumable::Yes);
+    // Three::new() scans a non-default root (tmp/agy), so Locator::resumable agrees with agy_resume_command
+    assert_eq!(plain.locator().resumable(), Resumable::No);
+    assert_eq!(pf.resume_blocker, Some(ResumeBlocker::NotDefaultRoot));
     // Usage is empty/zero in P1
     assert_eq!(plain.cost_usd, None);
     assert_eq!((plain.tokens_in, plain.tokens_out, plain.tokens_cache_read), (0, 0, 0));
@@ -262,7 +264,7 @@ fn all_agy_session_shapes_and_metadata_are_indexed() {
     assert_eq!(kind(&db, &a_running()), "cli");
     assert_eq!(running.title.as_deref(), Some(r#"Running "quoted" task"#));
     assert_eq!(running.first_prompt, "Run the build");
-    assert_eq!(running.user_msg_count, 0);
+    assert_eq!(running.user_msg_count, 1, "single-prompt session counts USER_INPUT from transcript_full.jsonl");
     let rf = running.agy.as_ref().unwrap();
     assert_eq!(rf.status.as_deref(), Some("CASCADE_RUN_STATUS_RUNNING"));
     assert!(rf.not_fully_idle);
@@ -675,28 +677,364 @@ fn rescan_without_changes_writes_zero_agy_rows_and_updates_only_changed() {
     assert_eq!(agy_events[0].title.as_deref(), Some("Renamed title"));
 }
 
+/// Runs a scan on `index` that pauses right after `agy::prepare` (before entering the write
+/// transaction) via a deterministic channel gate (no sleep), runs `meanwhile`, then releases it.
+fn with_agy_scan_paused(t: &Three, index: PathBuf, meanwhile: impl FnOnce()) -> ScanReport {
+    use std::sync::{Arc, Mutex, mpsc};
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let indexer = t.indexer().with_agy_after_prepare(Arc::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    let paused = std::thread::spawn(move || {
+        let mut db = Db::open(&index).unwrap();
+        indexer.scan(&mut db, &mut |_| {}).unwrap()
+    });
+    entered_rx.recv().unwrap();
+    meanwhile();
+    release_tx.send(()).unwrap();
+    paused.join().unwrap()
+}
+
+fn rename_agy(t: &Three, id: &str, title: &str) {
+    let conn = t.summary_db();
+    conn.execute(
+        "UPDATE conversation_summaries SET title = ?1, last_modified_time = '2026-11-25 09:00:00.000000+00:00' WHERE conversation_id = ?2",
+        rusqlite::params![title, id],
+    )
+    .unwrap();
+}
+
+fn delete_agy(t: &Three, id: &str) {
+    let conn = t.summary_db();
+    conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [id]).unwrap();
+    let _ = std::fs::remove_file(t.agy_root().join("conversations").join(format!("{id}.db")));
+    let _ = std::fs::remove_dir_all(t.agy_root().join("brain").join(id));
+    let _ = std::fs::remove_file(t.agy_root().join("annotations").join(format!("{id}.pbtxt")));
+}
+
+/// C1: two interleaved scans of the same index — the scan that read later commits first, so the
+/// earlier scan hits `superseded` and writes nothing over the index or ledger.
 #[test]
-fn interleaved_scans_use_agy_version_and_ledger_observed_counts() {
+fn interleaved_scans_on_same_index_reject_older_read_via_superseded() {
     let t = Three::new();
+    let mut db = t.open();
+    t.scan(&mut db);
+    drop(db);
+
+    let index = t.sb.db_path();
+    let r1 = with_agy_scan_paused(&t, index.clone(), || {
+        rename_agy(&t, &a_plain(), "Fresh agy title");
+        let mut db2 = Db::open(&index).unwrap();
+        let r2 = t.scan(&mut db2);
+        let a2 = r2.agy.as_ref().unwrap();
+        assert!(!a2.superseded && a2.written == 1, "{a2:?}");
+        assert_eq!(row(&db2, &a_plain()).display_title(), "Fresh agy title");
+    });
+    let a1 = r1.agy.as_ref().unwrap();
+    assert!(a1.superseded && a1.written == 0, "earlier scan must be superseded: {a1:?}");
+
+    let mut db = t.open();
+    assert_eq!(row(&db, &a_plain()).display_title(), "Fresh agy title");
+    delete_agy(&t, &a_plain());
+    t.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    let deleted = row(&db, &a_plain());
+    assert_eq!((deleted.origin, deleted.display_title()), (Origin::History, "Fresh agy title"));
+}
+
+/// C1: two interleaved scans on two indexes sharing `usage-ledger-agy.sqlite` — the earlier read
+/// commits last, gets `ledger_superseded`, and the ledger retains the later read's title.
+#[test]
+fn interleaved_scans_on_two_indexes_keep_later_read_in_shared_ledger() {
+    let t = Three::new();
+    let other = t.sb.tmp.path().join("other-index.sqlite");
     let mut db1 = t.open();
-    let mut db2 = Db::open(&t.sb.tmp.path().join("second-index.sqlite")).unwrap();
+    let mut db2 = Db::open(&other).unwrap();
     t.scan(&mut db1);
     t.scan(&mut db2);
+    drop((db1, db2));
 
-    // Bump AGY_VERSION directly in db1 to simulate another scan committing while a scan was reading
-    let v_before: i64 = db1.meta(agent_session_core::index::AGY_VERSION).unwrap().unwrap().parse().unwrap();
-    assert!(v_before >= 1);
+    let r1 = with_agy_scan_paused(&t, t.sb.db_path(), || {
+        rename_agy(&t, &a_plain(), "Fresh agy title");
+        let mut db2 = Db::open(&other).unwrap();
+        t.scan(&mut db2);
+        assert_eq!(row(&db2, &a_plain()).display_title(), "Fresh agy title");
+    });
+    let a1 = r1.agy.as_ref().unwrap();
+    assert!(!a1.superseded && a1.ledger_superseded, "expected ledger_superseded: {a1:?}");
 
-    // Also verify ledger observed counter increments on every scan even with no row changes
-    let obs1 = db1.agy_ledger_observed().unwrap().unwrap();
-    t.scan(&mut db1);
-    let obs2 = db1.agy_ledger_observed().unwrap().unwrap();
-    assert_eq!(obs2, obs1 + 1);
+    delete_agy(&t, &a_plain());
+    for index in [t.sb.db_path(), other] {
+        let mut db = Db::open(&index).unwrap();
+        t.scan(&mut db);
+        let s = row(&db, &a_plain());
+        assert_eq!((s.origin, s.display_title()), (Origin::History, "Fresh agy title"), "{}", index.display());
+    }
+}
 
-    // Direct ledger write with stale read_before must be rejected (returns false)
-    let recorded = db1.record_agy_conversations(&[], obs1).unwrap();
-    assert!(!recorded, "stale observed count must not write");
-    assert_eq!(db1.agy_ledger_observed().unwrap().unwrap(), obs2);
+/// C1: even when the later scan sees no change vs the ledger (0 rows to upsert), `observed` still
+/// advances and stops an earlier scan from writing its intermediate title to the ledger.
+#[test]
+fn interleaved_later_read_with_no_ledger_row_changes_still_blocks_earlier_read() {
+    let t = Three::new();
+    let other = t.sb.tmp.path().join("other-index.sqlite");
+    let mut db2 = Db::open(&other).unwrap();
+    t.scan(&mut db2);
+    let original = row(&db2, &a_plain()).display_title().to_string();
+    drop(db2);
+
+    rename_agy(&t, &a_plain(), "Intermediate");
+    let r1 = with_agy_scan_paused(&t, t.sb.db_path(), || {
+        rename_agy(&t, &a_plain(), &original);
+        let mut db2 = Db::open(&other).unwrap();
+        t.scan(&mut db2);
+        assert_eq!(row(&db2, &a_plain()).display_title(), original);
+    });
+    assert!(r1.agy.as_ref().unwrap().ledger_superseded);
+
+    delete_agy(&t, &a_plain());
+    let mut db1 = t.open();
+    t.indexer().rebuild(&mut db1, &mut |_| {}).unwrap();
+    let mut db2 = Db::open(&other).unwrap();
+    t.scan(&mut db2);
+    for (label, db) in [("db1 rebuilt", &db1), ("db2", &db2)] {
+        let s = row(db, &a_plain());
+        assert_eq!((s.origin, s.display_title()), (Origin::History, original.as_str()), "{label}");
+    }
+}
+
+/// C2: invalid UTF-8 TEXT cells and type mismatches in `conversation_summaries` or
+/// `conversation_parents` degrade only that field, record `degraded_fields`, and never block
+/// scanning the damaged row or any other row.
+#[test]
+fn invalid_utf8_and_type_mismatch_cells_degrade_only_that_field_and_never_block_other_rows() {
+    let t = Three::new();
+    let mut db = t.open();
+    t.scan(&mut db);
+
+    let conn = t.summary_db();
+    conn.execute(
+        "UPDATE conversation_summaries
+         SET preview = CAST(x'E4B8' AS TEXT),
+             title = CAST(x'61E4' AS TEXT),
+             status = CAST(x'FF' AS TEXT),
+             step_count = 'abc',
+             nesting_depth = -5,
+             workspace_uris = 'not json [',
+             last_modified_time = 'garbage'
+         WHERE conversation_id = ?1",
+        [a_plain()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE conversation_summaries SET title = x'C3' WHERE conversation_id = ?1",
+        [a_agent()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE conversation_summaries SET title = 'B RENAMED AFTER DAMAGE' WHERE conversation_id = ?1",
+        [a_running()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (CAST(x'FF' AS TEXT), ?1)",
+        [a_plain()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = t.scan(&mut db);
+    let agy = report.agy.as_ref().unwrap();
+    assert_eq!(agy.state, AgyState::Read, "bad cells must never degrade the entire agy source: {agy:?}");
+    assert!(agy.degraded_fields >= 7, "expected degraded_fields to count every bad cell: {agy:?}");
+    // Unrelated row B received its update normally
+    assert_eq!(row(&db, &a_running()).title.as_deref(), Some("B RENAMED AFTER DAMAGE"));
+    // Damaged row A is still indexed with degraded fields cleared/fallback
+    let damaged = row(&db, &a_plain());
+    assert_eq!(damaged.agy.as_ref().unwrap().status, None);
+    assert_eq!(damaged.agy.as_ref().unwrap().step_count, 0);
+    assert_eq!(damaged.agy.as_ref().unwrap().nesting_depth, 0);
+    assert_eq!(damaged.project_key, UNKNOWN_PROJECT);
+    // Row with BLOB title degrades title field cleanly instead of keeping binary garbage
+    let blob_row = row(&db, &a_agent());
+    assert_eq!(blob_row.title, None);
+}
+
+/// C5: two different agy roots containing the same conversation ID share one `usage-ledger-agy.sqlite`
+/// without overwriting each other's `source_root` or metadata (`PRIMARY KEY (source_root, id)`).
+#[test]
+fn shared_ledger_keeps_same_id_separate_per_source_root() {
+    let sb = sandbox();
+    let root_a = agy_copy("agy", &sb.tmp.path().join("agy-a"));
+    let root_b = agy_copy("agy", &sb.tmp.path().join("agy-b"));
+
+    // Give a_plain distinct titles in root_a and root_b
+    for (dir, title) in [(&root_a, "Title from A"), (&root_b, "Title from B")] {
+        let conn = rusqlite::Connection::open(dir.summary_db()).unwrap();
+        conn.execute("UPDATE conversation_summaries SET title = ?1 WHERE conversation_id = ?2", [title, &a_plain()]).unwrap();
+    }
+
+    let idx_a_path = sb.tmp.path().join("idx-a.sqlite");
+    let idx_b_path = sb.tmp.path().join("idx-b.sqlite");
+    let mut db_a = Db::open(&idx_a_path).unwrap();
+    let mut db_b = Db::open(&idx_b_path).unwrap();
+    let ix_a = Indexer::new(sb.claude.clone(), None).with_agy(root_a.clone());
+    let ix_b = Indexer::new(sb.claude.clone(), None).with_agy(root_b.clone());
+
+    ix_a.scan(&mut db_a, &mut |_| {}).unwrap();
+    ix_b.scan(&mut db_b, &mut |_| {}).unwrap();
+    assert_eq!(row(&db_a, &a_plain()).title.as_deref(), Some("Title from A"));
+    assert_eq!(row(&db_b, &a_plain()).title.as_deref(), Some("Title from B"));
+
+    // Delete a_plain from root_a -> idx_a must still preserve it with "Title from A"!
+    let conn_a = rusqlite::Connection::open(root_a.summary_db()).unwrap();
+    conn_a.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [a_plain()]).unwrap();
+    drop(conn_a);
+    let _ = std::fs::remove_file(root_a.root().join("annotations").join(format!("{}.pbtxt", a_plain())));
+    ix_a.scan(&mut db_a, &mut |_| {}).unwrap();
+    let del_a = row(&db_a, &a_plain());
+    assert_eq!(del_a.origin, Origin::History);
+    assert_eq!(del_a.title.as_deref(), Some("Title from A"));
+    assert_eq!(del_a.agy.as_ref().unwrap().facts_from, AgySource::Ledger);
+
+    // Delete a_plain from root_b -> idx_b preserves it independently with "Title from B"!
+    let conn_b = rusqlite::Connection::open(root_b.summary_db()).unwrap();
+    conn_b.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [a_plain()]).unwrap();
+    drop(conn_b);
+    let _ = std::fs::remove_file(root_b.root().join("annotations").join(format!("{}.pbtxt", a_plain())));
+    ix_b.scan(&mut db_b, &mut |_| {}).unwrap();
+    let del_b = row(&db_b, &a_plain());
+    assert_eq!(del_b.origin, Origin::History);
+    assert_eq!(del_b.title.as_deref(), Some("Title from B"));
+    assert_eq!(del_b.agy.as_ref().unwrap().facts_from, AgySource::Ledger);
+}
+
+/// C6: `Locator::resumable()` and `agy_resume_command` agree on every row across default root,
+/// non-default root, non-UUID IDs, missing conversation DBs, and history/deleted rows;
+/// `Locator::unreadable_reason()` uses source-aware wording while `.reason()` keeps Codex default.
+#[test]
+fn locator_resumable_matches_agy_resume_command_across_roots_ids_and_dbs() {
+    let sb = sandbox();
+    let codex = codex_copy("codex", &sb.tmp.path().join("codex"));
+
+    // 1. Default root (<fake_home>/.gemini/antigravity-cli)
+    let fake_home = sb.tmp.path().join("fake-home");
+    let default_root = fake_home.join(".gemini/antigravity-cli");
+    let default_agy = agy_copy("agy", &default_root).with_home(&fake_home);
+    assert!(default_agy.is_default());
+
+    // Insert a non-UUID conversation WITH a conversations/<id>.db to verify UUID enforcement in both places
+    let bad_id = "not-a-uuid-id";
+    let conn = rusqlite::Connection::open(default_agy.summary_db()).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, last_user_input_time)
+         VALUES (?1, 'Bad ID', 'hi', 1, '2026-11-23 10:00:00.000000+00:00', ?2, 'CASCADE_RUN_STATUS_IDLE', '2026-11-23 10:00:00.000000+00:00')",
+        [bad_id, &format!(r#"["file://{ALPHA_PATH}"]"#)],
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::write(default_agy.conv_db(bad_id), b"placeholder").unwrap();
+
+    let mut db_def = Db::open(&sb.tmp.path().join("idx-default.sqlite")).unwrap();
+    Indexer::new(sb.claude.clone(), None)
+        .with_codex(codex.clone())
+        .with_agy(default_agy.clone())
+        .scan(&mut db_def, &mut |_| {})
+        .unwrap();
+
+    for r in rows_of(&db_def, Provider::Agy) {
+        let loc_ok = r.locator().resumable() == Resumable::Yes;
+        let cmd_ok_t = agy_resume_command(&r, true, &default_agy).is_ok();
+        let cmd_ok_f = agy_resume_command(&r, false, &default_agy).is_ok();
+        assert_eq!(loc_ok, cmd_ok_t, "default root mismatch (dir_exists=true) for {}", r.id.native());
+        assert_eq!(loc_ok, cmd_ok_f, "default root mismatch (dir_exists=false) for {}", r.id.native());
+    }
+    assert_eq!(row(&db_def, &a_plain()).locator().resumable(), Resumable::Yes);
+    assert_eq!(row(&db_def, &a_noconv()).locator().resumable(), Resumable::No);
+    assert_eq!(row(&db_def, &a_hist_only()).locator().resumable(), Resumable::No);
+    let bad_row = row(&db_def, bad_id);
+    assert_eq!(bad_row.locator().resumable(), Resumable::No);
+    assert_eq!(agy_resume_command(&bad_row, true, &default_agy), Err(ResumeBlocker::NotAThreadId));
+
+    // 2. Non-default root: Locator::resumable() must be No on every row, matching NotDefaultRoot
+    let non_default_agy = agy_copy("agy", &sb.tmp.path().join("custom-agy")).with_home(&fake_home);
+    assert!(!non_default_agy.is_default());
+    let mut db_non = Db::open(&sb.tmp.path().join("idx-nondefault.sqlite")).unwrap();
+    Indexer::new(sb.claude.clone(), None)
+        .with_agy(non_default_agy.clone())
+        .scan(&mut db_non, &mut |_| {})
+        .unwrap();
+    for r in rows_of(&db_non, Provider::Agy) {
+        assert_eq!(r.locator().resumable(), Resumable::No, "non-default root row must not be resumable: {}", r.id.native());
+        assert!(agy_resume_command(&r, true, &non_default_agy).is_err());
+    }
+    assert_eq!(agy_resume_command(&row(&db_non, &a_plain()), true, &non_default_agy), Err(ResumeBlocker::NotDefaultRoot));
+
+    // 3. Source-aware unreadable_reason vs preserved Codex default wording
+    let agy_nolog = row(&db_def, &a_nolog());
+    assert!(agy_nolog.locator().unreadable_reason().unwrap().contains("Antigravity"));
+    let agy_hist = row(&db_def, &a_hist_only());
+    assert!(agy_hist.locator().unreadable_reason().unwrap().contains("Antigravity"));
+    assert!(Unreadable::Deleted.reason().contains("Codex"));
+    assert!(Unreadable::Deleted.to_string().contains("Codex"));
+    assert!(ResumeBlocker::Deleted.reason().contains("Codex"));
+}
+
+/// Decision 15: P1 Prompts count reads `USER_INPUT` lines from `transcript_full.jsonl` (or
+/// `transcript.jsonl`), caches by size + mtime so unchanged files are not re-read, updates on
+/// growth, and falls back to `history.jsonl` / ledger when no transcript exists.
+#[test]
+fn prompts_count_reads_user_input_incrementally_and_falls_back_to_history_and_ledger() {
+    let t = Three::new();
+    let mut db = t.open();
+
+    let r1 = t.scan(&mut db);
+    let agy1 = r1.agy.as_ref().unwrap();
+    assert_eq!(agy1.transcripts_counted, 9, "fixture has 9 conversations with transcript files");
+    assert_eq!(row(&db, &a_plain()).user_msg_count, 3, "3 USER_INPUT lines, ignoring PLANNER_RESPONSE and malformed line");
+    assert_eq!(row(&db, &a_running()).user_msg_count, 1, "single-prompt session has 1 USER_INPUT");
+    assert_eq!(row(&db, &a_agent()).user_msg_count, 1, "transcript.jsonl fallback counts USER_INPUT");
+    assert_eq!(row(&db, &a_nolog()).user_msg_count, 0, "no transcript and no history");
+    assert_eq!(row(&db, &a_hist_only()).user_msg_count, 2, "history-only falls back to history.jsonl");
+
+    // Second scan without transcript changes must NOT re-read any transcript file
+    #[cfg(unix)]
+    let plain_log = row(&db, &a_plain()).agy.as_ref().unwrap().transcript_path.clone().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Make unreadable without changing size or mtime -> if scan tried to open it, count would fail/change
+        std::fs::set_permissions(&plain_log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let r2 = t.scan(&mut db);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&plain_log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let agy2 = r2.agy.as_ref().unwrap();
+    assert_eq!(agy2.transcripts_counted, 0, "unchanged transcripts must not be re-read");
+    assert_eq!(agy2.written, 0);
+    assert_eq!(row(&db, &a_plain()).user_msg_count, 3);
+
+    // Append one USER_INPUT line to a_plain's transcript -> only that 1 file is re-read
+    use std::io::Write;
+    let plain_path = row(&db, &a_plain()).agy.as_ref().unwrap().transcript_path.clone().unwrap();
+    let mut f = std::fs::OpenOptions::new().append(true).open(&plain_path).unwrap();
+    writeln!(f, r#"{{"type":"USER_INPUT","step_index":5,"content":"one more"}}"#).unwrap();
+    drop(f);
+
+    let r3 = t.scan(&mut db);
+    let agy3 = r3.agy.as_ref().unwrap();
+    assert_eq!(agy3.transcripts_counted, 1);
+    assert_eq!(row(&db, &a_plain()).user_msg_count, 4);
+
+    // Delete brain/<a_plain> while keeping summary row -> falls back to ledger's saved count (4)
+    std::fs::remove_dir_all(t.agy_root().join("brain").join(a_plain())).unwrap();
+    t.scan(&mut db);
+    assert_eq!(row(&db, &a_plain()).user_msg_count, 4, "ledger preserves last prompt count when transcript disappears");
 }
 
 #[test]
@@ -748,11 +1086,12 @@ fn deleted_agy_conversations_keep_project_and_title_with_or_without_history_line
     let mut db = t.open();
     t.scan(&mut db);
 
-    // a_plain has follow-up prompts in history.jsonl; a_running only ever sent its first prompt (no line with conversationId in history.jsonl)
+    // a_plain has 3 USER_INPUT in transcript_full.jsonl (+ 2 follow-ups in history.jsonl);
+    // a_running only ever sent its first prompt (1 USER_INPUT in transcript_full.jsonl, 0 in history.jsonl)
     let plain_before = row(&db, &a_plain());
     let running_before = row(&db, &a_running());
-    assert_eq!(plain_before.user_msg_count, 2);
-    assert_eq!(running_before.user_msg_count, 0);
+    assert_eq!(plain_before.user_msg_count, 3);
+    assert_eq!(running_before.user_msg_count, 1);
 
     // Delete both from conversation_summaries.db and delete their conversations/<id>.db + brain/<id>/
     let conn = t.summary_db();
@@ -764,11 +1103,11 @@ fn deleted_agy_conversations_keep_project_and_title_with_or_without_history_line
         let _ = std::fs::remove_file(t.agy_root().join("annotations").join(format!("{id}.pbtxt")));
     }
 
-    // Rescan: both become History/Deleted rows keeping project, title, and timestamps
+    // Rescan: both become History/Deleted rows keeping project, title, prompt count, and timestamps
     t.scan(&mut db);
     for (id, orig_title, orig_proj, want_prompts) in [
-        (a_plain(), Some("Fix the agy parser"), ALPHA_PATH, 2),
-        (a_running(), Some(r#"Running "quoted" task"#), ALPHA_PATH, 0),
+        (a_plain(), Some("Fix the agy parser"), ALPHA_PATH, 3),
+        (a_running(), Some(r#"Running "quoted" task"#), ALPHA_PATH, 1),
     ] {
         let r = row(&db, &id);
         assert_eq!(kind(&db, &id), "history", "{id}");

@@ -1,1 +1,2 @@
-{"type":"USER_INPUT","step_index":0,"text":"Hello from agy twin"}
+{"type":"USER_INPUT","step_index":0,"content":"Hello from agy twin"}
+{"type":"PLANNER_RESPONSE","step_index":1,"content":"Done"}

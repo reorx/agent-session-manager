@@ -1,1 +1,2 @@
-{"type":"USER_INPUT","step_index":0,"text":"Check MCP tools\nsecond line"}
+{"type":"USER_INPUT","step_index":0,"content":"Check MCP tools\nsecond line"}
+{"type":"PLANNER_RESPONSE","step_index":1,"content":"Done"}

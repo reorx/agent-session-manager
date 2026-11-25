@@ -365,6 +365,12 @@ impl<'a> Locator<'a> {
         }
     }
 
+    /// Source-aware explanation of why this conversation cannot be read; `None` when it can
+    /// (or in P1 for an agy row whose transcript log exists).
+    pub fn unreadable_reason(&self) -> Option<String> {
+        self.unreadable().map(|why| why.reason_for(self.provider))
+    }
+
     /// The Claude record file the conversation, an export and the Finder action read; `None`
     /// when only the input history is left, and for another source's session.
     pub fn record_file(&self) -> Option<&'a Path> {
@@ -426,7 +432,7 @@ impl<'a> Locator<'a> {
             };
         }
         if let Some(agy) = self.agy {
-            return match self.carrier != Carrier::History && agy.resume_blocker.is_none() && agy.has_conv_db {
+            return match agy_resume_blocker_of(self.carrier, self.id, agy, None).is_none() {
                 true => Resumable::Yes,
                 false => Resumable::No,
             };
@@ -462,6 +468,36 @@ impl<'a> Locator<'a> {
         }
         self.record_file()
     }
+}
+
+/// Shared resume eligibility check for Antigravity CLI conversations, used by `Locator::resumable`,
+/// `index::agy` (scan-time `resume_blocker`), and `session::agy_resume_command` so they never disagree.
+pub(crate) fn agy_resume_blocker_of(
+    carrier: Carrier,
+    id: &SessionId,
+    agy: &AgySession,
+    dir: Option<&crate::agy::AgyDir>,
+) -> Option<ResumeBlocker> {
+    if carrier == Carrier::History {
+        return Some(ResumeBlocker::Deleted);
+    }
+    if let Some(blocker) = &agy.resume_blocker {
+        if dir.is_none() || *blocker != ResumeBlocker::NotDefaultRoot {
+            return Some(blocker.clone());
+        }
+    }
+    if !agy.has_conv_db {
+        return Some(ResumeBlocker::NoRecord);
+    }
+    if !crate::agy::paths::is_uuid(id.native()) {
+        return Some(ResumeBlocker::NotAThreadId);
+    }
+    if let Some(dir) = dir {
+        if !dir.is_default() {
+            return Some(ResumeBlocker::NotDefaultRoot);
+        }
+    }
+    None
 }
 
 /// The form a Codex rollout file is kept in.

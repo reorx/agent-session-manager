@@ -1,1 +1,2 @@
-{"type":"USER_INPUT","step_index":0,"text":"Run the build"}
+{"type":"USER_INPUT","step_index":0,"content":"Run the build"}
+{"type":"PLANNER_RESPONSE","step_index":1,"content":"Done"}

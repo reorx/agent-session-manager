@@ -17,9 +17,9 @@ pub const AGY_LEDGER_VERSION: i32 = 1;
 const SCHEMA: &str = include_str!("ledger.sql");
 const OBSERVED: &str = "observed";
 
-const UPSERT: &str = "INSERT INTO conversations (id, project_path, cwd, title, first_prompt, started_at, updated_at, model, git_branch, facts, facts_from, seen_at, source_root)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
- ON CONFLICT (id) DO UPDATE SET
+const UPSERT: &str = "INSERT INTO conversations (source_root, id, project_path, cwd, title, first_prompt, started_at, updated_at, model, git_branch, user_msg_count, facts, facts_from, seen_at)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+ ON CONFLICT (source_root, id) DO UPDATE SET
     project_path = excluded.project_path,
     cwd = excluded.cwd,
     title = excluded.title,
@@ -28,10 +28,10 @@ const UPSERT: &str = "INSERT INTO conversations (id, project_path, cwd, title, f
     updated_at = excluded.updated_at,
     model = excluded.model,
     git_branch = excluded.git_branch,
+    user_msg_count = excluded.user_msg_count,
     facts = excluded.facts,
     facts_from = excluded.facts_from,
-    seen_at = excluded.seen_at,
-    source_root = excluded.source_root
+    seen_at = excluded.seen_at
  WHERE excluded.facts_from = 'summary_db'";
 
 /// An agy ledger of a version this build does not know: left alone, not used.
@@ -44,9 +44,11 @@ impl std::fmt::Display for NewerAgyLedger {
 }
 impl std::error::Error for NewerAgyLedger {}
 
-/// What the ledger keeps of a conversation.
+/// What the ledger keeps of a conversation (scoped by canonical `source_root`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerConversation {
+    /// Canonical agy root this conversation was observed under (`PRIMARY KEY (source_root, id)`).
+    pub source_root: String,
     pub id: String,
     pub project_path: Option<String>,
     pub cwd: Option<String>,
@@ -56,10 +58,9 @@ pub struct LedgerConversation {
     pub updated_at: i64,
     pub model: Option<String>,
     pub git_branch: Option<String>,
+    /// Last known prompt count (from `transcript_full.jsonl` `USER_INPUT` lines or `history.jsonl`).
+    pub user_msg_count: u32,
     pub facts: AgySession,
-    /// Canonical agy root this conversation was observed under, so switching an index to another
-    /// agy root does not resurrect conversations from the old root as deleted rows.
-    pub source_root: Option<String>,
 }
 
 pub struct AgyLedger {
@@ -135,25 +136,27 @@ impl AgyLedger {
         Ok(())
     }
 
-    /// Every conversation the ledger has, by native id.
-    pub fn conversations(&self) -> Result<HashMap<String, LedgerConversation>> {
+    /// Every conversation the ledger has for `source_root`, by native id.
+    pub fn conversations_for_root(&self, source_root: &str) -> Result<HashMap<String, LedgerConversation>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_path, cwd, title, first_prompt, started_at, updated_at, model, git_branch, facts, source_root FROM conversations",
+            "SELECT source_root, id, project_path, cwd, title, first_prompt, started_at, updated_at, model, git_branch, user_msg_count, facts
+             FROM conversations WHERE source_root = ?1",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let facts: String = r.get(9)?;
+        let rows = stmt.query_map([source_root], |r| {
+            let facts: String = r.get(11)?;
             Ok(LedgerConversation {
-                id: r.get(0)?,
-                project_path: r.get(1)?,
-                cwd: r.get(2)?,
-                title: r.get(3)?,
-                first_prompt: r.get(4)?,
-                started_at: r.get(5)?,
-                updated_at: r.get(6)?,
-                model: r.get(7)?,
-                git_branch: r.get(8)?,
+                source_root: r.get(0)?,
+                id: r.get(1)?,
+                project_path: r.get(2)?,
+                cwd: r.get(3)?,
+                title: r.get(4)?,
+                first_prompt: r.get(5)?,
+                started_at: r.get(6)?,
+                updated_at: r.get(7)?,
+                model: r.get(8)?,
+                git_branch: r.get(9)?,
+                user_msg_count: r.get(10)?,
                 facts: serde_json::from_str(&facts).unwrap_or_default(),
-                source_root: r.get(10)?,
             })
         })?;
         let mut out = HashMap::new();
@@ -187,6 +190,7 @@ impl AgyLedger {
                     _ => "transcript",
                 };
                 stmt.execute(params![
+                    c.source_root,
                     c.id,
                     c.project_path,
                     c.cwd,
@@ -196,10 +200,10 @@ impl AgyLedger {
                     c.updated_at,
                     c.model,
                     c.git_branch,
+                    c.user_msg_count,
                     serde_json::to_string(&c.facts)?,
                     from,
-                    now,
-                    c.source_root
+                    now
                 ])?;
             }
         }
@@ -222,8 +226,9 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn conv(id: &str, title: &str, from: AgySource) -> LedgerConversation {
+    fn conv(root: &str, id: &str, title: &str, from: AgySource) -> LedgerConversation {
         LedgerConversation {
+            source_root: root.into(),
             id: id.into(),
             project_path: Some("/p/a".into()),
             cwd: Some("/p/a".into()),
@@ -233,8 +238,8 @@ mod tests {
             updated_at: 2_000,
             model: None,
             git_branch: Some("main".into()),
+            user_msg_count: 3,
             facts: AgySession { facts_from: from, ..Default::default() },
-            source_root: Some("/agy".into()),
         }
     }
 
@@ -242,17 +247,21 @@ mod tests {
     fn optimistic_concurrency_rejects_stale_scan_and_summary_db_beats_transcript() {
         let ledger = AgyLedger::open_in_memory().unwrap();
         assert_eq!(ledger.observed().unwrap(), 0);
-        assert!(ledger.write(&[conv("a", "first", AgySource::SummaryDb)], 0).unwrap());
+        assert!(ledger.write(&[conv("/agy", "a", "first", AgySource::SummaryDb)], 0).unwrap());
         assert_eq!(ledger.observed().unwrap(), 1);
         // Stale read_before = 0 is rejected
-        assert!(!ledger.write(&[conv("a", "stale", AgySource::SummaryDb)], 0).unwrap());
-        assert_eq!(ledger.conversations().unwrap()["a"].title.as_deref(), Some("first"));
+        assert!(!ledger.write(&[conv("/agy", "a", "stale", AgySource::SummaryDb)], 0).unwrap());
+        assert_eq!(ledger.conversations_for_root("/agy").unwrap()["a"].title.as_deref(), Some("first"));
         // Transcript observation does not overwrite SummaryDb
-        assert!(ledger.write(&[conv("a", "from-transcript", AgySource::Transcript)], 1).unwrap());
-        assert_eq!(ledger.conversations().unwrap()["a"].title.as_deref(), Some("first"));
+        assert!(ledger.write(&[conv("/agy", "a", "from-transcript", AgySource::Transcript)], 1).unwrap());
+        assert_eq!(ledger.conversations_for_root("/agy").unwrap()["a"].title.as_deref(), Some("first"));
         // Newer SummaryDb overwrites SummaryDb
-        assert!(ledger.write(&[conv("a", "renamed", AgySource::SummaryDb)], 2).unwrap());
-        assert_eq!(ledger.conversations().unwrap()["a"].title.as_deref(), Some("renamed"));
+        assert!(ledger.write(&[conv("/agy", "a", "renamed", AgySource::SummaryDb)], 2).unwrap());
+        assert_eq!(ledger.conversations_for_root("/agy").unwrap()["a"].title.as_deref(), Some("renamed"));
+        // Another root with the same id stays completely separate
+        assert!(ledger.write(&[conv("/agy-other", "a", "other-root", AgySource::SummaryDb)], 3).unwrap());
+        assert_eq!(ledger.conversations_for_root("/agy").unwrap()["a"].title.as_deref(), Some("renamed"));
+        assert_eq!(ledger.conversations_for_root("/agy-other").unwrap()["a"].title.as_deref(), Some("other-root"));
     }
 
     #[test]
@@ -261,7 +270,7 @@ mod tests {
         let path = tmp.path().join("usage-ledger-agy.sqlite");
         std::fs::write(&path, b"not a sqlite file").unwrap();
         let ledger = AgyLedger::open(&path).unwrap();
-        assert!(ledger.conversations().unwrap().is_empty());
+        assert!(ledger.conversations_for_root("/agy").unwrap().is_empty());
         assert!(std::fs::read_dir(tmp.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt-")));
     }
 }

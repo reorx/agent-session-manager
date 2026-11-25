@@ -89,12 +89,17 @@ CREATE TABLE codex_threads (
 ) WITHOUT ROWID;
 
 -- An Antigravity CLI row's facts beyond the shared session columns (model::AgySession as JSON),
--- with its row fingerprint: a scan rewrites only changed rows (index::agy). Db::clear_all keeps
--- these rows (like codex_threads) until the next scan that reads agy settles them.
+-- with its row fingerprint and incremental transcript prompt-count cache (size + mtime_ns): a scan
+-- rewrites only changed rows and skips re-reading unchanged transcripts (index::agy). Db::clear_all
+-- keeps these rows (like codex_threads) until the next scan that reads agy settles them.
 CREATE TABLE agy_sessions (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   fingerprint TEXT NOT NULL,
-  data TEXT NOT NULL
+  data TEXT NOT NULL,
+  transcript_path TEXT,
+  transcript_size INTEGER,
+  transcript_mtime_ns INTEGER,
+  transcript_prompts INTEGER
 ) WITHOUT ROWID;
 
 -- A Codex thread's calls as its rollout's token_usage_record lines told them (model::CodexCall),

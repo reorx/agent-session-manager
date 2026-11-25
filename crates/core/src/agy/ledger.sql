@@ -5,7 +5,8 @@
 -- agy::ledger::AGY_LEDGER_VERSION); a change needs a migration. Version 1: conversation metadata.
 
 CREATE TABLE conversations (
-  id TEXT PRIMARY KEY,
+  source_root TEXT NOT NULL,
+  id TEXT NOT NULL,
   project_path TEXT,
   cwd TEXT,
   title TEXT,
@@ -14,10 +15,11 @@ CREATE TABLE conversations (
   updated_at INTEGER NOT NULL DEFAULT 0,
   model TEXT,
   git_branch TEXT,
+  user_msg_count INTEGER NOT NULL DEFAULT 0,
   facts TEXT NOT NULL,
   facts_from TEXT NOT NULL,
   seen_at INTEGER NOT NULL,
-  source_root TEXT
+  PRIMARY KEY (source_root, id)
 ) WITHOUT ROWID;
 
 -- 'observed': how many scans recorded here; a scan that read it before another one recorded writes nothing.

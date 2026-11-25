@@ -4,9 +4,11 @@
 //! - `annotations/<id>.pbtxt`: protobuf text format title fallback (`title:"..."`).
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use memchr::memmem;
 use serde::Deserialize;
 
 use super::date_ms;
@@ -94,8 +96,9 @@ pub fn parse_pbtxt_title(text: &str) -> Option<String> {
     for line in text.lines() {
         let rest = line.trim();
         let Some(after_key) = rest.strip_prefix("title") else { continue };
-        let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
-        let quote = after_colon.as_bytes().first().copied()?;
+        let Some(after_colon) = after_key.trim_start().strip_prefix(':') else { continue };
+        let after_colon = after_colon.trim_start();
+        let Some(quote) = after_colon.as_bytes().first().copied() else { continue };
         if quote != b'"' && quote != b'\'' {
             continue;
         }
@@ -107,6 +110,39 @@ pub fn parse_pbtxt_title(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Deserialize)]
+struct TranscriptTypeOnly {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
+/// Count `type == "USER_INPUT"` lines in an agy transcript (`transcript_full.jsonl` or
+/// `transcript.jsonl`), streaming line by line with a byte prefilter so non-matching lines are
+/// never JSON-parsed. Malformed JSON lines are skipped.
+pub fn count_user_inputs(path: &Path) -> Result<u32> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let finder = memmem::Finder::new(b"USER_INPUT");
+    let mut buf = Vec::with_capacity(4096);
+    let mut count: u32 = 0;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if finder.find(&buf).is_none() {
+            continue;
+        }
+        if let Ok(row) = serde_json::from_slice::<TranscriptTypeOnly>(&buf) {
+            if row.kind.as_deref() == Some("USER_INPUT") {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn unescape_pbtxt_string(s: &str, quote: u8) -> Option<String> {
@@ -215,5 +251,32 @@ mod tests {
         // UTF-8 bytes for "中" = E4 B8 AD = \344\270\255
         assert_eq!(parse_pbtxt_title(r#"title:"\344\270\255\346\226\207""#), Some("中文".into()));
         assert_eq!(parse_pbtxt_title(r#"title:"""#), None);
+    }
+
+    #[test]
+    fn pbtxt_title_skips_other_keys_starting_with_title() {
+        assert_eq!(
+            parse_pbtxt_title("title_source: \"auto\"\ntitle_version: 2\ntitle:\"Real Title\"\n"),
+            Some("Real Title".into())
+        );
+        assert_eq!(parse_pbtxt_title("title:\ntitle:\"After Empty\"\n"), Some("After Empty".into()));
+    }
+
+    #[test]
+    fn count_user_inputs_counts_only_user_input_type_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("transcript_full.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"step_index":0,"type":"USER_INPUT","content":"hello"}"#, "\n",
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"USER_INPUT in text"}"#, "\n",
+                r#"{"step_index":2,"type":"GENERIC","content":"tool"}"#, "\n",
+                "broken json with USER_INPUT\n",
+                r#"{"step_index":3,"type":"USER_INPUT","content":"second"}"#, "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(count_user_inputs(&path).unwrap(), 2);
     }
 }

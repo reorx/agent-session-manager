@@ -2662,10 +2662,21 @@ def agy_main():
             logs_dir = brain_dir / '.system_generated' / 'logs'
             logs_dir.mkdir(parents=True, exist_ok=True)
             name = 'transcript_full.jsonl' if r['transcript'] == 'full' else 'transcript.jsonl'
-            write_jsonl(
-                logs_dir / name,
-                [{'type': 'USER_INPUT', 'step_index': 0, 'text': r['preview'] or 'hello'}],
-            )
+            if r['id'] == a_plain:
+                lines = [
+                    {'type': 'USER_INPUT', 'step_index': 0, 'content': r['preview']},
+                    {'type': 'PLANNER_RESPONSE', 'step_index': 1, 'content': 'Mentioning USER_INPUT inside assistant text must not count'},
+                    {'type': 'USER_INPUT', 'step_index': 2, 'content': 'Now add tests'},
+                    {'type': 'GENERIC', 'step_index': 3, 'content': 'tool call'},
+                    {'type': 'USER_INPUT', 'step_index': 4, 'content': 'Ship it'},
+                    'malformed json line with USER_INPUT',
+                ]
+            else:
+                lines = [
+                    {'type': 'USER_INPUT', 'step_index': 0, 'content': r['preview'] or 'hello'},
+                    {'type': 'PLANNER_RESPONSE', 'step_index': 1, 'content': 'Done'},
+                ]
+            write_jsonl(logs_dir / name, lines)
         if r['annotation']:
             (AGY_OUT / 'annotations' / f"{r['id']}.pbtxt").write_text(r['annotation'], encoding='utf-8')
     conn.commit()
