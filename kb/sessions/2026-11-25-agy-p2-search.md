@@ -193,3 +193,37 @@ Claude-only（agy 根和 Codex 根都不存在）：
 
 - **改了什么**：`search/agy.rs` 不再用 mmap 读 agy 日志。`search_log` 和扫描（`LogScan::scan`）都改用 reader 的 `agy::conversation::read_log`（`std::fs::read`，改为 `pub(crate)`），删掉了 `map`。原因：没核实过 agy 只追加写，日志被原地截短时，映射读会让 app 因 SIGBUS 退出。日志最大 1.28 MB，本来就要整份解析，读进内存几乎没有代价。Claude、Codex 的扫描路径没动（Claude 仍走 `regex.rs` 的 `map_file`）。模块注释、`read_log` 的注释和 `kb/docs/agy-session-data-format.md` §6.4 同步改了。S1、S2、S4 按决定 20 不改。
 - **测试**：`cargo test -p agent-session-core` 780 过、19 ignored、0 败（`$S/r1-core-tests.txt`）；`cargo test -p agent-session-manager search` 47 过、1 ignored、0 败（`$S/r1-app-search-tests.txt`）。只改了读取方式，按返工卡没有重跑 `compare.sh`、parity 和 `make test`。
+
+## 返工 r2（P2 验收阻断：重试后的纯文字回复不显示）
+
+证据目录 `tmp/2026-11-25-agy-integration/agy-p2-search/r2/`（下称 `$R`）。缺陷见 `kb/sessions/2026-11-26-agy-p2-verify.md`「缺陷」。
+
+- **原因，已核实**：验收说的没错。`agy/conversation.rs::Builder::close` 先用 `candidate.take()` 把回复从步骤里摘走，再看最后一步是不是 `API error`。形态是「错误 → 纯文字重试回复」时，摘走回复后错误成了最后一步，卡片就成了 `end = ApiError` 且 `reply = Some`。app 的 `turn_card` 对 `(ApiError, _)` 只画错误框，所以回复不显示。core 的标记一直是对的：回复带标记，扫描也把它算成一段。所以之前 core 层的差分测试全过，只有卡片层能抓到。
+- **修法**：判断是不是以错误结尾，挪到摘回复之前。重试回复带 thinking 时本来就不出这个问题，因为错误不在末尾。挪动不会误伤别的形态：有候选回复时，它一定是卡片的最后一步（之后任何 `push` 都会清掉候选），所以「以错误结尾」只会在没有回复时成立。模块注释和 `kb/docs/agy-session-data-format.md` 的 `ERROR_MESSAGE` 一行、§6.4 的搜索口径也改了。导出和索引不受影响：`last_message` 和 `<agent>pong</agent>` 本来就对，`compare.sh` 也确认了。
+- **S1 的口径**（决定 20）：原来写的是「卡片以 API 错误结尾时，那段错误文字不搜」。实际执行时，被重试过、后面只跟一段纯文字回复的错误也被当成了结尾，所以也搜不到。现在只有错误之后再没有任何记录时，它才是卡片的结尾（`TurnEnd::ApiError`），这一种不搜。被重试过的错误，后面不管跟的是回复、thinking 还是调用，都是卡内的 `API error` 步骤，按 `tool_result` 搜（要 Tools 范围），卡片在那里标命中。冻结副本里 5 个 `ERROR_MESSAGE` 全都被重试过，现在都能搜到；以错误结尾的卡片一张也没有，S1 只剩 fixture 里 `quota exceeded` 那种形态。这 3 份日志的卡片从红灯「API error」变成绿灯，多出一步 `1 error`。用 Tools 范围搜错误文字时，每份日志多 1 个命中。
+- **fixture**：`gen_fixtures.py` 新增对话 `aid(0x39)`（`c_retry`）。它照 `0f6c4843` 的三行写：`USER_INPUT` 是 `Reply with exactly: pong`，接着是 `ERROR_MESSAGE` `API error (attempt 1): request failed: EOF`，最后是只有 `content = "pong"` 的 `PLANNER_RESPONSE`。重新生成后只有 `agy_conv/` 变了。因为多了一份日志，两处计数由 6 改成 7：`agy_conversation.rs` 的整读次数，app `search.rs` 的日志数。
+- **测试（先红后绿）**：
+  - 红（`$R/red.txt`、`$R/red-search.txt`）：
+    - core 的 `a_plain_reply_after_a_retried_api_error_is_the_card_s_reply`：卡片没有步骤，`end` 是 `ApiError`。
+    - core 的 `an_api_error_retried_with_a_plain_reply_is_a_step_and_the_reply_is_found_on_the_reply`：`EOF` 0 命中。回复那半边修之前就过，正说明 core 的标记一直对。
+    - app 的 `an_agy_reply_after_a_retried_api_error_is_shown_with_its_mark`：tail 是 `ApiError`。
+  - 新测试断言的内容：
+    - 卡片：回复是 `pong`，`end = Completed`，错误留作唯一一步。行的 `last_message` 和导出都是 `pong`。
+    - 搜索：`^pong$` 只停在回复，`EOF` 是第 0 步的 `tool_result`，`quota` 仍然 0 命中。
+    - app：tail 是带 `0..4` 标记的 `Reply`，绿灯，`1 hit`，唯一一步是标成错误的 `API error`；命中所在的行是 `Row::Tail(0)`。
+  - 差分测试继续全过，并加了查询：core 的扫描与卡片差分 `QUERIES` 加了 `pong`、`EOF`；app 的 `an_agy_conversation_s_cards_have_a_place_for_every_hit_its_row_counts` 文本加 `pong`、正则加 `pong`、`EOF`。`hit_places` 的计数断言也在这两处里，同样全过。
+  - ignored 的 `real_agy_logs_agree_with_their_rows` 加了两条：带回复的卡片不能以 API 错误结尾；导出的回复数等于卡片的回复数。
+  - 绿：`agy_conversation` 16 过、1 ignored；`agy_search` 13 过；app 的 `agy` 43 过（`$R/green*.txt`）。
+- **冻结副本**：
+  - 用 ignored 测试跑冻结副本的 `cp -c` 克隆：31 份有日志的行全部一致，打印出来的「回复接在被重试的错误后面」的卡片正好是 `0f6c4843`、`81f9b896`、`a73790f7`，各 1 张（`$R/real-agy-logs.txt`）。
+  - 导览：`AGY_TOUR=read` 后台模式，`ASM_AGY_DIR` 是克隆，Claude 是空目录，Codex 不存在，`$R/tour-read.log`。查询用的是 `pong$|request failed: Post`，不是光秃的 `pong`。原因：导览打开命中最多的那一行，搜 `pong` 时 `0f6c4843` 和 `ea47fc9c`（另一份没出错的 pong 测试）都是 2 个，打平时选表里靠后的 `ea47fc9c`。换成这个查询后，`0f6c4843` 有 3 个命中（提示、错误步骤、回复），别的行最多 2 个（`$R/estimate_hits.py` 粗估）。
+  - 截图：`$R/tour-read/1-read-search.png` 停在 1 / 3（提示），卡片绿灯，`1 step · 5s · 1 error · 3 hits`，`ASST 10:51 pong` 显示并高亮。`$R/tour-read/2-read-next-hit.png` 停在 2 / 3：展开的 `API error` 步骤里 `request failed: Post` 高亮，下面是回复 `pong`。两张都用 Read 打开看过。
+- **Claude / Codex 的核对（只读，没改）**：两者都产生不了 `(ApiError, Some(reply))`，app 的 `(ApiError, _)` 分支丢回复只会发生在 agy 上，这次的修法也只动了 agy 专用的 `close()`。
+  - Claude：`claude/conversation.rs` 只在 `finish()` 里设回复，而且结尾是 `ApiError` / `Interrupted` 时不设。API 错误记录会清掉候选；之后来了文字、thinking 或调用，结尾会被改回 `NoReply`，于是重试后的回复照常显示。这时被重试的那条错误不会留在卡片里，这是既有行为，和这次无关。
+  - Codex：`codex/conversation.rs::close` 只在 `keeps_reply` 为真时设回复，`Failed` / `Interrupted` 时为假，所以失败的回合没有回复。
+- **其余完成标准**：
+  - `agy-base/compare.sh`（release `asm`）：a、b 两遍各 378 个文件，0 差异（`$R/compare.log`，两遍的 export 日志在 `$R/compare-20261126-073329/`）。
+  - `make test` 跑了两次。第一次只挂了 `keyboard_tests::a_saved_directory_name_covers_both_paths_whether_their_sessions_come_together_or_apart`，它在 `kb/known-issues.md` 第 14 行记着：全量时偶发，测的是 Claude 目录名归并，原因没查。单跑 5 遍全过，代码没改，重跑一次全过：1219 过（core 804、app 415），0 败，22 ignored（`$R/make-test.txt`；第一次的输出是 `$R/make-test-1-flaky.txt`）。
+  - 两者都是一次只跑一个。
+- **交给协调者**：S1 + S4 合成 known-issues 那一条时，S1 的范围要按上面缩小：只剩「卡片停在一个没被重试的 API 错误上」这一种，冻结副本里没有。
+- **清理**：克隆、空 Claude 目录、导览索引与账本、`compare.sh` 两遍的输出目录（只留 export 日志）、和本次无关的 4 张导览截图与 state 文件都删了。留下的是测试输出、日志、两张截图和估算脚本，共 1.2 MB，都在 `$R/`。没有我启动的 app 进程。

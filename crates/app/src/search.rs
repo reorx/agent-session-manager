@@ -820,7 +820,7 @@ mod tests {
         let f = fixture_with(false, true);
         let targets: Vec<SearchTarget> = f.targets.iter().filter(|t| t.session_id.provider() == Provider::Agy).cloned().collect();
         let logs: Vec<(String, PathBuf)> = targets.iter().filter_map(|t| Some((t.session_id.row_key().to_string(), t.path.clone()?))).collect();
-        assert_eq!(logs.len(), 6, "the fixture's logs");
+        assert_eq!(logs.len(), 7, "the fixture's logs");
         let scopes: Vec<ScopeSet> = (0..8).map(|b| ScopeSet { user: b & 1 != 0, assistant: b & 2 != 0, tools: b & 4 != 0 }).collect();
         let mut compared = 0;
         let mut check = |query: &str, options: SearchOptions| {
@@ -837,13 +837,13 @@ mod tests {
                 compared += usize::from(places > 0);
             }
         };
-        for query in ["parser", "Fix the parser", "解析器", "tests", "cargo", "嵌套数组", "Ship it", "the", "Noted"] {
+        for query in ["parser", "Fix the parser", "解析器", "tests", "cargo", "嵌套数组", "Ship it", "the", "Noted", "pong"] {
             for scope in &scopes {
                 check(query, SearchOptions { scope: *scope, ..Default::default() });
             }
         }
         let labels: [&[&str]; 5] = [&[], &["thinking"], &["tool_use:run_command"], &["tool_result"], &["tool_use:edit", "tool_result"]];
-        for query in ["cargo", "parse", "解析器", "fn parse", "API error", "TESTS", "Sunny", "e", "[a-z_]+\\.rs", "system", "Checkpoint", "running", "orphan"] {
+        for query in ["cargo", "parse", "解析器", "fn parse", "API error", "TESTS", "Sunny", "e", "[a-z_]+\\.rs", "system", "Checkpoint", "running", "orphan", "pong", "EOF"] {
             for scope in &scopes {
                 for labels in labels {
                     for case_sensitive in [false, true] {

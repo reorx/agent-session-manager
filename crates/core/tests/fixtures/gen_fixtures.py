@@ -2719,7 +2719,7 @@ def agy_conv_main():
         shutil.rmtree(AGY_CONV_OUT)
     for sub in ('annotations', 'brain', 'conversations'):
         (AGY_CONV_OUT / sub).mkdir(parents=True)
-    c_rich, c_sub, c_partial, c_empty, c_gone, c_hist, c_nolog, c_cjk = (aid(n) for n in range(0x31, 0x39))
+    c_rich, c_sub, c_partial, c_empty, c_gone, c_hist, c_nolog, c_cjk, c_retry = (aid(n) for n in range(0x31, 0x3A))
 
     def row(id_, preview, created, **kw):
         sec = int(datetime.fromisoformat(created.replace('Z', '+00:00')).timestamp())
@@ -2753,6 +2753,7 @@ def agy_conv_main():
         row(c_gone, 'Will be deleted', '2026-11-19T08:00:00Z'),
         row(c_nolog, 'Early prompt', '2026-11-18T08:00:00Z'),
         row(c_cjk, '解析器重构', '2026-11-22T08:00:00Z', step_count=5),
+        row(c_retry, 'Reply with exactly: pong', '2026-11-17T08:00:00Z', step_count=3),
     ]
     conn = open_agy_summaries(AGY_CONV_OUT / 'conversation_summaries.db')
     for r in rows:
@@ -2879,6 +2880,41 @@ def agy_conv_main():
                 'created_at': '2026-11-22T08:00:04Z',
                 'model': 'gemini-3-pro',
                 'content': '解析器已经重构完成，嵌套数组现在可以正确处理。',
+            },
+        ],
+    )
+    # an API error, then a retry whose reply is text alone (no thinking, no call): the reply ends
+    # the card, the error is a step of it (the frozen copy's `0f6c4843`, agy-p2-search-r2)
+    log(
+        c_retry,
+        [
+            {
+                'step_index': 0,
+                'source': 'USER_EXPLICIT',
+                'type': 'USER_INPUT',
+                'status': 'DONE',
+                'created_at': '2026-11-17T08:00:00Z',
+                'content': agy_request('Reply with exactly: pong'),
+            },
+            {
+                'step_index': 1,
+                'source': 'SYSTEM',
+                'type': 'ERROR_MESSAGE',
+                'status': 'DONE',
+                'error': 'API error (attempt 1): request failed: EOF',
+                'created_at': '2026-11-17T08:00:01Z',
+            },
+            {
+                'step_index': 2,
+                'source': 'MODEL',
+                'type': 'PLANNER_RESPONSE',
+                'status': 'DONE',
+                'created_at': '2026-11-17T08:00:05Z',
+                'model': 'gemini-3-flash',
+                'input_tokens': 2041,
+                'cache_read_tokens': 10774,
+                'output_tokens': 1,
+                'content': 'pong',
             },
         ],
     )

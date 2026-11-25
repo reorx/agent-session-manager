@@ -1316,6 +1316,27 @@ pub mod tests {
         assert_eq!(bar(&lower), "1 turn · 0 tool calls");
     }
 
+    /// An API error agy retried, then a reply of text alone (the frozen copy's `0f6c4843`,
+    /// agy-p2-verify): the card's tail is the reply, marked where a search of it parks, and the
+    /// error is a step. The card had shown the error box in its place, so the panel counted a hit
+    /// it never drew; core's marks were right, so only a test of the card catches it
+    /// (agy-p2-search-r2).
+    #[test]
+    fn an_agy_reply_after_a_retried_api_error_is_shown_with_its_mark() {
+        let conv = agy_read(0x39, Some(&Matcher::regex("^pong$", true)));
+        let view = build_agy(&conv, PROJECT, today());
+        assert_eq!(view.hits, [HitPlace { item: 0, part: Part::Reply }]);
+        let card = turn_card(&view, 0);
+        let Tail::Reply { text, .. } = &card.tail else { panic!("the reply, not {:?}", card.tail) };
+        assert_eq!((text.text.as_ref(), text.hits.as_slice()), ("pong", &[0..4][..]));
+        assert_eq!((card.status, card.hits), (Status::Ok, 1));
+        let error = agent_session_core::agy::conversation::ERROR_STEP;
+        assert_eq!(card.steps.iter().map(|s| (s.label.to_string(), s.error)).collect::<Vec<_>>(), [(error.to_string(), true)]);
+        // the row the panel goes to for the hit is the one that shows the reply
+        let rows = rows(&view, &HashSet::new());
+        assert_eq!(row_of(&rows, &view.hits[0]).map(|r| rows[r]), Some(Row::Tail(0)));
+    }
+
     /// An agy log with no record yet has no cards; the panel says so in Antigravity's words
     /// instead of a blank page. One with only half a line (being written) is the same.
     #[test]

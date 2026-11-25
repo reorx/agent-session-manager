@@ -117,7 +117,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 | `PLANNER_RESPONSE` | 先 `thinking` 步骤，再 `content`：带 `tool_calls` 时是进度文字步骤，不带且之后本卡没有别的步骤时是回合的回复；每个 `tool_calls` 一个工具步骤 | `thinking` 一行 `assistant / thinking`，`content` 一行 `assistant / reply`（带 `model`、`input_tokens`、`output_tokens`） |
 | `GENERIC` | 最近一次 `PLANNER_RESPONSE` 里最早还没有结果的调用的结果（`SYSTEM_MESSAGE` / `ERROR_MESSAGE` 夹在中间不打断配对；新的 `PLANNER_RESPONSE` 换掉还在等的调用，没等到结果的保持无结果）。`status = ERROR` 或有 `error` 为失败；`RUNNING` 是后台任务（结束通知随后作为系统消息到达）；`media[]` 在结果后各加一行 `[<mime>: <文件名>]`。没有调用在等时是一个 `tool result` 步骤 | 不写 |
 | `SYSTEM_MESSAGE` | 去掉 agy 的前言（`The following is a <SYSTEM_MESSAGE> …` 到第一个空行）和外层 `<SYSTEM_MESSAGE>` 标签。agent 正在干活时（本卡刚开或最近一次回复带调用）是 `system message` 步骤；否则（第一条输入之前、回合回复之后，如后台任务完成通知）开一张来源为 `system message` 的自动卡片，文字是卡片的提示 | 有文字时一行 `user / other` |
-| `ERROR_MESSAGE` | `API error` 步骤（失败）；是卡片最后一步时变成卡片的结尾（API 错误框，`TurnEnd::ApiError`）。agy 一般随后重试，错误留作步骤。agent 没在干活时开一张自动卡片放它 | 不写 |
+| `ERROR_MESSAGE` | `API error` 步骤（失败）；卡片在它之后再没有记录时变成卡片的结尾（API 错误框，`TurnEnd::ApiError`）。agy 一般随后重试，错误留作步骤；重试的回复只有文字（不带 thinking 和调用）时也一样，回复照常是卡片的回复（先判断是不是以错误结尾，再把回复从步骤里摘出来；agy-p2-search-r2 之前顺序反了，回复被错误框顶掉，冻结副本 31 份日志里有 3 份）。agent 没在干活时开一张自动卡片放它 | 不写 |
 | 其他（未知类型） | 以类型名为名的步骤，内容是 `content`（无则 `error`） | 不写 |
 
 - 卡片结尾：有回复为完成；最后一张卡片在日志结束时 agent 还在干活（调用之后没有回复）为进行中（`TurnEnd::InProgress`）；其余为无回复。
@@ -143,7 +143,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - 文本模式：FTS5 查索引里 agy 行的 `messages`（`user / prompt`、`user / other`、`assistant / reply`；thinking 不进文本搜索，与 Claude、Codex 相同），一两个字的词走 LIKE。命中的是提示、系统消息、进度文字和回复，命中数等于回合卡在文本模式下标出的位置数（`tests/agy_search.rs`）。agy 的包装（`<USER_REQUEST>`、`<ADDITIONAL_METADATA>`、系统消息的前言和标签）不进索引，搜不到。
 - 正则模式：整份读日志（读进内存，与回合卡用同一个 `read_log`；不用 mmap：没核实过 agy 只追加写，被原地截短的映射文件会让 app 因 SIGBUS 退出），按回合卡的组装逐段匹配（`agy::conversation::search_pieces`）：每张卡片的提示，各步骤（进度文字、thinking、调用的输入、调用或步骤的结果），回复。每段最多一个命中，按卡片的阅读顺序排（并行调用是输入 1、结果 1、输入 2、结果 2，不是文件里的顺序）。所以命中数、第一个命中、它的角色和标签都和回合卡标出的一致（R2）。空文字不算一段。
 - 调用的输入按 `toolSummary`、`CommandLine`、其余参数逐字段匹配，任一字段命中就算一个命中，片段是这次调用的各行，命中处都标出（命令照 agy 写的原样，不经 `shfmt`）。同一工具的多次调用各算一个命中。
-- 角色与标签：提示、系统消息是 user，标签为空；进度文字、回复是 assistant，thinking 是 assistant + `thinking`；调用的输入是 `tool_use:<工具名>`，各种结果是 `tool_result`（调用的结果、孤立结果、`API error` 步骤、未知类型的步骤），这两种要 Tools 范围。卡片以 API 错误结尾时（`TurnEnd::ApiError`），那段错误文字不搜：回合卡在那里不标命中。
+- 角色与标签：提示、系统消息是 user，标签为空；进度文字、回复是 assistant，thinking 是 assistant + `thinking`；调用的输入是 `tool_use:<工具名>`，各种结果是 `tool_result`（调用的结果、孤立结果、`API error` 步骤、未知类型的步骤），这两种要 Tools 范围。卡片以 API 错误结尾时（`TurnEnd::ApiError`，错误之后再没有记录），那段错误文字不搜：回合卡在那里不标命中。被重试过的错误（之后还有回复、thinking 或调用）是卡内的 `API error` 步骤，按 `tool_result` 搜。
 - Labels 不分大小写、按子串匹配：Claude 的 `tool_use:Read` / `Edit` / `Write` 也会选中 agy 的 `read_file` / `edit_file` / `write_file`。界面另列 agy 的 `run_command`、`read_file`、`edit_file`、`write_file`。
 - 字节预过滤：先在整个文件的原始字节里找查询必有的片段，找不到就不解析（与 `asm search` 的扫描用同一个 `Prefilter`）。agy 和 Claude Code 一样写原始 UTF-8，只转义 `"`、`\` 和控制字符（冻结副本 1704 行核实）。带 Tools 时片段另在 `:`、`,`、`[`、`]` 处切开：参数的值单独成行，嵌套值写成带 `: ` / `, ` 的 JSON，媒体行是 `[<mime>: <文件名>]`。以下两种情况，这份日志不做预过滤、整份读：日志里出现片段没考虑到的转义（可打印字符的 `\uXXXX`、`\/`）；提示的包装块（`<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>`）两边都是普通字符，去掉它会把原始行里分开的文字接在一起（`foo<…>…</…>bar` 在卡片上是 `foobar`）。冻结副本的 81 个包装块都至少有一边是引号或转义，所以这两条都不影响实际速度。
 - 没有日志的行（只有 `history.jsonl`、没有日志、已被 agy 删除）不是正则扫描的目标，在索引里也没有消息行，所以两种模式都搜不到，也不报错、不计入「读不了」。扫描时日志不见了，算没有命中。

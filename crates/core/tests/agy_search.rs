@@ -31,6 +31,7 @@ fn c_empty() -> String { aid(0x34) }
 fn c_hist() -> String { aid(0x36) }
 fn c_nolog() -> String { aid(0x37) }
 fn c_cjk() -> String { aid(0x38) }
+fn c_retry() -> String { aid(0x39) }
 
 /// What agy wraps prompts and system messages in, and what is inside its metadata blocks.
 const WRAPPED: &str = r"USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|The following is a|local time|<SKILL>|name: testing|changed the model";
@@ -164,7 +165,7 @@ fn scan_pieces(found: &LogMatches) -> Vec<Piece> {
 const QUERIES: &[&str] = &[
     "parser", "Parser", "PARSER", "cargo", "解析器", "嵌套数组", "Tool is running", "image/png", r"step_\d+_media", "API error", "Reminder",
     r"fn parse\(\)", r"exit status \d+", "Paris", "src", "rg", "Fixed", "background", "quota", "Checkpoint", "orphan", "half", "Ship",
-    "target not found", "Subagent|subagent", "release", "true", "500", r"\.rs", "e",
+    "target not found", "Subagent|subagent", "release", "true", "500", r"\.rs", "e", "pong", "EOF",
 ];
 
 /// R2, regex mode: in every log, for every query under every scope, label filter and case, a scan
@@ -248,6 +249,28 @@ fn a_call_s_input_and_output_are_two_places_its_input_on_its_first_marked_field(
     }).collect();
     let [(item, step)] = edits[..] else { panic!("one edit of [features]: {edits:?}") };
     assert_eq!(parts_at(&hit_places(&conv), item, step)[0], Some(1), "Target, not Path");
+}
+
+/// An API error agy retried, then a reply of text alone (the frozen copy's `0f6c4843`,
+/// agy-p2-search-r2): the reply is found and its place is the card's reply; the error is a step of
+/// the card, found as the output of a record shown as a step, as one before a retry that thinks
+/// first. Only an error the card ends on is not searched (decision 20, S1): the rich log's
+/// `quota exceeded`.
+#[test]
+fn an_api_error_retried_with_a_plain_reply_is_a_step_and_the_reply_is_found_on_the_reply() {
+    let c = Conv::new();
+    let log = c.log(&c_retry());
+    let pong = found(&log, "^pong$", &opts(false, true, false));
+    assert_eq!(scan_pieces(&pong), [(MatchRole::Assistant, String::new(), "pong".to_string())]);
+    let conv = read_conversation(&log, Some(&Matcher::regex("^pong$", true))).unwrap();
+    assert_eq!(hit_places(&conv).0, [HitPlace { item: 0, part: Part::Reply }]);
+
+    let eof = found(&log, "EOF", &everything());
+    assert_eq!(scan_pieces(&eof), [(MatchRole::Tool, "tool_result".to_string(), "EOF".to_string())]);
+    let conv = read_conversation(&log, Some(&Matcher::regex("EOF", false))).unwrap();
+    assert_eq!(hit_places(&conv).0, [HitPlace { item: 0, part: Part::Step(0) }]);
+
+    assert_eq!(found(&c.log(&c_rich()), "quota", &everything()).count, 0, "the error the turn ends on");
 }
 
 /// R2: what agy wraps a prompt or a system message in is never found, in either mode.

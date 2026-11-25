@@ -32,6 +32,7 @@ fn c_empty() -> String { aid(0x34) }
 fn c_gone() -> String { aid(0x35) }
 fn c_hist() -> String { aid(0x36) }
 fn c_nolog() -> String { aid(0x37) }
+fn c_retry() -> String { aid(0x39) }
 
 const ALPHA: &str = "/Users/me/Code/alpha";
 const WRAPPERS: [&str; 6] = ["USER_REQUEST", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE", "SYSTEM_MESSAGE", "<SKILL>", "The following is a"];
@@ -210,6 +211,32 @@ fn cards_follow_the_log_record_by_record() {
     assert_eq!(t2.last_ts, Some(ms("2026-11-20T10:00:28Z")));
 }
 
+/// An API error agy retried, then a reply of text alone, no thinking and no call (the frozen
+/// copy's `0f6c4843`, agy-p2-verify): the reply is the card's, the error a step of it, as when the
+/// retry thinks first. The cards had ended on the error and kept the reply aside, which the panel
+/// did not show while the row, the export and a search had it (agy-p2-search-r2).
+#[test]
+fn a_plain_reply_after_a_retried_api_error_is_the_card_s_reply() {
+    let c = Conv::new();
+    let id = c_retry();
+    let conv = read_conversation(&c.log(&id), None).unwrap();
+    let cards = turns(&conv);
+    assert_eq!(cards.len(), 1);
+    let t = cards[0];
+    assert_eq!((t.number, t.prompt.text.as_str()), (Some(1), "Reply with exactly: pong"));
+    let error = "API error (attempt 1): request failed: EOF";
+    assert_eq!(step_labels(t), [format!("tool:{ERROR_STEP}={error} -> ERR {error}")]);
+    assert_eq!(t.reply.as_ref().map(|r| r.text.text.as_str()), Some("pong"));
+    assert!(matches!(t.end, TurnEnd::Completed), "{:?}", t.end);
+
+    // what the row and the export say
+    let mut db = c.open();
+    c.scan(&mut db);
+    assert_eq!(row(&db, &id).last_message.as_deref(), Some("pong"));
+    let export = read_transcript(&c.log(&id), &id).unwrap();
+    assert!(export.text.contains("<agent>\npong\n</agent>"), "{}", export.text);
+}
+
 #[test]
 fn the_export_is_the_numbered_turns_of_the_cards() {
     let c = Conv::new();
@@ -272,7 +299,7 @@ fn the_index_counts_the_turns_the_cards_number_and_previews_their_prompts() {
     let c = Conv::new();
     let mut db = c.open();
     let report = c.scan(&mut db);
-    assert_eq!((report.transcripts_full, report.transcripts_appended), (6, 0), "every log is read once, in full");
+    assert_eq!((report.transcripts_full, report.transcripts_appended), (7, 0), "every log is read once, in full");
 
     let id = c_rich();
     let s = row(&db, &id);
@@ -679,8 +706,9 @@ fn ms(iso: &str) -> i64 {
 }
 
 /// R1 on a frozen copy of `~/.gemini/antigravity-cli` (read only): for every row with a log, the
-/// index's turns and prompt rows, the numbered cards and the export's turns agree; prints how
-/// long the largest log takes to read into cards and into the export.
+/// index's turns and prompt rows, the numbered cards and the export's turns and replies agree, and
+/// no card keeps a reply behind an API error box; prints the cards whose reply follows a retried
+/// error, and how long the largest log takes to read into cards and into the export.
 /// `ASM_REAL_AGY=<root> cargo test --release -p agent-session-core --test agy_conversation real_agy_logs -- --ignored --nocapture`
 #[test]
 #[ignore]
@@ -709,6 +737,15 @@ fn real_agy_logs_agree_with_their_rows() {
         let first = cards.iter().map(|t| t.prompt.text.as_str()).find(|p| !p.is_empty());
         if let Some(first) = first {
             assert_eq!(s.first_prompt, first, "{id}");
+        }
+        // a card with a reply shows it: it does not end on an API error, whose box the panel
+        // would show in its place (agy-p2-search-r2); the export's replies are the cards'
+        let all = turns(&conv);
+        assert!(!all.iter().any(|t| t.reply.is_some() && matches!(t.end, TurnEnd::ApiError { .. })), "{id}: a reply behind an error box");
+        assert_eq!(export.text.matches("<agent>\n").count(), all.iter().filter(|t| t.reply.is_some()).count(), "{id}");
+        let retried = all.iter().filter(|t| t.reply.is_some() && t.steps.last().is_some_and(|s| matches!(&s.kind, StepKind::Tool(c) if c.name == ERROR_STEP))).count();
+        if retried > 0 {
+            println!("{id}: {retried} card(s) whose reply follows a retried API error");
         }
         let size = std::fs::metadata(&log).unwrap().len();
         println!("{id} {size:>8} B  turns {:>2}  cards {:>3}  skipped {}", cards.len(), conv.items.len(), conv.skipped_lines);

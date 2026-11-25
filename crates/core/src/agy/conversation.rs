@@ -12,8 +12,9 @@
 //! - A `SYSTEM_MESSAGE` while the agent works is a step of the card; otherwise (before the first
 //!   input, between turns) it opens an automatic card with its text, which the agent answers.
 //! - An `ERROR_MESSAGE` is an error step (between turns, in an automatic card of its own); the
-//!   card's last step, it is the card's end (an API error box). A record of a type this version
-//!   does not know is a step named by its type.
+//!   card's last record, it is the card's end (an API error box). One agy retried stays a step,
+//!   also when the retry's reply is text alone. A record of a type this version does not know is
+//!   a step named by its type.
 //! - The last card is still running when the agent was left working: its calls had no answer
 //!   after them.
 //!
@@ -437,12 +438,14 @@ impl Builder {
             return;
         }
         let card = self.out.cards.last_mut().unwrap();
+        // before the reply is taken out of the steps: the step before a retry's reply is often the
+        // error agy retried, which stays a step of the card (agy-p2-search-r2)
+        let ends_on_error = matches!(card.steps.last(), Some(CardStep { kind: CardStepKind::Tool(t), .. }) if !t.call && t.name == ERROR_STEP);
         if let Some(at) = card.candidate.take() {
             let step = card.steps.remove(at);
             let CardStepKind::Text(text) = step.kind else { unreachable!("a candidate is a response's text") };
             card.reply = Some((step.ts, text));
         }
-        let ends_on_error = matches!(card.steps.last(), Some(CardStep { kind: CardStepKind::Tool(t), .. }) if !t.call && t.name == ERROR_STEP);
         card.end = if ends_on_error {
             let step = card.steps.pop().unwrap();
             let CardStepKind::Tool(tool) = step.kind else { unreachable!() };
