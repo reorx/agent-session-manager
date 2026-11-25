@@ -332,7 +332,7 @@ fn an_index_file_that_cannot_be_written_is_reported_as_such_not_as_locked() {
 fn a_refresh_that_fails_for_another_reason_than_the_lock_is_still_an_error() {
     let sb = sandbox();
     asm(&sb).arg("index").assert().success();
-    let out = asm(&sb).args(["list", "alpha"]).env("ASM_FAVORITES_DIR", sb.tmp.path().join("other")).output().unwrap();
+    let out = asm(&sb).args(["list", "alpha"]).env("ASM_CLAUDE_DIR", sb.tmp.path().join("other")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("index --rebuild"), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(out.stdout.is_empty());
@@ -502,12 +502,15 @@ fn favorites_roundtrip_and_last_copy_protection() {
     asm(&sb).args(["unfavorite", "1111", "--yes"]).env("ASM_TRASH_DIR", sb.tmp.path().join("trash")).assert().success();
 }
 #[test]
-fn favorites_directory_migrates_and_roots_are_guarded() {
+fn favorites_directory_migrates_and_a_new_root_rebuilds_the_index() {
     let sb = sandbox(); asm(&sb).args(["favorite", "1111"]).assert().success();
     let new = sb.tmp.path().join("moved");
     asm(&sb).arg("favorites-dir").arg(&new).assert().success();
     asm(&sb).args(["session-old", "1111"]).assert().success().stdout(predicates::str::contains(new.to_string_lossy().as_ref()));
-    asm(&sb).arg("index").env("ASM_FAVORITES_DIR", sb.tmp.path().join("other")).assert().failure().stderr(predicates::str::contains("index --rebuild"));
+    let other = sb.tmp.path().join("other");
+    asm(&sb).arg("index").env("ASM_FAVORITES_DIR", &other).assert().success();
+    let session = json_out(asm(&sb).args(["session", "1111", "--json", "--no-scan"]).env("ASM_FAVORITES_DIR", &other));
+    assert_eq!(session["session"]["favorite"], false);
 }
 
 #[test]

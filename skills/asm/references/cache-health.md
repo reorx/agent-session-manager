@@ -1,10 +1,37 @@
 # Checking prompt cache health
 
-The user asks how well prompt caching worked ("看看最近的会话缓存命中得好不好", "这个会话为什么这么贵",
-"why do my sessions keep rebuilding the cache?", "are we using prompt caching well?"). Answer
-with the hit rate, the cache rebuilds by cause and what they cost, the sessions worth a look,
-and what could be done differently, each point backed by what the records show and by the
-official documentation. It usually takes three to six commands:
+Start with `asm cache` for the last seven days across Claude Code and Codex, or pass
+`--provider` when the user specifies a source. Report each source's hit rate and use the
+diagnostics that source provides. The date range includes calls made by older sessions,
+and `--by day` groups calls from local midnight.
+
+## Codex
+
+```sh
+asm cache --provider codex -d 7 --by day --sort hit
+asm cache ID --provider codex --calls
+```
+
+- A **read drop** means an eligible call read at least 10,000 fewer cached tokens than
+  its preceding call. Eligible pairs are in the same main thread and model with
+  continuous context. The drop is dated by the later call.
+- A model change, compaction or rollback breaks the comparison. If shown next to
+  a drop, report it as a neighboring observation. The cause of the read drop is unknown.
+  Codex exposes no rebuild cost or TTL in these records. For the session's separate
+  API estimate and pricing coverage, run `asm cost ID --provider codex`.
+- A read-drop count of zero means comparisons found no drop. `—` or JSON
+  `null` means there were no comparable calls. Hit rate is also unavailable when
+  the input split is incomplete. Use the count of comparable pairs and input volume
+  when selecting sessions to inspect.
+- Report the date range, hit rate where available, read drops and comparable pairs.
+  For a specific drop give its session and call (and the turn if known), with how many
+  fewer cached tokens it read.
+
+## Claude Code
+
+Run the commands below with `--provider claude` to report Claude alone. For Claude,
+answer with the hit rate, rebuilds by cause and cost, and the sessions worth a closer
+look. It usually takes three to six commands:
 
 1. Overview of the range.
 2. Groups and rankings: where the rebuilds and the low hit rates are.

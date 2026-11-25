@@ -9,9 +9,9 @@ So this file may describe options before they exist, but never lag behind them.
 
 Commands come in two groups:
 
-- **For agents**: `search`, `session`, `projects`, `cache`, and `transcript` with its reading options.
+- **For agents**: `search`, `session`, `projects`, `cache`, `cost`, and `transcript` with its reading options.
   They print compact plain text meant to be read as is, and `--json` where noted.
-- **For people and parity checks**: `search-old`, `session-old`, `list`, `cost`, `stats`,
+- **For people and parity checks**: `search-old`, `session-old`, `list`, `stats`,
   `index`, `favorite`, `unfavorite`, `favorites-dir`. `list`, `search-old` and `session-old`
   print exactly what the reference script `claude_session_search.py` prints (compared byte for
   byte by `scripts/compare-with-python.sh`), so their output never changes.
@@ -36,10 +36,8 @@ Output piped to another program or captured by an agent is never colored unless
 
 ### Checking the CLI
 
-`asm cache --help` exits 0 only on a binary that has the commands for agents this reference
-describes; an older one exits 2 (unrecognized subcommand). Do not check with
-`asm search --help`: older binaries have a `search` too, with other options. When this reference
-adds commands, it names the one to check here. In a checkout of the repository,
+Check that `asm search --help` and `asm cache --help` list `--provider`. This flag is a
+capability check for both clients' sessions. In a checkout of the repository,
 `make install-cli` builds `asm` and copies it to `~/.local/bin/asm`; the copy stays as it is
 until `make install-cli` runs again.
 
@@ -53,14 +51,13 @@ with these commands (plan P4). The released app keeps `index.sqlite` in the same
 older `asm` builds `index-cli.sqlite`); a new index copies the usage only the old one of its kind
 still holds into the shared ledger (adding what the ledger lacks, never overwriting it), trying
 again on each run until the copy succeeds, and leaves the old file as it was. `--db` / `ASM_DB` still pick any file, the app's included.
-Favorites and their settings live in the same directory and stay shared: a session favorited in
-the app is a favorite here too.
+Favorites and their settings live in the same directory. A session favorited in the app is a
+favorite here too.
 
-Next to every index is a usage ledger, `usage-ledger.sqlite`, which keeps the token usage of
-every API response the index has read, even after its transcript is deleted or the index is
-rebuilt. The indexes in one directory share it, so the CLI's index and the app's write the same
-ledger. Commands that refresh the index add what the refresh read; none of the commands here
-print from the ledger.
+The CLI and app share two usage ledgers in the same directory as the indexes.
+`usage-ledger.sqlite` retains Claude usage and `usage-ledger-codex.sqlite` retains Codex
+usage across record deletion and index rebuilds. A refresh adds observations to the ledgers
+and restores retained Codex usage to the index. Commands report usage from the index.
 
 The first command on a new index builds it from every transcript: about half a minute, up to a minute
 for 3,400 sessions and 8 GB of records (depending on file-cache warmth). Later refreshes take well under a second.
@@ -97,21 +94,22 @@ the scan), and `asm index` waits the same way, then counts the files the other p
 `indexed meanwhile by another process`. `asm index --rebuild` does not wait: it fails after 2
 seconds, as on any index whose lock is taken.
 
-An index holds the sessions of one Claude directory and one favorites directory, the ones it was
-built from. A command run with others fails (exit 1) and suggests `--db` or `asm index --rebuild`,
-also when the other directory's build was written while it waited for the lock.
+An index holds the sessions of one Claude directory and one Codex home. A command run with a
+different data root fails with `RootsChanged` (exit 1) and suggests `--db` or
+`asm index --rebuild`, including when the index's roots change while it waits for the lock.
+If only the favorites root changed, the next refresh rebuilds the index automatically and
+keeps the usage ledgers. `--no-scan` and `stats` still skip refreshing an existing index.
 
 The same holds for Codex: each refresh also reads the configured Codex home (read only),
 and an index built from one Codex home refuses
 another the same way. A Codex home that cannot be read (missing, locked by Codex, a directory
 above it nobody may enter) fails no command: the refresh leaves the Codex threads as they were.
-`search`, `projects`, `session` and `transcript` read both sources. `list`, `search-old`
-and `session-old` use Claude data for Python parity. The other commands retain their
-existing scope.
+`list`, `search-old` and `session-old` use Claude data for Python parity.
 
 ### Sources and session IDs
 
-`search`, `projects`, `session` and `transcript` accept `--provider claude|codex` after
+`search`, `projects`, `session`, `transcript`, `cost`, `cache`, `favorite`, `unfavorite`
+and `stats` accept `--provider claude|codex` after
 the command name. Omit it to query both sources. It applies before matching IDs and
 computing results, totals or limits. The index is still refreshed from both configured homes.
 An invalid provider or a provider that conflicts with an explicit transcript path exits 2.
@@ -758,26 +756,28 @@ Exit codes: 0; 1 on an index error; 2 for invalid arguments.
 
 ### asm cache
 
-Inspect cached input and main-thread cache rebuilds, from the index. Examples:
+Inspect cached input, Claude cache rebuilds and Codex cache read drops from the index. Examples:
 
 ```sh
 asm cache --project fieldcam --by day --json
 asm cache 3c7e91a2 --calls
+asm cache --provider codex --by day
 ```
 
 | Option | Meaning |
 |---|---|
 | `ID` | Optional session ID or unique prefix; inspect its entire lifetime. |
+| `--provider` | Only this source's calls, or resolve ID in this source. |
 | `-d, --days N` | Rolling N × 24 hours; decimals allowed, 0 means all time. Default 7. |
 | `--since DATE` | Include calls from local midnight on DATE. |
 | `--until DATE` | Include DATE in full; exclusive upper bound is the following local midnight. |
 | `-p, --project P` | Repeatable project directory or substring, same matching as search. |
 | `--model M` | Normalized model of each call, including subagents; not the session's main model. |
-| `--include-self` | Include CLAUDE_CODE_SESSION_ID, otherwise excluded in overview. |
+| `--include-self` | Include the current Claude and Codex sessions, otherwise excluded in overview. |
 | `--by GROUP` | Add groups: day, project, model. |
 | `--sort ORDER` | Session ranking: rebuild-cost (default, descending), hit (ascending), tokens (descending). |
 | `-n, --limit N` | Show at most N sessions; default 10, 0 means unlimited. |
-| `--calls` | ID only: include every indexed main-thread call. |
+| `--calls` | ID only: include the session's indexed calls, in source order. |
 | `--json` | One pretty JSON object. |
 | `--no-scan` | Skip refresh on an index scanned before; cold indexes still build. |
 
@@ -855,6 +855,30 @@ dropped, written, cost_usd, cause}`. Cause has `kind` (the code above), plus
 for idle; other causes have only kind. Calls are `{msg_id, offset, turn, time,
 model, prompt_tokens, prompt_cache_read, tokens, rebuild}`; rebuild is boolean.
 Times use the common RFC3339 convention; all named fields are present.
+
+The legacy `totals`, `groups`, `rebuilds` and `calls` describe Claude. Source-aware results
+label each session and put Codex metrics in its `stats`. When Codex is in scope,
+`codex` contains `totals`, `groups`, `read_drops` and `calls`. In a Codex-only query the
+top-level Claude totals are null and its arrays are empty. The two sources share the ranking
+and its limit. Codex has no rebuild cost, so it sorts after known amounts under the default
+ranking. Use `--sort hit` or `--sort tokens` to compare either source with the same metric.
+
+Codex statistics have `calls`, `complete_inputs`, `input_tokens` (whole reported input),
+`cached_tokens` (known reads), `hit_rate`, `comparable_pairs` and `read_drops`.
+Hit rate requires complete input splits for every call and a positive total input. Missing buckets
+stay unknown and a known subtotal can be a lower bound. A drop of at least 10,000 read tokens is
+reported when consecutive calls on the same main thread and model are comparable. `read_drops` in
+statistics is null without a comparable pair, and 0 when pairs were compared with no drop.
+Compaction, model changes and rollbacks break continuity. Their observations are separate from
+drop counts. Codex supplies no rebuild cause, cost or TTL.
+
+Overview statistics include live subagent calls once, under their executing thread, and retained
+calls of deleted children under their owner. ID mode uses the chosen thread's own calls. Each
+Codex detail entry carries `thread_id`, `response_id`, zero-based `seq`, `turn_id`, `time`, `model`,
+`tokens`, `comparable`, `dropped` and the observations `context` (compacted, model_changed,
+rolled_back). The detail `read_drops` array holds just the calls with a drop, and `calls` holds all
+own calls when requested. Group membership and bounded ranges use the time of the later call
+in a compared pair, including when its predecessor is outside the range.
 
 Exit/error behavior matches session: 0 success (including empty), 1 runtime or
 lookup error, 2 invalid arguments; JSON runtime errors carry `error.code` of
@@ -1151,13 +1175,16 @@ What sessions cost (priced from token usage, subagents included) and how full th
 most expensive first.
 
 ```
-asm cost [-p PROJECT] [--since DATE] [--until DATE] [--sort cost|context] [-n N] [--model M]
-         [--as MODEL | --compare | --windows] [--no-scan]
+asm cost [ID] [--provider claude|codex] [-p PROJECT] [--since DATE] [--until DATE]
+         [--sort cost|context] [-n N] [--model M] [--as MODEL | --compare | --windows]
+         [--json] [--no-scan]
 ```
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
-| `-p, --project PROJECT` | directory or text | all | As `asm list`'s PATH |
+| `ID` | original ID or unique prefix | all | Report one session |
+| `--provider` | `claude`, `codex` | both | Filter sessions before ID resolution, filtering and totals |
+| `-p, --project PROJECT` | directory or text | all | Claude uses `asm list`'s PATH matching, Codex uses `asm search`'s |
 | `--since DATE`, `--until DATE` | `YYYY-MM-DD` | open | Sessions last updated on or after / on or before these local dates |
 | `--sort` | `cost`, `context` | `cost` | Order |
 | `-n, --limit N` | number | `30` | Rows shown (totals cover every session) |
@@ -1165,10 +1192,38 @@ asm cost [-p PROJECT] [--since DATE] [--until DATE] [--sort cost|context] [-n N]
 | `--as MODEL` | e.g. `fable-5-2` | — | Also price each session with MODEL as its main model; other models keep their price |
 | `--compare` | — | off | Compare with the cost Claude Code recorded itself (`cost-state`) |
 | `--windows` | — | off | Compare catalog and built-in context windows and list sessions whose context share changes |
+| `--json` | — | off | Structured estimates or recorded-cost comparison |
 | `--no-scan` | — | off | Do not refresh the index first |
 
-`--as`, `--compare` and `--windows` exclude each other (exit 2). Exit codes: 0; 1 when no project
-matches or MODEL has no price; 2 for invalid arguments.
+For example, `asm cost --provider codex`, `asm cost 019a --provider codex --as gpt-6.2-astra --json`
+and `asm cost --compare`. Amounts are API-equivalent estimates in USD. Claude's CC amount
+comes from `cost-state`. Codex coverage counts complete, partial and unknown responses.
+An unavailable amount is `—` (JSON null). A positive estimate with incomplete coverage has
+`*` in text. A selected Codex child can be inspected by ID. Overview totals count attributed
+calls on their owner only, even if a filter excludes the owner.
+
+Repricing switches only the main model and applies the target's pricing rules. Codex calls
+can use either catalog; Claude calls support Claude targets. A recognized OpenAI target
+leaves hypothetical Claude amounts unavailable. `--windows` compares Claude catalogs only
+and reports how many Codex rows were skipped. Codex context use in the regular report is based
+on its recorded/effective window. `--compare` in source-aware mode compares only rows with an
+estimate and a positive client-recorded amount, with missing estimates and records counted
+separately. Default Claude-only text preserves the legacy comparison and formatting.
+
+JSON estimate output has `meta` (command, query, provider, total, shown, target_model),
+`totals` (estimated_usd, as_estimated_usd, codex_coverage, as_codex_coverage,
+sessions_without_estimate, as_sessions_without_estimate) and `results`. Each result has
+`session_id`, `provider`, `title`, `project`, `project_path`, `model`, `context_ratio`,
+`updated_at`, `estimated_usd`, `client_recorded_usd`, `codex_coverage`,
+`as_estimated_usd`, `as_codex_coverage`, `partial`, `as_partial` and
+`included_in_totals`. The partial flags mark incomplete pricing coverage. A coverage object is
+`{estimated_usd, complete, partial, unknown}`. Fields for unavailable amounts or inapplicable
+coverage are null. Comparison JSON has `meta`, `comparison` (matched, missing_recorded,
+missing_estimate, estimated_usd, recorded_usd over the matched rows), and `results` for
+the largest differences. Lookup errors use the same JSON contract as `session`.
+
+`--as`, `--compare` and `--windows` exclude each other. `--windows` and `--json` also exclude
+each other. Exit codes are 0 on success, 1 on lookup/price/runtime errors, and 2 on invalid options.
 
 ### asm stats
 
@@ -1177,8 +1232,17 @@ without refreshing it. `messages` counts the records with prompt, reply or other
 text included; thinking and images pasted without text are not counted.
 
 ```
-asm stats
+asm stats [--provider claude|codex]
 ```
+
+| Option | Meaning |
+|---|---|
+| `--provider` | Report only this source; the index's file size still covers both sources |
+
+Source-aware output gives session, history-only, missing-record, message, project and file
+counts by source. The missing-record count covers indexed rows without a Claude transcript
+or without Codex history and without an applicable favorite copy. The Codex file count is
+indexed rollout files. Stats describe the index as of the last refresh. No JSON option.
 
 Exit codes: 0; 1 when the index cannot be opened.
 
@@ -1194,42 +1258,48 @@ asm index [--rebuild]
 |---|---|---|---|
 | `--rebuild` | — | off | Drop everything and index all files again (Codex threads it cannot read this time stay as they were, unless the Codex home changed) |
 
-Output: one line of scan counts and timings, one line of index totals. Fails (exit 1) when the
+Output: one line of Claude scan counts and timings, one line of combined index totals and,
+when Codex rows are present, a line of counts per source. The command refreshes both configured
+roots. No provider filter or JSON option. Fails (exit 1) when the
 app or another `asm` holds the write lock (on an index no scan has gone through yet, it first waits up to 60
 seconds for the process building it, unless `--rebuild` is given; see "The index and the write
-lock"), or when the Claude directory, favorites directory or Codex home differs from the one the
-index was built from (run `asm index --rebuild`).
+lock"), or when the Claude directory or Codex home differs from the one the index was built from
+(run `asm index --rebuild`). A change confined to the favorites root triggers an automatic rebuild.
 
 ### asm favorite
 
-Keep a copy of a session's transcript in the favorites directory and mark it as a favorite.
+Keep a Claude transcript copy or a self-contained Codex history snapshot in the favorites directory.
 
 ```
-asm favorite ID
+asm favorite ID [--provider claude|codex]
 ```
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `ID` | session ID prefix matching one session | required | — |
+| `--provider` | `claude`, `codex` | both | Resolve the ID in one source |
 
-Prints `Favorited ID`. Exit codes: 0; 1 when ID does not match exactly one session or the session
-has no transcript.
+Prints `Favorited ID` with a source label in source-aware mode. For example,
+`asm favorite 019a --provider codex`. Exit codes are 0 on success, 1 for missing or ambiguous
+IDs and unavailable conversation content, and 2 for invalid arguments. No JSON option.
 
 ### asm unfavorite
 
 Move a session's favorite copy to the trash and unmark it.
 
 ```
-asm unfavorite ID [--yes]
+asm unfavorite ID [--provider claude|codex] [--yes]
 ```
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `ID` | session ID prefix matching one session | required | — |
+| `--provider` | `claude`, `codex` | both | Resolve the ID in one source |
 | `--yes` | — | off | Go ahead even when the copy is the last one left (the original is gone) |
 
-Prints `Unfavorited ID`. Exit codes: 0; 1 when ID does not match one session, or the copy is the
-last one and `--yes` is missing.
+Prints `Unfavorited ID` with a source label in source-aware mode. Exit codes are 0 on success,
+1 if lookup or removal fails or the last copy needs `--yes`, and 2 for invalid arguments.
+No JSON option.
 
 ### asm favorites-dir
 
@@ -1246,4 +1316,7 @@ asm favorites-dir [PATH | --reset]
 
 Prints the directory, and after a move `(moved N, skipped M)`. Exit codes: 0; 1 when
 `ASM_FAVORITES_DIR` controls the directory or the move fails; 2 when PATH and `--reset` are both
-given.
+given. Both namespaces move together. Duplicate Claude IDs are skipped within Claude. An
+existing Codex snapshot is skipped when it validates as a duplicate for that thread. A
+conflicting Codex destination or a failed move or configuration update fails the migration
+and rolls back completed moves. Counts cover both sources. No provider filter or JSON option.

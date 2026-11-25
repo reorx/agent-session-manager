@@ -391,7 +391,9 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 `codex/usage.rs` 读 rollout，`codex/ledger.rs` 与 `ledger_usage.sql` 管理账本 v2，`index/codex_usage.rs` 处理增量、归属和会话行汇总。`pricing.rs` 按模型和供应方查价，`cost.rs` 算估价及换模型比较，`codex/model_catalog.rs` 读有效窗口，`usage.rs` 提供按来源的聚合。行为测试在 `crates/core/tests/codex_usage.rs` 和 `codex_pricing.rs`。`scripts/codex-usage/expected_usage.py` 和 `expected_price.py` 分别独立核对调用入账和计价、Ctx，用法见各自的 docstring。
 
-会话表和详情显示 Codex 的调用用量、费用估价与覆盖、Ctx 和执行模型。Cost 从索引与账本取计入会话的调用来比较 OpenAI 模型。Usage、Today 和菜单栏从账本的小时桶汇总两种来源。回合卡的缓存诊断见 §10.9，跨来源 CLI 排在 P4。
+会话表和详情显示 Codex 的调用用量、费用估价与覆盖、Ctx 和执行模型。Cost 从索引与账本取计入会话的调用来比较 OpenAI 模型。Usage、Today 和菜单栏从账本的小时桶汇总两种来源。回合卡的缓存诊断见 §10.9。
+
+`asm cost` 使用相同的逐响应估价与覆盖数。总览按用量归属汇总，点名子线程时显示该线程的用量。`asm cache` 分别报告 Claude 重建和按 §10.9 判定的 Codex 读取下降，时间范围按后一次调用的时间过滤，`--by day` 取本地自然日。只有共享配置里的收藏根变化时，CLI 下次扫描在同一事务里重建自己的索引。完整契约见 [CLI 规范](../../skills/asm/references/cli.md)。
 
 ### 10.1 读哪些记录
 

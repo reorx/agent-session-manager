@@ -1734,19 +1734,16 @@ fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
     cmd
 }
 
-/// `asm`'s answers about usage and cost are Claude's alone, as before Codex's usage was read.
+/// A Claude query ignores Codex usage even when the index holds both sources.
 #[test]
-fn asm_answers_usage_and_cost_from_claude_alone() {
+fn asm_can_scope_usage_and_cost_to_claude_alone() {
     let h = Home::new();
     let with = h.sb.tmp.path().join("with/index.sqlite");
     let without = h.sb.tmp.path().join("without/index.sqlite");
     for args in [
-        vec!["index"],
-        vec!["cost"],
-        vec!["cost", "--compare"],
-        vec!["cache", "--since", "2026-01-01"],
-        vec!["list"],
-        vec!["stats"],
+        vec!["cost", "--provider", "claude"],
+        vec!["cost", "--provider", "claude", "--compare"],
+        vec!["cache", "--provider", "claude", "--since", "2026-01-01"],
     ] {
         let a = asm_with(&h.sb, &h.root(), &with).args(&args).output().unwrap();
         let b = asm_with(&h.sb, Path::new(NO_CODEX), &without).args(&args).output().unwrap();
@@ -1757,10 +1754,9 @@ fn asm_answers_usage_and_cost_from_claude_alone() {
                 .replace(with.parent().unwrap().to_str().unwrap(), "<D>");
             seconds.replace_all(&text, "<T>").into_owned()
         };
-        if args[0] != "stats" {
-            assert_eq!(clean(&a.stdout), clean(&b.stdout), "{args:?}");
-        }
-        assert_eq!(a.status.code(), b.status.code(), "{args:?}");
+        assert_eq!(a.status.code(), Some(0), "{args:?}: {:?}", a.stderr);
+        assert_eq!(b.status.code(), Some(0), "{args:?}: {:?}", b.stderr);
+        assert_eq!(clean(&a.stdout), clean(&b.stdout), "{args:?}");
     }
 }
 

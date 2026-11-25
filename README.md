@@ -18,10 +18,8 @@ The app checks for updates once a day and asks before installing; you can also c
 
 ## `asm` CLI and agent skill
 
-`asm` reads the same data from the command line, in a form meant for agents: find sessions by
-what was said in them, show one session's details, list projects, read a session a few turns
-at a time, and check how well the prompt cache was reused. It is not installed with the app
-yet; build it from a checkout of this repository (see Requirements):
+`asm` finds, reads and checks usage for local Claude Code and Codex sessions. Build the CLI
+from a checkout of this repository (see Requirements):
 
 ```sh
 make install-cli    # release build, copied to ~/.local/bin/asm; run it again after pulling updates
@@ -30,30 +28,32 @@ make install-cli    # release build, copied to ~/.local/bin/asm; run it again af
 ```sh
 asm search '连不上|无法连接|offline' 'healthz|健康检查' -d 30   # sessions that contain every TERM; | separates ways of saying one
 asm search 'ECONNRESET' --in tool-output -d 7                  # also search tool calls and their output
-asm session 3c7e91a2                    # an ID or unique prefix from search: title, project, cost, files, resume command
+asm session 3c7e91a2 --provider claude  # session details and resume command
 asm projects -d 30                      # projects active in the last 30 days
 asm transcript 3c7e91a2 --outline       # one line per turn
 asm transcript 3c7e91a2 --turns 4 --grep healthz   # only the parts of turn 4 around the hits
-asm cache                               # last 7 days: cache hit rate, cache rebuilds by cause and their cost, sessions to look at
-asm cache 3c7e91a2 --calls              # one session: each rebuild with its turn, cause and cost, then every call
+asm cache                               # last 7 days: Claude rebuilds and Codex read drops
+asm cache 019a --provider codex --calls # one Codex session's read drops and calls
+asm cost 019a --provider codex --json   # API estimate and pricing coverage
+asm stats --provider codex              # indexed Codex sessions and missing records
 ```
 
 - The first command builds the CLI's own index (`index-cli-multi.sqlite` in the app's data directory,
-  under a minute); after that each command catches up in well under a second. It keeps its own
-  index while the app's is on an older layout, and shares the app's favorites.
-- `search`, `session`, `projects` and `cache` take `--json`. Output is colored only in a terminal.
+  under a minute). The app and CLI share favorites.
+- Commands query both sources by default. Use `--provider claude` or `--provider codex`
+  to filter results or resolve an ambiguous ID. `search`, `session`, `projects`, `cache`
+  and `cost` take `--json`.
 - The session you run `asm` from is left out of `search`, `projects` and the `cache` overview
   unless you add `--include-self`.
-- `ASM_CLAUDE_DIR` / `ASM_DB` override the data directory and the index. `asm --help` lists the
+- `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR` and `ASM_DB` override the sources and index. `asm --help` lists the
   other commands (`list`, `cost`, `stats`, `index`, favorites), and
   [`skills/asm/references/cli.md`](skills/asm/references/cli.md) describes every option.
 
-The **`asm` skill** in [`skills/asm/`](skills/asm/SKILL.md) teaches Claude Code to use the CLI:
-ask "帮我找一下近期关于某个 app 连不上网的问题解决会话" or "where did we fix the flaky ECONNRESET?" and it
-searches, reads the matching turns, and answers with the session and the command to resume it;
-ask "看看最近 7 天缓存命中得好不好" and it reports the hit rate, why and where the cache was rebuilt,
-what that cost, and what could be done differently, citing Anthropic's documentation.
-Claude Code sessions started in this repository load it automatically.
+Claude Code and Codex sessions started in this repository can discover the
+[`asm` skill](skills/asm/SKILL.md). Ask “where did we fix the flaky ECONNRESET?” to
+find the conversation across both sources, read the relevant turns and get a resume
+command when available. Ask “看看最近 7 天缓存命中得好不好” for each source's hit rate,
+Claude rebuild costs and Codex cache read drops.
 
 ## Transcript Reader
 

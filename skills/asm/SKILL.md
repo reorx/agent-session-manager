@@ -1,28 +1,24 @@
 ---
 name: asm
-description: Find, read and check past Claude Code sessions on this Mac with the `asm` CLI (Agent Session Manager). Use when the user wants to find, search or recall an earlier Claude Code session or conversation ("where did we fix X", "which session was about Y", "find the session where we…", "找一下之前……的会话", "帮我找一下近期关于……的会话", "上次……是在哪个会话里做的"), wants to resume an old session, or asks what happened in a session given its ID. Also use when the user asks how well prompt caching works in their Claude Code sessions: cache hit rate, cache rebuilds or misses, why sessions or a day cost so much ("看看最近的会话缓存命中得好不好", "缓存为什么重建", "这个会话为什么这么贵", "are we using prompt caching well?").
+description: Find, read and check past Claude Code and Codex sessions on this Mac with the `asm` CLI (Agent Session Manager). Use when the user wants to find, search or recall an earlier session ("where did we fix X", "which session was about Y", "找一下之前……的会话", "上次……是在哪个会话里做的"), wants to resume it, or asks what happened given its ID. Also use for prompt cache hit rates, Claude Code cache rebuilds, Codex cache read drops, and session cost estimates ("看看最近的会话缓存命中得好不好", "缓存为什么重建", "这个会话为什么这么贵").
 ---
 
-# asm: find, read and check past Claude Code sessions
+# Find, read and check past Claude Code and Codex sessions
 
-`asm` reads the Claude Code records on this Mac (`~/.claude`, every project), keeps an index of
-its own, and answers by session: which sessions contain these concepts, what one session is
-about, what was said in a given turn, and how well the prompt cache was reused. It never changes
-the records and sends nothing off the machine.
+`asm` reads local Claude Code (`~/.claude`) and Codex (`~/.codex`) records across projects.
+Use its local index to find conversations, read specific turns, check usage estimates and
+see how much input the prompt cache served.
 
 ## Before the first command
 
 ```sh
-asm cache --help >/dev/null && echo ready
+asm search --help | grep -q -- --provider &&
+  asm cache --help | grep -q -- --provider
 ```
 
-- Exit 0: ready. `command not found`, or exit 2 (`unrecognized subcommand`): `asm` is missing or
-  an older build. Install it from a checkout of the Agent Session Manager repository with
-  `make install-cli` (builds a release `asm` and copies it to `~/.local/bin/asm`), then check
-  again. The copy does not follow the repository: after pulling a newer version, run
-  `make install-cli` again.
-- Do not check with `asm --version` (always `asm 0.1.0`) or `asm search --help` (older builds
-  have a `search` with other options).
+- Exit 0 means both commands support source selection. On failure, tell the user to run
+  `make install-cli` from an up-to-date Agent Session Manager checkout. The target builds
+  and copies the CLI to `~/.local/bin/asm`.
 - The first command on a machine builds the CLI's index (`index-cli-multi.sqlite`, next to the app's
   data): about half a minute for 8 GB of records, up to a minute when the files are not in the
   OS cache, then each command refreshes it in well under a second. Wait for that first one; do
@@ -37,25 +33,29 @@ asm cache --help >/dev/null && echo ready
 | `asm projects [-d N]` | Projects with sessions, most recent first; to pick a `-p` value when the user names an app or repository loosely |
 | `asm transcript ID --outline` | One line per turn: number, time, first line of the prompt |
 | `asm transcript ID --turns N --grep TERM...` | Only those turns, and in them only the items around the hits; add `--tools` to read tool calls, `--context 1` for the turns around |
-| `asm cache [-d N] [-p P] [--by day\|project\|model] [--sort rebuild-cost\|hit\|tokens]` | Prompt cache over a range (default the last 7 days): hit rate, input split, cache rebuilds by cause with their cost, the sessions with the most rebuild cost |
-| `asm cache ID [--calls]` | One session's whole lifetime: hit rate, each rebuild with turn, time, cause and cost; `--calls` adds every main-thread call |
+| `asm cache [-d N] [-p P] [--by day\|project\|model] [--sort rebuild-cost\|hit\|tokens]` | Prompt cache over a range (default 7 days). Shows hit rate and input split, Claude rebuilds and their cost, and Codex read drops |
+| `asm cache ID [--calls]` | One session's whole lifetime. `--calls` adds its indexed calls |
+| `asm cost [ID] [--provider claude\|codex]` | API-equivalent cost estimates with coverage. A partial estimate covers only the priced usage |
 
 Text kinds (`--in`): `prompt` (what the user typed; each opens a numbered turn), `reply`
 (agent text), `thinking`, `tool-input`, `tool-output` (`tool` = both), `other` (command
 output, compact summaries, task notifications), `all`. The default is `prompt,reply,thinking`,
 answered by a full-text index in tens of milliseconds over all time. Tool kinds and `--regex`
-scan the transcript files instead (about half a second per GB, default range the last 30 days).
+scan the source conversation instead (default range the last 30 days).
 
-`list`, `cost`, `stats`, `index`, `search-old`, `session-old` and the favorite commands are for
+`list`, `stats`, `index`, `search-old`, `session-old` and the favorite commands are for
 people and parity checks; you do not need them. Every option, default, output line and JSON
 field is in [references/cli.md](references/cli.md): about 1,000 lines, so read only the section
 you need.
 
 ## Rules
 
-- **The current session is left out** of `search`, `projects` and the `cache` overview (Claude
-  Code sets `CLAUDE_CODE_SESSION_ID`), so you do not find the conversation you are in. Add
-  `--include-self` only when the user asks about this very session.
+- **Search both sources when the source is unknown.** Use `--provider claude` or
+  `--provider codex` when known. Take both the source and full ID from search results and pass
+  them to `session`, `transcript`, `cache`, or `cost`. An ambiguous match lists candidates.
+- **The current session is left out** of `search`, `projects` and the `cache` overview.
+  The CLI reads `CLAUDE_CODE_SESSION_ID` and `CODEX_THREAD_ID`. Add `--include-self` when the
+  user asks about the current conversation.
 - **Never read a whole large session.** Outline first, then the turns you need with `--grep`
   and the same TERMs that found it. A full export can be 100+ KB; `--tools` on a whole big
   session 500+ KB. Even with `--grep`, a broad TERM (`error`) on a big session can return
@@ -93,6 +93,6 @@ you need.
 | The user wants | Do this |
 |---|---|
 | A session by what it was about ("where did we…", "找一下之前……的会话") | Read [references/finding-sessions.md](references/finding-sessions.md) first, then follow it |
-| What happened in a session they name by ID | `asm session ID`, then `asm transcript ID --outline`, then `--turns N` for the turns that matter |
+| What happened in a session they name by ID | `asm session ID`, then `asm transcript ID --outline`, then `--turns N` for the turns that matter. Pass `--provider` once identified |
 | To continue an old session | Give the `resume:` command from `asm search` or `asm session`; the user runs it in a terminal |
 | How well the prompt cache worked, why the cache was rebuilt, why sessions cost so much ("看看最近的会话缓存命中得好不好") | Read [references/cache-health.md](references/cache-health.md) first, then follow it |

@@ -228,19 +228,18 @@ fn a_fork_favorite_keeps_the_same_cards_search_addresses_and_export_without_code
 }
 
 #[test]
-fn asm_moves_codex_packages_but_favorite_commands_still_see_only_claude() {
+fn asm_favorites_and_moves_codex_packages_while_legacy_list_stays_claude_only() {
     let h = Home::new();
     let id = SessionId::codex(native(0x41));
-    let db = h.index(&h.root());
-    h.save(&db, &id).unwrap();
-    for name in ["favorite", "unfavorite"] {
-        h.asm().args([name, id.native()]).assert().failure();
-        assert!(h.package(&id).is_dir());
-    }
+    h.asm().args(["favorite", id.native()]).assert().success();
+    h.asm().args(["unfavorite", id.native(), "--provider", "claude"]).assert().failure();
+    assert!(h.package(&id).is_dir());
     let new = h.sandbox.tmp.path().join("shared-new");
     h.asm().arg("favorites-dir").arg(&new).assert().success().stdout(predicates::str::contains("moved 1, skipped 0"));
     assert!(new.join("codex").join(id.native()).join("manifest.json").is_file());
     h.asm().args(["list", "alpha", "--favorites"]).assert().success().stdout(predicates::str::contains("(0 sessions, 0 with transcript)"));
+    h.asm().args(["unfavorite", id.native()]).assert().success();
+    assert!(!new.join("codex").join(id.native()).exists());
 }
 
 #[test]

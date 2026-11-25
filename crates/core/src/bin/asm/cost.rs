@@ -6,13 +6,17 @@ use std::io::Write;
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::cost::{Comparison, compare, primary_model};
 use agent_session_core::format::{fmt_change, fmt_datetime, fmt_tokens, fmt_usd};
-use agent_session_core::index::ListFilter;
-use agent_session_core::model::{SessionSummary, Tokens};
+use agent_session_core::index::{Db, ListFilter};
+use agent_session_core::model::{Provider, SessionSummary, Tokens};
 use agent_session_core::pricing::{CostLines, display_name, normalize, resolve};
 use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
 
 use crate::App;
+use crate::agent::{ProviderArgs, resolve_id, usage};
+
+#[path = "cost_sources.rs"]
+mod sources;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum CostSort {
@@ -22,6 +26,11 @@ enum CostSort {
 
 #[derive(Args)]
 pub struct CostArgs {
+    /// Inspect one session (a native ID or unique prefix)
+    #[arg(value_name = "ID")]
+    id: Option<String>,
+    #[command(flatten)]
+    source: ProviderArgs,
     /// Project directory, or a substring of project directory names (default: all projects)
     #[arg(short = 'p', long)]
     project: Option<String>,
@@ -50,6 +59,9 @@ pub struct CostArgs {
     as_model: Option<String>,
     #[arg(long)]
     no_scan: bool,
+    /// One JSON object
+    #[arg(long, conflicts_with = "windows")]
+    json: bool,
 }
 
 const COST_TITLE_LEN: usize = 60;
@@ -85,10 +97,30 @@ fn context_cell(s: &SessionSummary, catalog: &ModelCatalog) -> String {
 
 impl App {
     pub(crate) fn cost(&mut self, args: CostArgs) -> Result<()> {
+        let result = self.cost_inner(&args);
+        self.fail_as_json(args.json, result)
+    }
+
+    fn cost_inner(&mut self, args: &CostArgs) -> Result<()> {
+        if args.id.as_ref().is_some_and(|id| id.trim().is_empty()) {
+            return Err(usage("ID is empty"));
+        }
         let catalog = ModelCatalog::load(&self.claude);
         let db = self.open_db(!args.no_scan)?;
+        let _snapshot = db.conn().unchecked_transaction()?;
+        let scope = args.source.scope(&db)?;
+        let openai_target = args.as_model.as_deref().is_some_and(|m| {
+            agent_session_core::pricing::openai_price(Some("openai"), m).is_some()
+        });
+        if scope.show_provider || args.json || args.id.is_some() || openai_target {
+            return self.cost_sources(&db, &catalog, args, scope);
+        }
+        self.cost_claude(&db, &catalog, args)
+    }
+
+    fn cost_claude(&mut self, db: &Db, catalog: &ModelCatalog, args: &CostArgs) -> Result<()> {
         let encoded_dirs = match &args.project {
-            Some(arg) => Some(self.resolve_project_keys(arg, &db)?),
+            Some(arg) => Some(self.resolve_project_keys(arg, db)?),
             None => None,
         };
         let filter = ListFilter {
@@ -108,7 +140,7 @@ impl App {
             return self.compare_costs(&sessions, args.limit);
         }
         if args.windows {
-            return self.compare_windows(&sessions, &catalog, args.limit);
+            return self.compare_windows(&sessions, catalog, args.limit);
         }
         let target = match &args.as_model {
             Some(name) => Some(resolve(name).ok_or_else(|| anyhow!("no price for model `{name}`"))?),
@@ -116,13 +148,13 @@ impl App {
         };
         let key = |s: &SessionSummary| match args.sort {
             CostSort::Cost => s.cost_usd,
-            CostSort::Context => s.context_ratio(&catalog),
+            CostSort::Context => s.context_ratio(catalog),
         };
         sessions.sort_by(|a, b| {
             key(b).unwrap_or(f64::NEG_INFINITY).total_cmp(&key(a).unwrap_or(f64::NEG_INFINITY)).then_with(|| b.updated_at.cmp(&a.updated_at))
         });
         if let Some(target) = target {
-            return self.cost_as(&sessions, &target, &catalog, args.limit);
+            return self.cost_as(&sessions, &target, catalog, args.limit);
         }
         let (bold, dim, reset) = (self.pal.bold, self.pal.dim, self.pal.reset);
         writeln!(self.out, "{bold}{:>9} {:>9} {:>5}  {:<16}  {:<8}  {:<16}  TITLE{reset}", "COST", "CC", "CTX", "UPDATED", "SESSION", "PROJECT")?;
@@ -135,7 +167,7 @@ impl App {
                 "{:>9} {dim}{:>9}{reset} {:>5}  {}  {id:<8}  {:<16}  {title}",
                 usd(s.cost_usd),
                 usd(s.total_cost_usd),
-                context_cell(s, &catalog),
+                context_cell(s, catalog),
                 fmt_datetime(Some(s.updated_at)),
                 project_name(s),
             )?;

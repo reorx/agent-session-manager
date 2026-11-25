@@ -65,6 +65,10 @@ instead of the index: slower, and the last 30 days by default.
 
 ## 3. Search, then adjust
 
+Start with both sources when you only have a topic. Add `--provider claude` or
+`--provider codex` when the source is known. For example, to find a Codex conversation
+from Claude Code, use `asm search --provider codex 'ECONNRESET' -d 30`.
+
 ```sh
 asm search '<concept A>' ['<concept B>'] -d 30
 ```
@@ -113,7 +117,8 @@ Each result gives enough to judge it without opening it:
   literal `⏎` in the text).
 - `title:` and `prompt:`: what the session was for. A session about something else with one
   hit is usually a passing mention.
-- Project, dates, turns and cost: where it happened and how big it is.
+- Provider and full ID together identify the session. Project, dates and turns show where
+  the discussion happened. Cost, where available, is an API estimate.
 
 Pick one to three to verify; do not open ten.
 
@@ -123,6 +128,12 @@ Pick one to three to verify; do not open ten.
 asm transcript ID --outline
 asm transcript ID --turns N --grep '<the same TERM>' ['<other TERM>']
 ```
+
+For a known source, add the same `--provider` to `asm session` and both transcript
+commands, before `--grep`. If an ID or prefix is ambiguous, read the candidates and
+retry with the matching provider and full ID. If the project and dates still leave several
+matches, show the candidates to the user. A Codex session can have metadata and a resume
+command while its conversation is unavailable. Report the reason shown by `asm`.
 
 - `--outline` lists every turn's first line: often enough to see where the problem was raised
   and whether a later turn reports it fixed.
@@ -152,7 +163,7 @@ Answer in the user's language. Best match first, at most about five:
 
 ```
 **<one-line conclusion: what the problem was and how it ended>**
-- Session: `<full ID>` · <project> · <started> → <last update> · <N> turns
+- Session: <Claude Code or Codex> · `<full ID>` · <project> · <started> → <last update> · <N> turns
 - Where: turn N (<date>): <what happened there>
 - Resume: `<the resume command exactly as asm printed it>`
 ```
@@ -330,8 +341,8 @@ Report the session, turn 3 for the fix and turn 1 for the summary, and the resum
 
 ## Pitfalls
 
-- **The current session is not in the results.** If the user asks about this conversation, add
-  `--include-self`.
+- **Search excludes the active session** using `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`
+  for the corresponding source. Add `--include-self` when the user asks about this conversation.
 - **Project names are rarely in the text**: use `-p`, not a TERM.
 - **Thinking is mostly empty**: about nine blocks in ten kept only a signature.
 - **`other` repeats**: compact summaries restate earlier turns, so the same fact can hit twice.

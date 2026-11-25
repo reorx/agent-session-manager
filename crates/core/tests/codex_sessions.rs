@@ -1638,7 +1638,7 @@ fn a_codex_ledger_locked_when_a_scan_records_in_it_leaves_it_to_the_next_scan() 
     assert_eq!(row(&db, &c_cli()).display_title(), "Renamed while locked");
 }
 
-// ---- the CLI answers from Claude's sessions only in this phase -----------------------------------
+// ---- legacy CLI and source scoping ---------------------------------------------------------------
 
 fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
@@ -1653,9 +1653,9 @@ fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
     cmd
 }
 
-/// Python-parity and usage commands still answer Claude-only, even with a mixed index.
+/// Legacy commands and explicit Claude scope produce the same answers with a mixed index.
 #[test]
-fn legacy_and_usage_commands_answer_from_claude_s_sessions_only() {
+fn legacy_and_scoped_commands_answer_from_claude_s_sessions_only() {
     let b = Both::new();
     let with = b.sb.tmp.path().join("with/index.sqlite");
     let without = b.sb.tmp.path().join("without/index.sqlite");
@@ -1665,9 +1665,8 @@ fn legacy_and_usage_commands_answer_from_claude_s_sessions_only() {
         vec!["list", "alpha"],
         vec!["session-old", &S1[..8]],
         vec!["search-old", "parser"],
-        vec!["cache", "--json", "--since", "2026-01-01"],
-        vec!["cost"],
-        vec!["stats"],
+        vec!["cache", "--provider", "claude", "--json", "--since", "2026-01-01"],
+        vec!["stats", "--provider", "claude"],
     ] {
         let a = asm_with(&b.sb, &b.root(), &with).args(&args).output().unwrap();
         let z = asm_with(&b.sb, &none, &without).args(&args).output().unwrap();

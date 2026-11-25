@@ -1,37 +1,66 @@
 //! `index`, `stats` and the favorites commands: keeping the index and the favorite copies.
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use agent_session_core::codex::snapshot;
 use agent_session_core::format::human_size;
-use agent_session_core::index::Progress;
-use agent_session_core::model::Reader;
+use agent_session_core::index::{Db, ListFilter, Progress};
+use agent_session_core::model::{Provider, Reader, SessionSummary};
+use agent_session_core::favorites::{self, Trash};
 use anyhow::{Result, anyhow, bail};
 
 use crate::App;
+use crate::agent::{ProviderArgs, resolve_id, usage};
 
 impl App {
-    pub(crate) fn favorite(&mut self, id: &str, remove: bool, yes: bool) -> Result<()> {
-        use agent_session_core::{config, favorites};
+    pub(crate) fn favorite(&mut self, id: &str, source: ProviderArgs, remove: bool, yes: bool) -> Result<()> {
+        use agent_session_core::config;
         let mut db = self.open_db(true)?;
-        let found = db.find_by_prefix_in(crate::CLI_PROVIDER, id)?;
-        let [s] = found.as_slice() else { bail!("session ID must match exactly one session"); };
+        let scope = source.scope(&db)?;
+        if scope.show_provider && id.trim().is_empty() { return Err(usage("ID is empty")); }
+        let found = db.find_by_prefix_in(scope.provider, id)?;
+        if !scope.show_provider && found.len() != 1 {
+            bail!("session ID must match exactly one session");
+        }
+        let s = resolve_id(id, found, scope.show_provider)?;
         let root = config::favorites_dir(&self.db_path)?;
-        // favorites mirror Claude's directories; `favorites` refuses other providers' sessions
+        match s.id.provider() {
+            Provider::Claude => self.favorite_claude(&root, &s, remove, yes)?,
+            Provider::Codex => self.favorite_codex(&db, &root, &s, remove, yes)?,
+        }
+        self.refresh_with(&self.indexer_with_favorites(root), &mut db)?;
+        writeln!(self.out, "{} {}", if remove { "Unfavorited" } else { "Favorited" }, scope.id_line(&s.id))?;
+        Ok(())
+    }
+
+    fn favorite_claude(&self, root: &Path, s: &SessionSummary, remove: bool, yes: bool) -> Result<()> {
         let dir = s.encoded_dir.as_deref().unwrap_or_default();
         if remove {
             if !yes && !favorites::original_exists(&self.claude, dir, &s.id) { bail!("original is gone; use --yes to trash the last copy"); }
-            favorites::remove(&root, dir, &s.id, &favorites::Trash::from_env())?;
+            favorites::remove(root, dir, &s.id, &Trash::from_env())?;
         } else {
             match s.locator().reader() {
                 Reader::History => bail!("cannot favorite a history-only session"),
                 Reader::Unsupported | Reader::CodexHistory => bail!("favorites of {} sessions are not supported", s.id.provider().as_str()),
                 Reader::Transcript => {}
             }
-            favorites::save(&root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
+            favorites::save(root, s.locator().record_file().ok_or_else(|| anyhow!("no transcript"))?, dir, &s.id)?;
         }
-        self.refresh_with(&self.indexer_with_favorites(root), &mut db)?;
-        writeln!(self.out, "{} {}", if remove { "Unfavorited" } else { "Favorited" }, s.id)?; Ok(())
+        Ok(())
+    }
+
+    fn favorite_codex(&self, db: &Db, root: &Path, s: &SessionSummary, remove: bool, yes: bool) -> Result<()> {
+        if !remove {
+            let threads = db.list_sessions(&ListFilter { provider: Some(Provider::Codex), ..Default::default() })?;
+            return snapshot::save(root, &self.codex, s, &threads).map(|_| ());
+        }
+        let view = s.history_view().ok_or_else(|| anyhow!("not a Codex favorite"))?;
+        let favorite = view.snapshot.as_ref().ok_or_else(|| anyhow!("not a Codex favorite"))?;
+        if !yes && !snapshot::original_exists(&self.codex, &view) {
+            bail!("original is gone; use --yes to trash the last copy");
+        }
+        snapshot::remove_generation(root, &s.id, &favorite.generation, &Trash::from_env())
     }
 
     pub(crate) fn favorites_dir(&mut self, path: Option<PathBuf>, reset: bool) -> Result<()> {
@@ -68,7 +97,9 @@ impl App {
             true => indexer.rebuild(&mut db, &mut progress)?,
             false => crate::scan_after_any_build(&indexer, &mut db, &self.db_path, crate::BUILD_TIMEOUT, &mut progress)?,
         };
-        let stats = db.stats_for(crate::CLI_PROVIDER)?;
+        let _snapshot = db.conn().unchecked_transaction()?;
+        let mixed = db.has_sessions_for(Provider::Codex)?;
+        let stats = db.stats_for(if mixed { None } else { crate::CLI_PROVIDER })?;
         let stale = match report.files_stale {
             0 => String::new(),
             n => format!(", {n} indexed meanwhile by another process"),
@@ -91,19 +122,50 @@ impl App {
             report.elapsed_history.as_secs_f64()
         )?;
         writeln!(self.out, "index: {} sessions, {} messages, {} projects, {} ({})", stats.sessions, stats.messages, stats.projects, human_size(stats.db_bytes), self.db_path.display())?;
+        if mixed {
+            self.provider_stats(&db, Provider::Claude)?;
+            self.provider_stats(&db, Provider::Codex)?;
+        }
         Ok(())
     }
 
-    pub(crate) fn stats(&mut self) -> Result<()> {
+    pub(crate) fn stats(&mut self, source: ProviderArgs) -> Result<()> {
         let db = self.open_index()?;
-        let s = db.stats_for(crate::CLI_PROVIDER)?;
+        let _snapshot = db.conn().unchecked_transaction()?;
+        let scope = source.scope(&db)?;
+        let s = db.stats_for(if scope.show_provider { scope.provider } else { crate::CLI_PROVIDER })?;
         writeln!(self.out, "db: {}", self.db_path.display())?;
         writeln!(self.out, "sessions: {}", s.sessions)?;
         writeln!(self.out, "history only: {}", s.history_only)?;
         writeln!(self.out, "messages: {}", s.messages)?;
         writeln!(self.out, "projects: {}", s.projects)?;
-        writeln!(self.out, "files: {}", s.files)?;
+        let files = match scope.provider {
+            Some(Provider::Claude) => s.files,
+            Some(Provider::Codex) => db.codex_rollout_count()?,
+            None if scope.show_provider => s.files + db.codex_rollout_count()?,
+            None => s.files,
+        };
+        writeln!(self.out, "files: {files}")?;
         writeln!(self.out, "size: {}", human_size(s.db_bytes))?;
+        if scope.show_provider {
+            for provider in [Provider::Claude, Provider::Codex] {
+                if scope.provider.is_none_or(|selected| selected == provider) {
+                    self.provider_stats(&db, provider)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn provider_stats(&mut self, db: &Db, provider: Provider) -> Result<()> {
+        let s = db.stats_for(Some(provider))?;
+        let missing = db.missing_records(provider)?;
+        let files = match provider {
+            Provider::Claude => s.files,
+            Provider::Codex => db.codex_rollout_count()?,
+        };
+        writeln!(self.out, "{}: {} sessions, {} history only, {} missing records, {} messages, {} projects, {} files",
+            provider.as_str(), s.sessions, s.history_only, missing, s.messages, s.projects, files)?;
         Ok(())
     }
 }

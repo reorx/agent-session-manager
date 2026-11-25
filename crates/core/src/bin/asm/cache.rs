@@ -1,11 +1,14 @@
 //! Cache overview and lifetime details; all statistics come from core index queries.
 use std::{cmp::Ordering, collections::HashMap, io::Write, time::Instant};
-use agent_session_core::{claude::paths::home_dir, format::{fmt_usd, fmt_datetime, parse_ts}, model::*, pricing::normalize,
+use agent_session_core::{claude::paths::home_dir, codex::cache::CacheCall, format::{fmt_usd, fmt_datetime, parse_ts}, model::*, pricing::normalize,
     search::sessions::{ProjectMatcher, SessionFilter, select_sessions}};
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
-use crate::{App, agent::{RangeArgs, LookupError, excluded_session, now_ms, project_name, rfc3339, title, usage}};
+use crate::{App, agent::{ProviderArgs, RangeArgs, SourceScope, now_ms, project_name, resolve_id, rfc3339, title, usage}};
+
+#[path = "cache_codex.rs"]
+mod codex;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Group { Day, Project, Model }
@@ -24,6 +27,8 @@ pub struct CacheArgs {
     #[arg(value_name = "ID", conflicts_with_all = ["days", "since", "until", "projects", "model", "include_self", "by", "sort", "limit"])]
     id: Option<String>,
     #[command(flatten)]
+    source: ProviderArgs,
+    #[command(flatten)]
     range: RangeArgs,
     /// Project directory or substring (repeatable)
     #[arg(short = 'p', long = "project", value_name = "P", allow_hyphen_values = true)]
@@ -31,7 +36,7 @@ pub struct CacheArgs {
     /// Normalized model of each call, including subagents
     #[arg(long, value_name = "M")]
     model: Option<String>,
-    /// Include CLAUDE_CODE_SESSION_ID in the overview
+    /// Include the current Claude and Codex sessions in the overview
     #[arg(long)]
     include_self: bool,
     /// Add a group table
@@ -43,7 +48,7 @@ pub struct CacheArgs {
     /// Maximum ranked sessions (default 10; 0 is unlimited)
     #[arg(short = 'n', long, value_name = "N")]
     limit: Option<usize>,
-    /// Include main-thread calls in lifetime details
+    /// Include indexed calls in lifetime details
     #[arg(long, requires = "id")]
     calls: bool,
     /// One JSON object
@@ -63,72 +68,81 @@ impl App {
         let started = Instant::now();
         if a.id.as_ref().is_some_and(|s| s.trim().is_empty()) { return Err(usage("ID is empty")); }
         let range = a.range.resolve(now_ms(), a.id.is_none().then_some(7))?;
-        let excluded = if a.id.is_none() { excluded_session(a.include_self) } else { None };
         let (db, refresh) = self.open_db_refreshed(!a.no_scan)?;
         // One read snapshot, including metadata, all three aggregates and lifetime details.
         let _snapshot = db.conn().unchecked_transaction()?;
+        let scope = a.source.scope(&db)?;
+        let excluded = scope.excluded(a.include_self || a.id.is_some());
+        let excluded_claude = excluded.iter().find(|id| id.provider() == Provider::Claude);
         let sessions = if let Some(id) = &a.id {
-            let mut found = db.find_by_prefix_in(crate::CLI_PROVIDER, id)?;
-            match found.len() {
-                0 => return Err(LookupError::NotFound(id.clone()).into()),
-                1 => found,
-                _ => {
-                    found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-                    return Err(LookupError::Ambiguous { prefix: id.clone(), candidates: found, show_provider: false }.into());
-                }
-            }
+            vec![resolve_id(id, db.find_by_prefix_in(scope.provider, id)?, scope.show_provider)?]
         } else {
             let cwd = crate::agent::current_dir_for(&a.projects)?;
             select_sessions(&db, &SessionFilter {
-                provider: crate::CLI_PROVIDER,
+                provider: scope.provider,
                 projects: a.projects.iter().map(|p| ProjectMatcher::parse(p, &cwd, &home_dir())).collect(),
-                exclude: excluded.iter().cloned().collect(), ..Default::default()
+                exclude: excluded.clone(), ..Default::default()
             })?
         };
+        let provider = a.id.as_ref().map(|_| sessions[0].id.provider()).or(scope.provider);
+        let show_claude = provider != Some(Provider::Codex);
+        let show_codex = scope.show_provider && provider != Some(Provider::Claude);
         let model = a.model.as_deref().map(|m| normalize(m).to_string());
-        let report = db.query_cache(&CacheQuery { since_ms: range.since_ms, until_ms: range.until_ms,
-            model: model.clone(), group: a.by.map(Group::core) }, &sessions)?;
-        let metadata: HashMap<&str, &SessionSummary> = sessions.iter().map(|s| (s.id.row_key(), s)).collect();
+        let query = CacheQuery { since_ms: range.since_ms, until_ms: range.until_ms, model: model.clone(), group: a.by.map(Group::core) };
+        let claude = if show_claude { db.query_cache(&query, &sessions)? } else { CacheReport::default() };
+        let codex = if show_codex { codex::CodexCache::query(&db, &query, &sessions, a.id.is_some())? } else { codex::CodexCache::default() };
         let sort = a.sort.unwrap_or(Sort::RebuildCost);
         let limit = a.limit.unwrap_or(10);
-        let mut ranked: Vec<_> = report.sessions.iter().collect();
-        ranked.sort_by(|(ai, av), (bi, bv)| {
-            let order = match sort {
-                Sort::RebuildCost => optional_number(av.cost_usd, bv.cost_usd, true),
-                Sort::Hit => optional_number(av.hit_rate, bv.hit_rate, false),
-                Sort::Tokens => bv.input_tokens.cmp(&av.input_tokens),
-            };
-            order.then_with(|| metadata[bi.as_str()].updated_at.cmp(&metadata[ai.as_str()].updated_at)).then(ai.cmp(bi))
-        });
-        let total = if a.id.is_some() { 1 } else { ranked.len() };
-        if limit > 0 { ranked.truncate(limit); }
-        let results: Vec<Value> = if a.id.is_some() { vec![] } else { ranked.iter().map(|(id, s)| {
-            let mut v = session_json(metadata[id.as_str()]); v["stats"] = stats_json(s); v
-        }).collect() };
+        let (total, results) = if a.id.is_some() { (1, vec![]) } else {
+            cache_ranking(&sessions, &claude, &codex, scope, sort, limit)
+        };
         let shown = if a.id.is_some() { 1 } else { results.len() };
-        let mut groups: Vec<_> = report.groups.iter().collect();
+        let mut groups: Vec<_> = claude.groups.iter().collect();
         groups.sort_by(|(a, _), (b, _)| a.is_none().cmp(&b.is_none()).then(a.cmp(b)));
         let groups: Vec<_> = groups.into_iter().map(|(key, s)| json!({"key":key,"stats":stats_json(s)})).collect();
-        let session = a.id.as_ref().map(|_| session_json(&sessions[0]));
-        let breaks = if a.id.is_some() { db.cache_breaks(&sessions[0].id)? } else { vec![] };
-        let indexed_calls = if a.calls || (a.id.is_some() && !a.json) { db.cache_calls(&sessions[0].id)? } else { vec![] };
+        let session = a.id.as_ref().map(|_| session_json(&sessions[0], scope));
+        let breaks = if a.id.is_some() && show_claude { db.cache_breaks(&sessions[0].id)? } else { vec![] };
+        let indexed_calls = if show_claude && (a.calls || (a.id.is_some() && !a.json)) { db.cache_calls(&sessions[0].id)? } else { vec![] };
         let gaps = reply_gaps(&indexed_calls);
         let rebuilds: Vec<_> = breaks.iter().map(break_json).collect();
         let calls: Vec<_> = indexed_calls.iter().filter(|_| a.calls).map(|c| json!({"msg_id":c.facts.msg_id,"offset":c.byte_offset,"turn":c.turn,
             "time":c.facts.ts.and_then(rfc3339),"model":normalize(&c.facts.model),"prompt_tokens":c.facts.prompt,
             "prompt_cache_read":c.facts.read,"tokens":c.facts.tokens,"rebuild":breaks.iter().any(|b| b.msg_id == c.facts.msg_id)})).collect();
-        let value = json!({"meta":{"command":"cache","query":a.id,"range":range.json(),"projects":a.projects,
-            "model":model,"excluded_session":excluded,"by":a.by.map(Group::name),
+        let mut value = json!({"meta":{"command":"cache","query":a.id,"range":range.json(),"projects":a.projects,
+            "model":model,"excluded_session":excluded_claude,"by":a.by.map(Group::name),
             "sort":a.id.is_none().then_some(sort.name()),"limit":a.id.is_none().then_some(limit),
             "index_refresh":refresh.as_str(),"elapsed_ms":started.elapsed().as_millis(),"total":total,"shown":shown,"truncated":shown<total},
-            "totals":stats_json(&report.totals),"groups":groups,"results":results,"session":session,"rebuilds":rebuilds,"calls":calls});
-        if a.json { self.write_json(&value) } else { self.cache_text(&value, &report.totals, &range.label, &gaps) }
+            "totals":show_claude.then(|| stats_json(&claude.totals)),"groups":groups,"results":results,"session":session,"rebuilds":rebuilds,"calls":calls});
+        scope.json_meta(&mut value["meta"], a.id.is_none().then_some(&excluded));
+        if show_codex {
+            value["codex"] = codex.json(a.calls);
+        }
+        if a.json { self.write_json(&value) } else {
+            self.cache_text(&value, show_claude.then_some(&claude.totals), &range.label, &gaps, &codex.details)
+        }
     }
 
-    fn cache_text(&mut self, v: &Value, s: &CacheStats, range: &str, gaps: &HashMap<String, Option<i64>>) -> Result<()> {
-        writeln!(self.out, "{range} · {} · {}", counted(v["meta"]["total"].as_u64().unwrap(), "session", "sessions"),
-            counted(s.main_thread_calls, "main-thread call", "main-thread calls"))?;
+    fn cache_text(&mut self, v: &Value, s: Option<&CacheStats>, range: &str, gaps: &HashMap<String, Option<i64>>, details: &[CacheCall]) -> Result<()> {
+        let mut heading = format!("{range} · {}", counted(v["meta"]["total"].as_u64().unwrap(), "session", "sessions"));
+        if let Some(s) = s {
+            let source = if v["meta"].get("provider").is_some() { "Claude " } else { "" };
+            heading.push_str(&format!(" · {source}{}", counted(s.main_thread_calls, "main-thread call", "main-thread calls")));
+        }
+        writeln!(self.out, "{heading}")?;
         if !v["session"].is_null() { self.cache_session_line(&v["session"], None)?; }
+        if let Some(s) = s {
+            self.cache_claude_text(v, s)?;
+        }
+        if let Some(codex) = v.get("codex") {
+            self.codex_cache_text(codex, details)?;
+        }
+        if !v["results"].as_array().unwrap().is_empty() { writeln!(self.out, "top sessions by {}:", string(&v["meta"]["sort"]))?; }
+        for r in v["results"].as_array().unwrap() { self.cache_session_line(r, Some(&r["stats"]))?; }
+        if v["meta"]["truncated"] == true { writeln!(self.out, "showing {} of {} sessions, use -n for more", count(&v["meta"]["shown"]), count(&v["meta"]["total"]))?; }
+        self.claude_cache_details(v, gaps)
+    }
+
+    fn cache_claude_text(&mut self, v: &Value, s: &CacheStats) -> Result<()> {
         if s.calls == 0 && s.main_thread_calls == 0 { writeln!(self.out, "0 calls in range")?; }
         writeln!(self.out, "input {} tokens: cache read {} · cache write {} (1h {}) · uncached {}", commas(s.input_tokens),
             percent(s.hit_rate), percent(s.write_rate), percent(s.write_1h_share), percent(s.uncached_rate))?;
@@ -142,9 +156,10 @@ impl App {
             writeln!(self.out, "{}  hit {} · write {} · rebuilds {} · {}", string(&g["key"]),
                 percent(s["hit_rate"].as_f64()), percent(s["write_rate"].as_f64()), count(&s["rebuilds"]), money(s["cost_usd"].as_f64()))?;
         }
-        if !v["results"].as_array().unwrap().is_empty() { writeln!(self.out, "top sessions by {}:", string(&v["meta"]["sort"]))?; }
-        for r in v["results"].as_array().unwrap() { self.cache_session_line(r, Some(&r["stats"]))?; }
-        if v["meta"]["truncated"] == true { writeln!(self.out, "showing {} of {} sessions, use -n for more", count(&v["meta"]["shown"]), count(&v["meta"]["total"]))?; }
+        Ok(())
+    }
+
+    fn claude_cache_details(&mut self, v: &Value, gaps: &HashMap<String, Option<i64>>) -> Result<()> {
         for b in v["rebuilds"].as_array().unwrap() {
             writeln!(self.out, "turn {} · {} · {} · dropped {} · written {} · {}", number(&b["turn"]), time(&b["time"]),
                 cause_text(&b["cause"], gaps.get(string(&b["msg_id"])).copied().flatten()), count(&b["dropped"]), count(&b["written"]), money(b["cost_usd"].as_f64()))?;
@@ -157,21 +172,74 @@ impl App {
         }
         Ok(())
     }
+
     fn cache_session_line(&mut self, r: &Value, stats: Option<&Value>) -> Result<()> {
-        let metrics = stats.map(|s| format!(" · hit {} · rebuilds {} · {}", percent(s["hit_rate"].as_f64()), count(&s["rebuilds"]), money(s["cost_usd"].as_f64()))).unwrap_or_default();
-        writeln!(self.out, "{}  {}  {}{metrics}  {}", string(&r["session_id"]), time(&r["updated_at"]), string(&r["project"]), string(&r["title"]))?;
+        let metrics = match stats {
+            Some(s) if r["provider"] == "codex" => format!(" · {}", codex::metrics(s)),
+            Some(s) => format!(" · hit {} · rebuilds {} · {}", percent(s["hit_rate"].as_f64()), count(&s["rebuilds"]), money(s["cost_usd"].as_f64())),
+            None => String::new(),
+        };
+        let source = r["provider"].as_str().map(|p| format!(" · {p}")).unwrap_or_default();
+        writeln!(self.out, "{}{source}  {}  {}{metrics}  {}", string(&r["session_id"]), time(&r["updated_at"]), string(&r["project"]), string(&r["title"]))?;
         if stats.is_none() { writeln!(self.out, "started {} · updated {}", time(&r["started_at"]), time(&r["updated_at"]))?; }
         Ok(())
     }
+}
+
+enum RankStats<'a> {
+    Claude(&'a CacheStats),
+    Codex(&'a codex::CodexStats),
+}
+
+impl RankStats<'_> {
+    fn order(&self, other: &Self, sort: Sort) -> Ordering {
+        let cost = |s: &Self| match s { Self::Claude(s) => s.cost_usd, Self::Codex(_) => None };
+        let hit = |s: &Self| match s { Self::Claude(s) => s.hit_rate, Self::Codex(s) => s.hit_rate() };
+        let tokens = |s: &Self| match s { Self::Claude(s) => Some(s.input_tokens), Self::Codex(s) => s.input };
+        match sort {
+            Sort::RebuildCost => optional_number(cost(self), cost(other), true),
+            Sort::Hit => optional_number(hit(self), hit(other), false),
+            Sort::Tokens => tokens(other).cmp(&tokens(self)),
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self {
+            Self::Claude(s) => stats_json(s),
+            Self::Codex(s) => s.json(),
+        }
+    }
+}
+
+fn cache_ranking(sessions: &[SessionSummary], claude: &CacheReport, codex: &codex::CodexCache, scope: SourceScope, sort: Sort, limit: usize) -> (usize, Vec<Value>) {
+    let mut ranked: Vec<_> = sessions.iter().filter_map(|s| {
+        let stats = match s.id.provider() {
+            Provider::Claude => RankStats::Claude(claude.sessions.get(s.id.row_key())?),
+            Provider::Codex => RankStats::Codex(codex.sessions.get(&s.id)?),
+        };
+        Some((s, stats))
+    }).collect();
+    ranked.sort_by(|(a, av), (b, bv)| av.order(bv, sort).then_with(|| b.updated_at.cmp(&a.updated_at)).then_with(|| a.id.row_key().cmp(b.id.row_key())));
+    let total = ranked.len();
+    if limit > 0 { ranked.truncate(limit); }
+    let results = ranked.into_iter().map(|(s, stats)| {
+        let mut v = session_json(s, scope);
+        v["stats"] = stats.json();
+        v
+    }).collect();
+    (total, results)
 }
 
 fn optional_number(a: Option<f64>, b: Option<f64>, descending: bool) -> Ordering {
     match (a, b) { (Some(a), Some(b)) => if descending { b.total_cmp(&a) } else { a.total_cmp(&b) },
         (None, Some(_)) => Ordering::Greater, (Some(_), None) => Ordering::Less, _ => Ordering::Equal }
 }
-fn session_json(s: &SessionSummary) -> Value {
-    json!({"session_id":s.id,"title":title(s),"project":project_name(s),"project_path":s.project_path,
-        "started_at":s.started_at.and_then(rfc3339),"updated_at":rfc3339(s.updated_at)})
+fn session_json(s: &SessionSummary, scope: SourceScope) -> Value {
+    let updated_at = (s.id.provider() == Provider::Claude || s.updated_at != 0).then(|| rfc3339(s.updated_at)).flatten();
+    let mut value = json!({"session_id":s.id.native(),"title":title(s),"project":project_name(s),"project_path":s.project_path,
+        "started_at":s.started_at.and_then(rfc3339),"updated_at":updated_at});
+    scope.json_provider(&mut value, &s.id);
+    value
 }
 fn stats_json(s: &CacheStats) -> Value {
     let mut v = serde_json::to_value(s).expect("cache statistics serialize");

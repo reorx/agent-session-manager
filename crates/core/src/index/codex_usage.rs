@@ -794,18 +794,25 @@ impl Db {
         ))?;
         let rows = stmt.query_map([id.row_key()], indexed_call)?;
         let mut calls = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        calls.extend(self.codex_retained_child_calls(id)?);
+        if let Some(read) = read {
+            read.commit()?;
+        }
+        calls.sort_unstable_by(|a, b| (a.ts, &a.thread_id, a.seq, &a.response_id).cmp(&(b.ts, &b.thread_id, b.seq, &b.response_id)));
+        Ok(calls)
+    }
+
+    /// Previously attributed calls whose executing thread no longer has an indexed row.
+    pub fn codex_retained_child_calls(&self, id: &SessionId) -> Result<Vec<CodexCall>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT calls FROM codex_retained_children c WHERE owner_id = ?1 AND NOT EXISTS (
                 SELECT 1 FROM sessions s WHERE s.native_id = c.thread_id AND s.provider = 'codex'
              )",
         )?;
+        let mut calls = Vec::new();
         for row in stmt.query_map([id.row_key()], |r| r.get::<_, String>(0))? {
             calls.extend(serde_json::from_str::<Vec<CodexCall>>(&row?)?);
         }
-        if let Some(read) = read {
-            read.commit()?;
-        }
-        calls.sort_unstable_by(|a, b| (a.ts, &a.thread_id, a.seq, &a.response_id).cmp(&(b.ts, &b.thread_id, b.seq, &b.response_id)));
         Ok(calls)
     }
 

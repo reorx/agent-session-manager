@@ -35,7 +35,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// (2026-11), and agents' shell tools commonly give up on a command after two minutes.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 const BUSY_NOTICE: &str = "index busy, results may miss the last few minutes";
-/// Python parity and the commands still using the Claude-only contract.
+/// The Python parity commands read Claude only.
 pub(crate) const CLI_PROVIDER: Option<agent_session_core::model::Provider> = Some(agent_session_core::model::Provider::Claude);
 
 #[derive(Parser)]
@@ -76,10 +76,10 @@ enum Cmd {
     Session(session::SessionArgs),
     /// Projects that have sessions, most recently active first (for agents)
     Projects(projects::ProjectsArgs),
-    /// Inspect input cache hits and rebuilds
+    /// Inspect input cache hits, Claude rebuilds and Codex read drops
     Cache(cache::CacheArgs),
-    Favorite { id: String },
-    Unfavorite { id: String, #[arg(long)] yes: bool },
+    Favorite { id: String, #[command(flatten)] source: agent::ProviderArgs },
+    Unfavorite { id: String, #[arg(long)] yes: bool, #[command(flatten)] source: agent::ProviderArgs },
     FavoritesDir { path: Option<PathBuf>, #[arg(long, conflicts_with = "path")] reset: bool },
     /// Export a transcript as compact text with XML-style tags for agent handoffs
     Transcript(transcript::ReaderArgs),
@@ -100,7 +100,7 @@ enum Cmd {
     /// What sessions cost (priced from token usage, subagents included) and how full their context got
     Cost(cost::CostArgs),
     /// Index statistics
-    Stats,
+    Stats { #[command(flatten)] source: agent::ProviderArgs },
 }
 
 /// `--no-color` is `--color never` and wins over any `--color`, wherever each is written (clap
@@ -180,10 +180,10 @@ fn main() -> ExitCode {
         Cmd::SessionOld(args) => app.session_old(args),
         Cmd::SearchOld(args) => app.search_old(args),
         Cmd::Cost(args) => app.cost(args),
-        Cmd::Stats => app.stats(),
+        Cmd::Stats { source } => app.stats(source),
         Cmd::Cache(args) => app.cache(args),
-        Cmd::Favorite { id } => app.favorite(&id, false, false),
-        Cmd::Unfavorite { id, yes } => app.favorite(&id, true, yes),
+        Cmd::Favorite { id, source } => app.favorite(&id, source, false, false),
+        Cmd::Unfavorite { id, yes, source } => app.favorite(&id, source, true, yes),
         Cmd::FavoritesDir { path, reset } => app.favorites_dir(path, reset),
     };
     let _ = app.out.flush();
@@ -300,7 +300,7 @@ fn scan_after_any_build(indexer: &Indexer, db: &mut Db, db_path: &Path, build_ti
     if !scanned {
         db.conn().busy_timeout(build_timeout)?;
     }
-    let result = indexer.scan(db, progress);
+    let result = indexer.scan_after_favorites_change(db, progress);
     db.conn().busy_timeout(BUSY_TIMEOUT)?;
     match result {
         Err(e) if !scanned && is_busy(&e) => Err(anyhow::anyhow!(

@@ -429,8 +429,15 @@ impl Db {
     /// Preserve the Codex calls in the ledger before clearing them, while holding the write lock.
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.salvage_codex_usage(&tx)?;
-        tx.execute_batch(&format!(
+        self.clear_index()?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear inside the caller's write transaction, which may also publish a replacement scan.
+    pub(super) fn clear_index(&self) -> Result<()> {
+        self.salvage_codex_usage(&self.conn)?;
+        self.conn.execute_batch(&format!(
             "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
              DELETE FROM sessions WHERE provider <> 'codex'; UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
@@ -443,7 +450,6 @@ impl Db {
              DELETE FROM session_model_usage;
              INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');"
         ))?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1230,6 +1236,23 @@ impl Db {
             files: self.conn.query_row("SELECT count(*) FROM index_state", [], |r| r.get::<_, i64>(0))? as usize,
             db_bytes,
         })
+    }
+
+    /// Missing full records in the index, including rows known only by their input history.
+    pub fn missing_records(&self, provider: Provider) -> Result<usize> {
+        let sql = match provider {
+            Provider::Claude => "SELECT count(*) FROM sessions WHERE provider = 'claude'
+                AND (carrier = 'history' OR transcript_missing = 1)",
+            Provider::Codex => "SELECT count(*) FROM sessions s LEFT JOIN codex_threads t ON t.session_id = s.id
+                WHERE s.provider = 'codex' AND
+                ((s.carrier != 'favorite' OR json_extract(t.data, '$.snapshot') IS NULL)
+                 AND (s.carrier = 'history' OR coalesce(json_extract(t.data, '$.in_history_db'), 0) = 0))",
+        };
+        Ok(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    pub fn codex_rollout_count(&self) -> Result<usize> {
+        Ok(self.conn.query_row("SELECT count(*) FROM codex_threads WHERE json_extract(data, '$.rollout') IS NOT NULL", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
     // ---- Codex ------------------------------------------------------------------------------

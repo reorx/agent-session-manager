@@ -17,6 +17,17 @@ use crate::App;
 
 const PROMPT_LINE_LEN: usize = 240;
 
+#[derive(Debug)]
+pub(super) struct ProjectNotFound(String);
+
+impl std::fmt::Display for ProjectNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProjectNotFound {}
+
 #[derive(Args)]
 pub struct ListArgs {
     #[arg(long)]
@@ -157,21 +168,21 @@ impl App {
             if known.contains(&key) {
                 return Ok(vec![key]);
             }
-            bail!(
+            return Err(ProjectNotFound(format!(
                 "no sessions recorded for {} (neither {} nor {})",
                 resolved.display(),
                 self.claude.projects_dir().join(&key).display(),
                 self.claude.history_file().display()
-            );
+            )).into());
         }
         let needle = arg.to_lowercase();
         let hits: Vec<String> = known.into_iter().filter(|k| k.to_lowercase().contains(&needle)).collect();
         if hits.is_empty() {
-            bail!(
+            return Err(ProjectNotFound(format!(
                 "no project matches '{arg}' in {} or {}",
                 self.claude.projects_dir().display(),
                 self.claude.history_file().display()
-            );
+            )).into());
         }
         Ok(hits)
     }

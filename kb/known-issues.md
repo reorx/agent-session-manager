@@ -14,12 +14,6 @@
 - 新版 Claude Code（约 2.1.321）会往打开着但闲置的会话追加不带时间戳的 `permission-mode`、`session-owner`、`atis-latch` 记录，看上去每小时一次（推测，只看了几个会话）。`updated_at` 取记录文件的 mtime，于是这些会话在会话表的 Updated 列和按它的排序、时间过滤里，以及 `asm` 的 `updated`、`--days` / `--until`、按最近活动排序里，都像刚活动过。例：`36050a78` 最后一个回合在 11-15 11:52，`asm session` 的 updated 是 11-16 09:54。
 - 处理方向：`updated_at` 改用最后一条带时间戳的记录的时间，mtime 只用来判断文件变没变。`list` 的输出会变，要和 Python 脚本一起改（`make parity`），并提升 `SCHEMA_VERSION`。
 
-## asm：在 app 里换了收藏目录后，`asm` 的命令都报 RootsChanged 失败
-
-- 记录：2026-11-16（`index-cli.sqlite` 的连带影响，`kb/sessions/2026-11-16-asm-p1-cmds.md` 返工 R1「交给协调者」第 2 条）
-- 开发期 app 和 `asm` 各用一个索引（`index.sqlite`、`index-cli.sqlite`），收藏目录记在两者共用的 `config.json`，索引里的 `favorites_root` 却只有换目录的那一方会更新。在 app 里换目录后，`asm` 下次刷新时发现根目录不符，报 `RootsChanged: index roots differ; use --db or index --rebuild` 并 exit 1，直到有人跑 `asm index --rebuild`；skill 让 agent 不要自己跑 `asm index`，所以 agent 只能报错。反过来用 `asm favorites-dir` 换目录，app 下次扫描会整库重建一次（约 20 s）。
-- 处理方向：随 app 发布时把两个索引合并（asm 计划 P4），问题随之消失；在那之前可以让 `asm` 在只有 `favorites_root` 不符时自动重建。
-
 ## 索引：app 打开或写索引失败后，扫描和重建请求被悄悄丢掉
 
 - 记录：2026-11-15（asm P1-1 返工，`kb/sessions/2026-11-15-asm-p1-cli.md` R1 / R2 / R4「交给协调者」；复核 R2-4，`tmp/2026-11-14-asm-skill-cli/reviews/asmcli-p1-rv-cli-r2.md`）

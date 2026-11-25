@@ -537,7 +537,7 @@ fn the_cli_never_takes_the_twin_for_claude_s_session() {
         assert!(candidates.iter().any(|s| s["session_id"] == S1 && s["provider"] == provider));
     }
 
-    for args in [vec!["session", S1, "--provider", "claude"], vec!["session", &S1[..8], "--provider", "claude"], vec!["cache", S1]] {
+    for args in [vec!["session", S1, "--provider", "claude"], vec!["session", &S1[..8], "--provider", "claude"], vec!["cache", S1, "--provider", "claude"]] {
         let out = asm_on(&sb).args(&args).output().unwrap();
         let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success(), "{args:?}: {err}");
@@ -558,8 +558,7 @@ fn the_cli_never_takes_the_twin_for_claude_s_session() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && !text.contains(ROLLOUT_MARKER), "{text}");
 
-    // favoriting the id takes Claude's session
-    let out = asm_on(&sb).args(["favorite", S1]).output().unwrap();
+    let out = asm_on(&sb).args(["favorite", S1, "--provider", "claude"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(sb.fav_root().join("claude").exists());
     let db = Db::open(&sb.db_path()).unwrap();

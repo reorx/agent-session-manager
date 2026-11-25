@@ -128,9 +128,38 @@ impl Indexer {
 
     /// Like `scan`, but also hands out each session row as soon as it is written.
     pub fn scan_streaming(&self, db: &mut Db, emit: &mut dyn FnMut(ScanEvent)) -> Result<ScanReport> {
+        self.scan_inner(db, emit, self.roots()?, false)
+    }
+
+    /// Refresh the CLI index after a shared favorites-directory change. Recheck the data roots
+    /// under the write lock and publish the rebuild in one transaction.
+    pub fn scan_after_favorites_change(&self, db: &mut Db, progress: &mut dyn FnMut(&Progress)) -> Result<ScanReport> {
+        let mut emit = |ev| {
+            if let ScanEvent::Progress(p) = ev {
+                progress(&p);
+            }
+        };
+        match self.scan_inner(db, &mut emit, self.roots()?, false) {
+            Err(e) if e.downcast_ref::<RootsChanged>().is_some_and(|roots| roots.favorites_only) => {
+                db.transaction(|db| {
+                    let roots = self.roots()?;
+                    match check_roots(db, &roots.entries) {
+                        Ok(()) => {} // A concurrent scan already rebuilt this index.
+                        Err(e) if e.downcast_ref::<RootsChanged>().is_some_and(|roots| roots.favorites_only)
+                            && !matches!(roots.codex, Some(Err(_))) => db.clear_index()?,
+                        Err(e) => return Err(e),
+                    }
+                    self.scan_inner(db, &mut emit, roots, true)
+                })
+            }
+            result => result,
+        }
+    }
+
+    fn scan_inner(&self, db: &Db, emit: &mut dyn FnMut(ScanEvent), roots: ScanRoots, in_write_transaction: bool) -> Result<ScanReport> {
         let started = Instant::now();
         let mut report = ScanReport::default();
-        let (roots, codex_root) = self.roots()?;
+        let ScanRoots { entries: roots, codex: codex_root } = roots;
         check_roots(db, &roots)?;
         let discovered = discover_all(&self.claude, self.favorites.as_ref())?;
         let files = discovered.sessions; let subagents = discovered.subagents;
@@ -179,7 +208,7 @@ impl Indexer {
 
         let mut done = report.files_unchanged;
         let t = Instant::now();
-        db.transaction(|db| {
+        let write = |db: &Db| {
             // another process may have built the index from other roots while this one waited
             check_roots(db, &roots)?;
             for (key, root) in &roots {
@@ -235,7 +264,12 @@ impl Indexer {
             report.elapsed_history = t.elapsed();
             report.codex = codex.map(|prepared| super::codex::write(db, prepared, emit)).transpose()?;
             Ok(())
-        })?;
+        };
+        if in_write_transaction {
+            write(db)?;
+        } else {
+            db.transaction(write)?;
+        }
         emit(ScanEvent::Progress(Progress { done: report.files_seen, total: report.files_seen, phase: "done" }));
         report.elapsed = started.elapsed();
         Ok(report)
@@ -260,8 +294,7 @@ impl Indexer {
     /// is apart: `None` when this indexer does not read it, an error (why) when it cannot be
     /// resolved (a directory above it nobody may enter). Only Codex is left out of the scan then,
     /// and its recorded home stays as it was: there is nothing to compare it with.
-    #[allow(clippy::type_complexity)]
-    fn roots(&self) -> Result<(Vec<(String, String)>, Option<std::result::Result<String, String>>)> {
+    fn roots(&self) -> Result<ScanRoots> {
         let canonical = |root: &std::path::Path| -> Result<String> { Ok(crate::config::canonical_root(root)?.to_string_lossy().into_owned()) };
         let favorites = self.favorites.as_ref().map(|f| canonical(f.root())).transpose()?.unwrap_or_default();
         let mut roots = vec![(root_key(Provider::Claude), canonical(self.claude.root())?), ("favorites_root".into(), favorites)];
@@ -269,7 +302,7 @@ impl Indexer {
         if let Some(Ok(root)) = &codex {
             roots.push((root_key(Provider::Codex), root.clone()));
         }
-        Ok((roots, codex))
+        Ok(ScanRoots { entries: roots, codex })
     }
 
     /// Sessions that exist only in history.jsonl (transcript gone or never indexed). Rows that
@@ -301,6 +334,11 @@ impl Indexer {
         }
         Ok(written)
     }
+}
+
+struct ScanRoots {
+    entries: Vec<(String, String)>,
+    codex: Option<std::result::Result<String, String>>,
 }
 
 /// The `meta` key of a provider's data directory: `claude_root`.
@@ -483,14 +521,25 @@ fn forget_subagents(db: &Db, gone: &[(&PathBuf, &IndexState)], live_ids: &HashSe
 /// The index must hold the sessions of one directory per provider and one favorites directory:
 /// the ones it was built from (`Indexer::roots`).
 fn check_roots(db: &Db, roots: &[(String, String)]) -> Result<()> {
+    let mut favorites_only = false;
     for (key, value) in roots {
-        if db.meta(key)?.is_some_and(|previous| previous != *value) { return Err(RootsChanged.into()); }
+        if db.meta(key)?.is_some_and(|previous| previous != *value) {
+            if key != "favorites_root" {
+                return Err(RootsChanged { favorites_only: false }.into());
+            }
+            favorites_only = true;
+        }
+    }
+    if favorites_only {
+        return Err(RootsChanged { favorites_only }.into());
     }
     Ok(())
 }
 
 #[derive(Debug)]
-pub struct RootsChanged;
+pub struct RootsChanged {
+    favorites_only: bool,
+}
 impl std::fmt::Display for RootsChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "RootsChanged: index roots differ; use --db or index --rebuild") }
 }
