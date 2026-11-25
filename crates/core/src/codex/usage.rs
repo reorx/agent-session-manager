@@ -257,7 +257,7 @@ const USAGE_PATTERNS: [&str; 4] = [r#""token_usage_record""#, r#""turn_context""
 fn wanted() -> &'static AhoCorasick {
     static WANTED: OnceLock<AhoCorasick> = OnceLock::new();
     WANTED.get_or_init(|| {
-        AhoCorasick::new(USAGE_PATTERNS.into_iter().chain([r#""compacted""#])).expect("fixed patterns")
+        AhoCorasick::new(USAGE_PATTERNS.into_iter().chain([r#""compacted""#, r#""thread_rolled_back""#])).expect("fixed patterns")
     })
 }
 
@@ -303,7 +303,7 @@ impl<'a> Scan<'a> {
             self.at.offset += line.len() as u64;
             let mut hits = wanted().find_iter(&line);
             if let Some(first) = hits.next() {
-                let is_cache_pattern = |hit: aho_corasick::Match| hit.pattern().as_usize() == USAGE_PATTERNS.len();
+                let is_cache_pattern = |hit: aho_corasick::Match| hit.pattern().as_usize() >= USAGE_PATTERNS.len();
                 self.line(&line, is_cache_pattern(first) && hits.all(is_cache_pattern));
             }
         }
@@ -323,21 +323,27 @@ impl<'a> Scan<'a> {
         if kind.as_deref() == Some("compacted") {
             self.at.carry.pending_cache_context.compacted = true;
         }
+        if cache_only && kind.as_deref() != Some("event_msg") {
+            return;
+        }
+        let payload = record.get("payload").and_then(|raw| members(raw.get())).unwrap_or_default();
+        let event = match kind.as_deref() {
+            Some("event_msg") => text(&payload, "type"),
+            _ => None,
+        };
+        if event.as_deref() == Some("thread_rolled_back") && int(&payload, "num_turns").is_some_and(|n| n > 0) {
+            self.at.carry.pending_cache_context.rolled_back = true;
+        }
         // Lines selected solely for cache observations leave the usage timestamp and counts alone.
         if cache_only {
             return;
         }
-        let payload = record.get("payload").and_then(|raw| members(raw.get())).unwrap_or_default();
         if kind.as_deref() == Some("token_usage_record") && text(&payload, "thread_id").is_some_and(|t| t != self.thread) {
             self.records += 1;
             self.at.carry.check.foreign += 1;
             self.at.carry.foreign_pending_count = true;
             return;
         }
-        let event = match kind.as_deref() {
-            Some("event_msg") => text(&payload, "type"),
-            _ => None,
-        };
         if !(self.at.carry.foreign_pending_count && event.as_deref() == Some("token_count"))
             && let Some(ts) = text(&record, "timestamp").as_deref().and_then(crate::format::parse_ts).and_then(super::date_ms)
         {

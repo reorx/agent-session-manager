@@ -21,7 +21,7 @@ from typing import NamedTuple
 from expected_price import history_ids, state_facts
 from expected_usage import normal_input, rollout_thread, text, tokens_of, write_tsv
 
-RECORD_TYPES = (b'"session_meta"', b'"turn_context"', b'"compacted"', b'"token_usage_record"')
+RECORD_TYPES = (b'"session_meta"', b'"turn_context"', b'"compacted"', b'"thread_rolled_back"', b'"token_usage_record"')
 
 
 class Response(NamedTuple):
@@ -42,6 +42,7 @@ class CacheRow(NamedTuple):
     dropped: int | None
     compacted: int
     model_changed: int
+    rolled_back: int
 
 
 def read_records(path: Path) -> Iterator[dict]:
@@ -71,6 +72,7 @@ def diagnose(
     seen = set()
     compacted = set()
     switched = set()
+    rolled_back = set()
     models = {}
     previous_model = None
     for record in records:
@@ -85,6 +87,10 @@ def diagnose(
                 subagent |= payload.get('thread_source') == 'subagent'
             case 'compacted':
                 compacted.add(len(responses))
+            case 'event_msg' if payload.get('type') == 'thread_rolled_back':
+                turns = payload.get('num_turns')
+                if type(turns) is int and 0 < turns < 2**63:
+                    rolled_back.add(len(responses))
             case 'turn_context':
                 if model := text(payload.get('model')):
                     if previous_model and previous_model != model:
@@ -119,8 +125,9 @@ def diagnose(
     for seq, response in enumerate(responses):
         after_compact = not subagent and seq > 0 and seq in compacted
         after_switch = not subagent and seq > 0 and seq in switched
+        after_rollback = not subagent and seq > 0 and seq in rolled_back
         difference = None
-        if not subagent and seq > 0 and not (after_compact or after_switch):
+        if not subagent and seq > 0 and not (after_compact or after_switch or after_rollback):
             prior = responses[seq - 1]
             if response.model and prior.model == response.model and None not in (prior.cached, response.cached):
                 difference = prior.cached - response.cached
@@ -136,6 +143,7 @@ def diagnose(
                 drop,
                 int(after_compact),
                 int(after_switch),
+                int(after_rollback),
             )
         )
     return rows
@@ -170,6 +178,7 @@ def main() -> None:
         'drops': sum(row.dropped is not None for row in rows),
         'compacted': sum(row.compacted for row in rows),
         'model_changed': sum(row.model_changed for row in rows),
+        'rolled_back': sum(row.rolled_back for row in rows),
     }
     (args.out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(summary))

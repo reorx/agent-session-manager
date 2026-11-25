@@ -823,8 +823,8 @@ fn codex_cache_stats(calls: &[&CacheCall]) -> SharedString {
         let rate = if input == 0 { "—".into() } else { format!("{:.1}%", cached as f64 * 100. / input as f64) };
         format!("Cache hit {rate} · {} read / {} input · {} written", fmt_tokens(cached), fmt_tokens(input), fmt_tokens(written)).into()
     } else {
-        let read = if cached == 0 { "— read".into() } else { format!("≥{} read", fmt_tokens(cached)) };
-        format!("Cache hit — · {read} · {covered}/{} calls with complete input", calls.len()).into()
+        let read = crate::usage_data::cache_bucket_tokens(cached, (calls.len() - covered) as u64);
+        format!("Cache hit — · {read} read · {covered}/{} calls with complete input", calls.len()).into()
     }
 }
 
@@ -834,16 +834,13 @@ fn codex_cache_notes(entry: &CacheCall) -> impl Iterator<Item = SharedString> {
         |seq| format!("call {}", u64::from(seq) + 1),
     );
     let drop = entry.dropped.map(|n| format!("Cache read drop · {position} · {n} fewer tokens · cause unknown").into());
-    let context = if entry.context.compacted && entry.context.model_changed {
-        Some("context compacted and model changed")
-    } else if entry.context.compacted {
-        Some("context compacted")
-    } else if entry.context.model_changed {
-        Some("model changed")
-    } else {
-        None
-    };
-    drop.into_iter().chain(context.map(|context| format!("Before {position} · {context}").into()))
+    let observations: Vec<_> = [
+        (entry.context.compacted, "context compacted"),
+        (entry.context.model_changed, "model changed"),
+        (entry.context.rolled_back, "thread rolled back"),
+    ].into_iter().filter_map(|(observed, label)| observed.then_some(label)).collect();
+    let context = (!observations.is_empty()).then(|| format!("Before {position} · {}", observations.join(" and ")).into());
+    drop.into_iter().chain(context)
 }
 
 fn cache_note(b: &CacheBreak) -> SharedString {
@@ -1209,6 +1206,56 @@ pub mod tests {
     use agent_session_core::search::{Highlighted, Matcher};
 
     const PROJECT: &str = "/Users/me/Code/alpha";
+
+    #[test]
+    fn codex_cache_card_does_not_round_partial_reads_up() {
+        use agent_session_core::model::{CodexCall, CodexTokens};
+
+        let call = |cached, cache_write| CacheCall {
+            call: CodexCall {
+                tokens: CodexTokens { input: Some(5_000), cached: Some(cached), cache_write, ..Default::default() },
+                ..Default::default()
+            },
+            comparable: false,
+            dropped: None,
+            context: Default::default(),
+        };
+        let complete = call(2_900, Some(0));
+        let partial = call(0, None);
+        assert_eq!(codex_cache_stats(&[&complete, &partial]).as_ref(), "Cache hit — · ≥2.9k read · 1/2 calls with complete input");
+        assert_eq!(codex_cache_stats(&[&complete]).as_ref(), "Cache hit 58.0% · 3k read / 5k input · 0 written");
+    }
+
+    #[test]
+    fn codex_cache_call_without_ordinal_keeps_turn_location_when_it_has_multiple_cards() {
+        use agent_session_core::model::{CodexCall, CodexReading};
+
+        let mut conv = conv(vec![
+            ConvItem::Turn(turn(Some(1), None, "prompt", Vec::new())),
+            ConvItem::Turn(turn(None, None, "", Vec::new())),
+        ]);
+        conv.codex = Some(CodexReading {
+            turn_cards: BTreeMap::from([("turn-a".to_string(), vec![(2, 0), (5, 1)])]),
+            ..Default::default()
+        });
+        let mut view = build(&conv, PROJECT, today());
+        let mut call = CacheCall {
+            call: CodexCall { turn_id: Some("turn-a".into()), turn_seq: Some(1), ..Default::default() },
+            comparable: true,
+            dropped: Some(10_100),
+            context: Default::default(),
+        };
+        view.add_codex_cache(&conv, std::slice::from_ref(&call));
+        assert!(view.notes.iter().any(|line| line.as_ref() == "Turn turn-a · Cache read drop · call 2 · 10100 fewer tokens · cause unknown"));
+        assert!(view.cards.iter().all(|card| matches!(card, Card::Turn(card) if card.codex_cache_notes.is_empty() && card.codex_cache_stats.is_none())));
+
+        let reading = conv.codex.as_mut().unwrap();
+        call.call.ordinal = Some(6);
+        assert_eq!(reading.card_for_call(&call.call), Some(1));
+        call.call.ordinal = None;
+        reading.turn_cards.get_mut("turn-a").unwrap().truncate(1);
+        assert_eq!(reading.card_for_call(&call.call), Some(0));
+    }
 
     pub fn at(month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<i64> {
         Local.with_ymd_and_hms(2026, month, day, h, m, s).single().map(|t| t.timestamp_millis())

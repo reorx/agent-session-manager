@@ -1053,8 +1053,12 @@ impl CodexReading {
     /// A turn can have several cards after interruptions in its content, such as compaction.
     pub fn card_for_call(&self, call: &CodexCall) -> Option<usize> {
         let cards = self.turn_cards.get(call.turn_id.as_deref()?)?;
-        let positioned = call.ordinal.and_then(|ordinal| cards.iter().rev().find(|(start, _)| *start <= ordinal));
-        positioned.or_else(|| cards.first()).map(|(_, item)| *item)
+        let card = match (call.ordinal, cards.as_slice()) {
+            (Some(ordinal), _) => cards.iter().rev().find(|(start, _)| *start <= ordinal).or_else(|| cards.first()),
+            (None, [only]) => Some(only),
+            (None, _) => None,
+        };
+        card.map(|(_, item)| *item)
     }
 }
 

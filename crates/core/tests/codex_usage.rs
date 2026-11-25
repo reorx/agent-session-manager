@@ -198,6 +198,52 @@ fn codex_cache_compares_only_continuous_same_model_calls_with_split_input() {
 }
 
 #[test]
+fn codex_cache_starts_a_new_baseline_after_rollback_in_full_and_incremental_scans() {
+    let id = SessionId::codex(u_main());
+    let head = CACHE_ROLLOUT.lines().take(2).collect::<Vec<_>>().join("\n");
+    let call = |response, cached| serde_json::json!({
+        "type": "token_usage_record",
+        "payload": {
+            "thread_id": id.native(), "turn_id": "t1", "response_id": response,
+            "usage": {"input_tokens": 50000, "cached_input_tokens": cached, "cache_write_input_tokens": 0}
+        },
+    });
+    let rollback = serde_json::json!({"type": "event_msg", "payload": {"type": "thread_rolled_back", "num_turns": 1}});
+    let prefix = format!("{head}\n{}\n{rollback}\n", call("before", 40_000));
+    let first = format!("{}\n", call("after", 29_000));
+    let noop = serde_json::json!({"type": "event_msg", "payload": {"type": "thread_rolled_back", "num_turns": 0}});
+    let second = format!("{noop}\n{}\n", call("continuous", 18_000));
+
+    let full = Home::new();
+    std::fs::write(full.rollout(id.native()), format!("{prefix}{first}{second}")).unwrap();
+    let mut db = full.open();
+    full.scan(&mut db);
+    let expected = db.codex_cache(&id).unwrap();
+
+    let incremental = Home::new();
+    let path = incremental.rollout(id.native());
+    std::fs::write(&path, prefix).unwrap();
+    let mut db = incremental.open();
+    incremental.scan(&mut db);
+    assert_eq!(db.codex_cache(&id).unwrap(), expected[..1]);
+    append(&path, &first);
+    incremental.scan(&mut db);
+    assert_eq!(db.codex_cache(&id).unwrap(), expected[..2]);
+    append(&path, &second);
+    incremental.scan(&mut db);
+    assert_eq!(db.codex_cache(&id).unwrap(), expected);
+
+    let observed: Vec<_> = expected.iter().map(|entry| {
+        (entry.call.tokens.cache_read_tokens(), entry.comparable, entry.dropped, entry.context.rolled_back)
+    }).collect();
+    assert_eq!(observed, [
+        (Some(40_000), false, None, false),
+        (Some(29_000), false, None, true),
+        (Some(18_000), true, Some(11_000), false),
+    ]);
+}
+
+#[test]
 fn codex_cache_observations_leave_usage_timestamp_fallback_unchanged() {
     let home = Home::new();
     let native = u_main();
@@ -207,8 +253,9 @@ fn codex_cache_observations_leave_usage_timestamp_fallback_unchanged() {
     let context = serde_json::json!({"timestamp": timestamp, "type": "turn_context", "payload": {"model": "model-a"}});
     let nested = serde_json::json!({"timestamp": "2026-10-10T05:00:01Z", "type": "event_msg", "payload": {"type": "compacted"}});
     let compact = serde_json::json!({"timestamp": "2026-10-10T06:00:01Z", "type": "compacted"});
+    let rollback = serde_json::json!({"timestamp": "2026-10-10T07:00:01Z", "type": "event_msg", "payload": {"type": "thread_rolled_back", "num_turns": 1}});
     let usage = serde_json::json!({"type": "token_usage_record", "payload": {"thread_id": native, "response_id": "no-ts"}});
-    std::fs::write(&path, format!("{head}\n{context}\n{nested}\n{compact}\n{usage}\n")).unwrap();
+    std::fs::write(&path, format!("{head}\n{context}\n{nested}\n{compact}\n{rollback}\n{usage}\n")).unwrap();
     let mut db = home.open();
     home.scan(&mut db);
     assert_eq!(calls(&db, &native)[0].ts, ms(timestamp));
@@ -1729,15 +1776,15 @@ fn real_codex_cache() {
     let mut out = BufWriter::new(std::fs::File::create_new(std::env::var_os("ASM_CACHE_CODEX_OUT").unwrap()).unwrap());
     let mut sessions = db.conn().prepare("SELECT DISTINCT session_id FROM codex_calls ORDER BY session_id").unwrap();
     let blank = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_default();
-    writeln!(out, "thread\tturn\tturn_call\tseq\tresponse\tcomparable\tdropped\tcompacted\tmodel_changed").unwrap();
+    writeln!(out, "thread\tturn\tturn_call\tseq\tresponse\tcomparable\tdropped\tcompacted\tmodel_changed\trolled_back").unwrap();
     for key in sessions.query_map([], |row| row.get::<_, String>(0)).unwrap() {
         let id = SessionId::from_row_key(&key.unwrap());
         for observation in db.codex_cache(&id).unwrap() {
             let c = observation.call;
-            writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 c.thread_id, c.turn_id.as_deref().unwrap_or_default(), blank(c.turn_seq.map(u64::from)), c.seq, c.response_id,
                 u8::from(observation.comparable), blank(observation.dropped),
-                u8::from(observation.context.compacted), u8::from(observation.context.model_changed),
+                u8::from(observation.context.compacted), u8::from(observation.context.model_changed), u8::from(observation.context.rolled_back),
             ).unwrap();
         }
     }

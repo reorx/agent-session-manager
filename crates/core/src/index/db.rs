@@ -35,7 +35,8 @@ use crate::model::{
 // 19: Codex API-equivalent pricing, usage groups and effective context windows.
 // 20: Retained Codex subagent calls for visible owners.
 // 21: Codex cache context boundaries in the rollout carry.
-pub const SCHEMA_VERSION: i32 = 21;
+// 22: Codex thread rollbacks also reset the cache comparison baseline.
+pub const SCHEMA_VERSION: i32 = 22;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";

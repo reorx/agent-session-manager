@@ -1,5 +1,6 @@
 """Behavior contracts for the independent Codex cache audit."""
 
+import json
 import tempfile
 import unittest
 from compression import zstd
@@ -66,6 +67,29 @@ class TestDiagnosis(unittest.TestCase):
         )
         self.assertEqual([row.comparable for row in rows], [False, False, False, True, False, False])
         self.assertFalse(any(r.dropped for r in rows))
+
+    def test_rollout_rollback_starts_a_new_comparison_baseline(self):
+        records = [
+            context('a'),
+            call('before', 40000),
+            {'type': 'event_msg', 'payload': {'type': 'thread_rolled_back', 'num_turns': 1}},
+            call('after', 29000),
+            {'type': 'event_msg', 'payload': {'type': 'thread_rolled_back', 'num_turns': 0}},
+            call('continuous', 18000),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'rollout.jsonl.zst'
+            data = ''.join(json.dumps(record) + '\n' for record in records).encode()
+            path.write_bytes(zstd.compress(data))
+            rows = diagnose(read_records(path), 'main')
+        self.assertEqual(
+            [(r.response, r.comparable, r.dropped, r.rolled_back) for r in rows],
+            [
+                ('before', 0, None, 0),
+                ('after', 0, None, 1),
+                ('continuous', 1, 11000, 0),
+            ],
+        )
 
     def test_repeats_and_foreign_responses_are_outside_the_thread(self):
         rows = diagnose(

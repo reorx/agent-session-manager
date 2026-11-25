@@ -381,7 +381,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 
 `codex/usage.rs` 读 rollout，`codex/ledger.rs` 与 `ledger_usage.sql` 管理账本 v2，`index/codex_usage.rs` 处理增量、归属和会话行汇总。`pricing.rs` 按模型和供应方查价，`cost.rs` 算估价及换模型比较，`codex/model_catalog.rs` 读有效窗口，`usage.rs` 提供按来源的聚合。行为测试在 `crates/core/tests/codex_usage.rs` 和 `codex_pricing.rs`。`scripts/codex-usage/expected_usage.py` 和 `expected_price.py` 分别独立核对调用入账和计价、Ctx，用法见各自的 docstring。
 
-会话表和详情显示 Codex 的调用用量、费用估价与覆盖、Ctx 和执行模型。Cost 从索引与账本取计入会话的调用来比较 OpenAI 模型。Usage、Today 和菜单栏从账本的小时桶汇总两种来源。跨来源 CLI 与缓存诊断分属后续任务。
+会话表和详情显示 Codex 的调用用量、费用估价与覆盖、Ctx 和执行模型。Cost 从索引与账本取计入会话的调用来比较 OpenAI 模型。Usage、Today 和菜单栏从账本的小时桶汇总两种来源。回合卡的缓存诊断见 §10.9，跨来源 CLI 排在 P4。
 
 ### 10.1 读哪些记录
 
@@ -499,7 +499,7 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 ### 10.9 缓存诊断
 
 - `Db::codex_cache` 按 `seq` 取当前线程自己的调用，相邻两条都有完整输入拆分、模型由 rollout 明确给出或承接、模型名称相同、调用位置连续且中间没有已知上下文断点时才比较。读缓存比前次少至少 10,000 token 时记录准确的下降量，原因显示为未知。首条调用、输入拆分不全的相邻调用和子线程调用不参与比较。
-- 顶层 `compacted` 和 `turn_context.model` 的明确变化是独立观察，记在其后的调用处，并断开该相邻调用对的比较。时间差和请求设置不用于推断原因或缓存时长。
-- 用量扫描沿用原来的 rollout 读进度。`codex_rollouts.carry` 仅保存等待后续调用的观察和有上下文变化的调用序号，索引版本为 21。查询时在同一 SQLite 快照中组合这些观察与已有调用数据，避免重复读 rollout 或为每次调用另存诊断。若重建后只有账本恢复的调用，仍可显示有证据的命中统计，缺少 rollout 观察时无法核对上下文连续性。
-- 详情用对话历史的回合 ID 与记录位置把调用放到当前线程的回合卡，压缩后的同一回合可能有多张卡。卡片列读、总输入、写入和命中率。若输入拆分有缺失，显示已知读取量下界、完整调用数和未知百分比。无法定位到卡片的调用在详情顶部提示。父线程的 fork 前缀和子线程用量均不加入本线程的卡片统计。
+- 顶层 `compacted`、`turn_context.model` 的明确变化和 `event_msg.payload.type = "thread_rolled_back"`（`num_turns` 为正整数）都是上下文断点，观察记在随后的调用处。该调用仍参与命中统计，并作为再下一次连续调用的比较基准。断点只说明上下文发生了变化。缓存失效原因和缓存时长仍未知。[Codex 的 rollout 回放](https://github.com/openai/codex/blob/main/codex-rs/core/src/session/rollout_reconstruction.rs)
+- 用量扫描沿用原来的 rollout 读进度。`codex_rollouts.carry` 仅保存等待后续调用的观察和有上下文变化的调用序号，索引版本为 22。查询时在同一 SQLite 快照中组合这些观察与已有调用数据，避免重复读 rollout 或为每次调用另存诊断。若重建后只有账本恢复的调用，仍可显示有证据的命中统计，缺少 rollout 观察时无法核对上下文连续性。
+- 详情用对话历史的回合 ID 与记录位置把调用放到当前线程的回合卡，压缩后的同一回合可能有多张卡。卡片列读、总输入、写入和命中率。若输入拆分有缺失，显示向下取整的已知读取量下界、完整调用数和未知百分比。缺少 ordinal 的调用在原始回合只有一张卡时仍归入该卡，有多张卡时在详情顶部按原始回合 ID 和调用序号显示观察。父线程的 fork 前缀和子线程用量均不加入本线程的卡片统计。
 

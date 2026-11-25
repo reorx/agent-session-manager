@@ -15,6 +15,7 @@
 # the last two by native id prefix. The export goes to the output directory.
 # ASM_CODEX_AUTOPLAY=cache uses ASM_AUTOPLAY_SESSION for the drop and ASM_AUTOPLAY_CACHE_HIT
 # for a thread with comparable calls and no recorded drop.
+# ASM_AUTOPLAY_CACHE_PARTIAL optionally adds a card with incomplete input after a rollback.
 set -euo pipefail
 
 BIN=$1
@@ -27,7 +28,12 @@ MODE=${ASM_CODEX_AUTOPLAY:-1}
 case "$MODE" in
   1) STEPS=(start table metadata cannot-resume cost codex-only usage-codex) ;;
   read) STEPS=(conversation search-hit next-hit export fork-gap history) ;;
-  cache) STEPS=(cache-drop cache-hit) ;;
+  cache)
+    STEPS=(cache-drop cache-hit)
+    if [ -n "${ASM_AUTOPLAY_CACHE_PARTIAL:-}" ]; then
+      STEPS+=(cache-partial)
+    fi
+    ;;
   *) echo "ASM_CODEX_AUTOPLAY must be 1, read or cache" >&2; exit 2 ;;
 esac
 

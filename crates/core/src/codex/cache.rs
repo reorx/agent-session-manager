@@ -13,11 +13,13 @@ const MIN_DROP: u64 = 10_000;
 pub struct CacheContext {
     pub compacted: bool,
     pub model_changed: bool,
+    #[serde(default)]
+    pub rolled_back: bool,
 }
 
 impl CacheContext {
     pub(crate) fn changed(self) -> bool {
-        self.compacted || self.model_changed
+        self.compacted || self.model_changed || self.rolled_back
     }
 }
 

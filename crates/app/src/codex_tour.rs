@@ -172,10 +172,13 @@ impl AppRoot {
     }
 
     fn codex_cache_autoplay(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
-        let steps = [
+        let mut steps = vec![
             ("cache-drop", std::env::var("ASM_AUTOPLAY_SESSION").unwrap_or_default()),
             ("cache-hit", std::env::var("ASM_AUTOPLAY_CACHE_HIT").unwrap_or_default()),
         ];
+        if let Ok(session) = std::env::var("ASM_AUTOPLAY_CACHE_PARTIAL") && !session.is_empty() {
+            steps.push(("cache-partial", session));
+        }
         cx.spawn_in(window, async move |this, cx| {
             if !autoplay_wait(&this, cx, 6000, |this, _| matches!(this.index_status, IndexStatus::Idle(_)) && !this.scan_in_flight).await {
                 println!("autoplay-codex: failed waiting for the index");
@@ -198,13 +201,13 @@ impl AppRoot {
                     let target = view.cards.iter().enumerate().find_map(|(ix, card)| {
                         let Card::Turn(turn) = card else { return None };
                         let stats = turn.codex_cache_stats.as_ref()?;
-                        let drop = turn.codex_cache_notes.iter().find(|note| note.starts_with("Cache read drop"));
-                        let evidence = if name == "cache-drop" {
-                            drop
-                        } else if stats.starts_with("Cache hit 0.0%") || stats.starts_with("Cache hit —") {
-                            None
-                        } else {
-                            no_drop
+                        let evidence = match name {
+                            "cache-drop" => turn.codex_cache_notes.iter().find(|note| note.starts_with("Cache read drop")),
+                            "cache-hit" if !stats.starts_with("Cache hit 0.0%") && !stats.starts_with("Cache hit —") => no_drop,
+                            "cache-partial" if stats.starts_with("Cache hit — · ≥") => {
+                                turn.codex_cache_notes.iter().find(|note| note.contains("thread rolled back"))
+                            }
+                            _ => None,
                         };
                         evidence.map(|note| (ix, stats, note))
                     });
