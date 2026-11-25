@@ -495,7 +495,7 @@ fn tool_call(tool: &Tool, marks: Marks<'_>) -> ToolCall {
         let shown = marks.text(output, RESULT_CHARS, MatchRole::Tool, "tool_result");
         ToolResult { bytes: output.len(), lines: shown.lines, output: shown, is_error: tool.failed }
     });
-    ToolCall { name: tool.name.clone(), arg: tool.arg.clone(), input, result }
+    ToolCall { name: tool.name.clone(), arg: tool.arg.clone(), input, result, record: false }
 }
 
 #[cfg(test)]

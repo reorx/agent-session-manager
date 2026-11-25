@@ -154,7 +154,13 @@ impl AppRoot {
         let unsupported = self.usage_drawer.session.as_ref().is_some_and(|row| row.reader == Reader::Unsupported || row.is_agy());
         match conversation {
             Ok(view) => self.usage_drawer.detail.set_conversation(view, false),
-            Err(reason) if unsupported => self.usage_drawer.detail.unreadable(reason),
+            Err(reason) if unsupported => {
+                // a read that failed, not one the row's facts refused: in the log as well
+                if self.usage_drawer.session.as_ref().is_some_and(|row| row.reader != Reader::Unsupported) {
+                    eprintln!("drawer: {reason}");
+                }
+                self.usage_drawer.detail.unreadable(reason)
+            }
             Err(message) => {
                 eprintln!("drawer: {message}");
                 self.usage_drawer.detail.fail(message);

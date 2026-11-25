@@ -580,6 +580,100 @@ fn a_conversation_left_only_in_history_reads_its_prompts() {
     assert_eq!(locator.record_file(), None, "no Claude record file");
 }
 
+/// The calls the export lists after each turn (`Called a 1 time, b 2 times.`), added up by tool.
+fn export_calls(text: &str) -> BTreeMap<String, usize> {
+    let mut calls = BTreeMap::new();
+    for line in text.lines().filter_map(|l| l.strip_prefix("Called ")?.strip_suffix('.')) {
+        for call in line.split(", ") {
+            let mut words = call.rsplitn(3, ' ');
+            let (_times, count, name) = (words.next(), words.next().unwrap(), words.next().unwrap());
+            *calls.entry(name.to_string()).or_default() += count.parse::<usize>().unwrap();
+        }
+    }
+    calls
+}
+
+/// The calls of the cards, by tool: their tool steps that are no record shown as a step.
+fn card_calls(conv: &Conversation) -> BTreeMap<String, usize> {
+    let mut calls = BTreeMap::new();
+    for t in turns(conv) {
+        for step in &t.steps {
+            if let StepKind::Tool(call) = &step.kind
+                && !call.record
+            {
+                *calls.entry(call.name.clone()).or_default() += 1;
+            }
+        }
+    }
+    calls
+}
+
+/// r1 (agy-p2-app, review P2): a tool step of the cards is a call when the export counts it
+/// (`ToolStep::call`, carried out as `ToolCall::record`), whatever its name: a call agy wrote
+/// without a name or arguments is one, a record of a type no version knows is none, even in
+/// lower case; the system messages, API errors and results no call waited for are records.
+#[test]
+fn a_tool_step_is_a_call_when_the_export_counts_it() {
+    let c = Conv::new();
+    let mut compared = 0;
+    for entry in std::fs::read_dir(c.agy.root().join("brain")).unwrap() {
+        let id = entry.unwrap().file_name().to_string_lossy().into_owned();
+        let log = c.log(&id);
+        if !log.exists() {
+            continue;
+        }
+        let conv = read_conversation(&log, None).unwrap();
+        assert_eq!(card_calls(&conv), export_calls(&read_transcript(&log, &id).unwrap().text), "{id}");
+        compared += 1;
+    }
+    assert!(compared >= 5, "{compared} logs");
+    let rich = read_conversation(&c.log(&c_rich()), None).unwrap();
+    let records: BTreeSet<String> = turns(&rich)
+        .iter()
+        .flat_map(|t| &t.steps)
+        .filter_map(|s| match &s.kind {
+            StepKind::Tool(call) if call.record => Some(call.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records, [SYSTEM_STEP, ERROR_STEP, RESULT_STEP, "CHECKPOINT"].map(String::from).into(), "the rich log's records");
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("transcript_full.jsonl");
+    let steps = |lines: &[&str]| {
+        std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+        let conv = read_conversation(&log, None).unwrap();
+        let steps: Vec<(String, bool)> = turns(&conv).iter().flat_map(|t| &t.steps).filter_map(|s| match &s.kind {
+            StepKind::Tool(call) => Some((call.name.clone(), call.record)),
+            _ => None,
+        }).collect();
+        (steps, card_calls(&conv) == export_calls(&read_transcript(&log, "x").unwrap().text))
+    };
+    let prompt = r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-20T10:00:00Z","content":"<USER_REQUEST>go</USER_REQUEST>"}"#;
+    let done = r#"{"step_index":9,"type":"PLANNER_RESPONSE","created_at":"2026-11-20T10:00:09Z","content":"done"}"#;
+    let nameless = [prompt, r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-20T10:00:01Z","tool_calls":[7]}"#,
+        r#"{"step_index":2,"type":"GENERIC","created_at":"2026-11-20T10:00:02Z","content":"ok"}"#, done];
+    assert_eq!(steps(&nameless), (vec![("?".to_string(), false)], true), "a call without a name or arguments");
+    let lower = [prompt, r#"{"step_index":1,"type":"checkpoint","created_at":"2026-11-20T10:00:01Z","content":"saved"}"#, done];
+    assert_eq!(steps(&lower), (vec![("checkpoint".to_string(), true)], true), "a record of a type no version knows");
+}
+
+/// r1 (agy-p2-app, review P5): when agy's `history.jsonl` cannot be read, the reason names it,
+/// not the conversation's transcript log.
+#[test]
+fn history_that_cannot_be_read_is_said_to_be_the_input_history() {
+    let c = Conv::new();
+    let history = c.agy.history_file();
+    std::fs::remove_file(&history).unwrap();
+    std::fs::create_dir(&history).unwrap();
+    let err = conversation_from_history(&c.agy, &c_hist(), None).unwrap_err();
+    assert!(matches!(err, Unreadable::HistoryUnavailable(_)), "{err:?}");
+    let reason = err.reason_for(agent_session_core::model::Provider::Agy);
+    assert!(reason.starts_with("Antigravity's input history (history.jsonl) cannot be read now: "), "{reason}");
+    assert!(!reason.contains("transcript"), "{reason}");
+    assert!(err.reason_for(agent_session_core::model::Provider::Codex).contains("history.jsonl"));
+}
+
 fn ms(iso: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(iso).unwrap().timestamp_millis()
 }

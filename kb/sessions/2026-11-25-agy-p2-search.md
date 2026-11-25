@@ -180,7 +180,7 @@ Claude-only（agy 根和 Codex 根都不存在）：
 - **详情里标出同样的命中**：用 `agy::conversation::read_conversation_scoped(path, &matcher, &|role, label, text| scope.accepts(role, label, text))` 读。其中：
   - `matcher = SearchOptions::matcher(query)`；
   - `scope = SearchOptions::codex_scope(query)`。名字带 Codex，但规则和来源无关：文本模式按 FTS 的种类，正则模式按 Scope 和 Labels。
-  - 这样读出的 `conv.hit_places()` 个数，两种模式下都等于该行的 `RowHit.count`。第一个命中位置就是表格里那个命中，按阅读顺序。测试是 `a_scan_finds_the_pieces_the_cards_mark_in_their_order`（正则）和 `a_text_search_finds_the_pieces_the_cards_mark_for_it`（文本）。
+  - 这样读出的会话交给 `agy::conversation::hit_places(&conv)`，它给出的位置个数，两种模式下都等于该行的 `RowHit.count`（`conv.hit_places()` 是 Claude 的规则，一个工具步骤一处，输入和输出都命中的调用会少算一处）。第一个命中位置就是表格里那个命中，按阅读顺序。r1（agy-p2-app）更正：原文写的是 `conv.hit_places()` 的个数。测试是 `a_scan_finds_the_pieces_the_cards_mark_in_their_order`（正则）和 `a_text_search_finds_the_pieces_the_cards_mark_for_it`（文本）。
   - 命中跳转按 Claude 的做法：没有地址时选第一个命中位置。
 - **日志路径**：`SessionSummary::locator().agy_log()`。app 行用 `SessionRow.agy`（`Option<Arc<SessionSummary>>`）的 `locator().agy_log()`，`table.rs::search_targets` 就是这样取的。为 `None` 的行没有日志，搜索也不会选中它。
 - **core 入口**：

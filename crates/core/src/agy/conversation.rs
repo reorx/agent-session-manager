@@ -31,7 +31,8 @@ use super::AgyDir;
 use super::transcript::{Line, LineKind, Pending, ToolCallRecord, complete_lines, tool_arg, written_file};
 use crate::claude::conversation::{ENTRY_CHARS, INPUT_FIELD_CHARS, RESULT_CHARS};
 use crate::model::{
-    ConvItem, Conversation, HistoryPrompt, Marked, Reply, Step, StepKind, ToolCall, ToolResult, TranscriptExport, Turn, TurnEnd, Unreadable,
+    ConvItem, Conversation, HistoryPrompt, HitPlace, Marked, Part, Reply, Step, StepKind, ToolCall, ToolResult, TranscriptExport, Turn,
+    TurnEnd, Unreadable,
 };
 use crate::search::regex::{MatchRole, ToolLine, ToolLineKind, stringify};
 use crate::search::{Highlighted, Matcher};
@@ -74,7 +75,7 @@ pub fn read_transcript(path: &Path, id: &str) -> Result<TranscriptExport, Unread
 /// A conversation of which only the prompts in agy's `history.jsonl` are left: a card for each
 /// (agy writes a conversation's first prompt there without its id, so it is not among them).
 pub fn conversation_from_history(dir: &AgyDir, id: &str, matcher: Option<&Matcher>) -> Result<Conversation, Unreadable> {
-    let all = super::side::read_history(&dir.history_file()).map_err(|e| Unreadable::Unavailable(format!("{e:#}")))?;
+    let all = super::side::read_history(&dir.history_file()).map_err(|e| Unreadable::HistoryUnavailable(format!("{e:#}")))?;
     let prompts = all.as_ref().and_then(|all| all.get(id)).map(Vec::as_slice).unwrap_or_default();
     let shown: Vec<HistoryPrompt> = prompts.iter().map(|p| HistoryPrompt { ts: p.ts.unwrap_or(0), text: p.text.clone() }).collect();
     let mut conv = crate::claude::conversation::conversation_from_history(&shown, matcher);
@@ -137,6 +138,40 @@ pub fn search_pieces(bytes: &[u8], each: &mut dyn FnMut(SearchPiece<'_>)) {
             text(each, MatchRole::Assistant, "", *ts, reply);
         }
     }
+}
+
+/// The places of a conversation's marks the detail panel steps through (`n` / `⇧N`), one per
+/// piece its search counts (`search_pieces`): the places of `Conversation::hit_places`, but a
+/// call's input and its output two (each where marked), not one per step. Beside each, the part
+/// of the call its place parks on: the input's first marked field, or `input.len()` for the
+/// output; `None` for a place that is no call. `tests/agy_search.rs` holds them to the search's
+/// count of every log of the fixture.
+pub fn hit_places(conv: &Conversation) -> (Vec<HitPlace>, Vec<Option<usize>>) {
+    let mut places = Vec::new();
+    let mut parts = Vec::new();
+    for place in conv.hit_places() {
+        let call = match (&conv.items[place.item], place.part) {
+            (ConvItem::Turn(turn), Part::Step(step)) => match &turn.steps[step].kind {
+                StepKind::Tool(call) => Some(call),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(call) = call else {
+            places.push(place);
+            parts.push(None);
+            continue;
+        };
+        if let Some(field) = call.input.iter().position(|line| !line.text.ranges.is_empty()) {
+            places.push(place.clone());
+            parts.push(Some(field));
+        }
+        if call.result.as_ref().is_some_and(|r| !r.output.hits.is_empty()) {
+            places.push(place);
+            parts.push(Some(call.input.len()));
+        }
+    }
+    (places, parts)
 }
 
 /// The label of thinking, for the marks and a search's label filter.
@@ -504,7 +539,7 @@ fn tool_call(tool: &ToolStep, marks: Marks<'_>) -> ToolCall {
         let shown = marks.text(output, RESULT_CHARS, tool.role, output_label(tool.role));
         ToolResult { bytes: output.len(), lines: shown.lines, output: shown, is_error: tool.failed }
     });
-    ToolCall { name: tool.name.clone(), arg: tool.arg.clone(), input, result }
+    ToolCall { name: tool.name.clone(), arg: tool.arg.clone(), input, result, record: !tool.call }
 }
 
 /// The compact export: each numbered turn's input, the tools each card called, its final answer

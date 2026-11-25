@@ -285,6 +285,17 @@ impl DetailState {
         }
     }
 
+    /// Read again for the same search because a scan changed the count (an agy log only grows,
+    /// so the places before the new ones are where they were): the hit the user had reached
+    /// stays the current one, the last one if there are fewer now.
+    pub fn restore_hit(&mut self, index: usize) {
+        let Some(last) = self.view.as_ref().and_then(|view| view.hits.len().checked_sub(1)) else { return };
+        if self.current_hit != Some(index.min(last)) {
+            self.current_hit = Some(index.min(last));
+            self.park();
+        }
+    }
+
     /// Follow the first result's address once, when this read also covers its matched texts.
     /// False asks the caller to reread for an out-of-date spot or count.
     pub fn align_codex_hit(&mut self, address: &ItemAddress, count: usize) -> bool {
@@ -904,7 +915,7 @@ mod tests {
     fn run(out: &str, needle: Option<&str>) -> Step {
         let output = mark(out, needle);
         let result = ToolResult { bytes: out.len(), lines: output.lines, output, is_error: false };
-        Step { ts: None, kind: StepKind::Tool(ToolCall { name: "Bash".into(), arg: "cargo test".into(), input: Vec::new(), result: Some(result) }) }
+        Step { ts: None, kind: StepKind::Tool(ToolCall { name: "Bash".into(), arg: "cargo test".into(), input: Vec::new(), result: Some(result), record: false }) }
     }
 
     /// Card 0: TURN 1 with two steps; card 1: a compaction; card 2: TURN 2 with thinking, a Bash

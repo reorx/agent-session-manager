@@ -228,6 +228,9 @@ pub struct AppRoot {
     conversation_scoped_options: Option<SearchOptions>,
     /// First and current hit before a scan refreshed the same query.
     codex_refresh_cursor: Option<(ItemAddress, ItemAddress)>,
+    /// The index of the hit reached in an agy conversation a scan refresh read again
+    /// (`on_refresh_events`), to stay on once the read arrives.
+    agy_refresh_hit: Option<usize>,
     /// At most one reread of this selected thread for each result set.
     codex_hit_retry: Option<u64>,
     detail_timing: Option<DetailTiming>,
@@ -550,6 +553,7 @@ impl AppRoot {
             conversation_pattern: None,
             conversation_scoped_options: None,
             codex_refresh_cursor: None,
+            agy_refresh_hit: None,
             codex_hit_retry: None,
             detail_timing: None,
             detail_visible: saved.detail_visible,
@@ -873,6 +877,7 @@ impl AppRoot {
     /// Ask the reader thread for `row`'s conversation, marked for the current search.
     pub(crate) fn read_conversation(&mut self, row: &SessionRow) {
         self.codex_refresh_cursor = None;
+        self.agy_refresh_hit = None;
         self.conversation_pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
         self.conversation_scoped_options = (row.reads_scoped() && self.matcher.is_some()).then(|| self.search_opts.clone());
         let scope = self.conversation_scoped_options.as_ref().map(|opts| opts.codex_scope(&self.query));
@@ -902,6 +907,7 @@ impl AppRoot {
     fn show_conversation(&mut self, conversation: Result<Arc<ConversationView>, String>, read: Duration, build: Duration) {
         self.conversation_pending = false;
         let cursor = self.codex_refresh_cursor.take();
+        let agy_hit = self.agy_refresh_hit.take();
         match conversation {
             Ok(view) => {
                 if let Some(timing) = self.detail_timing.as_mut().filter(|t| t.loaded.is_none()) {
@@ -912,9 +918,16 @@ impl AppRoot {
                 if let Some((first, current)) = cursor {
                     self.detail.restore_codex_cursor(first, &current);
                 }
+                if let Some(index) = agy_hit {
+                    self.detail.restore_hit(index);
+                }
             }
             // an agy conversation's log gone or unreadable since the scan: Antigravity's reason
             Err(reason) if self.selected.as_ref().is_some_and(|row| row.reader == Reader::Unsupported || row.is_agy()) => {
+                // a read that failed, not one the row's facts refused: in the log as well
+                if self.selected.as_ref().is_some_and(|row| row.reader != Reader::Unsupported) {
+                    eprintln!("detail: {reason}");
+                }
                 self.detail_timing = None;
                 self.detail.unreadable(reason);
             }

@@ -480,6 +480,15 @@ impl AppRoot {
             let cursor = self.detail.codex_cursor();
             self.read_conversation(&row);
             self.codex_refresh_cursor = cursor;
+        } else if self.conversation_seq == read
+            && let Some(row) = self.selected.clone().filter(|row| row.reader == agent_session_core::model::Reader::AgyTranscript)
+            && let Some(count) = self.table.read(cx).delegate().hit(&row.id).map(|hit| hit.count as usize)
+            && self.detail.view.as_ref().is_some_and(|view| view.hits.len() != count)
+        {
+            // an agy log the scan found more (or fewer) matches in: read it again, on the same hit
+            let current = self.detail.hit_position().map(|(n, _)| n - 1);
+            self.read_conversation(&row);
+            self.agy_refresh_hit = current;
         }
         self.align_codex_hit(cx);
         cx.notify();

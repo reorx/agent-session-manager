@@ -220,7 +220,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 - **详情请求按通道取代。** 会话表的详情面板（`Table`）和 Usage 的抽屉（`Usage`）各有一条 `ReadLane`，`seq` 从同一个全局计数器分配。读取线程在读前、读后各核对所在通道的 `seq`，只返回当时最新的结果。主线程再核对对应面板的 `seq` 和会话身份。导出没有 `seq`，按到达顺序执行。
 - **History session 走同一条通道。** `ConversationView.history` 为 true，每条输入一张 `prompt_only` 卡，只有卡头和输入。日期缺失时省略时间。顶栏写 `N prompts from history.jsonl`，下方说明只剩输入。表格搜索排除两种来源的纯历史行。
 - **转换也在读取线程上做。** 卡片上的全部字符串（时间、用时、统计行、结果摘要、折叠位置）都在转换时算好，主线程只拿 `Arc<ConversationView>` 生成行表（`conversation::rows`）和绘制。记录文件读完就在读取线程上释放，内存里只留截断后的文本。release 下 70MB 的 `5f6eea99` 读取约 18ms、转换 0.2ms；465 次工具调用的 `4e5802b6` 读取 21ms、转换 1.1ms
-- **`ConversationView.pattern` 记着读取时用的 `Matcher::pattern()`**（带大小写标记）。匹配式改变时重读。Codex 和 agy（`SessionRow::reads_scoped`）还按当前模式、Scope 和 Labels 选中能匹配的文本段，读取时用的选项记在 `AppRoot::conversation_scoped_options`。筛选在 core 选显示窗口前生效。Codex 工具的命令、字段和输出各自占一个命中位置；agy 按它的搜索计数（每段一个）：一次调用的输入算一处（停在第一个有命中的字段），输出另算一处（`conversation.rs::agy_hit_places`），所以卡片的命中数等于该行的 `RowHit.count`。Claude 详情沿用 M4 的页内匹配（一个工具步骤一处）。
+- **`ConversationView.pattern` 记着读取时用的 `Matcher::pattern()`**（带大小写标记）。匹配式改变时重读。Codex 和 agy（`SessionRow::reads_scoped`）还按当前模式、Scope 和 Labels 选中能匹配的文本段，读取时用的选项记在 `AppRoot::conversation_scoped_options`。筛选在 core 选显示窗口前生效。Codex 工具的命令、字段和输出各自占一个命中位置；agy 按它的搜索计数（每段一个）：一次调用的输入算一处（停在第一个有命中的字段），输出另算一处（core `agy::conversation::hit_places`），所以卡片的命中数等于该行的 `RowHit.count`。Claude 详情沿用 M4 的页内匹配（一个工具步骤一处）。
 - **agy 的空日志和读不了的日志。** 日志里还没有记录时卡片为空，`ConversationView.empty_note` 代替通用的 `No messages in this session`，写 agy 的措辞；日志在扫描后被删或读不了时，回应是 `Err(Antigravity 的原因)`，主线程按「读不了」显示（与 `Reader::Unsupported` 同样的说明样式，不当成失败）。
 - **读不了文件不会带走线程。** 文件被删、没有权限时，事件里是 `Err(说明)`，下一个请求照常处理
 
@@ -232,7 +232,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 | 收到 `Conversation` | 当前面板核对 `seq` 和 `SessionId`。同一个 session 重读时保留展开状态。没有搜索则在顶部 |
 | 搜索与阅读都就绪 | 用 Codex 结果的 `RowHit.at`（回合 ID、条目 ID、段序号）解析到回合卡并对齐首处命中。定位失效或命中数不符时，同一轮结果最多再读一次 |
 | 搜索重跑（`run_search`） | 匹配式改变时重读。Codex 和 agy 行的模式、Scope、Labels 有变化时也重读。重读期间旧内容留在屏幕上。agy 的命中没有地址，读完停在第一个命中（同 Claude），不做 Codex 的地址对齐 |
-| 扫描刷新了当前搜索 | 重读仍被选中的 Codex 命中行，同一首处命中下优先保留用户跳到的地址 |
+| 扫描刷新了当前搜索 | 重读仍被选中的 Codex 命中行，同一首处命中下优先保留用户跳到的地址；选中的 agy 行（`AgyTranscript`）只在行上的计数和详情的位置数不同时重读，停在原来的序号（`AppRoot::agy_refresh_hit`，日志只追加，序号不变）。Claude 行不重读 |
 | 定位器判为不可读，或实际读取失败 | 对话区展示具体原因。已知不可读立即显示，读取时失败随事件返回。Usage 抽屉同样处理 |
 
 Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存诊断能覆盖的范围。匹配到当前线程回合的诊断与用量显示在卡片上，会话表和 Usage 抽屉共用这套渲染。Cost tab 使用索引中归到该线程的调用估价。状态栏的消息总数包含两种来源已经索引的消息。

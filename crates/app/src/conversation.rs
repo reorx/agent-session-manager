@@ -55,17 +55,6 @@ fn agy_unread_log(skipped: usize) -> String {
     format!("{AGY_EMPTY_LOG}: {} could not be read", count(skipped, "line", "lines"))
 }
 
-/// The step names of agy's records shown as steps, not calls (`agy::conversation`): a system
-/// message while the agent worked, an API error, a result no call waited for, a record without a
-/// type. A record of a type this version does not know is named by its type, which agy writes
-/// in capitals (`USER_INPUT`), unlike its tools (`run_command`, `mcp_…`).
-fn agy_record_step(call: &ToolCall) -> bool {
-    use agent_session_core::agy::conversation::{ERROR_STEP, RESULT_STEP, SYSTEM_STEP};
-    call.input.is_empty()
-        && (matches!(call.name.as_str(), SYSTEM_STEP | ERROR_STEP | RESULT_STEP | "unknown record")
-            || !call.name.chars().any(|c| c.is_ascii_lowercase()))
-}
-
 /// A session's conversation, ready to render.
 #[derive(Debug, Default)]
 pub struct ConversationView {
@@ -551,19 +540,16 @@ pub fn build(conv: &Conversation, project_path: &str, today: NaiveDate) -> Conve
     build_with(conv, project_path, today, places)
 }
 
-/// `build` for an agy conversation read from its log (`agy::conversation`): one hit place per
-/// text its search counts (`agy_hit_places`), its calls counted without the records it shows as
-/// steps, and a note in place of the cards when its log has none yet.
+/// `build` for an agy conversation read from its log (`agy::conversation`): core's hit places
+/// (`agy::conversation::hit_places`, one per text its search counts), and a note in place of the
+/// cards when its log has none yet.
 pub fn build_agy(conv: &Conversation, project_path: &str, today: NaiveDate) -> ConversationView {
-    let mut view = build_with(conv, project_path, today, agy_hit_places(conv));
-    if !conv.history_only {
-        view.summary = summary_counting(conv, |call| !agy_record_step(call)).into();
-        if view.cards.is_empty() {
-            view.empty_note = Some(match conv.skipped_lines {
-                0 => AGY_EMPTY_LOG.into(),
-                n => agy_unread_log(n).into(),
-            });
-        }
+    let mut view = build_with(conv, project_path, today, agent_session_core::agy::conversation::hit_places(conv));
+    if !conv.history_only && view.cards.is_empty() {
+        view.empty_note = Some(match conv.skipped_lines {
+            0 => AGY_EMPTY_LOG.into(),
+            n => agy_unread_log(n).into(),
+        });
     }
     view
 }
@@ -602,33 +588,6 @@ fn build_with(conv: &Conversation, project_path: &str, today: NaiveDate, (hits, 
         empty_note: None,
         anchors: conv.codex.as_ref().map_or_else(Vec::new, |reading| reading.anchors.clone()),
     }
-}
-
-/// agy counts one match per text it searches (`agy::conversation::search_pieces`): a prompt, a
-/// step's text, a call's input whichever of its fields matched (parked on the first of them),
-/// a call's or a record step's output, a reply.
-fn agy_hit_places(conv: &Conversation) -> (Vec<HitPlace>, Vec<Option<usize>>) {
-    let mut hits = Vec::new();
-    let mut parts = Vec::new();
-    for place in conv.hit_places() {
-        match tool_at(conv, &place) {
-            Some(call) => {
-                if let Some(field) = call.input.iter().position(|l| !l.text.ranges.is_empty()) {
-                    hits.push(place.clone());
-                    parts.push(Some(field));
-                }
-                if call.result.as_ref().is_some_and(|r| !r.output.hits.is_empty()) {
-                    hits.push(place);
-                    parts.push(Some(call.input.len()));
-                }
-            }
-            None => {
-                hits.push(place);
-                parts.push(None);
-            }
-        }
-    }
-    (hits, parts)
 }
 
 /// The tool call a hit place is in, if it is in one.
@@ -795,20 +754,17 @@ fn elide_middle(path: &str, max: usize) -> String {
     if head == 0 { format!("…/{tail}") } else { format!("{}/…/{tail}", parts[..head].join("/")) }
 }
 
+/// `9 turns · 2 auto · 214 tool calls · 3 cache rebuilds`.
 fn summary(conv: &Conversation) -> String {
     if conv.history_only {
         return format!("{} from history.jsonl", count(conv.items.len(), "prompt", "prompts"));
     }
-    summary_counting(conv, |_| true)
-}
-
-/// `9 turns · 2 auto · 214 tool calls`, of the tool steps `is_call` takes.
-fn summary_counting(conv: &Conversation, is_call: impl Fn(&ToolCall) -> bool) -> String {
+    // the calls: no record agy shows as a step (`ToolCall::record`), as its export counts them
     let (mut turns, mut autos, mut tools, mut rebuilds) = (0, 0, 0, 0);
     for item in &conv.items {
         let ConvItem::Turn(t) = item else { continue };
         if t.number.is_some() { turns += 1 } else { autos += 1 }
-        tools += t.steps.iter().filter(|s| matches!(&s.kind, StepKind::Tool(call) if is_call(call))).count();
+        tools += t.steps.iter().filter(|s| matches!(&s.kind, StepKind::Tool(call) if !call.record)).count();
         rebuilds += t.cache_breaks.len();
     }
     let mut parts = vec![count(turns, "turn", "turns")];
@@ -1308,34 +1264,32 @@ pub mod tests {
         agent_session_core::agy::conversation::read_conversation(&agy_log(n), matcher).unwrap()
     }
 
-    /// The places of a card's step among the view's hits: the tool part each parks on.
-    fn parts_at(view: &ConversationView, item: usize, step: usize) -> Vec<Option<usize>> {
-        (0..view.hits.len()).filter(|&i| view.hits[i] == HitPlace { item, part: Part::Step(step) }).map(|i| view.tool_part(i)).collect()
-    }
-
-    /// agy's search counts a call's input and its output apart (`search_pieces`), so the panel
-    /// has a place for each: the read of `parse.rs` whose output is `fn parse() {}` is two
-    /// places (on its `Path` field, then after its three fields), one by Claude's rule.
+    /// The panel steps through core's places of an agy conversation (`agy::conversation::hit_places`:
+    /// a call's input and its output apart, as its search counts them; core's tests hold them to
+    /// the search), not Claude's one per step: the read of `parse.rs` is two places, on its `Path`
+    /// field, then after its three fields.
     #[test]
-    fn an_agy_call_s_input_and_output_are_two_hit_places() {
+    fn an_agy_conversation_s_places_are_core_s() {
         let matcher = Matcher::regex("parse", false);
         let conv = agy_read(0x31, Some(&matcher));
-        let (item, step) = conv.items.iter().enumerate().find_map(|(item, it)| {
-            let ConvItem::Turn(t) = it else { return None };
-            t.steps.iter().position(|s| matches!(&s.kind, StepKind::Tool(c) if c.name == "read_file")).map(|step| (item, step))
-        }).expect("the read of parse.rs");
+        let (places, parts) = agent_session_core::agy::conversation::hit_places(&conv);
         let (agy, claude) = (build_agy(&conv, PROJECT, today()), build(&conv, PROJECT, today()));
-        assert_eq!(parts_at(&agy, item, step), [Some(0), Some(3)]);
-        assert_eq!(parts_at(&claude, item, step), [None]);
+        assert_eq!(agy.hits, places);
+        assert_eq!((0..agy.hits.len()).map(|i| agy.tool_part(i)).collect::<Vec<_>>(), parts);
+        assert!(parts.contains(&Some(3)), "an output after a read's three fields");
         assert!(agy.hits.len() > claude.hits.len());
         // a card's count is of its places
-        let Card::Turn(card) = &agy.cards[item] else { panic!("a turn") };
-        assert_eq!(card.hits, agy.hits.iter().filter(|p| p.item == item).count());
+        for (item, card) in agy.cards.iter().enumerate() {
+            let Card::Turn(card) = card else { continue };
+            assert_eq!(card.hits, agy.hits.iter().filter(|p| p.item == item).count());
+        }
     }
 
-    /// The bar counts agy's calls, as the export and the index do, not the records the cards
-    /// show as steps: the system message while the agent worked, the API error it retried, the
-    /// `CHECKPOINT` record of a type no version knows, the result no call waited for.
+    /// The bar counts the calls, as the export and the index do, not the records the cards show
+    /// as steps (core's `ToolCall::record`): in the rich log the system message while the agent
+    /// worked, the API error it retried, the `CHECKPOINT` record of a type no version knows, the
+    /// result no call waited for. A call agy wrote without a name is one, a record in lower case
+    /// none (review P2 of agy-p2-app: the bar guessed by name and had both wrong).
     #[test]
     fn an_agy_summary_counts_its_calls_not_the_records_shown_as_steps() {
         let conv = agy_read(0x31, None);
@@ -1345,7 +1299,21 @@ pub mod tests {
         }).sum();
         assert_eq!(steps, 14, "10 calls and 4 records shown as steps");
         assert_eq!(build_agy(&conv, PROJECT, today()).summary, "4 turns · 2 auto · 10 tool calls");
-        assert_eq!(build(&conv, PROJECT, today()).summary, "4 turns · 2 auto · 14 tool calls", "Claude's rule: every tool step");
+        assert_eq!(build(&conv, PROJECT, today()).summary, "4 turns · 2 auto · 10 tool calls", "one rule for every source");
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("transcript_full.jsonl");
+        let bar = |lines: &[&str]| {
+            std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+            let conv = agent_session_core::agy::conversation::read_conversation(&log, None).unwrap();
+            build_agy(&conv, PROJECT, today()).summary.to_string()
+        };
+        let prompt = r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-20T10:00:00Z","content":"<USER_REQUEST>go</USER_REQUEST>"}"#;
+        let done = r#"{"step_index":9,"type":"PLANNER_RESPONSE","created_at":"2026-11-20T10:00:09Z","content":"done"}"#;
+        let nameless = [prompt, r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-20T10:00:01Z","tool_calls":[7]}"#,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-11-20T10:00:02Z","content":"ok"}"#, done];
+        assert_eq!(bar(&nameless), "1 turn · 1 tool call");
+        let lower = [prompt, r#"{"step_index":1,"type":"checkpoint","created_at":"2026-11-20T10:00:01Z","content":"saved"}"#, done];
+        assert_eq!(bar(&lower), "1 turn · 0 tool calls");
     }
 
     /// An agy log with no record yet has no cards; the panel says so in Antigravity's words
@@ -1457,7 +1425,7 @@ pub mod tests {
             let output = text(out);
             ToolResult { bytes: out.len(), lines: output.lines, output, is_error }
         });
-        Step { ts: None, kind: StepKind::Tool(ToolCall { name: name.into(), arg: arg.into(), input: Vec::new(), result }) }
+        Step { ts: None, kind: StepKind::Tool(ToolCall { name: name.into(), arg: arg.into(), input: Vec::new(), result, record: false }) }
     }
 
     pub fn says(t: &str) -> Step {
@@ -1687,6 +1655,7 @@ pub mod tests {
                 arg: "api_usage".into(),
                 input: vec![ToolLine { kind: ToolLineKind::Field("pattern".into()), text: Highlighted { text: "api_usage".into(), ranges: vec![0..9] } }],
                 result: Some(ToolResult { output: marked("schema.sql: api_usage\ndb.rs: api_usage", "api_usage"), bytes: 37, lines: 2, is_error: false }),
+                record: false,
             }),
         };
         let steps = vec![thinks("let me see"), tool("Read", "a", Some(("x", false))), tool("Bash", "b", Some(("no", true))), says("found it"), hit];
@@ -1730,6 +1699,7 @@ pub mod tests {
                 ToolLine { kind: ToolLineKind::Field("path".into()), text: Highlighted::plain(format!("{PROJECT}/crates/app/src")) },
             ],
             result: None,
+            record: false,
         };
         let bash = ToolCall {
             name: "Bash".into(),
@@ -1740,6 +1710,7 @@ pub mod tests {
                 ToolLine { kind: ToolLineKind::Field("timeout".into()), text: Highlighted::plain("60000") },
             ],
             result: None,
+            record: false,
         };
         let steps = vec![
             Step { ts: None, kind: StepKind::Tool(bash) },
@@ -1824,7 +1795,7 @@ pub mod tests {
         let kept_lines = output.text.lines().count();
         assert!(kept_lines < 320 && output.lines == 320);
         let result = ToolResult { bytes: long_output.len(), lines: output.lines, output, is_error: false };
-        let cut_call = Step { ts: None, kind: StepKind::Tool(ToolCall { name: "Bash".into(), arg: "cat big.log".into(), input: Vec::new(), result: Some(result) }) };
+        let cut_call = Step { ts: None, kind: StepKind::Tool(ToolCall { name: "Bash".into(), arg: "cat big.log".into(), input: Vec::new(), result: Some(result), record: false }) };
         let whole_call = tool("Bash", "cat small.log", Some((&lines(46), false)));
         // 500 lines of 49 characters: 24,999 in all, of which core keeps 20,000
         let long_prompt = (1..=500).map(|i| format!("{i:03} {}", "p".repeat(45))).collect::<Vec<_>>().join("\n");
@@ -1833,7 +1804,7 @@ pub mod tests {
         assert!(prompt_lines < 500 && prompt.lines == 500);
         let long_thinking = "t".repeat(ENTRY_CHARS + 500);
         let input = tool_input_lines(serde_json::json!({ "content": "c".repeat(5_000), "file_path": "/tmp/a" }).as_object().unwrap(), None);
-        let edit = Step { ts: None, kind: StepKind::Tool(ToolCall { name: "Write".into(), arg: "/tmp/a".into(), input, result: None }) };
+        let edit = Step { ts: None, kind: StepKind::Tool(ToolCall { name: "Write".into(), arg: "/tmp/a".into(), input, result: None, record: false }) };
         let steps = vec![cut_call, whole_call, Step { ts: None, kind: StepKind::Thinking(Marked::new(&long_thinking, ENTRY_CHARS, None)) }, edit];
         let view = view_of(vec![ConvItem::Turn(Turn { prompt, ..turn(Some(1), None, "", steps) })]);
         let card = turn_card(&view, 0);
@@ -1943,7 +1914,7 @@ pub mod tests {
 
         let reply = marked(&lines(10), "line 9");
         let output = marked(&lines(40), "line 30");
-        let call = ToolCall { name: "Bash".into(), arg: "x".into(), input: Vec::new(), result: Some(ToolResult { output, bytes: 300, lines: 40, is_error: false }) };
+        let call = ToolCall { name: "Bash".into(), arg: "x".into(), input: Vec::new(), result: Some(ToolResult { output, bytes: 300, lines: 40, is_error: false }), record: false };
         let view = view_of(vec![ConvItem::Turn(Turn {
             reply: Some(Reply { ts: None, text: reply }),
             prompt: marked(&lines(8), "line 8"),

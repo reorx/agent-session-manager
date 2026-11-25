@@ -287,7 +287,7 @@ impl Reader<'_> {
             if ts.is_some() { t.last_ts = ts; }
         } else {
             self.ensure_turn(ts); self.candidate = None;
-            self.turn().steps.push(Step { ts, kind: StepKind::Tool(ToolCall { name: "?".into(), arg: String::new(), input: Vec::new(), result: Some(result) }) });
+            self.turn().steps.push(Step { ts, kind: StepKind::Tool(ToolCall { name: "?".into(), arg: String::new(), input: Vec::new(), result: Some(result), record: false }) });
         }
     }
 
@@ -401,7 +401,7 @@ impl Reader<'_> {
         self.ensure_turn(ts); self.candidate = None; self.turn().end = TurnEnd::NoReply;
         let input: Map<String, Value> = block.input.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default();
         let name = block.name.as_deref().unwrap_or("?").to_owned();
-        let call = ToolCall { arg: tool_arg(&name, &input), input: tool_input_lines(&input, self.matcher), name, result: None };
+        let call = ToolCall { arg: tool_arg(&name, &input), input: tool_input_lines(&input, self.matcher), name, result: None, record: false };
         let step = self.turn().steps.len();
         if let Some(id) = &block.id { self.calls.insert(id.to_string(), (self.current.unwrap(), step)); }
         self.turn().steps.push(Step { ts, kind: StepKind::Tool(call) });

@@ -10,11 +10,11 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use agent_session_core::agy::AgyDir;
-use agent_session_core::agy::conversation::{SYSTEM_STEP, read_conversation_scoped};
+use agent_session_core::agy::conversation::{SYSTEM_STEP, hit_places, read_conversation, read_conversation_scoped};
 use agent_session_core::claude::discover::TranscriptFile;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::index::{Db, Indexer, ListFilter};
-use agent_session_core::model::{ConvItem, Provider, Reader, SessionId, SessionSummary, StepKind, Unreadable};
+use agent_session_core::model::{ConvItem, Conversation, HitPlace, Part, Provider, Reader, SessionId, SessionSummary, StepKind, Unreadable};
 use agent_session_core::search::agy::{LogMatches, search_log};
 use agent_session_core::search::fts::{self, FtsQuery, FtsRoles};
 use agent_session_core::search::regex::{FileMatches, Match, MatchRole, RegexOptions, RoleSet, ScanTarget, Snippet, ToolLineKind, scan_targets};
@@ -106,11 +106,19 @@ type Piece = (MatchRole, String, String);
 /// input (any field marked) and its output, the reply; whose each is follows the cards (a system
 /// message's step is the user's, other records' output the tools').
 fn card_pieces(path: &Path, query: &str, o: &RegexOptions) -> Vec<Piece> {
+    pieces_of(&card_reading(path, query, o))
+}
+
+/// The conversation as the detail panel reads it for a regex search with `o`.
+fn card_reading(path: &Path, query: &str, o: &RegexOptions) -> Conversation {
     let matcher = Matcher::regex(query, o.case_sensitive);
     let accepts = |role: MatchRole, label: &str, _text: &str| {
         o.roles.contains(role) && (o.labels.is_empty() || o.labels.iter().any(|l| label.to_lowercase().contains(&l.to_lowercase())))
     };
-    let conv = read_conversation_scoped(path, &matcher, &accepts).unwrap();
+    read_conversation_scoped(path, &matcher, &accepts).unwrap()
+}
+
+fn pieces_of(conv: &Conversation) -> Vec<Piece> {
     let mark = |text: &str, hits: &[std::ops::Range<usize>]| hits.first().map(|r| text[r.clone()].to_string());
     let mut out = Vec::new();
     for item in &conv.items {
@@ -173,11 +181,15 @@ fn a_scan_finds_the_pieces_the_cards_mark_in_their_order() {
                 for labels in [&[][..], &["thinking"], &["tool_use"], &["tool_use:run_command"], &["tool_result"]] {
                     for case_sensitive in [false, true] {
                         let o = RegexOptions { case_sensitive, ..labelled(labels, opts(user, assistant, tool)) };
-                        let want = card_pieces(&path, query, &o);
+                        let conv = card_reading(&path, query, &o);
+                        let want = pieces_of(&conv);
                         let got = found(&path, query, &o);
                         let at = format!("{} {query:?} {o:?}", path.display());
                         assert_eq!(got.count, want.len(), "{at}");
                         assert_eq!(scan_pieces(&got), want, "{at}");
+                        // the detail panel steps through one place per match (`hit_places`)
+                        let (places, parts) = hit_places(&conv);
+                        assert_eq!((places.len(), parts.len()), (got.count, got.count), "{at}: places");
                         // and as a scan reads it, its byte prefilter first (which looks at the
                         // query and the Tools scope only, ignoring case)
                         if labels.is_empty() && !case_sensitive {
@@ -194,6 +206,48 @@ fn a_scan_finds_the_pieces_the_cards_mark_in_their_order() {
         }
     }
     assert!(checked > 1000 && matched > 500, "{checked} searches, {matched} matches");
+}
+
+/// The places of the cards' `step` in `item` and the tool part each parks on.
+fn parts_at((places, parts): &(Vec<HitPlace>, Vec<Option<usize>>), item: usize, step: usize) -> Vec<Option<usize>> {
+    places.iter().zip(parts).filter(|(p, _)| **p == HitPlace { item, part: Part::Step(step) }).map(|(_, part)| *part).collect()
+}
+
+/// The first step of the cards that is a call of `name`: (card, step).
+fn call_of(conv: &Conversation, name: &str) -> (usize, usize) {
+    conv.items.iter().enumerate().find_map(|(item, it)| {
+        let ConvItem::Turn(t) = it else { return None };
+        t.steps.iter().position(|s| matches!(&s.kind, StepKind::Tool(c) if c.name == name)).map(|step| (item, step))
+    }).unwrap_or_else(|| panic!("a call of {name}"))
+}
+
+/// The detail panel's places (`hit_places`, moved to core in r1 of agy-p2-app): a call's input
+/// and its output are two, as a search counts them, where Claude's rule (`hit_places()` of the
+/// conversation) has one per step; the input parks on its first marked field, the output after
+/// the input's fields.
+#[test]
+fn a_call_s_input_and_output_are_two_places_its_input_on_its_first_marked_field() {
+    let c = Conv::new();
+    let log = c.log(&c_rich());
+    // the read of parse.rs: `Path` (its first field) and an output of `fn parse() {}`
+    let conv = read_conversation(&log, Some(&Matcher::regex("parse", false))).unwrap();
+    let (item, step) = call_of(&conv, "read_file");
+    let places = hit_places(&conv);
+    assert_eq!(parts_at(&places, item, step), [Some(0), Some(3)]);
+    assert_eq!(conv.hit_places().iter().filter(|p| **p == HitPlace { item, part: Part::Step(step) }).count(), 1, "Claude's rule");
+    assert_eq!(places.0.len(), found(&log, "parse", &everything()).count);
+    // `cargo test parse` is the command, the second field after the summary `Run parser tests`
+    let conv = read_conversation(&log, Some(&Matcher::regex("cargo test", false))).unwrap();
+    let (item, step) = call_of(&conv, "run_command");
+    assert_eq!(parts_at(&hit_places(&conv), item, step)[0], Some(1), "the command, not the summary");
+    // an edit's `Target` and `Replacement` (fields 1 and 2): one place, on the first of them
+    let conv = read_conversation(&log, Some(&Matcher::regex(r"\[features\]", false))).unwrap();
+    let edits: Vec<(usize, usize)> = conv.items.iter().enumerate().flat_map(|(item, it)| {
+        let ConvItem::Turn(t) = it else { return Vec::new() };
+        t.steps.iter().enumerate().filter(|(_, s)| matches!(&s.kind, StepKind::Tool(c) if c.name == "edit_file" && c.input.iter().any(|l| l.text.text.contains("[features]")))).map(|(step, _)| (item, step)).collect()
+    }).collect();
+    let [(item, step)] = edits[..] else { panic!("one edit of [features]: {edits:?}") };
+    assert_eq!(parts_at(&hit_places(&conv), item, step)[0], Some(1), "Target, not Path");
 }
 
 /// R2: what agy wraps a prompt or a system message in is never found, in either mode.
@@ -303,11 +357,11 @@ fn a_text_search_finds_the_pieces_the_cards_mark_for_it() {
                 in_scope && words.iter().all(|w| text.to_lowercase().contains(w.as_str()))
             };
             let conv = read_conversation_scoped(&path, &matcher, &accepts).unwrap();
-            let marked = conv.hit_places().len();
+            let (places, _) = hit_places(&conv);
             let hit = hits.iter().find(|h| h.session_id == SessionId::agy(&id));
-            assert_eq!(hit.map_or(0, |h| h.count as usize), marked, "{query:?} in {id}");
+            assert_eq!(hit.map_or(0, |h| h.count as usize), places.len(), "{query:?} in {id}");
             if let Some(hit) = hit {
-                let first = &conv.hit_places()[0];
+                let first = &places[0];
                 let ConvItem::Turn(t) = &conv.items[first.item] else { unreachable!() };
                 let want = match first.part {
                     agent_session_core::model::Part::Prompt => agent_session_core::model::Role::User,

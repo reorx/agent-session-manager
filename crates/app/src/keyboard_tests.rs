@@ -5179,3 +5179,144 @@ fn exporting_an_agy_conversation_writes_core_s_text_of_its_log(cx: &mut TestAppC
     assert_eq!(notices(cx, &h).last().cloned(), Some(Unreadable::NoTranscript.reason_for(Provider::Agy)));
     assert!(!none.exists());
 }
+
+// ---- agy-p2-app r1 (review agy-p2-review/review-app.md P1, P3) ---------------------------------
+
+/// The log a scan reads of agy conversation `native` in the harness's agy root.
+fn agy_full_log(h: &Harness, native: &str) -> std::path::PathBuf {
+    default_agy(h._dir.path()).brain_session_dir(native).join(".system_generated/logs/transcript_full.jsonl")
+}
+
+/// A scan asked for and done, and the conversations it read again shown.
+fn scan_and_settle(cx: &mut TestAppContext, h: &Harness) {
+    let scans = h.app.read_with(cx, |app, _| app.scans_done);
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, h, "the scan", |app, _| app.scans_done > scans && !app.scan_in_flight);
+    cx.run_until_parked();
+}
+
+/// What the panel and the drawer show: (the selected row's reader, the panel's (history only,
+/// cards), the drawer's).
+fn agy_shown(app: &AppRoot) -> (Option<agent_session_core::model::Reader>, Option<(bool, usize)>, Option<(bool, usize)>) {
+    let of = |d: &crate::detail::DetailState| d.view.as_ref().map(|v| (v.history, v.cards.len()));
+    (app.selected.as_ref().map(|r| r.reader), of(&app.detail), of(&app.usage_drawer.detail))
+}
+
+/// P1: while a search is shown, a scan that adds matches to the selected agy conversation's log
+/// reads it again, so that its places stay as many as its row counts and `n` reaches the new
+/// ones; the hit the user had reached stays the current one (agy only appends to a log, so the
+/// places before the new ones are where they were). Was: row 6, panel still `2 / 4`.
+#[gpui_kit::test]
+fn a_scan_that_adds_hits_to_the_selected_agy_conversation_reads_it_again_on_the_same_hit(cx: &mut TestAppContext) {
+    use crate::model::ScopeSet;
+    use crate::search::SearchMode;
+    use std::io::Write as _;
+    let h = launch_agy_conv(cx);
+    let native = conv_aid(0x31);
+    let rich = agy_key(&native);
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+        app.search_opts.mode = SearchMode::Regex;
+        app.search_opts.scope = ScopeSet { user: true, assistant: true, tools: true };
+        app.set_query("cargo", window, cx);
+    }));
+    wait_until(cx, &h, "the search", search_done);
+    select(cx, &h, &rich);
+    wait_until(cx, &h, "the conversation read for the search", read_for_search);
+    let counts = |app: &AppRoot, cx: &App| (app.table.read(cx).delegate().hit(&rich).map(|hit| hit.count), app.detail.hit_position());
+    assert_eq!(h.app.read_with(cx, counts), (Some(4), Some((1, 4))));
+    press(cx, &h, "n");
+    let reached = h.app.read_with(cx, |app, _| (app.detail.current_place().cloned(), app.detail.current_tool_part()));
+    let mut file = std::fs::OpenOptions::new().append(true).open(agy_full_log(&h, &native)).unwrap();
+    writeln!(file, r#"{{"step_index":900,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-21T10:00:00Z","content":"<USER_REQUEST>run cargo fmt and cargo clippy</USER_REQUEST>"}}"#).unwrap();
+    writeln!(file, r#"{{"step_index":901,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-21T10:00:01Z","content":"Ran cargo fmt."}}"#).unwrap();
+    drop(file);
+    let seq = h.app.read_with(cx, |app, _| app.search_seq);
+    scan_and_settle(cx, &h);
+    wait_until(cx, &h, "the refreshed search and the read it asked for", |app, cx| {
+        app.search_seq > seq && !app.search_pending && search_done(app, cx) && !app.conversation_pending
+    });
+    assert_eq!(h.app.read_with(cx, counts), (Some(6), Some((2, 6))), "read again, on the hit reached");
+    assert_eq!(h.app.read_with(cx, |app, _| (app.detail.current_place().cloned(), app.detail.current_tool_part())), reached);
+    for position in [3, 4, 5, 6] {
+        press(cx, &h, "n");
+        assert_eq!(h.app.read_with(cx, |app, _| app.detail.hit_position()), Some((position, 6)), "n reaches the new ones");
+    }
+}
+
+/// P3 (mutations A10, A14): a log that turns up for a conversation of which only follow-up
+/// prompts were shown (agy wrote it after the last scan): the next scan reads it, in the panel
+/// and in the drawer (`reads_elsewhere_than`: the reader changed).
+#[gpui_kit::test]
+fn a_log_that_turns_up_after_a_scan_is_read_in_the_panel_and_the_drawer(cx: &mut TestAppContext) {
+    use agent_session_core::model::Reader;
+    let h = launch_agy_conv(cx);
+    let native = conv_aid(0x37);
+    let id = agy_key(&native);
+    select(cx, &h, &id);
+    wait_until(cx, &h, "the prompts", |app, cx| table_detail_ready(app, cx) && app.selected.as_ref().is_some_and(|r| r.id == id) && !app.conversation_pending);
+    open_in_drawer(cx, &h, &id);
+    wait_until(cx, &h, "the drawer", drawer_ready);
+    assert_eq!(h.app.read_with(cx, |app, _| agy_shown(app)), (Some(Reader::AgyHistory), Some((true, 1)), Some((true, 1))));
+    let log = agy_full_log(&h, &native);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::copy(agy_full_log(&h, &conv_aid(0x31)), &log).unwrap();
+    scan_and_settle(cx, &h);
+    wait_until(cx, &h, "both read again", |app, cx| table_detail_ready(app, cx) && drawer_ready(app, cx) && !app.conversation_pending);
+    let after = h.app.read_with(cx, |app, _| agy_shown(app));
+    assert_eq!(after.0, Some(Reader::AgyTranscript), "the scan found the log");
+    assert!(matches!(after.1, Some((false, n)) if n > 1), "the panel reads the log: {after:?}");
+    assert_eq!(after.2, after.1, "and so does the drawer");
+}
+
+/// P3 (mutation A11): a conversation whose log moves from `transcript.jsonl` to
+/// `transcript_full.jsonl` (agy wrote the full one after the last scan) is read again from it,
+/// in the panel and the drawer, though its reader stays the same.
+#[gpui_kit::test]
+fn a_log_that_moves_to_the_full_file_is_read_from_it_in_the_panel_and_the_drawer(cx: &mut TestAppContext) {
+    use agent_session_core::model::Reader;
+    let h = launch_agy_conv(cx);
+    let native = conv_aid(0x35);
+    let id = agy_key(&native);
+    let full = agy_full_log(&h, &native);
+    let short = full.with_file_name("transcript.jsonl");
+    std::fs::rename(&full, &short).unwrap();
+    scan_and_settle(cx, &h);
+    select(cx, &h, &id);
+    wait_until(cx, &h, "the short log", |app, cx| table_detail_ready(app, cx) && app.selected.as_ref().is_some_and(|r| r.id == id) && !app.conversation_pending);
+    open_in_drawer(cx, &h, &id);
+    wait_until(cx, &h, "the drawer", drawer_ready);
+    let before = h.app.read_with(cx, |app, _| (agy_shown(app), app.selected.as_ref().and_then(|r| r.agy_log().map(|p| p.to_path_buf()))));
+    assert_eq!(before.1.as_deref(), Some(short.as_path()));
+    std::fs::copy(agy_full_log(&h, &conv_aid(0x31)), &full).unwrap();
+    scan_and_settle(cx, &h);
+    wait_until(cx, &h, "both read again", |app, cx| table_detail_ready(app, cx) && drawer_ready(app, cx) && !app.conversation_pending);
+    let after = h.app.read_with(cx, |app, _| (agy_shown(app), app.selected.as_ref().and_then(|r| r.agy_log().map(|p| p.to_path_buf()))));
+    assert_eq!(after.1.as_deref(), Some(full.as_path()), "the scan found the full log");
+    assert_eq!(after.0.0, Some(Reader::AgyTranscript));
+    let rich = agent_session_core::agy::conversation::read_conversation(&full, None).unwrap().items.len();
+    assert_ne!(before.0.1, Some((false, rich)), "the two logs differ");
+    assert_eq!((after.0.1, after.0.2), (Some((false, rich)), Some((false, rich))), "the panel and the drawer read the full log");
+}
+
+/// P3 (mutations A12, A13): a log deleted after the scan: the panel says Antigravity's reason as
+/// a note, not as a failure, and so does the drawer.
+#[gpui_kit::test]
+fn a_log_gone_after_the_scan_is_a_note_in_the_panel_and_the_drawer(cx: &mut TestAppContext) {
+    use agent_session_core::model::{Provider, Unreadable};
+    let h = launch_agy_conv(cx);
+    let native = conv_aid(0x35);
+    let id = agy_key(&native);
+    std::fs::remove_file(agy_full_log(&h, &native)).unwrap();
+    select(cx, &h, &id);
+    wait_until(cx, &h, "the panel", |app, _| app.selected.as_ref().is_some_and(|r| r.id == id) && !app.conversation_pending);
+    let gone = Unreadable::Gone.reason_for(Provider::Agy);
+    h.app.read_with(cx, |app, _| {
+        assert!(matches!(&app.detail.load, crate::detail::Load::Unreadable(r) if r.to_string() == gone), "{:?}", app.detail.load);
+    });
+    open_in_drawer(cx, &h, &id);
+    cx.run_until_parked();
+    wait_until(cx, &h, "the drawer", |app, _| !matches!(app.usage_drawer.detail.load, crate::detail::Load::Loading));
+    h.app.read_with(cx, |app, _| {
+        assert!(matches!(&app.usage_drawer.detail.load, crate::detail::Load::Unreadable(r) if r.to_string() == gone), "{:?}", app.usage_drawer.detail.load);
+    });
+}

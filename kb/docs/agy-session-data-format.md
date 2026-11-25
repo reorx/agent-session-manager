@@ -154,12 +154,14 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 ### 6.5 阅读与导出（界面，agy-p2-app）
 
 - **读哪个**：行的读取器就是 core 定位器给的（`SessionRow::reader`，P1 的挡板已拆）。有日志：`AgyTranscript`，读扫描时找到的路径（`SessionRow::agy_log`），agy 删了会话但日志还在（C8）也一样；没有日志、agy 的 `history.jsonl` 里有它的后续提示：`AgyHistory`，每条提示一张卡；两样都没有：`Unsupported`。表格的详情面板和 Usage 抽屉走同一套请求（`store.rs` 的 `ReadRequest::Agy` / `AgyPrompts`），扫描后读取器或日志路径变了就重读。
-- **命中**：用搜索的选项读（`read_conversation_scoped` + `SearchOptions::codex_scope`），一段一处命中位置：调用的输入一处（停在第一个有命中的字段），输出另一处（`conversation.rs::agy_hit_places`）。所以位置数等于该行的 `RowHit.count`，第一处就是行上显示的那个命中；`n` / `⇧N` 依次走，`[` / `]` 按卡片跳，与 Claude、Codex 相同。core 的 `Conversation::hit_places()` 是 Claude 的规则（一个工具步骤一处），输入和输出都命中的调用会少算一处，agy 不能直接用它。逐个日志、两种模式、各种范围、标签和大小写的比对在 app 的 `search.rs::an_agy_conversation_s_cards_have_a_place_for_every_hit_its_row_counts`。
-- **顶栏**：`N turns · N auto · N tool calls` 的工具数只数真实调用（与导出、索引一致），不数显示成步骤的系统消息、`API error`、未知类型的记录和孤立结果。
+- **命中**：用搜索的选项读（`read_conversation_scoped` + `SearchOptions::codex_scope`），一段一处命中位置：调用的输入一处（停在第一个有命中的字段），输出另一处。位置由 core 的 `agy::conversation::hit_places` 给出（和 `search_pieces` 放在一起，app 的 `build_agy` 只调用它）。所以位置数等于该行的 `RowHit.count`，第一处就是行上显示的那个命中；`n` / `⇧N` 依次走，`[` / `]` 按卡片跳，与 Claude、Codex 相同。`Conversation::hit_places()` 是 Claude 的规则（一个工具步骤一处），输入和输出都命中的调用会少算一处，agy 不能直接用它。逐个日志、两种模式、各种范围、标签和大小写的比对：core 的 `tests/agy_search.rs`（`a_scan_finds_the_pieces_the_cards_mark_in_their_order` 断言 `hit_places` 的个数等于搜索的计数，文本模式同样）和 app 的 `search.rs::an_agy_conversation_s_cards_have_a_place_for_every_hit_its_row_counts`。
+- **扫描后**：搜索开着时扫描刷新了结果，选中的 agy 行（`AgyTranscript`）的计数和详情里的位置数不同，就重读，停在用户刚才到的那个序号上（`toolbar.rs::on_refresh_events`、`DetailState::restore_hit`）：agy 只往日志末尾追加，原有位置的序号不变。计数没变不重读。Claude 行不随扫描重读（既有问题）。
+- **顶栏**：`N turns · N auto · N tool calls` 的工具数只数真实调用（与导出、索引一致），不数显示成步骤的系统消息、`API error`、未知类型的记录和孤立结果。是不是调用由 core 定（`ToolStep::call`，带到卡片上是 `ToolCall::record`；Claude、Codex 恒为 false），不按名字猜：没有名字的调用（`?`）算一次，小写的未知记录不算。
 - **说明**（都是 Antigravity 的措辞）：
   - 日志里还没有记录：卡片区写 `Antigravity has written no messages to this conversation's transcript log yet.`；有记录但一行也读不了时，冒号后写 `N lines could not be read`。
   - 只有后续提示：卡片上方的说明写行的原因（Deleted 或 NoTranscript）和 `Only its follow-up prompts in agy's history.jsonl are shown: agy writes a conversation's first prompt there without its id (it is in the Metadata tab).`
   - 什么都没有：`<原因>. The first and last prompts are in the Metadata tab.`
-  - 日志在扫描后被删或读不了：同样的样式写 `Gone` / `Unavailable` 的原因，不显示成读取失败。
+  - 日志在扫描后被删或读不了：同样的样式写 `Gone` / `Unavailable` 的原因，不显示成读取失败，另在 app 日志写一行（`detail: …` / `drawer: …`；行的事实本来就读不了的 `Unsupported` 不写）。
+  - 读后续提示时 `history.jsonl` 读不了：`Unreadable::HistoryUnavailable`，写 `Antigravity's input history (history.jsonl) cannot be read now: …`，不说成日志读不了。
 - **导出 TXT**：标题行按钮、右键菜单、菜单项都可用，条件是行有日志（`Locator::export_source` 是 `ExportSource::Agy`），并且日志此刻还在（`AgyDir::locate_transcript`，否则置灰，原因 `Gone`）。内容是 `agy::conversation::read_transcript(日志, 原始 ID)`，格式见 §6.2；`asm transcript` 到 P4 才接 agy，会用同一个入口。
 - **收藏**仍不可用（agy-p2-fav），原因 `Antigravity conversations cannot be favorites yet`。

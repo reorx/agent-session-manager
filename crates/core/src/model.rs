@@ -221,6 +221,9 @@ pub enum Unreadable {
     Snapshot(String),
     /// The conversation has no transcript log file on disk (e.g. a 0-step or early agy session).
     NoTranscript,
+    /// The source's input history (`history.jsonl`), read for the prompts of a conversation
+    /// without a log, could not be read now (why).
+    HistoryUnavailable(String),
 }
 
 impl Unreadable {
@@ -237,6 +240,7 @@ impl Unreadable {
             (Provider::Agy, Unreadable::Gone) => "Antigravity's transcript log for this conversation is no longer on disk".into(),
             (Provider::Agy, Unreadable::Unavailable(why)) => format!("Antigravity's transcript log cannot be read now: {why}"),
             (Provider::Agy, Unreadable::Snapshot(why)) => format!("The Antigravity favorite snapshot cannot be read: {why}"),
+            (Provider::Agy, Unreadable::HistoryUnavailable(why)) => format!("Antigravity's input history (history.jsonl) cannot be read now: {why}"),
             (_, Unreadable::Deleted) => "Codex deleted this thread; only its prompts are left".into(),
             (_, Unreadable::NotInHistory) => "Codex's thread history database has no turns of this thread".into(),
             (_, Unreadable::NoDatabase) => "this Codex home has no thread history database".into(),
@@ -245,6 +249,7 @@ impl Unreadable {
             (_, Unreadable::Unrecognized(what)) => format!("Codex's thread history database is of a layout this version does not read: {what}"),
             (_, Unreadable::Snapshot(why)) => format!("The Codex favorite snapshot cannot be read: {why}"),
             (_, Unreadable::NoTranscript) => "no transcript log is available for this session".into(),
+            (_, Unreadable::HistoryUnavailable(why)) => format!("Codex's input history (history.jsonl) cannot be read now: {why}"),
         }
     }
 }
@@ -1349,6 +1354,10 @@ pub struct ToolCall {
     pub arg: String,
     pub input: Vec<crate::search::regex::ToolLine>,
     pub result: Option<ToolResult>,
+    /// An agy record shown as a step (a system message, an API error, a result no call waited
+    /// for, a record of a type this version does not know), which is no call: the export and the
+    /// index do not count it. Always false for Claude and Codex.
+    pub record: bool,
 }
 #[derive(Debug)]
 pub struct ToolResult { pub output: Marked, pub bytes: usize, pub lines: usize, pub is_error: bool }
