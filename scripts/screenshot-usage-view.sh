@@ -44,7 +44,8 @@
 # compare with the ledger (see gpui-kit-guide.md). A failed check prints FAILED and
 # the run goes on; it exits 1 at the end. A step the app skipped (no calls to hover or drill into)
 # is not captured and fails too. Nothing is typed or clicked, and the app never comes to the
-# front by itself.
+# front by itself: it comes up in the background (not activated, its window never takes the keys;
+# `focus=` is the focus inside the window).
 #
 # Env:
 #   ASM_DB              required, and not in the real data directory: a dev build must not open
@@ -71,6 +72,7 @@ require_db_copy "a dev build must not open the real index and usage ledger"
 mkdir -p "$OUT"
 build_winid
 wake-screen
+watch_front
 
 STAMP=$(date +%H%M%S)
 STEPS="today today-hover yesterday d30 d30-in d30-hit d30-hover drill back project month narrow sessions jump-project drawer jump-session sessions-narrow empty"
@@ -138,6 +140,7 @@ step() {
   esac
   sleep 0.3
   capture_window "$WID" "$OUT/$n-$name.png" || fail_check "$name: the capture failed"
+  check_front "$PID" "$name"
   touch "$gate/$name.shot"
 }
 
@@ -261,6 +264,7 @@ fi
 
 echo "screenshots written to $OUT"
 grep -E "^(autoplay-usage-view|usage view|view):" "$LOG" || true
+front_report
 if [ -n "$FAILED" ]; then
   echo "FAILED checks:$FAILED" >&2
   exit 1

@@ -31,6 +31,7 @@ mod drilldown;
 mod favorites;
 #[cfg(test)]
 mod keyboard_tests;
+mod launch;
 mod model;
 mod resident;
 mod search;
@@ -73,6 +74,7 @@ use gpui_kit::*;
 use crate::actions::{CopyResume, CopySessionId, ExportTranscript, HideProject, OpenProjectFolder, RevealTranscript};
 use crate::conversation::{Card, ConversationView};
 use crate::detail::{DETAIL_W, DetailState, DetailTab};
+use crate::launch::{Launch, Tour};
 use crate::model::{DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, SessionRow, Source, kind_counts, model_entries, project_entries, saved_project_name, source_counts, split_hidden, today_at};
 use crate::resident::{Resident, ResidentCommand, ResidentView, ScanRecord};
 use crate::search::{RowHit, SearchMode, SearchOptions, SearchSummary, Searcher};
@@ -606,29 +608,20 @@ impl AppRoot {
         // a fresh window has no focus, and without one no key binding or menu action reaches the app
         this.focus_view(window, cx);
         this.sync_resident(cx);
-        if std::env::var_os("ASM_FAVORITES_AUTOPLAY").is_some() {
-            this._autoplay = Some(this.favorites_autoplay(window, cx));
-        } else if std::env::var_os("ASM_SPIKE_AUTOPLAY").is_some() {
-            this._autoplay = Some(this.autoplay(window, cx));
-        } else if std::env::var_os("ASM_SEARCH_AUTOPLAY").is_some() {
-            this._autoplay = Some(this.search_autoplay(window, cx));
-        } else if std::env::var_os("ASM_DETAIL_AUTOPLAY").is_some() {
-            this._autoplay = Some(this.detail_autoplay(window, cx));
-        } else if std::env::var_os("ASM_COST_AUTOPLAY").is_some() {
-            this._autoplay = Some(this.cost_autoplay(window, cx));
-        } else if std::env::var_os("ASM_CODEX_AUTOPLAY").is_some() {
-            this._autoplay = Some(this.codex_autoplay(window, cx));
-        } else if std::env::var("ASM_AGY_AUTOPLAY").is_ok_and(|mode| mode == "read") {
-            this._autoplay = Some(this.agy_read_autoplay(window, cx));
-        } else if std::env::var_os("ASM_AGY_AUTOPLAY").is_some() {
-            this._autoplay = Some(this.agy_autoplay(window, cx));
-        } else if let Some(gate) = std::env::var_os("ASM_USAGE_AUTOPLAY").filter(|v| !v.is_empty()) {
-            this._autoplay = Some(this.usage_autoplay(PathBuf::from(gate), window, cx));
-        } else if let Some(gate) = std::env::var_os("ASM_RESIDENT_AUTOPLAY").filter(|v| !v.is_empty()) {
-            this._autoplay = Some(this.resident_autoplay(PathBuf::from(gate), window, cx));
-        } else if let Some(gate) = std::env::var_os("ASM_USAGE_VIEW_AUTOPLAY").filter(|v| !v.is_empty()) {
-            this._autoplay = Some(this.usage_view_autoplay(PathBuf::from(gate), window, cx));
-        }
+        // `main()` read the same variables to decide whether the app came to the front (launch.rs)
+        this._autoplay = Tour::from_env().map(|tour| match tour {
+            Tour::Favorites => this.favorites_autoplay(window, cx),
+            Tour::Spike => this.autoplay(window, cx),
+            Tour::Search => this.search_autoplay(window, cx),
+            Tour::Detail => this.detail_autoplay(window, cx),
+            Tour::Cost => this.cost_autoplay(window, cx),
+            Tour::Codex => this.codex_autoplay(window, cx),
+            Tour::AgyRead => this.agy_read_autoplay(window, cx),
+            Tour::Agy => this.agy_autoplay(window, cx),
+            Tour::Usage(gate) => this.usage_autoplay(gate, window, cx),
+            Tour::Resident(gate) => this.resident_autoplay(gate, window, cx),
+            Tour::UsageView(gate) => this.usage_view_autoplay(gate, window, cx),
+        });
         this
     }
 
@@ -2200,13 +2193,13 @@ fn main() {
         resident::bring_forward();
         let _ = reopen.try_send(ResidentCommand::Reopen);
     });
-    // the agy tour runs while someone may be typing elsewhere: it never takes the foreground (or
-    // the keyboard) from them, and is captured by window id where it is (agy_tour.rs)
-    let background_tour = std::env::var_os("ASM_AGY_AUTOPLAY").is_some();
+    // a scripted tour runs while someone may be typing elsewhere: all but the menu bar one leave
+    // the foreground and the keys where they are, and are captured by window id (launch.rs)
+    let launch = Launch::for_tour(Tour::from_env().as_ref());
     app.run(move |cx| {
         gpui_kit::init(cx);
         style::install_theme(cx);
-        if !background_tour {
+        if launch == Launch::Front {
             cx.activate(true);
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -2247,15 +2240,12 @@ fn main() {
             ]),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(WINDOW_W), px(WINDOW_H)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Agent Session Manager".into()), ..Default::default() }),
-            focus: !background_tour,
-            ..Default::default()
-        };
+        let options = launch.window_options(Bounds::centered(None, size(px(WINDOW_W), px(WINDOW_H)), cx));
         cx.spawn(async move |cx| {
             cx.open_window(options, |window, cx| {
+                if launch == Launch::Background {
+                    launch::float_window(window);
+                }
                 let view = cx.new(|cx| {
                     let mut app = AppRoot::new(AppPaths::from_env(), window, cx);
                     app.listen_to_menu(menu_commands, window, cx);

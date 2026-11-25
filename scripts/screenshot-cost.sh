@@ -4,22 +4,22 @@
 # with other models compared with Haiku 5.5; sorted by In, then by Hit% from the lowest;
 # ASM_AUTOPLAY_CACHE_SESSION's turn cards at the first lost cache, its Metadata (skipped without
 # the variable); Started / Size / Kind hidden. The app drives itself and the window is captured by id, so nothing is typed or clicked and the clipboard
-# is left alone.
-# Runs on the real index with a throwaway view state. Usage: screenshot-cost.sh <binary> <out-dir>.
+# is left alone. The app comes up in the background: not activated, its window never takes the keys.
+# Runs on the real index (or $ASM_DB) with a throwaway view state. Usage: screenshot-cost.sh <binary> <out-dir>.
 set -euo pipefail
 
 BIN=$1
 OUT=$2
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-WINID="$ROOT/tmp/winid"
+# shellcheck source=shot-lib.sh
+. "$HERE/shot-lib.sh"
 STEPS=(opus-by-context as-sonnet other-models by-input by-hit cache-breaks cache-note metadata-hit hidden-columns)
 
-mkdir -p "$OUT" "$ROOT/tmp"
-if [ ! -x "$WINID" ] || [ "$HERE/winid.swift" -nt "$WINID" ]; then
-  swiftc -O -o "$WINID" "$HERE/winid.swift"
-fi
+mkdir -p "$OUT"
+build_winid
 wake-screen
+watch_front
 
 export ASM_STATE="$OUT/state.json"
 rm -f "$ASM_STATE" "$OUT"/*.png
@@ -54,7 +54,9 @@ for step in "${STEPS[@]}"; do
     exit 1
   fi
   screencapture -x -o -l "$WID" "$OUT/$n-$step.png"
+  check_front "$PID" "$step"
 done
 
 echo "screenshots written to $OUT"
 cat "$OUT/app.log"
+front_report

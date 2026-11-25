@@ -26,6 +26,11 @@
 # them; a failure that makes the rest meaningless (no window, the close did not hide it, the app
 # died) exits 1 at once. Exit 0 only when every check passed.
 #
+# Unlike the other autoplay tours, this one keeps the foreground (crates/app/src/launch.rs): it
+# checks that Open Sessions brings the window back in front with the keys (`active=true`), and
+# RESIDENT_CLICK=1 clicks the menu for real. The app is activated at launch and at Open Sessions,
+# and keys typed elsewhere meanwhile go into it: run it while nobody is typing.
+#
 # Env:
 #   RESIDENT_BEFORE_SCAN  shell command run while the window is hidden, before Scan Now (e.g.
 #                         appending a call made now to a copied transcript, for acceptance 4)

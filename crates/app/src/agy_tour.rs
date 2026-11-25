@@ -4,8 +4,8 @@
 //! capture. Nothing is typed, and the clipboard is never written: Copy resume is only run on a
 //! conversation that cannot be resumed, which copies nothing and says why. The context menus are
 //! opened by a right click the app sends itself at the row (`right_click`), not by the system.
-//! The app does not take the foreground or the key window in this tour (`main`): keys someone
-//! types meanwhile stay in their own app instead of switching views here.
+//! As in every tour but the menu bar one, the app does not take the foreground or the key window
+//! (launch.rs): keys someone types meanwhile stay in their own app instead of switching views here.
 //!
 //! Steps: `start` (the table as it starts), `agy-only` (Source = Antigravity, its first row
 //! selected: the Conversation note), `mixed` (Source = All, the project with the most rows that

@@ -19,6 +19,12 @@
 #
 # The context menus need a third launch with defaults (the top row selected, Kind "All"): the menu is
 # opened on the 3rd row, then Kind is narrowed to History so that a history-only row is the first one.
+#
+# Unlike the autoplay tours, this one needs the app in front: cliclick's clicks are real ones, they
+# go to whatever window is frontmost under the pointer, and the dropdowns and menus close when the
+# app loses the front. So the app is launched without a tour variable and comes up as a normal
+# launch does: activated, its window key (crates/app/src/launch.rs). Keys typed elsewhere meanwhile
+# go into it: run it while nobody is typing.
 set -euo pipefail
 
 BIN=$1

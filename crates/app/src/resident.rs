@@ -438,7 +438,7 @@ fn set_policy(app: &NSApplication, policy: NSApplicationActivationPolicy) {
 }
 
 /// The NSWindow behind a GPUI window: GPUI's AppKit handle is its content view.
-fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+pub(crate) fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     // fully qualified: GPUI's own `Window::window_handle()` (an AnyWindowHandle) shadows it
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };

@@ -2,8 +2,9 @@
 # Launch the app with ASM_SEARCH_AUTOPLAY and capture its window after every step of the scripted
 # search session: text search, next hit, two-character CJK, regex, Tools scope, sort by Matches,
 # cleared. The app drives itself and the window is captured by id, so nothing is typed or
-# clicked: it does not matter which window is in front, and the clipboard is left alone.
-# Runs on the real index with a throwaway view state. Usage: screenshot-search.sh <binary> <out-dir>.
+# clicked: it does not matter which window is in front, and the clipboard is left alone. The app
+# comes up in the background: it is not activated and its window never takes the keys.
+# Runs on the real index (or $ASM_DB) with a throwaway view state. Usage: screenshot-search.sh <binary> <out-dir>.
 # ASM_AUTOPLAY_QUERY / ASM_AUTOPLAY_CJK / ASM_AUTOPLAY_REGEX replace the default queries.
 set -euo pipefail
 
@@ -11,14 +12,14 @@ BIN=$1
 OUT=$2
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-WINID="$ROOT/tmp/winid"
+# shellcheck source=shot-lib.sh
+. "$HERE/shot-lib.sh"
 STEPS=(text-search next-hit cjk-two-chars regex regex-tools sorted-by-matches cleared)
 
-mkdir -p "$OUT" "$ROOT/tmp"
-if [ ! -x "$WINID" ] || [ "$HERE/winid.swift" -nt "$WINID" ]; then
-  swiftc -O -o "$WINID" "$HERE/winid.swift"
-fi
+mkdir -p "$OUT"
+build_winid
 wake-screen
+watch_front
 
 export ASM_STATE="$OUT/state.json"
 rm -f "$ASM_STATE" "$OUT"/*.png
@@ -48,7 +49,9 @@ for step in "${STEPS[@]}"; do
     exit 1
   fi
   screencapture -x -o -l "$WID" "$OUT/$n-$step.png"
+  check_front "$PID" "$step"
 done
 
 echo "screenshots written to $OUT"
 cat "$OUT/app.log"
+front_report

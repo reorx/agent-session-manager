@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Launch the app with ASM_SPIKE_AUTOPLAY and capture its window three times
-# (initial, after auto-scroll, after auto-filter + sort). Runs on the real index but with a
-# throwaway view state, so every run starts from the defaults. Usage: screenshot.sh <binary> <out-dir>
+# (initial, after auto-scroll, after auto-filter + sort). Runs on the real index (or $ASM_DB) but
+# with a throwaway view state, so every run starts from the defaults. The app comes up in the
+# background (not activated, its window never takes the keys) and is captured by window id.
+# Usage: screenshot.sh <binary> <out-dir>
 set -euo pipefail
 
 BIN=$1
 OUT=$2
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-WINID="$ROOT/tmp/winid"
+# shellcheck source=shot-lib.sh
+. "$HERE/shot-lib.sh"
 
-mkdir -p "$OUT" "$ROOT/tmp"
-if [ ! -x "$WINID" ] || [ "$HERE/winid.swift" -nt "$WINID" ]; then
-  swiftc -O -o "$WINID" "$HERE/winid.swift"
-fi
+mkdir -p "$OUT"
+build_winid
 
 # Screenshots of a sleeping display are black; wake-screen exits non-zero if it cannot wake it.
 wake-screen
+watch_front
 
 export ASM_STATE="$OUT/state.json"
 rm -f "$ASM_STATE"
@@ -30,10 +32,14 @@ caffeinate -d -w "$PID" &
 sleep 2.5
 WID=$("$WINID" "$(basename "$BIN")")
 screencapture -x -o -l "$WID" "$OUT/1-initial.png"
+check_front "$PID" initial
 sleep 3
 screencapture -x -o -l "$WID" "$OUT/2-scrolled.png"
+check_front "$PID" scrolled
 sleep 3
 screencapture -x -o -l "$WID" "$OUT/3-sorted.png"
+check_front "$PID" sorted
 
 echo "screenshots written to $OUT"
+front_report
 cat "$OUT/app.log"

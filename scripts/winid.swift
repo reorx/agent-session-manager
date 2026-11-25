@@ -1,4 +1,5 @@
-// Print the CGWindowID of the first on-screen window owned by <process name>.
+// Print the CGWindowID of the first on-screen window owned by <process name> at the normal or the
+// floating level (a background tour floats the app's window, crates/app/src/launch.rs).
 // With --bounds, print "id x y width height" (screen points) instead, for click automation.
 // With --pid N, only a window of that process counts (another instance may share the name); the
 // name "-" then matches any owner, so the process alone decides: an .app's windows are owned by
@@ -78,11 +79,14 @@ if args.contains("--menu") {
 guard args.count > 1 else { exit(2) }
 let name = args[1]
 let wantBounds = args.contains("--bounds")
+// the app's main window: at the normal level, or at the floating level while a tour runs in the
+// background (crates/app/src/launch.rs); never its menus (101) or its menu bar item (25)
+let mainLevels = [Double(CGWindowLevelForKey(.normalWindow)), Double(CGWindowLevelForKey(.floatingWindow))]
 for w in list {
     let r = bounds(w)
     if name == "-" ? pid != nil : (w[kCGWindowOwnerName as String] as? String) == name,
        pid == nil || owner(w) == pid,
-       number(w[kCGWindowLayer as String]) == 0,
+       mainLevels.contains(number(w[kCGWindowLayer as String])),
        r.height > 100 {
         print(wantBounds ? describe(windowID(w), r) : String(windowID(w)))
         exit(0)

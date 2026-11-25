@@ -4,9 +4,11 @@
 # Scan for Changes (2-scanned) and after Rebuild Index (3-rebuilt); the status bar's `Today $X`
 # is on all three. Before the scan the script runs $USAGE_BEFORE_SCAN (a shell command, e.g.
 # moving half of the copied transcripts away). After the rebuild it keeps the app open for
-# $USAGE_HOLD seconds (default 0) and captures 4-held: automatic scans go on meanwhile (window
-# activation, every 10 minutes), and the log says what they did (`auto-scan:`, `scan (automatic):`,
-# `today:`). The app drives itself and the window is captured by id: nothing is typed or clicked.
+# $USAGE_HOLD seconds (default 0) and captures 4-held: automatic scans go on meanwhile (every 10
+# minutes), and the log says what they did (`auto-scan:`, `scan (automatic):`, `today:`). The app
+# drives itself and the window is captured by id: nothing is typed or clicked. The app comes up in
+# the background (not activated, its window never takes the keys), so the window is never
+# activated and the scan on activation does not happen unless someone clicks the window.
 #
 # Refuses to run unless ASM_DB and ASM_CLAUDE_DIR point at copies: the real index and usage
 # ledger must not be opened by a dev build. ASM_STATE defaults to a fresh file in <out-dir>.
@@ -24,6 +26,7 @@ require_copies "this script rebuilds the index"
 mkdir -p "$OUT"
 build_winid
 wake-screen
+watch_front
 
 STAMP=$(date +%H%M%S)
 export ASM_STATE="${ASM_STATE:-$OUT/state-$STAMP.json}"
@@ -51,6 +54,7 @@ capture() {
   done
   grep -q "^autoplay-usage: $step " "$LOG" || { echo "step '$step' never settled; see $LOG" >&2; exit 1; }
   capture_window "$WID" "$OUT/$n-$step.png"
+  check_front "$PID" "$step"
   grep "^autoplay-usage: $step " "$LOG"
 }
 
@@ -67,7 +71,9 @@ if [ "${USAGE_HOLD:-0}" -gt 0 ]; then
   echo "holding the app open for $USAGE_HOLD s (log: $LOG)"
   sleep "$USAGE_HOLD"
   capture_window "$WID" "$OUT/4-held.png"
+  check_front "$PID" held
 fi
 
 echo "screenshots written to $OUT"
 grep -E "^(autoplay-usage|today|auto-scan|scan|usage day):" "$LOG" || true
+front_report

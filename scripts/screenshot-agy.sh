@@ -6,7 +6,9 @@
 # (with the reason Copy resume gives), the context menu of each (what is greyed out and why), and
 # the Usage view with Source = Antigravity. Steps with nothing to show are skipped.
 # The app drives itself (its context menus open on a right click it sends itself) and the window
-# is captured by id, so nothing is typed or clicked, and the clipboard is not written.
+# is captured by id, so nothing is typed or clicked, and the clipboard is not written. Like every
+# tour but the menu bar one, the app comes up in the background: not activated, its window never
+# takes the keys (crates/app/src/launch.rs).
 # Needs ASM_DB outside the real data directory (a new file name builds the index cold),
 # ASM_CODEX_DIR and ASM_AGY_DIR (copies, or missing directories), never the real ~/.gemini;
 # ASM_CLAUDE_DIR may be the real one or a copy. The view state is always a throwaway one in the
@@ -58,6 +60,7 @@ fi
 mkdir -p "$OUT"
 build_winid
 wake-screen
+watch_front
 
 export ASM_STATE="$OUT/state-$$.json"
 ASM_AGY_AUTOPLAY=$MODE "$BIN" > "$OUT/app.log" 2>&1 &
@@ -93,7 +96,9 @@ for step in "${STEPS[@]}"; do
     exit 1
   fi
   capture_window "$WID" "$OUT/$n-$step.png"
+  check_front "$PID" "$step"
 done
 
 echo "screenshots written to $OUT"
 grep -E "^(agy-tour|agy notice|codex notice|notice|autoplay-agy):" "$OUT/app.log" || true
+front_report

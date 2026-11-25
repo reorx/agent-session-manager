@@ -5,7 +5,8 @@
 # cards (ASM_AUTOPLAY_SPECIAL; skipped without it), the 70MB session scrolled to its end, a
 # history-only session's prompt cards, a reply with a code block, `]` pressed twice and the
 # Metadata tab.
-# The app drives itself and the window is captured by id, so nothing is typed or clicked.
+# The app drives itself and the window is captured by id, so nothing is typed or clicked; it
+# comes up in the background (not activated, its window never takes the keys).
 # Uses ASM_DB / ASM_STATE like the app (point ASM_DB into tmp/ to leave the real index alone);
 # the view state is always a throwaway one. Usage: screenshot-detail.sh <binary> <out-dir>.
 # ASM_AUTOPLAY_SESSION / ASM_AUTOPLAY_REGEX / ASM_AUTOPLAY_SPECIAL steer the tour;
@@ -17,14 +18,14 @@ BIN=$1
 OUT=$2
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-WINID="$ROOT/tmp/winid"
+# shellcheck source=shot-lib.sh
+. "$HERE/shot-lib.sh"
 STEPS=(conversation steps-open step-open expand-all search-hit next-hit special big-session history-session code-block next-turn metadata)
 
-mkdir -p "$OUT" "$ROOT/tmp"
-if [ ! -x "$WINID" ] || [ "$HERE/winid.swift" -nt "$WINID" ]; then
-  swiftc -O -o "$WINID" "$HERE/winid.swift"
-fi
+mkdir -p "$OUT"
+build_winid
 wake-screen
+watch_front
 
 export ASM_STATE="$OUT/state.json"
 rm -f "$ASM_STATE" "$OUT"/*.png
@@ -59,7 +60,9 @@ for step in "${STEPS[@]}"; do
     exit 1
   fi
   screencapture -x -o -l "$WID" "$OUT/$n-$step.png"
+  check_front "$PID" "$step"
 done
 
 echo "screenshots written to $OUT"
 grep -E "^(detail|autoplay-detail):" "$OUT/app.log"
+front_report

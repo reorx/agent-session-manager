@@ -5,7 +5,8 @@
 # reason Copy resume gives), its Cost tab note, Source = Codex, and the Usage view with Source =
 # Codex. Steps with nothing to show (no Codex thread: ASM_CODEX_DIR missing) are skipped.
 # The app drives itself and the window is captured by id, so nothing is typed or clicked, and the
-# clipboard is not written.
+# clipboard is not written. The app comes up in the background: not activated, its window never
+# takes the keys.
 # Needs ASM_DB outside the real data directory (a new file name builds the index cold) and
 # ASM_CODEX_DIR; ASM_CLAUDE_DIR may be the real one or a copy. The view state is always a
 # throwaway one in the output directory. Usage: screenshot-codex.sh <binary> <out-dir>.
@@ -45,6 +46,7 @@ fi
 mkdir -p "$OUT"
 build_winid
 wake-screen
+watch_front
 
 export ASM_STATE="$OUT/state-$$.json"
 export ASM_AUTOPLAY_EXPORT="$OUT/codex-$$.txt"
@@ -81,7 +83,9 @@ for step in "${STEPS[@]}"; do
     exit 1
   fi
   capture_window "$WID" "$OUT/$n-$step.png"
+  check_front "$PID" "$step"
 done
 
 echo "screenshots written to $OUT"
 grep -E "^(codex-tour|codex notice|notice|autoplay-codex):" "$OUT/app.log" || true
+front_report

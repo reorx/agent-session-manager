@@ -1,8 +1,45 @@
-# Helpers shared by the screenshot scripts that run on a COPY of the data (screenshot-usage.sh,
-# screenshot-resident.sh, screenshot-usage-view.sh). Source it after setting HERE (scripts/) and
-# ROOT (the repo); it sets WINID (SHOT_WINID replaces it: test-screenshot-resident.sh's stand-in).
+# Helpers shared by the screenshot scripts. Source it after setting HERE (scripts/) and ROOT (the
+# repo); it sets WINID (SHOT_WINID replaces it: test-screenshot-resident.sh's stand-in).
 
 WINID="${SHOT_WINID:-$ROOT/tmp/winid}"
+
+# The autoplay tours come up in the background (crates/app/src/launch.rs): the app is not
+# activated and its window never takes the keys, so what the user types in another app stays
+# there; the window floats above the other windows and is captured by id. The tours check it
+# with these (LaunchServices, read only): watch_front once the screen is awake, check_front
+# <pid> <step> after each capture (a warning when the app is in front: someone clicked its
+# window, or a regression), front_report at the end. screenshot-clicks.sh and
+# screenshot-resident.sh need the app in front and do not use them.
+FRONT_BEFORE=
+FRONT_TAKEN=
+
+# front_pid_name: the frontmost app as "<pid> <name>"; empty when LaunchServices does not say
+front_pid_name() {
+  local asn info
+  asn=$(lsappinfo front 2>/dev/null) || return 0
+  info=$(lsappinfo info -only pid -only name "$asn" 2>/dev/null) || return 0
+  printf '%s %s\n' "$(sed -n 's/^"pid"=\([0-9]*\).*/\1/p' <<<"$info")" "$(sed -n 's/^"LSDisplayName"="\(.*\)"$/\1/p' <<<"$info")"
+}
+
+watch_front() {
+  FRONT_BEFORE=$(front_pid_name)
+  FRONT_TAKEN=
+}
+
+check_front() {
+  local now
+  now=$(front_pid_name)
+  if [ -n "$1" ] && [ "${now%% *}" = "$1" ]; then
+    echo "WARNING: the app is in front at '$2': keys typed now go into it" >&2
+    FRONT_TAKEN="$FRONT_TAKEN $2"
+  fi
+}
+
+front_report() {
+  local now
+  now=$(front_pid_name)
+  echo "front app: ${FRONT_BEFORE#* } before the launch, ${now#* } now${FRONT_TAKEN:+; the app was in front at:$FRONT_TAKEN}"
+}
 
 # Refuses to go on unless ASM_DB and ASM_CLAUDE_DIR point at copies: a dev build must not open
 # the real index and usage ledger. $1 says why the script needs copies.
