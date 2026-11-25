@@ -2,6 +2,18 @@
 
 > 当前 app 已知、待后续处理的问题：缺陷、简化实现、未验收项、待建流程。只反映最新状态——解决了就删掉条目，经过记到 `kb/sessions/`。
 
+## 会话表：被强杀的 agy 会话一直显示运行中
+
+- 记录：2026-11-25（agy P1 调研，`kb/sessions/2026-11-25-agy-p1-probe.md` 5.6 节；协调记录决定 13）
+- agy 进程被 `kill -9` 后，它在 `conversation_summaries.db` 里的行永远停在 `CASCADE_RUN_STATUS_RUNNING`。ASM 只照这一列显示状态，所以这类会话在 Metadata 里一直是运行中。
+- 处理方向：可靠的判据是 `presence/<id>.lock` 上有没有进程持有排他 flock，但 ASM 去取锁可能和正在启动的 agy 抢锁，P1 没有做。可以考虑只用 `F_GETLK` / `lsof` 这类不取锁的查询，先在隔离目录实测不会干扰 agy。
+
+## 测试：一条 Claude 键盘测试跑全量时偶尔失败
+
+- 记录：2026-11-25（agy P1 app 审阅 A4，`tmp/2026-11-25-agy-integration/agy-p1-review/review-app.md`）
+- `keyboard_tests.rs` 的 `a_saved_directory_name_covers_both_paths_whether_their_sessions_come_together_or_apart` 在 `make test` 全量里偶发失败：7d8d2e4 上 16 遍挂 4 遍，4f15c7b 上 24 遍挂 3 遍，它测的是 Claude 目录名归并，app 改动之前的 7d8d2e4 上同样会挂，审阅判断不是 P1 app 引入的；原因没有查。
+- 处理方向：先抓一次失败的输出，看是等待时间不够还是和别的测试共用了状态。
+
 ## 缓存失效：会话开头读到的缓存时长未知，按 5 分钟算，5–60 分钟的间隔可能被误判为空闲超时
 
 - 记录：2026-11-18（asm P2-3 发现，`kb/sessions/2026-11-17-asm-p2-skill.md`「交给协调者」②；P2-4 验收第 6 条量了 60 天，`kb/sessions/2026-11-17-asm-p2-accept.md`）

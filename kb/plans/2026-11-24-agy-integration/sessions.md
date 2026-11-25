@@ -114,11 +114,11 @@ tags:
 
 ### 实施步骤
 
-- [ ] 在隔离目录实测验证 `agy --resume <id>` 的精确前置条件（删除 `conversations/<id>.db`、删除 `brain/<id>`、使用自定义 `ANTIGRAVITY_APP_DATA_DIR`、路径含空格与单引号），固化 `agy_resume_command` 与 `ResumeBlocker` 规则。
-- [ ] 扩展 core fixture 生成器，构造含 `conversation_summaries.db`、`conversation_parents`、`annotations/*.pbtxt`、`history.jsonl`、`brain/`、`conversations/*.db` 的测试目录，覆盖普通、运行中、带 `agent_name`、0 步空会话、无 transcript、仅历史、已删后从账本恢复、同名不同路径、与 Claude/Codex 同原始 ID 碰撞、库锁住与库缺失降级场景，先写失败测试（S1–S5）。
-- [ ] 实现 `crates/core/src/agy/{paths,store,side,ledger}.rs`、`index/agy.rs` 与 `Provider::Agy`、`SessionId::agy`、`AgySession`、`schema.sql` 变动，打通 `Indexer` 扫描与 `AgyLedger` v1。
-- [ ] 接入 `crates/app` 的 `Source::Agy`、`AGY` 徽章、Metadata 展示、`actions::available_agy` 与 `store.rs`；补齐 `keyboard_tests.rs` 覆盖右键/快捷键/Source 持久化。
-- [ ] 在本机 `~/.gemini/antigravity-cli` 的只读冻结副本上运行对账测试（逐条核对 `conversation_summaries.db` 与索引行）并完成桌面端截图验收（隔离 `ASM_DB` / `ASM_STATE`）。
+- [x] 在隔离目录实测验证 `agy --resume <id>` 的精确前置条件（删除 `conversations/<id>.db`、删除 `brain/<id>`、使用自定义 `ANTIGRAVITY_APP_DATA_DIR`、路径含空格与单引号），固化 `agy_resume_command` 与 `ResumeBlocker` 规则。
+- [x] 扩展 core fixture 生成器，构造含 `conversation_summaries.db`、`conversation_parents`、`annotations/*.pbtxt`、`history.jsonl`、`brain/`、`conversations/*.db` 的测试目录，覆盖普通、运行中、带 `agent_name`、0 步空会话、无 transcript、仅历史、已删后从账本恢复、同名不同路径、与 Claude/Codex 同原始 ID 碰撞、库锁住与库缺失降级场景，先写失败测试（S1–S5）。
+- [x] 实现 `crates/core/src/agy/{paths,store,side,ledger}.rs`、`index/agy.rs` 与 `Provider::Agy`、`SessionId::agy`、`AgySession`、`schema.sql` 变动，打通 `Indexer` 扫描与 `AgyLedger` v1。
+- [x] 接入 `crates/app` 的 `Source::Agy`、`AGY` 徽章、Metadata 展示、`actions::available_agy` 与 `store.rs`；补齐 `keyboard_tests.rs` 覆盖右键/快捷键/Source 持久化。
+- [x] 在本机 `~/.gemini/antigravity-cli` 的只读冻结副本上运行对账测试（逐条核对 `conversation_summaries.db` 与索引行）并完成桌面端截图验收（隔离 `ASM_DB` / `ASM_STATE`）。
 
 ### 测试与验证
 
