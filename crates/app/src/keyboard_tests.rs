@@ -4550,7 +4550,7 @@ fn agy_key(native: &str) -> String {
 
 /// A copy of core's agy fixture at `root` (WAL on, as agy keeps it); `a_quoted` works in a real
 /// folder `My Code/O'Brien` under `dir`, returned.
-fn copy_agy_to(dir: &std::path::Path, root: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn copy_agy_to(dir: &std::path::Path, root: &std::path::Path) -> std::path::PathBuf {
     copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy")), root);
     let quoted = dir.join("My Code").join("O'Brien");
     std::fs::create_dir_all(&quoted).unwrap();
@@ -4678,8 +4678,10 @@ fn one_project_lists_all_three_sources_and_agy_rows_keep_their_own_kind(cx: &mut
 }
 
 /// The empty, favorites and time filters treat agy's rows as the others: an empty conversation
-/// shows only with Show empty; one with only its first prompt (no log) is not empty (C4); no agy
-/// row is a favorite; a range before every conversation lists none.
+/// shows only with Show empty; one with only its first prompt (no log) is listed, that prompt
+/// counted (C11; C4, a first prompt alone making a row not empty, is the model test
+/// `an_agy_conversation_with_only_a_first_prompt_is_not_empty`); no agy row is a favorite; a
+/// range before every conversation lists none.
 #[gpui_kit::test]
 fn the_empty_favorites_and_time_filters_hold_for_agy_rows(cx: &mut TestAppContext) {
     use crate::model::Source;
@@ -4877,6 +4879,99 @@ fn the_status_bar_says_while_agy_records_cannot_all_be_read(cx: &mut TestAppCont
     copy_agy_to(&dir, default_agy(&dir).root());
     h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
     wait_until(cx, &h, "a scan that reads agy's database", |app, _| app.agy_notice.is_none() && !app.scan_in_flight);
+}
+
+/// S4 in the app: an automatic scan in which only agy changed (it deleted a conversation, started
+/// one, and the prompts of a history-only one left `history.jsonl`), nothing of Claude's or
+/// Codex's, still reloads the table: the deleted one turns into History, the new one is listed,
+/// and the one with nothing left leaves (only the reload takes a row away). The selected session
+/// stays selected, on its new row; the table stays where the user scrolled to; the status bar
+/// reports the scan instead of keeping the last one's summary.
+#[gpui_kit::test]
+fn an_automatic_scan_in_which_only_agy_changed_reloads_the_table_and_keeps_the_selection(cx: &mut TestAppContext) {
+    use crate::model::Kind;
+    let h = launch_agy(cx);
+    let (deleted, gone, started) = (agy_key(&a_quoted()), agy_key(&a_gone()), aid(0x30));
+    // a few rows tall: the table scrolls
+    cx.simulate_window_resize(h.window, gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(260.)));
+    let (selected, last) = h.app.update(cx, |app, cx| {
+        app.select_row(0, cx);
+        (app.selected.as_ref().unwrap().id.clone(), app.table.read(cx).delegate().ix.len() - 1)
+    });
+    assert!(selected.as_ref() != deleted && selected.as_ref() != gone, "{selected}");
+    h.app.read_with(cx, |app, cx| {
+        let rows = app.table.read(cx).delegate();
+        assert_eq!(rows.row_by_id(&deleted).map(|r| r.kind), Some(Kind::Cli));
+        assert_eq!(rows.row_by_id(&gone).map(|r| r.kind), Some(Kind::History));
+    });
+    h.app.update(cx, |app, cx| app.table.update(cx, |table, cx| table.scroll_to_row(last, cx)));
+    cx.run_until_parked();
+    let offset = |cx: &mut TestAppContext| h.app.read_with(cx, |app, cx| app.table.read(cx).vertical_scroll_handle.0.borrow().base_handle.offset());
+    let scrolled = offset(cx);
+    assert!(scrolled.y < gpui_kit::px(0.), "the table scrolled down, away from the selected first row: {scrolled:?}");
+
+    let root = default_agy(h._dir.path()).root().to_path_buf();
+    let conn = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [a_quoted()]).unwrap();
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, last_user_input_time)
+         VALUES (?1, 'Started meanwhile', 'A new prompt', 1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', ?2)",
+        [started.as_str(), &now, &format!(r#"["file://{ALPHA_PATH}"]"#)],
+    )
+    .unwrap();
+    drop(conn);
+    let _ = std::fs::remove_file(root.join("conversations").join(format!("{}.db", a_quoted())));
+    let _ = std::fs::remove_dir_all(root.join("brain").join(a_quoted()));
+    let _ = std::fs::remove_file(root.join("annotations").join(format!("{}.pbtxt", a_quoted())));
+    let history = root.join("history.jsonl");
+    let kept: String = std::fs::read_to_string(&history).unwrap().lines().filter(|l| !l.contains(&a_gone())).map(|l| format!("{l}\n")).collect();
+    std::fs::write(&history, kept).unwrap();
+
+    h.app.update(cx, |app, _| app.index_status = IndexStatus::Idle("previous summary".into()));
+    cx.executor().advance_clock(crate::AUTO_SCAN_MIN_GAP);
+    let scans = h.app.update(cx, |app, cx| {
+        assert!(app.auto_scan("test", cx));
+        app.scans_done
+    });
+    wait_until(cx, &h, "the automatic scan", |app, _| app.scans_done > scans);
+    wait_until(cx, &h, "the reload taking the history-only row away", |app, cx| app.table.read(cx).delegate().row_by_id(&gone).is_none());
+    cx.run_until_parked();
+    h.app.read_with(cx, |app, cx| {
+        let table = app.table.read(cx);
+        let rows = table.delegate();
+        assert_eq!(rows.row_by_id(&deleted).map(|r| r.kind), Some(Kind::History), "agy deleted it: kept as History");
+        assert!(rows.row_by_id(&agy_key(&started)).is_some(), "the conversation agy started meanwhile");
+        assert_eq!(app.selected.as_ref().unwrap().id, selected, "the same session stays selected");
+        assert_eq!(table.selected_row(), rows.position_of(&selected), "on its new row");
+        assert!(matches!(&app.index_status, IndexStatus::Idle(s) if s.starts_with("indexed ")), "the status bar reports the scan: {:?}", app.index_status);
+    });
+    assert_eq!(offset(cx), scrolled, "the table stays where the user scrolled to");
+}
+
+/// What agy's conversations cost is not read yet, so the status bar's total cannot include it:
+/// agy rows alone total `—`, not `$0.00`; with Claude sessions the total is marked incomplete.
+#[gpui_kit::test]
+fn the_status_bar_total_of_shown_agy_conversations_is_not_known(cx: &mut TestAppContext) {
+    use agent_session_core::format::fmt_usd;
+    let h = launch_agy(cx);
+    let (claude, agy) = h.app.read_with(cx, |app, cx| {
+        let rows = &app.table.read(cx).delegate().rows;
+        let claude = rows.iter().filter(|r| r.is_claude()).max_by(|a, b| a.cost.unwrap_or_default().total_cmp(&b.cost.unwrap_or_default())).unwrap().clone();
+        (claude, rows.iter().find(|r| r.id.as_ref() == agy_key(&a_plain())).unwrap().clone())
+    });
+    let paid = claude.cost.unwrap();
+    assert!(paid >= 0.01 && claude.unpriced.is_empty(), "a Claude session with a known cost: {paid}");
+    let mut status = |rows| {
+        h.app.update(cx, |app, cx| app.table.update(cx, |table, _| table.delegate_mut().set_rows(rows)));
+        h.app.read_with(cx, |app, cx| app.status_counts(cx))
+    };
+    let actual = [status(vec![claude.clone()]), status(vec![agy.clone()]), status(vec![claude, agy])];
+    assert_eq!(actual, [
+        format!("1 / 1 sessions · {}", fmt_usd(paid)),
+        "1 / 1 sessions · —".to_string(),
+        format!("2 / 2 sessions · {}*", fmt_usd(paid)),
+    ]);
 }
 
 /// Without an agy root (as on a Mac with Claude and Codex only), nothing of Antigravity shows:

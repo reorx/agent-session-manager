@@ -1321,6 +1321,26 @@ mod tests {
         std::iter::from_fn(|| events.try_recv().ok()).collect()
     }
 
+    /// Nothing reads an agy conversation yet, so the store keeps no favorite of one, however it is
+    /// asked (the UI greys Favorite out): it says why in Antigravity's words and writes nothing.
+    #[test]
+    fn the_store_keeps_no_favorite_of_an_agy_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::keyboard_tests::copy_agy_to(dir.path(), &dir.path().join("agy"));
+        let (mut worker, _claude, events) = scanned_worker(dir.path());
+        let agy = worker.db.list_sessions(&ListFilter { provider: Some(Provider::Agy), ..Default::default() }).unwrap();
+        // one with its transcript log: the copy a favorite would make
+        let id = agy.iter().find(|s| s.file_path.is_some()).expect("an agy conversation with its log").id.clone();
+        for request in [StoreRequest::Favorite(id.clone()), StoreRequest::Unfavorite(id.clone())] {
+            worker.serve(request);
+            let seen = drain(&events);
+            assert!(matches!(&seen[..], [StoreEvent::Failed(m)] if m == crate::model::AGY_UNREADABLE), "{seen:?}");
+        }
+        let kept = std::fs::read_dir(dir.path().join("favorites")).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(kept, 0, "nothing in the favorites folder");
+        assert!(!worker.db.session(&id).unwrap().unwrap().favorite, "not marked a favorite");
+    }
+
     #[test]
     fn a_quiet_scan_that_finds_the_index_busy_is_skipped_without_a_failure() {
         let dir = tempfile::tempdir().unwrap();
