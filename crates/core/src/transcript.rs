@@ -1,6 +1,6 @@
 //! Compact text handoffs separated by XML-style tags.
 //! No index or model call is needed. The GUI can call `read_transcript` off-thread.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 
 use crate::claude::clean::clean_prompt;
 use crate::claude::discover::discover_all;
+use crate::claude::history::{history_sessions, load_history};
 use crate::claude::parse::{Content, parse_content, user_text};
 use crate::claude::paths::{ClaudeDir, expand_user};
 use crate::model::{SessionSummary, TranscriptExport};
@@ -109,16 +110,27 @@ pub fn resolve_transcript(claude: &ClaudeDir, favorites: Option<&ClaudeDir>, inp
     }
 }
 
-/// Claude files matching a prefix, with their project for cross-source lookup errors.
+/// Claude identities matching a prefix, with their project for cross-source lookup errors.
 pub fn claude_transcript_candidates(claude: &ClaudeDir, favorites: &ClaudeDir, prefix: &str) -> Result<Vec<SessionSummary>> {
-    Ok(discover_all(claude, Some(favorites))?.sessions.into_iter()
+    let mut rows: Vec<_> = discover_all(claude, Some(favorites))?.sessions.into_iter()
         .filter(|file| file.session_id.starts_with(prefix))
         .map(|file| {
             let mut row = SessionSummary::transcript(&file.session_id, &file.encoded_dir, &file.path);
             row.project_path = first_cwd(&file.path).unwrap_or_default();
             row.updated_at = file.mtime_ms;
             row
-        }).collect())
+        }).collect();
+    let recorded: HashSet<_> = rows.iter().map(|s| s.id.native()).collect();
+    let mut only_history = HashMap::new();
+    let cache = claude.paste_cache_dir();
+    for (project, mut history) in load_history(&claude.history_file())? {
+        history.retain(|r| r.session_id.as_deref().is_some_and(|id| id.starts_with(prefix) && !recorded.contains(id)));
+        for row in history_sessions(&project, &history, &cache) {
+            only_history.insert(row.id.clone(), row);
+        }
+    }
+    rows.extend(only_history.into_values());
+    Ok(rows)
 }
 
 fn first_cwd(path: &Path) -> Result<Option<String>> {

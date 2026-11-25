@@ -543,9 +543,14 @@ tool kind, `--days` with `--since`, `--since` later than `--until`.
 For example, `asm session --provider codex 019a --json`. A Codex card uses the
 Codex resume rules. Its `transcript` path, when present, points to the rollout
 or snapshot and can be passed to `asm transcript`. A thread may have readable
-history without a rollout. Unknown Codex token fields are `null`. With an
-unknown cache split, `tokens.input` is total input and the cache fields and
-hit rate are `null`. `client_total_tokens` is the optional state-database
+history without a rollout. Codex token totals are `null` when there are no
+counted responses or any counted response lacks the field. An explicit zero counts as a value.
+With an unknown input cache split, `tokens.input` is total input (when known),
+and the cache fields and hit rate are `null`. Text uses `—` for unknown token
+values and dates. Tool counts come from the thread's own history or snapshot
+and use search's tool names. An unreadable history gives `tools: null` (`—`
+in text), while readable history without tools gives `{}` (`0 calls`). The
+model list includes models from the counted responses. `client_total_tokens` is the optional state-database
 counter. `cost_coverage` gives the estimate and counts of complete, partial
 and unknown response costs. Text adds `*` to a positive partial estimate.
 
@@ -867,7 +872,16 @@ database or a saved snapshot. An exact saved ID takes precedence over the live
 copy. If that history cannot be read, the command exits 1
 and reports why. The command needs no ASM index, including for prefix resolution.
 The default treats an existing file without a Codex header or package manifest
-as a Claude transcript. Claude-only ID lookup keeps its legacy diagnostics.
+as a Claude transcript. Source-aware ID lookup includes identities that only
+have input history. If the selected Claude session has no record file, export
+exits 1 with that reason. Default Claude-only ID lookup keeps its legacy diagnostics.
+
+For a Codex search hit with `turn: null`, use `--grep` without `--turns`
+(add `--tools` for a tool hit). Automatic content before the first numbered
+turn appears in an `<automatic>` section with no user prompt. That section
+can count toward `matched` or `context`, while `turns` counts only numbered
+turns. A plain `--outline` lists numbered turns, and `--outline --grep` can
+also show an `auto` line for the section.
 
 Export a session's transcript as compact text with XML-style tags, whole or in part. Without
 reading options the output is the full export, unchanged: each turn's prompt, a one-line summary
@@ -971,7 +985,7 @@ searches. So, unlike the full export:
   prompt and one skipped line. `--turns` without `--grep` shows whole turns.
 - A blank line follows `</user>` and the last element of each turn; the elements inside a turn
   follow each other without one.
-- Turns not kept are left out without a trace; text before the first prompt is never shown.
+- Sections outside the selection are omitted. Claude text before the first prompt is omitted.
 
 ```
 <transcript session_id="3c7e91a2-58d4-4b6f-a0e3-9f12c4d6b875" turns="21">

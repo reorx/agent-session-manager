@@ -361,7 +361,7 @@ fn check_content_files(path: &Path, manifest: &Manifest, needs_body: bool) -> Re
 }
 
 /// A legacy Claude-only favorites root may have an unrelated ordinary file named `codex`.
-pub(crate) fn discover_for_migration(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn discover_legacy_compatible(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     if root.join("codex").symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
         return Ok(Vec::new());
     }

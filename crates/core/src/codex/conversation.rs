@@ -27,7 +27,7 @@ use crate::transcript::{TranscriptOptions, reading::Reader};
 
 /// Read the conversation of `view`, its hits of `matcher` marked.
 pub fn read_conversation(dir: &CodexDir, view: &HistoryView, matcher: Option<&Matcher>) -> Result<Conversation, Unreadable> {
-    Ok(conversation_of(&read_all(dir, view)?, matcher))
+    Ok(conversation_of(&read_history(dir, view, true)?, matcher))
 }
 
 /// Read the same cards, restricting marks to text accepted by the caller's search options.
@@ -35,12 +35,24 @@ pub fn read_conversation(dir: &CodexDir, view: &HistoryView, matcher: Option<&Ma
 pub fn read_conversation_scoped(
     dir: &CodexDir, view: &HistoryView, matcher: &Matcher, accepts: &dyn Fn(MatchRole, &str, &str) -> bool,
 ) -> Result<Conversation, Unreadable> {
-    Ok(build_conversation(&read_all(dir, view)?, Marks { matcher: Some(matcher), accepts: Some(accepts) }))
+    Ok(build_conversation(&read_history(dir, view, true)?, Marks { matcher: Some(matcher), accepts: Some(accepts) }))
 }
 
 /// The compact export of `view` (`transcript::read_transcript`'s format).
 pub fn read_transcript(dir: &CodexDir, view: &HistoryView) -> Result<TranscriptExport, Unreadable> {
-    Ok(transcript_of(&view.thread, &read_all(dir, view)?))
+    Ok(transcript_of(&view.thread, &read_history(dir, view, true)?))
+}
+
+/// Tools recorded in this thread's own history, excluding the inherited prefix of a fork.
+pub fn tool_counts(dir: &CodexDir, view: &HistoryView) -> Result<BTreeMap<String, u32>, Unreadable> {
+    let read = read_history(dir, view, false)?;
+    let mut counts = BTreeMap::new();
+    for item in &read.own().items {
+        if let Item::Tool(tool) = Item::parse(item) {
+            *counts.entry(tool.name).or_default() += 1;
+        }
+    }
+    Ok(counts)
 }
 
 /// The same numbered conversation as the details and search, with the CLI's reading options.
@@ -48,7 +60,7 @@ pub fn read_transcript_with(dir: &CodexDir, view: &HistoryView, opts: &Transcrip
     if opts.is_full() {
         return Ok(read_transcript(dir, view)?);
     }
-    let assembled = assemble(&read_all(dir, view)?);
+    let assembled = assemble(&read_history(dir, view, true)?);
     let mut reader = Reader::new(opts);
     for entry in assembled.entries {
         let card = match entry {
@@ -66,6 +78,8 @@ pub fn read_transcript_with(dir: &CodexDir, view: &HistoryView, opts: &Transcrip
                 _ => None,
             }).collect();
             reader.start(card.ts, card.prompt, media);
+        } else if !card.steps.is_empty() || card.reply.is_some() {
+            reader.start_automatic(card.ts);
         }
         for step in card.steps {
             match step.kind {
@@ -83,7 +97,7 @@ pub fn read_transcript_with(dir: &CodexDir, view: &HistoryView, opts: &Transcrip
 
 /// A range of numbered turns from the same sequence as the full export.
 pub fn read_transcript_turns(dir: &CodexDir, view: &HistoryView, range: crate::transcript::TurnRange) -> anyhow::Result<TranscriptExport> {
-    let read = read_all(dir, view)?;
+    let read = read_history(dir, view, true)?;
     let assembled = assemble(&read);
     let total = assembled.entries.iter().filter_map(|entry| match entry {
         Entry::Card(card) => card.number,
@@ -96,13 +110,13 @@ pub fn read_transcript_turns(dir: &CodexDir, view: &HistoryView, range: crate::t
     Ok(render_transcript(&view.thread, assembled, Some(range)))
 }
 
-/// Every item of `view`, or why it cannot be read.
-fn read_all(dir: &CodexDir, view: &HistoryView) -> Result<ThreadRead, Unreadable> {
+/// The thread's history (and its ancestor prefix when requested), or why it cannot be read.
+fn read_history(dir: &CodexDir, view: &HistoryView, ancestors: bool) -> Result<ThreadRead, Unreadable> {
     if view.snapshot.is_some() {
         return super::snapshot::read(view).map_err(super::snapshot::unreadable);
     }
     let db = open_history(dir)?;
-    db.read_view(view, ItemFilter::default(), true).map_err(unavailable)?.ok_or(Unreadable::Gone)
+    db.read_view(view, ItemFilter::default(), ancestors).map_err(unavailable)?.ok_or(Unreadable::Gone)
 }
 
 /// The Codex home's thread history database, of a layout this version reads; or why not (also

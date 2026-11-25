@@ -100,7 +100,7 @@ impl App {
             if let Some((form, meta)) = transcript_header(&path)? {
                 check_source(provider, Provider::Codex)?;
                 let id = meta.id.clone().filter(|s| !s.is_empty()).context("Codex rollout header has no thread ID")?;
-                let rows = codex_transcript_candidates(&self.codex, favorites, &id, Some((&path, form, meta)))?;
+                let (_, rows) = codex_transcript_candidates(&self.codex, favorites, &id, Some((&path, form, meta)))?;
                 return self.codex_export(&resolve_id(&id, rows, true)?, opts);
             }
             check_source(provider, Provider::Claude)?;
@@ -113,12 +113,12 @@ impl App {
         if input.is_empty() {
             bail!("transcript ID must not be empty");
         }
-        let mut rows = if provider != Some(Provider::Claude) {
+        let (has_codex, mut rows) = if provider != Some(Provider::Claude) {
             codex_transcript_candidates(&self.codex, favorites, input, None)?
         } else {
-            Vec::new()
+            (false, Vec::new())
         };
-        if provider.is_none() && rows.is_empty() {
+        if provider.is_none() && !has_codex {
             // The Claude-only ID lookup keeps its original errors and discovery order.
             return claude_export(&resolve_transcript(&self.claude, Some(&claude_favorites), input)?, opts);
         }
@@ -127,7 +127,12 @@ impl App {
         }
         let row = resolve_id(input, rows, true)?;
         match row.id.provider() {
-            Provider::Claude => claude_export(row.file_path.as_deref().expect("Claude transcript path"), opts),
+            Provider::Claude => {
+                let path = row.file_path.as_deref().with_context(|| {
+                    format!("Claude session '{}' has no transcript (history-only sessions cannot be exported)", row.id.native())
+                })?;
+                claude_export(path, opts)
+            }
             Provider::Codex => self.codex_export(&row, opts),
         }
     }

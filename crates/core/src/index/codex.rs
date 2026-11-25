@@ -545,12 +545,15 @@ fn read_state_db(db_dir: &Path) -> Result<StateRead> {
 }
 
 /// Resolve a native ID/prefix using the Codex home and published favorites, without an ASM
-/// index or ledger. An explicitly supplied rollout can live outside that home.
+/// index or ledger. Also report whether any Codex identity exists, even off-prefix.
+/// An explicitly supplied rollout can live outside that home.
 pub fn codex_transcript_candidates(
     dir: &CodexDir, favorites: &Path, prefix: &str, rollout: Option<(&Path, RolloutForm, SessionMeta)>,
-) -> Result<Vec<SessionSummary>> {
+) -> Result<(bool, Vec<SessionSummary>)> {
     let mut matches = HashMap::new();
-    for (id, path) in snapshot::discover(favorites)? {
+    let snapshots = snapshot::discover_legacy_compatible(favorites)?;
+    let has_snapshots = !snapshots.is_empty();
+    for (id, path) in snapshots {
         if id.starts_with(prefix) {
             let row = match snapshot::manifest(&path, &id) {
                 Ok(manifest) => manifest.into_row(path),
@@ -565,10 +568,10 @@ pub fn codex_transcript_candidates(
         }
     }
     if matches.contains_key(prefix) {
-        return Ok(matches.into_values().collect());
+        return Ok((true, matches.into_values().collect()));
     }
     if !dir.root().is_dir() && !dir.db_dir().0.is_dir() && rollout.is_none() {
-        return Ok(matches.into_values().collect());
+        return Ok((has_snapshots, matches.into_values().collect()));
     }
     let history = HistoryDb::open(dir).ok().flatten();
     let inputs = Inputs {
@@ -585,12 +588,13 @@ pub fn codex_transcript_candidates(
     let state = read_state_db(&db_dir).unwrap_or_default();
     let by_id: HashMap<&str, &StateThread> = state.threads.iter().map(|t| (t.id.as_str(), t)).collect();
     let parents: HashMap<&str, &str> = state.edges.iter().map(|(parent, child)| (child.as_str(), parent.as_str())).collect();
-    let ids: BTreeSet<&str> = by_id.keys().copied()
+    let mut known_ids = by_id.keys().copied()
         .chain(inputs.files.ids())
         .chain(inputs.prompts.iter().flat_map(|p| p.keys().map(String::as_str)))
         .chain(inputs.history_db.iter().flat_map(|p| p.iter().map(String::as_str)))
-        .chain(rollout.is_some().then_some(prefix))
-        .filter(|id| id.starts_with(prefix)).collect();
+        .chain(rollout.is_some().then_some(prefix)).peekable();
+    let has_codex = has_snapshots || known_ids.peek().is_some();
+    let ids: BTreeSet<&str> = known_ids.filter(|id| id.starts_with(prefix)).collect();
     let exact = ids.contains(prefix);
     let mut pending: Vec<String> = ids.into_iter()
         .filter(|id| !exact || *id == prefix).map(str::to_string).collect();
@@ -629,7 +633,7 @@ pub fn codex_transcript_candidates(
     for row in rows.into_iter().filter(|s| s.id.native().starts_with(prefix)) {
         matches.entry(row.id.native().to_string()).or_insert(row);
     }
-    Ok(matches.into_values().collect())
+    Ok((has_codex, matches.into_values().collect()))
 }
 
 /// The rows of the state database's threads, then of the threads only `history.jsonl` has.

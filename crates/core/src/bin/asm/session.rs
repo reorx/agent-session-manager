@@ -1,14 +1,16 @@
 //! `session`: one session's card, for agents: what it was about, where it ran, how big it got,
 //! and how to resume it.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
 
 use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::model_catalog::ModelCatalog;
+use agent_session_core::codex::conversation;
 use agent_session_core::cost::session_model;
 use agent_session_core::format::{fmt_datetime, fmt_tokens, fmt_usd};
-use agent_session_core::model::{Provider, SessionSummary};
+use agent_session_core::model::{CodexCall, CodexTokens, Provider, SessionSummary};
 use agent_session_core::pricing::context_window;
 use agent_session_core::search::sessions::{last_prompt, turn_count};
 use agent_session_core::session::{SessionKind, files_touched};
@@ -49,6 +51,8 @@ struct Card {
     /// Context window of the model of the last main-thread call.
     window: Option<u64>,
     favorite_copy: bool,
+    codex_tokens: Option<CodexCardTokens>,
+    codex_tools: Option<BTreeMap<String, u32>>,
 }
 
 impl App {
@@ -82,6 +86,8 @@ impl App {
             } else {
                 favorite_copy_only(&s, &self.claude)
             },
+            codex_tokens: if codex { Some(CodexCardTokens::from_calls(&db.codex_counted_calls(&s.id)?)) } else { None },
+            codex_tools: s.history_view().and_then(|view| conversation::tool_counts(&self.codex, &view).ok()),
         };
         match args.json {
             true => {
@@ -107,12 +113,12 @@ impl App {
             ("kind", SessionKind::of(s).as_str().into()),
             ("favorite", if s.favorite { "yes" } else { "no" }.into()),
             ("started", s.started_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)))),
-            ("updated", fmt_datetime(Some(s.updated_at))),
+            ("updated", updated_at(s).map_or(NONE.into(), |ms| fmt_datetime(Some(ms)))),
             ("turns", format!("{} ({})", card.turns, plural(s.user_msg_count as usize, "prompt", "prompts"))),
-            ("tools", tools_text(s)),
+            ("tools", tools_text(s, card)),
             ("files", files_text(s)),
             ("cost", cost_text(s)),
-            ("tokens", tokens_text(s)),
+            ("tokens", card.codex_tokens.as_ref().map_or_else(|| tokens_text(s), CodexCardTokens::text)),
             ("context", context_text(s, card.window)),
             ("models", models_text(s)),
             ("subagents", s.subagent_count.to_string()),
@@ -137,10 +143,9 @@ impl App {
     }
 
     fn card_json(&self, s: &SessionSummary, card: &Card, scope: SourceScope) -> Value {
-        let mut tools = Map::new();
-        for (name, n) in tools_by_use(s) {
-            tools.insert(name.to_string(), n.into());
-        }
+        let tools = tools_by_use(s, card).map(|tools| {
+            tools.into_iter().map(|(name, count)| (name.to_string(), count.into())).collect::<Map<_, _>>()
+        });
         let mut value = json!({
             "session_id": s.id.native(),
             "title": title(s),
@@ -153,14 +158,14 @@ impl App {
             "kind": SessionKind::of(s).as_str(),
             "favorite": s.favorite,
             "started_at": s.started_at.and_then(rfc3339),
-            "updated_at": rfc3339(s.updated_at),
+            "updated_at": updated_at(s).and_then(rfc3339),
             "turns": card.turns,
             "prompts": s.user_msg_count,
             "tools": tools,
             "files": files_touched(s),
             "cost_usd": s.cost_usd,
             "recorded_cost_usd": s.total_cost_usd,
-            "tokens": tokens_json(s),
+            "tokens": card.codex_tokens.as_ref().map_or_else(|| tokens_json(s), CodexCardTokens::json),
             "context": { "last": s.context_tokens, "peak": s.context_peak, "window": card.window },
             "main_model": session_model(s),
             "models": models(s),
@@ -183,33 +188,89 @@ fn transcript_bytes(s: &SessionSummary) -> Option<u64> {
     s.file_size.filter(|_| !s.history_only() && s.locator().snapshot().is_none())
 }
 
+fn updated_at(s: &SessionSummary) -> Option<i64> {
+    (s.id.provider() == Provider::Claude || s.updated_at > 0).then_some(s.updated_at)
+}
+
 fn tokens_json(s: &SessionSummary) -> Value {
-    let known = s.id.provider() == Provider::Claude || s.codex_usage.is_some();
-    let split = known && tokens_split(s);
     json!({
-        "input": known.then(|| if split { s.tokens_in } else { s.input_tokens_total() }),
-        "output": known.then_some(s.tokens_out),
-        "cache_read": split.then_some(s.tokens_cache_read),
-        "cache_write": split.then_some(s.tokens_cache_write),
-        "hit_rate": split.then(|| s.cache_hit_ratio()).flatten(),
+        "input": s.tokens_in,
+        "output": s.tokens_out,
+        "cache_read": s.tokens_cache_read,
+        "cache_write": s.tokens_cache_write,
+        "hit_rate": s.cache_hit_ratio(),
     })
 }
 
-fn tokens_split(s: &SessionSummary) -> bool {
-    s.codex_usage.as_ref().is_none_or(|u| u.models.iter().all(|m| m.totals.unsplit == 0))
+/// Totals whose components were reported by every counted Codex response.
+#[derive(Default)]
+struct CodexCardTokens {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    input_total: Option<u64>,
+    input_split: bool,
+}
+
+impl CodexCardTokens {
+    fn from_calls(calls: &[CodexCall]) -> Self {
+        if calls.is_empty() {
+            return Self::default();
+        }
+        let sum = |field: fn(&CodexTokens) -> Option<u64>| {
+            calls.iter().try_fold(0_u64, |total, call| total.checked_add(field(&call.tokens)?))
+        };
+        let input_split = calls.iter().all(|call| call.tokens.input_splits());
+        let input_total = sum(|t| t.input);
+        Self {
+            input: if input_split { sum(CodexTokens::normal_input) } else { input_total },
+            output: sum(|t| t.output),
+            cache_read: if input_split { sum(|t| t.cached) } else { None },
+            cache_write: if input_split { sum(|t| t.cache_write) } else { None },
+            input_total,
+            input_split,
+        }
+    }
+
+    fn json(&self) -> Value {
+        let hit_rate = self.cache_read.zip(self.input_total.filter(|n| *n > 0)).map(|(read, total)| read as f64 / total as f64);
+        json!({ "input": self.input, "output": self.output, "cache_read": self.cache_read, "cache_write": self.cache_write, "hit_rate": hit_rate })
+    }
+
+    fn text(&self) -> String {
+        let tokens = |n: Option<u64>| n.map_or_else(|| NONE.into(), fmt_tokens);
+        if self.input.is_none() && self.output.is_none() && self.cache_read.is_none() && self.cache_write.is_none() {
+            return NONE.into();
+        }
+        if !self.input_split {
+            return format!("input total {} · out {} · cache split {NONE}", tokens(self.input), tokens(self.output));
+        }
+        let mut text = format!("in {} · out {} · cache read {} · cache write {}",
+            tokens(self.input), tokens(self.output), tokens(self.cache_read), tokens(self.cache_write));
+        if let Some((read, total)) = self.cache_read.zip(self.input_total.filter(|n| *n > 0)) {
+            let pm = (u128::from(read) * 1000 / u128::from(total)) as u64;
+            text.push_str(&format!(" · hit {}", crate::agent::percent_text(pm)));
+        }
+        text
+    }
 }
 
 /// Calls per tool, most used first, then by name.
-fn tools_by_use(s: &SessionSummary) -> Vec<(&str, u32)> {
-    let mut tools: Vec<(&str, u32)> = s.tool_counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+fn tools_by_use<'a>(s: &'a SessionSummary, card: &'a Card) -> Option<Vec<(&'a str, u32)>> {
+    let counts = match s.id.provider() {
+        Provider::Claude => &s.tool_counts,
+        Provider::Codex => card.codex_tools.as_ref()?,
+    };
+    let mut tools: Vec<_> = counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    tools
+    Some(tools)
 }
 
-fn tools_text(s: &SessionSummary) -> String {
-    let tools = tools_by_use(s);
+fn tools_text(s: &SessionSummary, card: &Card) -> String {
+    let Some(tools) = tools_by_use(s, card) else { return NONE.into() };
     if tools.is_empty() {
-        return NONE.into();
+        return if s.id.provider() == Provider::Codex { "0 calls" } else { NONE }.into();
     }
     let named: Vec<String> = tools.iter().take(TOOLS_SHOWN).map(|(name, n)| format!("{name} {n}")).collect();
     let mut text = named.join(" · ");
@@ -242,9 +303,6 @@ fn cost_text(s: &SessionSummary) -> String {
 /// Cache reads over all input, per mille rounded down, as the app's detail panel.
 fn tokens_text(s: &SessionSummary) -> String {
     let total = s.input_tokens_total();
-    if !tokens_split(s) {
-        return format!("input total {} · out {} · cache split {}", fmt_tokens(total), fmt_tokens(s.tokens_out), NONE);
-    }
     if total == 0 && s.tokens_out == 0 {
         return NONE.into();
     }
@@ -282,6 +340,9 @@ fn context_text(s: &SessionSummary, window: Option<u64>) -> String {
 fn models(s: &SessionSummary) -> Vec<String> {
     let mut models: Vec<String> = s.models.iter().cloned().collect();
     models.extend(s.model_usage.iter().map(|u| u.model.clone()));
+    if let Some(usage) = &s.codex_usage {
+        models.extend(usage.models.iter().filter_map(|u| u.model.clone()));
+    }
     models.sort();
     models.dedup();
     models

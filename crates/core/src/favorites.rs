@@ -151,7 +151,7 @@ pub fn migrate_with_commit(old: &Path, new: &Path, claude: &ClaudeDir, commit: i
         if existing.contains(&f.session_id) { report.skipped += 1; continue; }
         planned.push((f.path, transcript(new, &f.encoded_dir, &f.session_id)?, Provider::Claude));
     }
-    for (id, path) in crate::codex::snapshot::discover_for_migration(old)? {
+    for (id, path) in crate::codex::snapshot::discover_legacy_compatible(old)? {
         let target = new.join("codex").join(&id);
         if crate::codex::snapshot::path_exists(&target).with_context(|| format!("inspect migration destination {}", target.display()))? {
             crate::codex::snapshot::validate_duplicate(&path, &target, &id)

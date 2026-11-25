@@ -10,6 +10,20 @@
 - 兼容性处理保留 Claude-only 的 JSON 字段顺序、旧 ID 查找与错误输出，Codex 和显式来源选项启用新字段。帮助和参数错误可多显示新选项。
 - 协调者负责审阅、C2 新会话 skill 验收、C3 性能及实机验收。下一个开发任务负责用量、管理命令和 skill / README。
 
+## 协调者摘要（cdx-p4-cli-find-r1）
+
+- 本提交修复 1d77981 的 F1–F7。`r1/red.log` 记录 8 个新增用例在修复前失败。
+- F1 让仅输入历史的 Claude 身份参与歧义。`transcript_counts_history_only_claude_in_exact_and_prefix_ambiguities` 覆盖同一完整 ID 和不同 ID 的同前缀。
+- F2 让回复和工具的 `turn: null` 命中可在 `<automatic>` 段读到。`codex_transcript_grep_reads_hits_before_any_numbered_turn` 也核对编号回合从 1 开始。
+- F3 恢复旧收藏根有普通 `codex` 文件时的 Claude 导出。见 `transcript_ignores_a_legacy_codex_file_in_claude_favorites_root`。
+- F4 将缺 token 和缺更新时间显示为 `null` / `—`，保留实际零值。见 `codex_session_tokens_preserve_unknown_zero_and_incomplete_sums`、`codex_session_uses_null_for_an_unknown_update_date`。
+- F5 从历史库或快照统计工具，区分零调用与历史不可读。见 `codex_session_counts_tools_from_history_and_saved_history`。
+- F6 将响应模型合入会话卡列表。`codex_session_lists_state_and_counted_response_models` 也核对主模型与搜索过滤一致。
+- F7 在混合根复用歧义和缺失诊断。`transcript_uses_source_aware_lookup_errors_in_mixed_homes` 覆盖没有 Codex 候选的情况。
+- `make test` 1,051 通过、19 忽略、0 失败，`spec.rs` 三项通过。证据目录为 `tmp/2026-11-23-codex-integration/cdx-p4-cli-find/r1/`。
+- 冻结数据的 Python parity 21 项逐字通过。仅 Claude 时与 `0519ecb` 对照 82 条命令，归一化耗时和隔离路径后全部一致。混合数据复验了两个来源的回合导出及 F1、F2、F5–F7。
+- 桌面实机和 C3 性能仍由协调者另行安排。
+
 ## 概要
 
 P3 已提供两种来源的会话索引、Codex 历史读取、快照和用量。本次先更新 `cli.md`，再写 CLI 行为测试。四个命令共用来源约定，搜索中的文件扫描和历史库扫描共用逐会话计数、片段排序和限额。Codex 的搜索命中用投影位置和回合号，阅读由 P2 的对话组装器及共用的选择性导出器完成。
@@ -78,7 +92,8 @@ P3 已提供两种来源的会话索引、Codex 历史读取、快照和用量�
 
 - `bin/asm/main.rs` 的 `Global::codex_dir` 和 `App::codex` 已解析根目录。`--codex-dir` 覆盖 `ASM_CODEX_DIR`，`CODEX_SQLITE_HOME` 和 Codex `config.toml` 的 SQLite home 规则照常生效。
 - 在子命令参数里 flatten `agent::ProviderArgs`。索引命令通过 `source.scope(&db)` 得到 `SourceScope` 的 `provider` 和 `show_provider`，`scope.excluded(include_self)` 返回按来源过滤的 `Vec<SessionId>`。`agent::excluded_session` 保留 Claude-only 兼容用法。
-- 先按来源筛选候选，再把原始 ID 或前缀交给 `agent::resolve_id`。`LookupError` 处理歧义和缺失，`App::fail_as_json` 把错误转为规范的 JSON 并保留退出码。纯读取可用 `transcript` 的 index-free 发现。
+- 先按来源筛选候选，再把原始 ID 或前缀交给 `agent::resolve_id`。身份解析涵盖仅输入历史的会话，读取能力在选中身份后判断。`LookupError` 处理歧义和缺失，`App::fail_as_json` 把错误转为规范的 JSON 并保留退出码。`index::codex_transcript_candidates` 返回 `(是否发现任何 Codex 身份, 匹配候选)`，默认的 index-free `transcript` 用它保留纯 Claude 的诊断。
+- 会话卡通过 `Db::codex_counted_calls` 读计入的逐响应事实，保留缺失桶与显式零值的区别。`CodexTotals` 的数值列不携带每一桶的完整性，不能据此判断整条会话的响应是否都报告了该字段。
 - 按原有位置写 `"session_id": s.id.native()` 来维持 JSON 字段顺序，再通过 `SourceScope::json_provider` 追加来源。`SourceScope::json_meta` 可追加来源过滤和本次实际排除的 ID，旧 `meta.excluded_session` 仍保留。恢复提示调用 `App::resume` 或 `App::resume_text`。
 
 ## 交给协调者
@@ -91,3 +106,19 @@ P3 已提供两种来源的会话索引、Codex 历史读取、快照和用量�
 - 按 P4 命令契约实现。[CLI 与 Python 行为合同](../plans/2026-11-23-codex-integration/cli-parity.md)
 - 补充本次读取行为。[Codex 会话数据格式](../docs/codex-session-data-format.md)
 - 复用 P2 的会话级搜索、Codex 对话组装与快照读取。[P2 搜索](2026-11-24-cdx-p2-search.md) [P2 读取](2026-11-24-cdx-p2-reader.md) [P2 收藏](2026-11-24-cdx-p2-fav.md)
+
+## 返工 r1（新 agent 接手）
+
+`transcript` 按 ID 读取时，来源感知路径用 Claude transcript、收藏文件以及 `history_sessions` 建候选。已找到的文件优先于同 ID 输入历史。Codex 发现同时返回是否有任何线程或快照，以便默认查询在混合根下统一报告歧义和缺失，在纯 Claude 根保留原诊断。旧收藏根的普通 `codex` 文件走已有迁移容错。只有确定最终身份、读到正文后才创建 `-o` 文件。
+
+选择性 Codex 阅读把首个编号回合之前的内容聚为一个自动段。`--grep` 对它使用原有的命中、邻近项、工具和上下文处理。自动段可计入 `matched` 或 `context`。纯 `--outline` 和 `--turns` 沿用编号回合，全文导出沿用原格式。
+
+Codex 会话卡对逐响应的输入和输出独立求完整总和。输入拆分只需每个响应的输入、缓存读写齐备且相加有效。缺输入或缺输出的桶在 JSON 中为 `null`，文本为 `—`。复查会话卡数字时发现 Codex 的 `updated_at=0` 是未知日期，也改成 `null` / `—`。`turns`、`prompts` 和 `subagents` 是现有索引计数。工具统计按线程自己的条目计算，fork 的祖先不算作该线程执行的工具。调用计价与账本继续用已有口径。
+
+`cargo test -p agent-session-core --test cli_find` 的初次运行保存在 `r1/red.log`，首次修复后的 17 项通过保存在 `r1/green.log`。`r1/make-test.log` 记录全量，`r1/spec.log` 记录独立的 `cargo test -p agent-session-core --bin asm spec::`。全量之后仅加强 F1 的前缀测试，让两个不同的原始 ID 共享前缀，17 项单独重跑通过，见 `r1/cli-find-final.log`。
+
+旧命令的 Python parity 用 release 二进制和冻结 Claude 副本，通过 `scripts/compare-with-python.sh` 跑了 `make parity` 的 21 项逐字对照，见 `r1/parity.log`。Claude-only 对照从 `git archive 0519ecb` 构建独立 release，两份二进制分别从空索引开始。沿用原 81 组命令，加测旧收藏根的 F3 布局。58 组原样一致，归一化耗时和各自绝对路径后 82 组的 stdout、stderr 和退出码均一致，共对照 1,158,326 字节，见 `r1/claude-diff.log`。
+
+混合验证共查到 466 条 `worktree` 命中、44 个双来源项目。Claude 的第 2 回合与 Codex 的第 22 回合均导出了包含搜索词的整段。F1 在 Claude 副本补了两条仅输入历史项，完整 ID 和不同 ID 共用的前缀在 `session` 与 `transcript` 中各返回两个候选，歧义时没有创建 `-o` 文件。F2 在审阅的自动线程中复现一条 `turn: null` 命中，`transcript --grep` 从自动段导出原句。F5 的会话卡和历史库均计出 18 条命令，F6 的会话卡列出 `gpt-6-astra` 与 `gpt-6.1-sol`。F7 检查了混合根中的纯 Claude 候选歧义和缺失提示，见 `r1/frozen-smoke.log`。
+
+已清理本轮两源副本、对照构建目录和临时索引，证据目录保留日志、脚本及 Python parity 对照文本。冻结原件和真实索引均留在原处。

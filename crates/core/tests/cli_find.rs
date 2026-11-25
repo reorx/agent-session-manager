@@ -221,6 +221,189 @@ fn session_resolves_exact_ids_and_reports_cross_source_prefix_and_id_ambiguity()
 }
 
 #[test]
+fn transcript_counts_history_only_claude_in_exact_and_prefix_ambiguities() {
+    let project = "/claude/history-only";
+    for (id, claude_id) in [(THREAD, THREAD), ("019a0041-", "019a0041-c0de-7000-8000-000000000099")] {
+        let f = Fixture::new();
+        let row = json!({"sessionId": claude_id, "project": project, "display": "remember this", "timestamp": 1790000000000_i64});
+        let path = f.sb.claude.history_file();
+        let before = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{before}\n{row}\n")).unwrap();
+        let target = f.sb.tmp.path().join("new.txt");
+        let (out, err) = checked(f.asm().args(["transcript", id, "-o"]).arg(&target).output().unwrap(), 1);
+        assert!(out.is_empty() && !target.exists());
+        assert!(err.contains(&format!("claude  {claude_id}  {project}")), "{err}");
+        assert!(err.contains(&format!("codex  {THREAD}")), "{err}");
+        let (out, err) = checked(f.run(&["transcript", id, "--provider", "claude"]), 1);
+        assert!(out.is_empty() && err.contains("history-only") && err.contains("cannot be exported"), "{err}");
+        assert!(checked(f.run(&["transcript", id, "--provider", "codex", "--turns", "1"]), 0).0.contains("Fix the 解析器 bug"));
+        assert!(!f.sb.db_path().exists());
+        let card = result(f.run(&["session", id, "--json"]), 1);
+        assert_eq!(card["error"]["code"], "ambiguous");
+        let mut ids = identities(&card["error"]["candidates"]);
+        ids.sort_unstable();
+        assert_eq!(ids, [("claude", claude_id), ("codex", THREAD)]);
+    }
+}
+
+#[test]
+fn codex_transcript_grep_reads_hits_before_any_numbered_turn() {
+    for all_automatic in [true, false] {
+        let f = Fixture::new();
+        let history = rusqlite::Connection::open(f.codex.root().join("thread_history_1.sqlite")).unwrap();
+        let keep = if all_automatic { "" } else { " AND item_id = 'u1'" };
+        history.execute(&format!("DELETE FROM thread_items WHERE thread_id = ?1 AND item_type = 'userMessage'{keep}"), [THREAD]).unwrap();
+        drop(history);
+        for (term, kind, role) in [("Fixed the 解析器 bug", "reply", "reply"), ("src/parser.rs:10", "tool-output", "tool_output")] {
+            let v = result(f.run(&["search", term, "--in", kind, "--provider", "codex", "-d", "0", "--json"]), 0);
+            let hit = v["results"].as_array().unwrap().iter().find(|s| s["session_id"] == THREAD).unwrap();
+            assert!(hit["hits"][role].as_u64().unwrap() > 0);
+            assert_eq!(hit["snippets"][0]["turn"], Value::Null);
+            let turns = if all_automatic { 0 } else { 7 };
+            assert_eq!(hit["turns"], turns);
+            let mut args = vec!["transcript", THREAD, "--provider", "codex", "--grep", term];
+            if kind == "tool-output" {
+                let (hidden, note) = checked(f.run(&args), 0);
+                assert!(hidden.contains("matched=\"0\"") && note.contains("only in tool calls"), "{hidden}\n{note}");
+                args.push("--tools");
+            }
+            let (body, _) = checked(f.run(&args), 0);
+            assert!(body.contains(&format!("turns=\"{turns}\" matched=\"1\"")), "{body}");
+            assert!(body.contains("<automatic") && body.contains("</automatic>") && body.contains(term), "{body}");
+            assert!(!body.contains("<user"), "{body}");
+            args.push("--outline");
+            assert!(checked(f.run(&args), 0).0.lines().any(|line| line.trim_start().starts_with("auto ")));
+        }
+        if !all_automatic {
+            let (body, _) = checked(f.run(&["transcript", THREAD, "--provider", "codex", "--turns", "1"]), 0);
+            assert!(body.contains("turn=\"1\"") && body.contains("run the tests") && !body.contains("<automatic"), "{body}");
+        }
+        let (outline, _) = checked(f.run(&["transcript", THREAD, "--provider", "codex", "--outline"]), 0);
+        assert_eq!(outline.lines().skip(1).count(), if all_automatic { 0 } else { 7 });
+    }
+}
+
+fn append_usage(f: &Fixture, id: &str, usage: Value) {
+    use std::io::Write;
+    let record = json!({"type":"token_usage_record", "payload":{"thread_id":THREAD, "response_id":id, "usage":usage}});
+    writeln!(fs::OpenOptions::new().append(true).open(f.rollout()).unwrap(), "{record}").unwrap();
+}
+
+#[test]
+fn codex_session_tokens_preserve_unknown_zero_and_incomplete_sums() {
+    for output in [Value::Null, json!(0)] {
+        let f = Fixture::new();
+        let mut usage = json!({"input_tokens":100, "cached_input_tokens":25, "cache_write_input_tokens":0});
+        if !output.is_null() {
+            usage["output_tokens"] = output.clone();
+        }
+        append_usage(&f, "first", usage);
+        let args = ["session", THREAD, "--provider", "codex"];
+        let read = || result(f.asm().args(args).arg("--json").output().unwrap(), 0);
+        let assert_tokens = |tokens: &Value, output: &Value| {
+            assert_eq!(tokens, &json!({"input":75, "output":output, "cache_read":25, "cache_write":0, "hit_rate":0.25}));
+        };
+        let card = read();
+        assert_eq!(card["session"]["tokens"]["output"], output);
+        assert_tokens(&card["session"]["tokens"], &output);
+        let (text, _) = checked(f.run(&args), 0);
+        let expected = if output.is_null() { "out —" } else { "out 0" };
+        assert!(text.lines().any(|line| line.trim_start().starts_with("tokens:") && line.contains(expected)), "{text}");
+
+        append_usage(&f, "partial", json!({"output_tokens":4}));
+        assert_eq!(read()["session"]["tokens"], json!({
+            "input":null, "output": if output.is_null() { Value::Null } else { json!(4) },
+            "cache_read":null, "cache_write":null, "hit_rate":null
+        }));
+    }
+    let f = Fixture::new();
+    append_usage(&f, "unsplit", json!({"input_tokens":100, "cached_input_tokens":25, "output_tokens":0}));
+    let card = result(f.run(&["session", THREAD, "--provider", "codex", "--json"]), 0);
+    assert_eq!(card["session"]["tokens"], json!({"input":100, "output":0, "cache_read":null, "cache_write":null, "hit_rate":null}));
+    let text = checked(f.run(&["session", THREAD, "--provider", "codex", "--no-scan"]), 0).0;
+    assert!(text.contains("input total 100 · out 0 · cache split —"), "{text}");
+}
+
+#[test]
+fn codex_session_uses_null_for_an_unknown_update_date() {
+    let f = Fixture::new();
+    let id = "unknown-history-date";
+    fs::write(f.codex.history_file(), format!("{}\n", json!({"session_id":id, "text":"history prompt"}))).unwrap();
+    let card = result(f.run(&["session", id, "--provider", "codex", "--json"]), 0);
+    assert_eq!(card["session"]["updated_at"], Value::Null);
+    let (text, _) = checked(f.run(&["session", id, "--provider", "codex", "--no-scan"]), 0);
+    assert!(text.lines().any(|line| line.trim_start().starts_with("updated:") && line.ends_with('—')), "{text}");
+}
+
+#[test]
+fn codex_session_counts_tools_from_history_and_saved_history() {
+    let f = Fixture::new();
+    let id = SessionId::codex(THREAD);
+    let args = ["session", THREAD, "--provider", "codex"];
+    let read = |args: &[&str]| result(f.asm().args(args).arg("--json").output().unwrap(), 0);
+    let tools = read(&args)["session"]["tools"].clone();
+    assert_eq!(tools["commandExecution"], 7);
+    assert_eq!(tools["search_issues"], 1);
+    assert_eq!(tools["fileChange"], 2);
+    let text = checked(f.run(&args), 0).0;
+    assert!(text.lines().any(|line| line.trim_start().starts_with("tools:") && line.contains("commandExecution 7")));
+    let fork = ["session", FORK, "--provider", "codex", "--no-scan"];
+    assert_eq!(read(&fork)["session"]["tools"], json!({}));
+    assert!(checked(f.run(&fork), 0).0.lines().any(|line| line.trim_start().starts_with("tools:") && line.ends_with("0 calls")));
+    let db = Db::open_read_only(&f.sb.db_path()).unwrap();
+    let row = db.session(&id).unwrap().unwrap();
+    drop(db);
+    snapshot::save(&f.sb.fav_root(), &f.codex, &row, &[]).unwrap();
+    fs::rename(f.codex.root().join("thread_history_1.sqlite"), f.codex.root().join("hidden-history")).unwrap();
+    assert_eq!(read(&["session", THREAD, "--provider", "codex", "--no-scan"])["session"]["tools"], Value::Null);
+    assert!(checked(f.run(&fork), 0).0.lines().any(|line| line.trim_start().starts_with("tools:") && line.ends_with('—')));
+    assert_eq!(read(&args)["session"]["tools"], tools);
+}
+
+#[test]
+fn codex_session_lists_state_and_counted_response_models() {
+    use std::io::Write;
+    let f = Fixture::new();
+    for (model, input) in [("gpt-6.1-sol", 10), ("gpt-6-astra", 10000)] {
+        let context = json!({"type":"turn_context", "payload":{"model":model}});
+        writeln!(fs::OpenOptions::new().append(true).open(f.rollout()).unwrap(), "{context}").unwrap();
+        append_usage(&f, model, json!({"input_tokens":input, "output_tokens":10, "cached_input_tokens":0,
+            "cache_write_input_tokens":0, "reasoning_output_tokens":0}));
+    }
+    let args = ["session", THREAD, "--provider", "codex"];
+    let card = result(f.asm().args(args).arg("--json").output().unwrap(), 0);
+    assert_eq!(card["session"]["main_model"], "gpt-6-astra");
+    assert_eq!(card["session"]["models"], json!(["gpt-5.5", "gpt-6-astra", "gpt-6.1-sol"]));
+    let text = checked(f.run(&args), 0).0;
+    assert!(text.lines().any(|line| line.trim_start().starts_with("models:") && line.contains("gpt-6-astra (main), gpt-5.5, gpt-6.1-sol")));
+    let search = result(f.run(&["search", "解析器 bug", "--model", "gpt-6-astra", "--provider", "codex", "-d", "0", "--json"]), 0);
+    assert!(identities(&search["results"]).contains(&("codex", THREAD)));
+}
+
+#[test]
+fn transcript_ignores_a_legacy_codex_file_in_claude_favorites_root() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.sb.fav_root()).unwrap();
+    fs::write(f.sb.fav_root().join("codex"), "legacy file").unwrap();
+    let args = ["transcript", S1, "--outline"];
+    let run = |source: &[&str]| checked(f.asm().env("ASM_CODEX_DIR", NO_CODEX).args(args).args(source).output().unwrap(), 0);
+    assert_eq!(run(&[]), run(&["--provider", "claude"]));
+    assert!(!f.sb.db_path().exists());
+}
+
+#[test]
+fn transcript_uses_source_aware_lookup_errors_in_mixed_homes() {
+    let f = Fixture::new();
+    let second = "1111-other";
+    f.claude(second, "/claude/other");
+    let (_, err) = checked(f.run(&["transcript", "1111"]), 1);
+    assert!(err.contains(&format!("claude  {S1}")) && err.contains(&format!("claude  {second}")), "{err}");
+    let (_, err) = checked(f.run(&["transcript", "absent"]), 1);
+    assert!(err.contains("no session matches 'absent'"), "{err}");
+    assert!(!f.sb.db_path().exists());
+}
+
+#[test]
 fn transcript_reads_both_direct_paths_and_codex_turns_without_an_asm_index() {
     let f = Fixture::new();
     let path = f.claude(THREAD, "/claude/project");

@@ -134,7 +134,7 @@ impl Hits {
 }
 
 struct Turn {
-    number: u32,
+    number: Option<u32>,
     ts: Option<i64>,
     /// As recorded: the text `asm search` searches.
     prompt: String,
@@ -176,7 +176,10 @@ impl Turn {
     fn xml(&self, opts: &TranscriptOptions, hits: Option<&Hits>) -> String {
         let matcher = opts.grep.as_ref().map(Query::matcher);
         let ts = self.ts.map(|ms| format!(" ts=\"{}\"", xml_attribute(&fmt_datetime(Some(ms))))).unwrap_or_default();
-        let mut out = format!("<user turn=\"{}\"{ts}>\n{}\n</user>\n\n", self.number, sanitize_text(&self.prompt_body()));
+        let mut out = match self.number {
+            Some(number) => format!("<user turn=\"{number}\"{ts}>\n{}\n</user>\n\n", sanitize_text(&self.prompt_body())),
+            None => format!("<automatic{ts}>\n"),
+        };
         let mut parts = String::new();
         if !opts.tools && !self.tool_counts.is_empty() {
             let calls = self.tool_counts.iter().map(|(name, count)| {
@@ -215,8 +218,10 @@ impl Turn {
         if self.answered && !self.final_reply {
             parts.push_str(MISSING);
         }
-        if !parts.is_empty() {
-            out.push_str(&parts);
+        out.push_str(&parts);
+        if self.number.is_none() {
+            out.push_str("</automatic>\n\n");
+        } else if !parts.is_empty() {
             out.push('\n');
         }
         out
@@ -225,19 +230,23 @@ impl Turn {
     fn skip_line(&self, out: &mut String, items: usize, chars: usize) {
         if items > 0 {
             let s = if items == 1 { "" } else { "s" };
-            out.push_str(&format!("…[skipped {items} item{s}, {chars} chars; --turns {} without --grep shows them]\n", self.number));
+            let options = self.number.map_or("--thinking --tools".into(), |n| format!("--turns {n}"));
+            out.push_str(&format!("…[skipped {items} item{s}, {chars} chars; {options} without --grep shows them]\n"));
         }
     }
 
     /// `   5  2026-11-13 08:01  the first line of the prompt`, cleaned of injected tags.
     fn outline(&self) -> String {
+        let Some(number) = self.number else {
+            return format!("auto  {:<16}  [Automatic activity]\n", fmt_datetime(self.ts));
+        };
         let cleaned = clean_prompt(&self.prompt);
         let first = cleaned.lines().map(str::trim).find(|l| !l.is_empty()).or_else(|| self.media.first().copied()).unwrap_or("");
         let mut line: String = first.chars().take(OUTLINE_CHARS).collect();
         if first.chars().nth(OUTLINE_CHARS).is_some() {
             line.push('…');
         }
-        format!("{:>4}  {:<16}  {}\n", self.number, fmt_datetime(self.ts), sanitize_text(&line))
+        format!("{number:>4}  {:<16}  {}\n", fmt_datetime(self.ts), sanitize_text(&line))
     }
 }
 
@@ -428,11 +437,25 @@ impl<'o> Reader<'o> {
     pub(crate) fn start(&mut self, ts: Option<i64>, prompt: String, media: Vec<&'static str>) {
         self.finish();
         self.total += 1;
-        if self.total == 1 {
+        if self.total == 1 && self.first_ts.is_none() {
             self.first_ts = ts;
         }
+        self.open_turn(Some(self.total), ts, prompt, media);
+    }
+
+    /// Keep Codex activity before the first numbered turn as a single, unnumbered section.
+    /// Later automatic cards continue the preceding numbered turn.
+    pub(crate) fn start_automatic(&mut self, ts: Option<i64>) {
+        if self.turn.is_some() || (self.opts.grep.is_none() && (self.opts.outline || self.opts.turns.is_some())) {
+            return;
+        }
+        self.first_ts = ts;
+        self.open_turn(None, ts, String::new(), Vec::new());
+    }
+
+    fn open_turn(&mut self, number: Option<u32>, ts: Option<i64>, prompt: String, media: Vec<&'static str>) {
         self.turn = Some(Turn {
-            number: self.total,
+            number,
             ts,
             prompt,
             media,
@@ -463,7 +486,7 @@ impl<'o> Reader<'o> {
     fn finish(&mut self) {
         let Some(turn) = self.turn.take() else { return };
         let opts = self.opts;
-        let in_range = opts.turns.is_none_or(|r| r.contains(turn.number));
+        let in_range = opts.turns.is_none_or(|r| turn.number.is_some_and(|n| r.contains(n)));
         let context = if opts.grep.is_some() { opts.context } else { 0 };
         let hits = opts.grep.as_ref().map(|q| turn.hits(q));
         let hit = hits.as_ref().is_none_or(Hits::any);
