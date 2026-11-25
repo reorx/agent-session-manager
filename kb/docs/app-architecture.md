@@ -60,7 +60,7 @@ store 线程启动后先自己走完一遍固定流程，然后才开始处理�
 | `ScanSkipped` | 安静的扫描等不到索引或账本的锁，回滚了；在它之前这次扫描什么都没发 | 只结束扫描计时，界面没有反应 |
 | `Conversation` | 读取线程读好的回合卡（`ConversationView`）或出错信息，带 `seq` 和读取 / 转换耗时 | 见下文"详情的读取" |
 | `FavoriteChanged` | 收藏 / 取消收藏完成 | 通知提示；行沿 Session / Loaded 更新 |
-| `ConfirmCodexUnfavorite` | 原历史视图读不到，需要确认才移除快照 | 弹原生确认框，确认后用本次快照标识发送 `UnfavoriteConfirmed` |
+| `ConfirmUnfavorite` | Codex 的原历史视图读不到，或 agy 已不再有收藏时那份日志，需要确认才移除快照 | 按来源写说明，弹原生确认框，确认后用本次快照标识发送 `UnfavoriteConfirmed` |
 | `FavoritesDirChanged` | 新目录、迁移与跳过数 | 更新路径并通知 |
 | `RebuildingRoots` | 配置的根目录变化 | 通知自动重建原因 |
 | `Failed` | 出错信息 | 状态栏显示 |
@@ -248,19 +248,19 @@ Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存�
 - **能不能做由纯函数 `actions::available(row, 原记录在不在, 项目目录在不在)` 决定**，每项是 `Ok` 或带英文原因的 `Err`。不能做时标题行按钮置灰、悬停提示写原因，菜单项置灰，快捷键弹通知说明原因、什么也不复制
 - **可用性要碰文件系统（`is_dir`、收藏的原记录 `is_file`），只在需要时由 `actions::check` 做**：选中一行时（`select_row`，结果存在 `DetailState::actions`，标题行和 Metadata 的 Resume 一行读它）、打开右键菜单时、执行 action 时各做一次，每次两三个 stat。不放进 `SessionRow::from_summary`：那是整表加载的路径，几千行逐个 stat 不值得。`SessionTableDelegate` 创建时带着 `ClaudeDir`，菜单才能查收藏的原记录
 - **Codex 的行由 `actions::available_codex` 计算。** 复制 ID 用原始 UUID，恢复命令和不可恢复的原因由 core 提供。Finder 优先显示收藏包，否则用 `CodexDir::locate_rollout` 复查原 rollout，支持归档和压缩。rollout 消失时恢复命令置灰。用 `cwd` 打开项目目录。收藏与 TXT 导出使用定位器给出的可用性。`menu_actions`、标题栏和 Usage 抽屉使用同样的判定。
-- **agy 的行由 `actions::available_agy` 计算，`check` 当场复查会话库（`AgyDir::has_conv_db`）和日志（`AgyDir::locate_transcript`，先 `transcript_full.jsonl` 再 `transcript.jsonl`）。** 能不能恢复只看 core 的 `agy_resume_command`（删掉的、记录了阻断原因的、没有 `conversations/<id>.db` 的、ID 不是 UUID 的、不在默认根 `~/.gemini/antigravity-cli` 的都不能，原因用 `reason_for(Provider::Agy)`）；工作区只有一个且目录在时带 `cd`。Finder 只显示 transcript 日志（或收藏包），从不指向共用的 `conversation_summaries.db`；没有日志时按是删掉了、记录过但已不在、从来没有给出 agy 的原因。打开项目目录用 `cwd`，没有工作区时说没记录。收藏和导出在 P1 置灰（`model::AGY_UNREADABLE` 或定位器的原因），store 也拒绝 agy 的收藏请求
+- **agy 的行由 `actions::available_agy` 计算，`check` 当场复查会话库（`AgyDir::has_conv_db`）和日志（`AgyDir::locate_transcript`，先 `transcript_full.jsonl` 再 `transcript.jsonl`）。** 能不能恢复只看 core 的 `agy_resume_command`（删掉的、记录了阻断原因的、没有 `conversations/<id>.db` 的、ID 不是 UUID 的、不在默认根 `~/.gemini/antigravity-cli` 的都不能，原因用 `reason_for(Provider::Agy)`）；工作区只有一个且目录在时带 `cd`。Finder 只显示 transcript 日志（或收藏包），从不指向共用的 `conversation_summaries.db`；没有日志时按是删掉了、记录过但已不在、从来没有给出 agy 的原因。打开项目目录用 `cwd`，没有工作区时说没记录。导出读定位器给的日志，并要它此刻还在；收藏行的日志是收藏包里的副本（`check` 看副本，不看 agy 根）。已是收藏的总能取消收藏；其余与导出同条件，从此刻的日志存（agy-p2-fav）
 - **恢复命令**：项目目录在时 `cd '<项目目录>' && claude --resume <id>`（路径总是单引号，里面的单引号写成 `'\''`），目录不在时 `claude --resume <id>`（Claude Code 2.1.223 起按 id 在所有项目里找）；只剩收藏副本时不提供。依据见 `kb/sessions/2026-10-27-asm-m4b-resume.md`
 - **导出**。保存对话框默认打开本次运行上一次导出的目录，第一次是「下载」。默认文件名 `<项目名>-<id 前 8 位>.txt`。定位器的 `export_source` 和 `can_export` 共用同一判定，可用时把 Claude 文件或 Codex 历史视图（含收藏包定位）交给读取线程。收到 `Exported` 后弹通知。
 
 ## 收藏与目录切换
 
-收藏、取消收藏和更换目录都在 store 线程执行，与扫描串行。界面发出 `Favorite`、`Unfavorite` 或 `SetFavoritesDir`，文件操作完成后扫描更新行，再发送完成通知。取消最后一份副本前显示原生确认框。对 Codex，store 先尝试打开原历史视图，视图缺失或读不了时由 store 请求确认。确认绑定快照标识，以免误删等待期间换入的收藏。文件选择器和确认框关闭后把焦点还给当前视图。
+收藏、取消收藏和更换目录都在 store 线程执行，与扫描串行。界面发出 `Favorite`、`Unfavorite` 或 `SetFavoritesDir`，文件操作完成后扫描更新行，再发送完成通知。取消最后一份副本前显示原生确认框。对 Codex，store 先尝试打开原历史视图，视图缺失或读不了时由 store 请求确认；对 agy，store 查 agy 是否还有收藏时那份日志（`agy::snapshot::original_exists`，同名文件，`transcript.jsonl` 不顶 `transcript_full.jsonl`），没有就请求确认。两者都发 `ConfirmUnfavorite`，确认绑定快照标识，以免误删等待期间换入的收藏。只动选中那一行的来源：原始 ID 相同的其他来源的会话和收藏不受影响。文件选择器和确认框关闭后把焦点还给当前视图。
 
-扫描先发现原目录和收藏目录，再按来源与原始 ID 去重，收藏优先。Claude 的主文件和 subagent 状态最终只指向胜出的路径。Codex 的收藏包提供对话和冻结的行数据，原件存在时仍单独记录其恢复能力和账本观察。收藏包迁移、被替换或取消时重新确定读取位置并更新消息行。Codex 收藏目录读不了时，Claude 扫描继续，增量扫描保留当前收藏根的快照行和消息。更换收藏根后，旧根的快照退出索引。
+扫描先发现原目录和收藏目录，再按来源与原始 ID 去重，收藏优先。Claude 的主文件和 subagent 状态最终只指向胜出的路径。Codex 的收藏包提供对话和冻结的行数据，原件存在时仍单独记录其恢复能力和账本观察。agy 的收藏包提供日志副本和冻结的行数据，能不能恢复取原件这次扫描的样子，没有原件就是 agy 删掉了；收藏行不写 agy 持久库（`kb/docs/agy-session-data-format.md` §6.6）。收藏包迁移、被替换或取消时重新确定读取位置并更新消息行。Codex 或 agy 的收藏目录读不了时，其他扫描继续，增量扫描保留当前收藏根的快照行和消息。更换收藏根后，旧根的快照退出索引。
 
 索引 meta 保存两个根目录。CLI 使用不同根目录扫描同一个索引会拒绝操作，提示指定其他 `--db` 或显式重建；桌面启动遇到根目录变化自动重建。正常迁移先移动文件，再保存共享配置并更新 meta，最后扫描；失败回滚已移动文件。
 
-收藏路径配置保存在索引旁的 `config.json`，只有「仅看收藏」属于 `state.json` 视图状态。桌面和 `asm favorites-dir` 一并迁移 `claude/` 和 `codex/` 下的收藏。旧根下的 `codex` 普通文件会原样留下，Claude 收藏照常迁移。目标位置已被占用时，Codex 只跳过身份匹配的完整包。无效占位在迁移前报告冲突，两边的内容和配置均保留。`asm favorite`、`asm unfavorite` 和会话查询在 P2 仍然只处理 Claude 会话。
+收藏路径配置保存在索引旁的 `config.json`，只有「仅看收藏」属于 `state.json` 视图状态。桌面和 `asm favorites-dir` 一并迁移 `claude/`、`codex/` 和 `agy/` 下的收藏（跨卷时复制、整包发布，再撤下旧包）。旧根下名为 `codex` 或 `agy` 的普通文件会原样留下，Claude 收藏照常迁移。目标位置已被占用时，Codex 和 agy 只跳过身份匹配的完整包。无效占位在迁移前报告冲突，两边的内容和配置均保留。`asm favorite`、`asm unfavorite` 和会话查询在 P2 仍然只处理 Claude 会话；`asm favorites-dir` 输出的迁移 / 跳过计数不含 agy（决定 8，P4 再改）。
 
 ## 搜索
 
@@ -355,7 +355,7 @@ Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存�
 
 新增会拿走焦点的界面（弹出层、对话框）时，关闭后要把焦点还给当前视图（`focus_view`）或搜索框；只在会话表里出现的界面才可以直接给表格。
 
-上表说的是窗口里的焦点（GPUI 的 `FocusHandle`，存在窗口自己身上），和应用是否在前台、窗口是否是 key window 无关。正常启动时 `main()` 激活应用、窗口成为 key window；截图导览（autoplay，除了菜单栏常驻那条）不激活应用、窗口不成为 key window，并浮在其他应用的窗口之上（`launch.rs`），窗口里的焦点照上表给出。所以导览期间用户在别的应用里按的键不会进来，导览里 `focus=table` 这类判定照常成立。环境变量要哪个导览、应用怎么起来，只在 `launch.rs` 的 `Tour::from_vars` / `Launch::for_tour` 判断一次，`main()` 和 `AppRoot::new` 共用；激活与否、浮不浮起由 `Launch::activates` / `Launch::floats` 回答，`main()` 只照做。
+上表说的是窗口里的焦点（GPUI 的 `FocusHandle`，存在窗口自己身上），和应用是否在前台、窗口是否是 key window 无关。正常启动时 `main()` 激活应用、窗口成为 key window；截图导览（autoplay，除了菜单栏常驻那条）不激活应用、窗口不成为 key window，并浮在其他应用的窗口之上（`launch.rs`），窗口里的焦点照上表给出。所以导览期间用户在别的应用里按的键不会进来，导览里 `focus=table` 这类判定照常成立。例外是 `window.prompt` 的确认框：它是 NSAlert sheet，一弹出 macOS 就把应用带到前台，所以 agy 收藏导览（`AGY_TOUR=fav`）的脚本等用户闲置 25 秒才让 app 弹它，截完马上退出。环境变量要哪个导览、应用怎么起来，只在 `launch.rs` 的 `Tour::from_vars` / `Launch::for_tour` 判断一次，`main()` 和 `AppRoot::new` 共用；激活与否、浮不浮起由 `Launch::activates` / `Launch::floats` 回答，`main()` 只照做。
 
 `ctrl-1` / `ctrl-2` 不绑上下文，搜索框里也能切（`⌘1`–`⌘4` 已是 Preview 模式）。单键快捷键都绑在表格的上下文（`"DataTable"`）上，搜索框里打字不受影响：`n` / `shift-n` 在命中之间跳，`[` / `]` 在卡片之间跳。`[` / `]` 只在详情面板显示、且停在 Conversation tab 时起作用（`AppRoot::step_turn`）：把下一张卡（回合或 AUTO，不含 compact 分隔线）的卡头滚到顶端，`[` 先回到当前卡的开头；到第一张或最后一张不动，不改变展开状态（`DetailState::step_turn`，`keyboard_tests.rs` 的 `brackets_*` 两个测试）。
 
@@ -430,9 +430,9 @@ Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存�
 - `crates/app/src/table.rs` — 全部行与过滤排序后的顺序、活动集合（`set_active_ids`、`passes_filters`）、按 id 找行（`row_by_id`）、搜索对象的生成
 - `crates/app/src/settings.rs` — 视图状态的读写与容错测试
 - `crates/app/src/codex_tour.rs` — `ASM_CODEX_AUTOPLAY` 的导览（`scripts/screenshot-codex.sh` 用）
-- `crates/app/src/launch.rs` — 环境变量要哪个导览（`Tour::from_vars`，`AppRoot::start_tour` 按它启动导览脚本）、应用在前台还是后台起来（`Launch::for_tour`、`activates`、`floats`、主窗口的 `window_options`）、后台导览的窗口浮在别的窗口之上（`float_window`）；测试断言正常启动激活应用、拿键盘、不浮起，各导览反过来，菜单栏常驻那条同正常启动，以及导览变量的先后顺序；agy 的两条导览各启动自己的脚本由 `keyboard_tests::each_agy_tour_starts_its_own_script` 断言
+- `crates/app/src/launch.rs` — 环境变量要哪个导览（`Tour::from_vars`，`AppRoot::start_tour` 按它启动导览脚本）、应用在前台还是后台起来（`Launch::for_tour`、`activates`、`floats`、主窗口的 `window_options`）、后台导览的窗口浮在别的窗口之上（`float_window`）；测试断言正常启动激活应用、拿键盘、不浮起，各导览反过来，菜单栏常驻那条同正常启动，以及导览变量的先后顺序；agy 的两条导览各启动自己的脚本由 `keyboard_tests::each_agy_tour_starts_its_own_script` 断言（收藏导览 `Tour::AgyFavorite` 只有变量到导览的映射测试）
 - `crates/app/src/resident.rs` — 菜单栏项与菜单（`install`、`Resident`、`MenuTarget`）、隐藏窗口与 activation policy、菜单文字的纯函数（标题取整、三行信息、连续失败的判定）
-- `crates/app/src/keyboard_tests.rs` — 启动焦点与搜索的键盘路径（`cmd-f`、Enter、Escape、`n`、`cmd-g`）、`cmd-c` / `cmd-shift-c` 复制（用测试平台的剪贴板）的行为测试；状态栏的 Today、自动扫描（定时、窗口激活、30 秒节流、不改摘要、不滚回选中行）、跨过 4:00 换日；关窗即隐藏（红色按钮、`cmd-w`）、隐藏时定时扫描与 Scan Now、重开后视图不变且焦点在表格、第一次关窗的说明只弹一次；Usage 视图的切换与焦点、只属于会话表的快捷键在 Usage 下无效、点选某天与 Escape、共用的过滤、每分钟扫描与隐藏后回到十分钟、Usage 下推迟的搜索、重启后恢复视图；从 Usage 跳转（选中与焦点、只放宽挡住的过滤、清空搜索、没有行 / 项目被隐藏时留在 Usage、`↗` 设 Active、通知的计数、标签的 ✕、Active 下的搜索、重启后不恢复 Active、扫描后列表跟着变），以及 `↗` 不冒泡到行、Sessions 卡和标签的鼠标点击；返工补的：新搜索还在路上或搜索词还在防抖时点 session（在同一次 update 里发起搜索再点，然后手动投递那次搜索的结果）、Usage 里放宽过滤或扫描重读表格之后点旧命中（同一次 update 里点完，有搜索在途就投递一个不含它的「更新的 200 个」）、Active 下按调用比的 Model（A / B / C 三个 session）、会话表工具栏和 Usage 指标卡在窄窗口下（`simulate_resize`）、Usage 工具栏的分隔线不落在行末、通知不挡 Sessions 卡的 `↗`；Codex（P1，用 core 的 Codex fixture 副本，`copy_codex`）：Source 过滤的计数、搜索重跑、保存与旧文件恢复，标题栏 / 右键菜单 / 抽屉的可用性逐行一致，不能恢复的原因，cwd 带空格和单引号的 `⌘C` / `⇧⌘C`，扫描新增 Codex 行不抢选中、Codex 删掉的线程随重读消失，用量单元格不是 0，Conversation 的说明，Source = Codex 时的 Usage，状态栏的没读全提示，只有 Claude 数据时的界面；agy（P1，core 的 agy fixture 复制到测试自己 home 下的默认根，`copy_agy` / `default_agy`）：Source = Antigravity 只列 agy、存进 `state.json` 并在重启后恢复，旧 `state.json` 和不认识的 source 照常读，同一项目混排三种来源、Kind 与来源分开，空会话 / 收藏 / 时间过滤，按目录名隐藏的项目重启后也藏 agy 行，各类 agy 行（能恢复、没有会话库、删掉的、没有工作区、没有日志）的可用性和原因在标题栏 / 右键菜单 / 抽屉一致，非默认根不能恢复，`⌘C` / `⇧⌘C` / Finder（指向日志，不是摘要库）/ 项目目录 / `⌘D`，状态栏的 agy 没读全提示，没有 agy 根时 Source 下拉不列 Antigravity
+- `crates/app/src/keyboard_tests.rs` — 启动焦点与搜索的键盘路径（`cmd-f`、Enter、Escape、`n`、`cmd-g`）、`cmd-c` / `cmd-shift-c` 复制（用测试平台的剪贴板）的行为测试；状态栏的 Today、自动扫描（定时、窗口激活、30 秒节流、不改摘要、不滚回选中行）、跨过 4:00 换日；关窗即隐藏（红色按钮、`cmd-w`）、隐藏时定时扫描与 Scan Now、重开后视图不变且焦点在表格、第一次关窗的说明只弹一次；Usage 视图的切换与焦点、只属于会话表的快捷键在 Usage 下无效、点选某天与 Escape、共用的过滤、每分钟扫描与隐藏后回到十分钟、Usage 下推迟的搜索、重启后恢复视图；从 Usage 跳转（选中与焦点、只放宽挡住的过滤、清空搜索、没有行 / 项目被隐藏时留在 Usage、`↗` 设 Active、通知的计数、标签的 ✕、Active 下的搜索、重启后不恢复 Active、扫描后列表跟着变），以及 `↗` 不冒泡到行、Sessions 卡和标签的鼠标点击；返工补的：新搜索还在路上或搜索词还在防抖时点 session（在同一次 update 里发起搜索再点，然后手动投递那次搜索的结果）、Usage 里放宽过滤或扫描重读表格之后点旧命中（同一次 update 里点完，有搜索在途就投递一个不含它的「更新的 200 个」）、Active 下按调用比的 Model（A / B / C 三个 session）、会话表工具栏和 Usage 指标卡在窄窗口下（`simulate_resize`）、Usage 工具栏的分隔线不落在行末、通知不挡 Sessions 卡的 `↗`；Codex（P1，用 core 的 Codex fixture 副本，`copy_codex`）：Source 过滤的计数、搜索重跑、保存与旧文件恢复，标题栏 / 右键菜单 / 抽屉的可用性逐行一致，不能恢复的原因，cwd 带空格和单引号的 `⌘C` / `⇧⌘C`，扫描新增 Codex 行不抢选中、Codex 删掉的线程随重读消失，用量单元格不是 0，Conversation 的说明，Source = Codex 时的 Usage，状态栏的没读全提示，只有 Claude 数据时的界面；agy（P1，core 的 agy fixture 复制到测试自己 home 下的默认根，`copy_agy` / `default_agy`）：Source = Antigravity 只列 agy、存进 `state.json` 并在重启后恢复，旧 `state.json` 和不认识的 source 照常读，同一项目混排三种来源、Kind 与来源分开，空会话 / 收藏 / 时间过滤，按目录名隐藏的项目重启后也藏 agy 行，各类 agy 行（能恢复、没有会话库、删掉的、没有工作区、没有日志）的可用性和原因在标题栏 / 右键菜单 / 抽屉一致，非默认根不能恢复，`⌘C` / `⇧⌘C` / Finder（指向日志，不是摘要库）/ 项目目录 / `⌘D`，agy 的收藏（agy-p2-fav：`⌘D` 收藏与取消，agy 清理原件、重新扫描后收藏行照样文本 / 正则搜索、命中数等于行上的计数、`n` 跳下一处、导出与原件逐字相同，取消最后一份副本先确认、取消则保留），状态栏的 agy 没读全提示，没有 agy 根时 Source 下拉不列 Antigravity
 - `crates/core/src/ledger.rs`、`crates/core/src/usage.rs` — 账本与 4:00 分日、`UsageData` 的合计；表结构与迁移规则见 [数据层设计](data-layer-design.md)
 - `crates/core/src/index/indexer.rs` — 流式扫描与单事务写入
 - `kb/notes/2026-09-21-m2-real-data.md`、`kb/notes/2026-09-21-m3-search.md` — 上述数字的来源与当时的取舍

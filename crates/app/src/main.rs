@@ -623,6 +623,7 @@ impl AppRoot {
             Tour::Cost => self.cost_autoplay(window, cx),
             Tour::Codex => self.codex_autoplay(window, cx),
             Tour::AgyRead => self.agy_read_autoplay(window, cx),
+            Tour::AgyFavorite => self.agy_favorite_autoplay(window, cx),
             Tour::Agy => self.agy_autoplay(window, cx),
             Tour::Usage(gate) => self.usage_autoplay(gate, window, cx),
             Tour::Resident(gate) => self.resident_autoplay(gate, window, cx),
@@ -712,9 +713,13 @@ impl AppRoot {
                     }
                 }
                 StoreEvent::Exported { dest, result } => self.exported(&dest, result, window, cx),
-                StoreEvent::ConfirmCodexUnfavorite { id, generation } => {
+                StoreEvent::ConfirmUnfavorite { id, generation } => {
+                    let message = match id.provider() {
+                        agent_session_core::model::Provider::Agy =>"Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。",
+                        _ => "无法从 Codex 读到完整的原对话。取消收藏会把快照移到废纸篓。",
+                    };
                     let request = StoreRequest::UnfavoriteConfirmed { id, generation };
-                    self.confirm_unfavorite(request, "无法从 Codex 读到完整的原对话。取消收藏会把快照移到废纸篓。", window, cx);
+                    self.confirm_unfavorite(request, message, window, cx);
                 }
                 StoreEvent::FavoriteChanged { id, favorite } => {
                     use gpui_kit::component::WindowExt;

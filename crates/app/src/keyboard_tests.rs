@@ -4734,7 +4734,8 @@ fn a_hidden_project_hides_its_agy_conversations_after_a_restart(cx: &mut TestApp
 
 /// What each agy conversation allows, in Antigravity's words, the same in the header, the
 /// context menu and the Usage drawer: resumable at agy's default root; no conversation database;
-/// gone from agy; no workspace; no log. One with its log exports it; none can be a favorite yet.
+/// gone from agy; no workspace; no log. One with its log exports it and can be a favorite; one
+/// without a log cannot, and says why.
 #[gpui_kit::test]
 fn each_agy_conversation_offers_what_its_facts_allow(cx: &mut TestAppContext) {
     use crate::actions::{AGY_NO_CWD, NO_FOLDER};
@@ -4753,7 +4754,7 @@ fn each_agy_conversation_offers_what_its_facts_allow(cx: &mut TestAppContext) {
     assert_eq!((plain.copy_resume.clone(), plain.copy_id.clone(), plain.reveal.clone()), (Ok(()), Ok(()), Ok(())));
     assert_eq!(plain.open_folder, no(NO_FOLDER.into()));
     assert_eq!(plain.export, Ok(()), "its log is there");
-    assert_eq!(plain.favorite, no(crate::model::AGY_NO_FAVORITE.into()));
+    assert_eq!(plain.favorite, Ok(()), "saved from its log");
 
     let noconv = actions(cx, &a_noconv());
     assert_eq!(noconv.copy_resume, no(ResumeBlocker::NoRecord.reason_for(agy)));
@@ -4766,6 +4767,7 @@ fn each_agy_conversation_offers_what_its_facts_allow(cx: &mut TestAppContext) {
     assert_eq!(nocwd.resume.as_deref(), Some(format!("agy --resume {}", a_nocwd()).as_str()));
     let nolog = actions(cx, &a_nolog());
     assert_eq!((nolog.reveal, nolog.export), (no(Unreadable::NoTranscript.reason_for(agy)), no(Unreadable::NoTranscript.reason_for(agy))));
+    assert_eq!(nolog.favorite, no(Unreadable::NoTranscript.reason_for(agy)), "nothing to save it from");
 
     let ids: Vec<String> = h.app.read_with(cx, listed_providers).into_iter().filter(|(_, p)| *p == agy).map(|(id, _)| id).collect();
     for id in &ids {
@@ -4809,7 +4811,7 @@ fn agy_conversations_outside_the_default_root_cannot_be_resumed(cx: &mut TestApp
 /// `⌘C` copies an agy conversation's own id (no `agy:`), `⇧⌘C` its resume command in its
 /// workspace, quoted; on one that cannot be resumed `⇧⌘C` copies nothing and says why. Finder
 /// shows its transcript log, never agy's shared conversation database; the project folder is its
-/// workspace. `⌘D` says why it cannot be kept as a favorite yet.
+/// workspace. `⌘D` keeps it as a favorite, and takes it out again at once while agy has its log.
 #[gpui_kit::test]
 fn command_c_shift_command_c_finder_and_command_d_on_an_agy_conversation(cx: &mut TestAppContext) {
     use agent_session_core::model::{Provider, ResumeBlocker};
@@ -4837,8 +4839,14 @@ fn command_c_shift_command_c_finder_and_command_d_on_an_agy_conversation(cx: &mu
     assert_eq!(h.app.read_with(cx, |app, _| app.handed_to_finder.last().cloned()), Some((quoted, false)), "its workspace");
 
     press(cx, &h, "cmd-d");
-    assert_eq!(notices(cx, &h).last().map(String::as_str), Some(crate::model::AGY_NO_FAVORITE));
-    assert!(!h.app.read_with(cx, |app, _| app.selected.as_ref().unwrap().favorite));
+    wait_until(cx, &h, "the agy favorite", |app, _| app.selected.as_ref().is_some_and(|r| r.favorite));
+    let package = h.app.read_with(cx, |app, _| app.detail.actions.reveal_path.clone().unwrap());
+    assert_eq!(package, dir.join("favorites/agy").join(a_quoted()).canonicalize().unwrap(), "Finder shows the favorite's package");
+    press(cx, &h, "cmd-d");
+    wait_until(cx, &h, "out of the favorites", |app, _| app.selected.as_ref().is_some_and(|r| !r.favorite));
+    assert!(!cx.has_pending_prompt(), "agy still has its log: no confirmation");
+    assert!(!package.exists());
+    assert_eq!(std::fs::read_dir(dir.join("trash")).unwrap().count(), 1);
 
     select(cx, &h, &agy_key(&a_noconv()));
     press(cx, &h, "cmd-shift-c");
@@ -5334,4 +5342,138 @@ fn a_log_gone_after_the_scan_is_a_note_in_the_panel_and_the_drawer(cx: &mut Test
     h.app.read_with(cx, |app, _| {
         assert!(matches!(&app.usage_drawer.detail.load, crate::detail::Load::Unreadable(r) if r.to_string() == gone), "{:?}", app.usage_drawer.detail.load);
     });
+}
+
+/// agy-p2-review (app r1, mutation R2): a scan refresh that leaves the selected agy
+/// conversation's count as it was (another conversation's log gained the matches) reads nothing
+/// again and keeps the hit reached.
+#[gpui_kit::test]
+fn review_r1_a_refresh_that_keeps_the_count_does_not_read_again(cx: &mut TestAppContext) {
+    use crate::model::ScopeSet;
+    use crate::search::SearchMode;
+    use std::io::Write as _;
+    let h = launch_agy_conv(cx);
+    let rich = agy_key(&conv_aid(0x31));
+    let other = agy_key(&conv_aid(0x35));
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+        app.search_opts.mode = SearchMode::Regex;
+        app.search_opts.scope = ScopeSet { user: true, assistant: true, tools: true };
+        app.set_query("cargo", window, cx);
+    }));
+    wait_until(cx, &h, "the search", search_done);
+    select(cx, &h, &rich);
+    wait_until(cx, &h, "the conversation read for the search", read_for_search);
+    press(cx, &h, "n");
+    let count_of = |app: &AppRoot, cx: &App, id: &str| app.table.read(cx).delegate().hit(id).map(|hit| hit.count);
+    let before = h.app.read_with(cx, |app, cx| (app.conversation_seq, app.detail.hit_position(), count_of(app, cx, &rich), count_of(app, cx, &other)));
+    let mut file = std::fs::OpenOptions::new().append(true).open(agy_full_log(&h, &conv_aid(0x35))).unwrap();
+    writeln!(file, r#"{{"step_index":900,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-21T10:00:00Z","content":"<USER_REQUEST>run cargo fmt</USER_REQUEST>"}}"#).unwrap();
+    drop(file);
+    let seq = h.app.read_with(cx, |app, _| app.search_seq);
+    scan_and_settle(cx, &h);
+    wait_until(cx, &h, "the refreshed search", |app, cx| app.search_seq > seq && !app.search_pending && search_done(app, cx));
+    cx.run_until_parked();
+    let after = h.app.read_with(cx, |app, cx| (app.conversation_seq, app.detail.hit_position(), count_of(app, cx, &rich), count_of(app, cx, &other)));
+    assert_eq!(before.1, Some((2, before.2.unwrap() as usize)), "on the second hit");
+    assert_ne!(after.3, before.3, "the other conversation's count changed");
+    assert_eq!((after.0, after.1, after.2), (before.0, before.1, before.2), "nothing read again, the same hit");
+}
+
+// ---- agy-p2-fav: favorites of agy conversations (R3) -------------------------------------------
+
+/// Wait for the confirmation dialog a store event opens.
+fn wait_for_prompt(cx: &mut TestAppContext) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !cx.has_pending_prompt() && std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(cx.has_pending_prompt(), "a confirmation");
+}
+
+/// What agy's cleanup leaves of conversation `native` at root `agy`: no summary row, no brain
+/// folder, no conversation database (ASM's ledger still has the conversation).
+fn agy_cleans_up(agy: &agent_session_core::agy::AgyDir, native: &str, away: &std::path::Path) {
+    let conn = rusqlite::Connection::open(agy.summary_db()).unwrap();
+    conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [native]).unwrap();
+    drop(conn);
+    std::fs::rename(agy.brain_session_dir(native), away).unwrap();
+    std::fs::remove_file(agy.conv_db(native)).unwrap();
+}
+
+/// R3: `⌘D` keeps an agy conversation as a favorite, exported word for word as the original while
+/// agy has it. Once agy has cleaned it up and a scan has run, the favorite's row is still listed:
+/// a text and a regex search find it, its detail opens on the first hit with as many places as
+/// the row counts and `n` steps on, and it exports the same text. Taking it out then asks first:
+/// cancelled, the package stays; confirmed, it goes to the trash and the row is what agy's ledger
+/// keeps of it.
+#[gpui_kit::test]
+fn command_d_keeps_an_agy_favorite_readable_after_agy_cleans_it_up_and_confirms_trashing_it(cx: &mut TestAppContext) {
+    use crate::model::ScopeSet;
+    use crate::search::SearchMode;
+    use agent_session_core::model::{Carrier, Reader};
+    let h = launch_agy_conv(cx);
+    let dir = h._dir.path().to_path_buf();
+    let agy = default_agy(&dir);
+    let native = conv_aid(0x31);
+    let key = agy_key(&native);
+    let expected = agent_session_core::agy::conversation::read_transcript(&agy_full_log(&h, &native), &native).unwrap().text;
+    let app = h.app.clone();
+    let export = |cx: &mut TestAppContext, name: &str| {
+        let dest = dir.join(name);
+        in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.export_transcript_to(None, Some(dest.clone()), window, cx)));
+        wait_until(cx, &h, "the export", |_, _| dest.is_file());
+        std::fs::read_to_string(&dest).unwrap()
+    };
+
+    select(cx, &h, &key);
+    wait_until(cx, &h, "the rich conversation", conversation_shown);
+    press(cx, &h, "cmd-d");
+    wait_until(cx, &h, "the agy favorite", |app, _| app.selected.as_ref().is_some_and(|r| r.favorite));
+    let package = h.app.read_with(cx, |app, _| app.detail.actions.reveal_path.clone().unwrap());
+    assert_eq!(package, dir.join("favorites/agy").join(&native).canonicalize().unwrap());
+    assert!(package.join("manifest.json").is_file());
+    assert_eq!(export(cx, "while-agy-has-it.txt"), expected, "the favorite's copy exports as the original");
+
+    agy_cleans_up(&agy, &native, &dir.join("cleaned-up"));
+    scan_and_settle(cx, &h);
+    select(cx, &h, &key);
+    h.app.read_with(cx, |app, _| {
+        let row = app.selected.as_ref().expect("the favorite is still listed");
+        assert!(row.favorite);
+        assert_eq!(row.reader, Reader::AgyTranscript);
+        assert!(app.detail.actions.copy_resume.is_err(), "agy cannot resume it any more");
+        assert_eq!(app.detail.actions.reveal_path.as_ref(), Some(&package));
+    });
+    for (mode, query) in [(SearchMode::Text, "parser"), (SearchMode::Regex, "cargo")] {
+        in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+            app.search_opts.mode = mode;
+            app.search_opts.scope = ScopeSet { user: true, assistant: true, tools: true };
+            app.set_query(query, window, cx);
+        }));
+        wait_until(cx, &h, "the search", search_done);
+        select(cx, &h, &key);
+        wait_until(cx, &h, "the favorite read for the search", read_for_search);
+        let count = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().hit(&key).map(|hit| hit.count as usize)).expect("found in the favorite");
+        assert!(count > 1, "{mode:?} {query}");
+        assert_eq!(h.app.read_with(cx, |app, _| app.detail.hit_position()), Some((1, count)), "{mode:?} {query}: as many places as the row counts");
+        press(cx, &h, "n");
+        assert_eq!(h.app.read_with(cx, |app, _| app.detail.hit_position()), Some((2, count)), "{mode:?} {query}");
+    }
+    assert_eq!(export(cx, "only-the-favorite.txt"), expected, "and still once agy has cleaned it up");
+
+    press(cx, &h, "cmd-d");
+    wait_for_prompt(cx);
+    cx.simulate_prompt_answer("取消");
+    cx.run_until_parked();
+    assert!(package.join("manifest.json").is_file(), "kept");
+    assert_eq!(focus(cx, &h), (false, true));
+    press(cx, &h, "cmd-d");
+    wait_for_prompt(cx);
+    cx.simulate_prompt_answer("移到废纸篓");
+    wait_until(cx, &h, "the favorite trashed", |app, _| app.selected.as_ref().is_none_or(|r| !r.favorite));
+    assert!(!package.exists());
+    assert_eq!(std::fs::read_dir(dir.join("trash")).unwrap().count(), 1);
+    let kept = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().rows.iter().find(|r| r.id == key).map(|r| (r.favorite, r.agy.as_ref().unwrap().locator().carrier)));
+    assert_eq!(kept, Some((false, Carrier::History)), "what agy's ledger keeps of it");
 }

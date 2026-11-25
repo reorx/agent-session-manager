@@ -400,9 +400,10 @@ impl<'a> Locator<'a> {
         }
     }
 
-    /// The agy conversation's log its conversation and export are read from (the scan found it
-    /// there: look again with `AgyDir::locate_transcript` before showing it in Finder); `None` for
-    /// another reader, and for a conversation of which only a favorite's snapshot is left.
+    /// The agy conversation's log its conversation and export are read from: where the scan found
+    /// it in agy's root (look again with `AgyDir::locate_transcript` before showing it in Finder),
+    /// or a favorite's own copy in its package (`agy::snapshot`, also once agy has cleaned the
+    /// conversation up); `None` for another reader.
     pub fn agy_log(&self) -> Option<&'a Path> {
         match self.reader() {
             Reader::AgyTranscript => self.agy?.transcript_path.as_deref(),

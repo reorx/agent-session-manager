@@ -243,7 +243,7 @@ impl App {
     fn indexer_with_favorites(&self, favorites: PathBuf) -> Indexer {
         Indexer::new(self.claude.clone(), Some(ClaudeDir::new(favorites.join("claude"))))
             .with_codex(self.codex.clone())
-            .with_codex_favorites(favorites)
+            .with_favorite_packages(favorites)
             .with_agy(self.agy.clone())
     }
 

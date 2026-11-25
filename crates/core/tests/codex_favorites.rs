@@ -36,7 +36,7 @@ impl Home {
     fn scan(&self, db: &mut Db, root: &Path) -> ScanReport {
         Indexer::new(self.sandbox.claude.clone(), Some(agent_session_core::claude::paths::ClaudeDir::new(root.join("claude"))))
             .with_codex(self.codex.clone())
-            .with_codex_favorites(root.to_path_buf())
+            .with_favorite_packages(root.to_path_buf())
             .scan(db, &mut |_| {}).unwrap()
     }
 
@@ -365,7 +365,7 @@ fn a_failed_favorites_listing_preserves_indexed_snapshots_until_a_successful_lis
     let mut rebuilt = h.index(&h.root());
     let other_home = Indexer::new(h.sandbox.claude.clone(), None)
         .with_codex(CodexDir::new(h.sandbox.tmp.path().join("other-codex")))
-        .with_codex_favorites(h.root());
+        .with_favorite_packages(h.root());
 
     let packages = h.root().join("codex");
     let offline = h.sandbox.tmp.path().join("offline");

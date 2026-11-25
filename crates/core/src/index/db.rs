@@ -1542,6 +1542,11 @@ impl Db {
         Ok(self.conn.execute("DELETE FROM sessions WHERE provider = 'agy'", [])?)
     }
 
+    /// Keep favorite rows when a rebuild from another agy root cannot list their folder.
+    pub(super) fn delete_agy_original_rows(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM sessions WHERE provider = 'agy' AND NOT favorite", [])?)
+    }
+
     /// Every conversation ASM's agy ledger has for `source_root`; none without a ledger.
     pub fn agy_ledger_conversations(&self, source_root: &str) -> Result<HashMap<String, LedgerConversation>> {
         Ok(self.with_agy_ledger(|ledger| ledger.conversations_for_root(source_root))?.unwrap_or_default())

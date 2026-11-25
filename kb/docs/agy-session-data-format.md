@@ -11,7 +11,7 @@ tags:
 
 本文记录 Antigravity CLI（`agy`，cli-1.5.16）在本机保存会话的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 和 Codex 的对应文档分别是 [Claude 数据格式](claude-session-data-format.md) 和 [Codex 数据格式](codex-session-data-format.md)。依据：`agy-p1-probe` 的隔离实测（`../sessions/2026-11-25-agy-p1-probe.md`）、`agy-p1-core` 在冻结副本上的对账（`../sessions/2026-11-25-agy-p1-core.md`）；方案见 `../plans/2026-11-24-agy-integration/sessions.md`。代码在 core `agy/`（读取与持久库；对话日志的逐行规则在 `agy/transcript.rs`，回合卡与导出在 `agy/conversation.rs`）、`index/agy.rs`（建行、增量与降级）、`index/agy_transcript.rs`（对话日志进 `messages` 与行的事实），行为测试是 `crates/core/tests/agy_sessions.rs`（P1）和 `crates/core/tests/agy_conversation.rs`（P2 读取器，fixture `fixtures/agy_conv/`）。
 
-P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏另做）；P3 接入用量入账与缓存观察；P4 接入 CLI 参数与 skill。
+P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏快照已完成，见 §6.6）；P3 接入用量入账与缓存观察；P4 接入 CLI 参数与 skill。
 
 ## 1. 数据源
 
@@ -73,7 +73,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - **时间**：`started_at` 依次取 `raw_summary.7`、`last_user_input_time`、`last_modified_time`、`history.jsonl` 首条有效时间；`updated_at` 依次取 `last_modified_time`、`last_user_input_time`、`raw_summary.7`、transcript mtime、`brain/<id>` mtime，皆无为 `0`。
 - **Kind**（`session::SessionKind::of`）：已删除/仅历史行 → `History`；`parent_id` 非空或 `nesting_depth > 0` → `Subagent`（不依赖空的 `conversation_parents`）；其余 → `Cli`。`agent_name` 与 `agent_role` 留在 `AgySession` 供 Metadata 展示。父会话的 `subagent_count` 为指向它的子会话数。
 - **运行状态**：照 `conversation_summaries.status`（`CASCADE_RUN_STATUS_IDLE` / `CASCADE_RUN_STATUS_RUNNING`）与 `not_fully_idle` 原样保存，不探测 `presence/*.lock`（`agy` 被强杀后可能残留 `RUNNING`）。
-- **定位与阅读**：`Locator::reader()` 对扫描时找到日志的行（含 agy 已删掉摘要行、日志还在的已删除行，复核 C8）和收藏快照返回 `Reader::AgyTranscript`（`Locator::agy_log()` 是要读的日志，`export_source()` 是 `ExportSource::Agy(日志)`）；没有日志、但 `history.jsonl` 里有它的后续提示时返回 `Reader::AgyHistory`（`agy::conversation::conversation_from_history`，只有后续提示：agy 写首条时不带会话 ID）；其余 `Reader::Unsupported`。`Locator::unreadable()` 对 `AgyTranscript` 为 `None`；其余对已删除行返回 `Unreadable::Deleted`、对其他行返回 `Unreadable::NoTranscript`（`AgyHistory` 也有：说明为什么只剩提示）。调用方统一走 `Locator::unreadable_reason()` 或 `Unreadable::reason_for(Provider::Agy)`（`.reason()` / `Display` 保持 Codex 默认文案）。`Locator::record_file()` 只给 Claude 的记录文件，agy 行为 `None`。`Locator::reveal_path()` 指向 `transcript_full.jsonl`（备选 `transcript.jsonl`），绝不指向全局的 `conversation_summaries.db`。
+- **定位与阅读**：`Locator::reader()` 对扫描时找到日志的行（含 agy 已删掉摘要行、日志还在的已删除行，复核 C8）和收藏快照返回 `Reader::AgyTranscript`（`Locator::agy_log()` 是要读的日志，`export_source()` 是 `ExportSource::Agy(日志)`）；没有日志、但 `history.jsonl` 里有它的后续提示时返回 `Reader::AgyHistory`（`agy::conversation::conversation_from_history`，只有后续提示：agy 写首条时不带会话 ID）；其余 `Reader::Unsupported`。`Locator::unreadable()` 对 `AgyTranscript` 为 `None`；其余对已删除行返回 `Unreadable::Deleted`、对其他行返回 `Unreadable::NoTranscript`（`AgyHistory` 也有：说明为什么只剩提示）。调用方统一走 `Locator::unreadable_reason()` 或 `Unreadable::reason_for(Provider::Agy)`（`.reason()` / `Display` 保持 Codex 默认文案）。`Locator::record_file()` 只给 Claude 的记录文件，agy 行为 `None`。`Locator::reveal_path()` 指向 `transcript_full.jsonl`（备选 `transcript.jsonl`），收藏行指向收藏包目录，绝不指向全局的 `conversation_summaries.db`。收藏行的 `transcript_path` 是收藏包里的日志副本（§6.6），所以 `agy_log()` 和 `export_source()` 给的都是副本，agy 清理原件后也一样。
 - **恢复命令**（`session::agy_resume_command` 与 `Locator::resumable` 共用同一套判定）：
   - 必要条件：非 `History` 行、`conversations/<id>.db` 存在、原始 ID 是标准 8-4-4-4-12 UUID、且当前 `AgyDir::is_default()` 为真（规范化比较等于 `~/.gemini/antigravity-cli`）。扫描时已把 `resume_blocker` 写入行，`Locator::resumable()` 与 `agy_resume_command` 始终一致；缺少任一条件都会被拦截，因为 `agy --resume` 找不到会话时不报错而是静默新开一个会话。
   - 格式：单工作区（`workspaces.len() <= 1`）且 `cwd` 存在时给 `cd '<cwd>' && agy --resume <id>`（经 `shell_quote` 转义空格与单引号）；工作目录缺失或多工作区时省略 `cd`，直接给 `agy --resume <id>`。
@@ -97,7 +97,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 `usage-ledger-agy.sqlite` 位于索引同目录（`claude::paths::agy_ledger_path`），app 与 `asm` 的索引共用，结构在 `crates/core/src/agy/ledger.sql`（`PRAGMA user_version = 1`，`AGY_LEDGER_VERSION = 1`）。
 
 - `conversations` 表主键为 `(source_root, id)`（规范化 agy 根 + 原始 ID，防止多根共用持久库时互相覆盖），存：`project_path`、`cwd`、`title`、`first_prompt`、`started_at`、`updated_at`、`model`、`git_branch`、`user_msg_count`（上次记下的 Prompts 数）、`facts`（`AgySession` JSON）、`facts_from`（`summary_db` / `transcript`）、`seen_at`。
-- 写入规则：`summary_db` 覆盖已有行，`transcript` 仅在缺失时插入，只增改不删。遇到比本版本更高的 `user_version` 时不打开也不修改（`NewerAgyLedger`）；文件损坏时隔离改名为 `usage-ledger-agy.corrupt-<时间>.sqlite` 并重建。
+- 写入规则：`summary_db` 覆盖已有行，`transcript` 仅在缺失时插入，只增改不删。收藏行不写进来（它的日志事实是副本的，§6.6），库里留着收藏前最后一次读到的原件。遇到比本版本更高的 `user_version` 时不打开也不修改（`NewerAgyLedger`）；文件损坏时隔离改名为 `usage-ledger-agy.corrupt-<时间>.sqlite` 并重建。
 
 ## 6. 对话日志（`transcript_full.jsonl`，P2）
 
@@ -163,5 +163,22 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
   - 什么都没有：`<原因>. The first and last prompts are in the Metadata tab.`
   - 日志在扫描后被删或读不了：同样的样式写 `Gone` / `Unavailable` 的原因，不显示成读取失败，另在 app 日志写一行（`detail: …` / `drawer: …`；行的事实本来就读不了的 `Unsupported` 不写）。
   - 读后续提示时 `history.jsonl` 读不了：`Unreadable::HistoryUnavailable`，写 `Antigravity's input history (history.jsonl) cannot be read now: …`，不说成日志读不了。
-- **导出 TXT**：标题行按钮、右键菜单、菜单项都可用，条件是行有日志（`Locator::export_source` 是 `ExportSource::Agy`），并且日志此刻还在（`AgyDir::locate_transcript`，否则置灰，原因 `Gone`）。内容是 `agy::conversation::read_transcript(日志, 原始 ID)`，格式见 §6.2；`asm transcript` 到 P4 才接 agy，会用同一个入口。
-- **收藏**仍不可用（agy-p2-fav），原因 `Antigravity conversations cannot be favorites yet`。
+- **导出 TXT**：标题行按钮、右键菜单、菜单项都可用，条件是行有日志（`Locator::export_source` 是 `ExportSource::Agy`），并且日志此刻还在（`AgyDir::locate_transcript`；收藏行看收藏包里的副本。否则置灰，原因 `Gone`）。内容是 `agy::conversation::read_transcript(日志, 原始 ID)`，格式见 §6.2；`asm transcript` 到 P4 才接 agy，会用同一个入口。
+- **收藏**：`⌘D`、标题行的星标、右键菜单都可用。已是收藏的总能取消；其余与导出同条件（从此刻的日志存）。见 §6.6。
+
+### 6.6 收藏快照（agy-p2-fav）
+
+- **包里有什么**：`<收藏根>/agy/<会话 ID>/`。
+  - `manifest.json`：版本 1、`generation`、保存时的行数据（去掉文件路径）、日志名，以及存下的媒体和没存的媒体（带原因）。
+  - 日志副本：`transcript_full.jsonl`，没有它时是 `transcript.jsonl`，文件名与原件相同。副本截到最后一个完整行，保留原件的修改时间。P3 用量要读的 `PLANNER_RESPONSE` 记录就在这份副本里。
+  - `media/`：日志里 `media[].uri` 指向本会话 `brain/<id>/.system_generated/logs/media/` 的普通文件，原样复制。指向别处的、符号链接、已经不在的不复制，只在 `media_missing` 里记一条原因。读取器只显示 `[mime: 文件名]`，不读媒体本身。
+- **写**：`agy::snapshot::save` 先在 `agy/.staging/<generation>` 里写全，再用 `renamex_np(RENAME_EXCL)` 一次发布。收藏根建不了、日志读不了、目标已存在、两个写者同时保存时都会失败；失败时删掉 staging，不留半个包。agy 的文件只读不写。发布、跨卷移动、原样复制这几个函数在 `favorites.rs`，Codex 的包也用它们。
+- **扫描**：
+  - `index::agy::prepare` 先列 `favorites/agy/`。这一步不依赖 agy 根，根不在也会列。
+  - 收藏包替换同 ID 的原件行。行数据来自 manifest；日志读收藏包里的副本（`transcript_path` / `file_path` 指向它），消息行和 FTS 跟着副本增量。从原件换到副本时整份重写一次，内容相同。
+  - 能不能恢复、状态、有没有会话库，取原件这次扫描时的样子；agy 读不了时取索引里的旧值。没有原件就当作 agy 删掉了（`ResumeBlocker::Deleted`）。
+  - 收藏行不写 agy 持久库，库里留着收藏前最后一次读到的原件。
+  - 收藏目录列不出来时，收藏行和消息原样保留，扫描报告 `favorites_unread`。能列出来时，包没了的行回到原件，原件也没了就回到持久库里的已删除行；两样都没有就从索引删掉。
+- **取消收藏**：只动选中那一行的来源，原始 ID 相同的 Claude 会话和 Codex 线程不受影响。agy 还有收藏时那份日志时直接移到废纸篓（`original_exists`：要同名文件，`transcript.jsonl` 不能顶替 `transcript_full.jsonl`）。没有那份日志时，store 发 `ConfirmUnfavorite`，确认框写 `Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。`，确认绑定 `generation`。
+- **迁移**：换收藏目录时，`favorites::migrate_with_commit` 一并移动 `agy/` 下的包；跨卷时先复制、整包发布，再撤下旧包。目标已有同 ID 的完整包就跳过；包不完整时整个迁移失败，什么都不动。旧根里名为 `agy` 的普通文件原样留下。`asm favorites-dir` 也移动 agy 的包，但输出的计数不含 agy（决定 8）。
+- **测试**：core 在 `tests/agy_favorites.rs`，跨卷实测是其中 ignored 的 `migrating_to_another_volume_moves_the_packages_whole`（设 `ASM_XVOL_DIR`），注入 EXDEV 的单元测试在 `favorites.rs`；app 在 `store.rs`、`actions.rs` 和 `keyboard_tests.rs::command_d_keeps_an_agy_favorite_readable_after_agy_cleans_it_up_and_confirms_trashing_it`。

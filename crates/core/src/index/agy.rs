@@ -16,6 +16,14 @@
 //! - P2: a row with a log gets its turns, prompts, last reply, tools, files and models from it
 //!   (`index::agy_transcript`, read before the row's fingerprint), and its message rows; without
 //!   one, the counts and prompts come from agy's summary, `history.jsonl` and the ledger (C11).
+//! - Favorites (`agy::snapshot`, packages under `<favorites>/agy/`): a favorite's row is the
+//!   saved metadata, read from the package's log (its `transcript_path`), with what only the
+//!   original can tell (whether agy can resume it, its status) from the original as this scan
+//!   finds it, or from the index's row when agy could not be read; no original at all is a
+//!   conversation agy deleted. Favorites are listed apart from agy's root, so they are there
+//!   without it. A favorite's row is not recorded in the ledger (its log facts are the copy's).
+//!   A folder that cannot be listed keeps the favorite rows under it as they are; a package gone
+//!   from a listed folder takes its row back to the original, or out of the index.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,7 +34,7 @@ use anyhow::{Result, anyhow};
 use super::agy_transcript::{self, LogMark, LogUpdate};
 use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
-use crate::agy::AgyDir;
+use crate::agy::{AgyDir, snapshot};
 use crate::agy::ledger::LedgerConversation;
 use crate::agy::side::{Prompt, read_annotations, read_history};
 use crate::agy::store::{self, SummaryRead, SummaryRow};
@@ -77,6 +85,11 @@ pub struct AgyScanReport {
     pub transcripts_appended: usize,
     /// Message rows written from the logs read.
     pub transcript_rows: usize,
+    /// Favorite packages read (`<favorites>/agy/`).
+    pub favorites: usize,
+    /// Why the favorites folder, or some of its packages, could not be read (the rows the index
+    /// has of an unlisted folder are kept as they are).
+    pub favorites_unread: Option<String>,
     /// Another scan wrote this index's agy rows (or a rebuild emptied it) after `prepare` began.
     pub superseded: bool,
     /// Another scan recorded in `usage-ledger-agy.sqlite` after `prepare` began.
@@ -97,7 +110,23 @@ impl AgyScanReport {
 #[derive(Clone, Copy)]
 struct Counts {
     index: i64,
+    /// `None`: nothing of agy's root to record (only favorites are written).
     ledger: Option<i64>,
+}
+
+/// What a scan made of the favorites folder.
+enum FavoritesScan {
+    /// The indexer reads no favorites folder (`Indexer::with_favorite_packages`).
+    Unconfigured,
+    Listed,
+    /// It could not be listed: the index's favorite rows under it stay as they are.
+    Unread { retained: HashSet<String>, has_stale: bool },
+}
+
+impl FavoritesScan {
+    fn retains(&self, id: &str) -> bool {
+        matches!(self, Self::Unread { retained, .. } if retained.contains(id))
+    }
 }
 
 pub(super) struct Prepared {
@@ -113,6 +142,7 @@ pub(super) struct Prepared {
     authoritative: bool,
     only_new: bool,
     ledger: HashMap<String, LedgerConversation>,
+    favorites_scan: FavoritesScan,
 }
 
 impl Prepared {
@@ -128,6 +158,7 @@ impl Prepared {
             authoritative: false,
             only_new: false,
             ledger: HashMap::new(),
+            favorites_scan: FavoritesScan::Unconfigured,
         }
     }
 }
@@ -193,9 +224,130 @@ impl Inputs<'_> {
     }
 }
 
-/// Read agy's local data (outside the write transaction).
-pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, String>) -> Result<Prepared> {
+/// Read agy's local data and the favorite packages under `favorites_root` (outside the write
+/// transaction).
+pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, String>, favorites_root: Option<&Path>) -> Result<Prepared> {
     let started = Instant::now();
+    let other_home = match &root {
+        Ok(root) => db.meta(AGY_ROOT_BEFORE_REBUILD)?.is_some_and(|before| before != *root),
+        Err(_) => false,
+    };
+    let (favorites_scan, favorites, unread) = list_favorites(db, favorites_root)?;
+    let mut p = prepare_live(dir, db, root, other_home, started)?;
+    if p.counts.is_none() {
+        let needs_write = match &favorites_scan {
+            FavoritesScan::Listed => !favorites.is_empty() || db.agy_rows()?.values().any(|row| row.session.snapshot.is_some()),
+            FavoritesScan::Unread { has_stale, .. } => *has_stale,
+            FavoritesScan::Unconfigured => false,
+        };
+        if needs_write {
+            p.counts = Some(Counts { index: agy_version(db)?, ledger: None });
+        }
+    }
+    p.report.favorites = favorites.len();
+    p.report.favorites_unread = unread;
+    merge_favorites(db, &mut p, favorites, other_home)?;
+    p.favorites_scan = favorites_scan;
+    if !p.rows.is_empty() {
+        let marks = match other_home {
+            true => HashMap::new(),
+            false => agy_transcript::marks(db)?,
+        };
+        let logs = read_logs(&mut p.rows, &marks);
+        p.report.transcripts_counted = logs.full + logs.appended;
+        p.report.transcripts_full = logs.full;
+        p.report.transcripts_appended = logs.appended;
+        p.report.transcript_rows = logs.rows;
+        p.logs = logs.updates;
+    }
+    p.read = started.elapsed();
+    Ok(p)
+}
+
+/// The favorite packages under `favorites_root` as rows, by native id, and why any could not be
+/// read.
+fn list_favorites(db: &Db, favorites_root: Option<&Path>) -> Result<(FavoritesScan, HashMap<String, SessionSummary>, Option<String>)> {
+    let Some(configured) = favorites_root else { return Ok((FavoritesScan::Unconfigured, HashMap::new(), None)) };
+    let resolved = crate::config::canonical_root(configured).unwrap_or_else(|_| configured.to_path_buf());
+    let packages = match snapshot::discover_legacy_compatible(&resolved) {
+        Ok(packages) => packages,
+        Err(error) => return Ok((unread_favorites(db, configured, &resolved)?, HashMap::new(), Some(format!("{error:#}")))),
+    };
+    let mut rows = HashMap::new();
+    let mut unread: Option<String> = None;
+    for (id, path) in packages {
+        match snapshot::row_at(&path, &id) {
+            Ok(row) => {
+                rows.insert(id, row);
+            }
+            Err(error) => {
+                let reason = unread.get_or_insert_with(String::new);
+                if !reason.is_empty() {
+                    reason.push_str("; ");
+                }
+                reason.push_str(&format!("{}: {error:#}", path.display()));
+            }
+        }
+    }
+    Ok((FavoritesScan::Listed, rows, unread))
+}
+
+/// The favorites folder could not be listed: keep the index's favorite rows of it (by the path
+/// their package was found at); those of another folder are stale.
+fn unread_favorites(db: &Db, configured: &Path, resolved: &Path) -> Result<FavoritesScan> {
+    let mut retained = HashSet::new();
+    let mut has_stale = false;
+    for (id, row) in db.agy_rows()? {
+        let Some(saved) = row.session.snapshot else { continue };
+        let saved_root = saved.path.parent().and_then(Path::parent);
+        if saved_root == Some(resolved) || saved_root == Some(configured) {
+            retained.insert(id);
+        } else {
+            has_stale = true;
+        }
+    }
+    Ok(FavoritesScan::Unread { retained, has_stale })
+}
+
+/// Put each favorite in place of its original's row, or beside the rows when agy has none of it.
+fn merge_favorites(db: &Db, p: &mut Prepared, mut favorites: HashMap<String, SessionSummary>, other_home: bool) -> Result<()> {
+    for row in &mut p.rows {
+        if let Some(favorite) = favorites.remove(row.id.native()) {
+            *row = with_original(favorite, row.agy.as_ref());
+        }
+    }
+    // agy could not be read: the originals are as the index had them; agy read without one of
+    // them (or no root at all): agy deleted it
+    let unread = matches!(p.report.state, AgyState::Locked | AgyState::Unreachable(_) | AgyState::Degraded(_));
+    let stored = match unread && !other_home && !favorites.is_empty() {
+        true => db.agy_rows()?,
+        false => HashMap::new(),
+    };
+    let mut rest: Vec<(String, SessionSummary)> = favorites.into_iter().collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    for (id, favorite) in rest {
+        p.rows.push(with_original(favorite, stored.get(&id).map(|s| &s.session)));
+    }
+    Ok(())
+}
+
+/// A favorite's row with what only its original can tell: whether agy can resume it and how it
+/// runs, as `original` (this scan's row of it, or the index's) has it; without one, agy deleted it.
+fn with_original(mut favorite: SessionSummary, original: Option<&AgySession>) -> SessionSummary {
+    let agy = favorite.agy.get_or_insert_with(Default::default);
+    agy.has_conv_db = original.is_some_and(|o| o.has_conv_db);
+    agy.input_history = original.is_some_and(|o| o.input_history);
+    agy.status = original.and_then(|o| o.status.clone());
+    agy.not_fully_idle = original.is_some_and(|o| o.not_fully_idle);
+    agy.resume_blocker = match original {
+        Some(o) => o.resume_blocker.clone(),
+        None => Some(ResumeBlocker::Deleted),
+    };
+    favorite
+}
+
+/// What agy's root has (`prepare` reads the rows' logs after the favorites are put in).
+fn prepare_live(dir: &AgyDir, db: &Db, root: std::result::Result<String, String>, other_home: bool, started: Instant) -> Result<Prepared> {
     let root = match root {
         Ok(root) => root,
         Err(why) => return Ok(Prepared::nothing_read(None, AgyState::Unreachable(why), started)),
@@ -204,15 +356,14 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         return Ok(Prepared::nothing_read(Some(root), AgyState::NoRoot, started));
     }
     let index_version = agy_version(db)?;
-    let other_home = db.meta(AGY_ROOT_BEFORE_REBUILD)?.is_some_and(|before| before != root);
     let ledger_count = match db.agy_ledger_observed() {
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), AgyState::Locked, started)),
         result => result?,
     };
     let counts = Counts { index: index_version, ledger: ledger_count };
-    let (stored, marks) = match other_home {
-        true => (HashMap::new(), HashMap::new()),
-        false => (db.agy_rows()?, agy_transcript::marks(db)?),
+    let stored = match other_home {
+        true => HashMap::new(),
+        false => db.agy_rows()?,
     };
     let state = match read_summary_db(&dir.summary_db()) {
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), AgyState::Locked, started)),
@@ -243,14 +394,13 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         false => HashMap::new(),
     };
     let inputs = Inputs { dir, prompts, annotations, known, stored: &stored, ledger: &ledger };
-    let (mut built, state, degraded_fields) = match state {
+    let (built, state, degraded_fields) = match state {
         Ok(read) => {
             let degraded = read.degraded_fields;
             (rows_from_summaries(read, &inputs), AgyState::Read, degraded)
         }
         Err(e) => (rows_from_transcripts(&inputs), AgyState::Degraded(format!("{e:#}")), 0),
     };
-    let logs = read_logs(&mut built.rows, &marks);
     let authoritative = state == AgyState::Read && inputs.prompts.is_some();
     let only_new = state != AgyState::Read;
     drop(inputs);
@@ -260,21 +410,18 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
             conversations: built.conversations,
             history_only: built.history_only,
             degraded_fields,
-            transcripts_counted: logs.full + logs.appended,
-            transcripts_full: logs.full,
-            transcripts_appended: logs.appended,
-            transcript_rows: logs.rows,
             ..Default::default()
         },
         read: started.elapsed(),
         counts: Some(counts),
         root: Some(root),
         rows: built.rows,
-        logs: logs.updates,
+        logs: HashMap::new(),
         titles_unread: built.titles_unread,
         authoritative,
         only_new,
         ledger,
+        favorites_scan: FavoritesScan::Unconfigured,
     })
 }
 
@@ -601,8 +748,9 @@ pub(super) fn write(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Re
 
 fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<AgyScanReport> {
     let mut report = p.report;
+    let favorites_unread = matches!(p.favorites_scan, FavoritesScan::Unread { .. });
     let Some(counts) = p.counts else {
-        if settle_rebuild(db, p.root.as_deref())? {
+        if settle_rebuild(db, p.root.as_deref(), favorites_unread)? {
             db.drop_empty_projects()?;
         }
         return Ok(report);
@@ -611,7 +759,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
         report.superseded = true;
         return Ok(report);
     }
-    let reset = settle_rebuild(db, p.root.as_deref())?;
+    let reset = settle_rebuild(db, p.root.as_deref(), favorites_unread)?;
     let current = db.agy_rows()?;
     let mut projects = ProjectResolver::default();
     let mut ledger_rows = Vec::new();
@@ -621,7 +769,12 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
         let id = s.id.native().to_string();
         listed.insert(id.clone());
         let now = current.get(&id);
-        if p.only_new && now.is_some() {
+        let had_snapshot = now.is_some_and(|c| c.session.snapshot.is_some());
+        // a favorite whose folder could not be listed stays as the index has it
+        if had_snapshot && p.favorites_scan.retains(&id) {
+            continue;
+        }
+        if p.only_new && now.is_some() && !had_snapshot && !s.favorite {
             continue;
         }
         let project = match s.project_path.take() {
@@ -640,7 +793,8 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
         if let Some(update) = p.logs.get(&id) {
             agy_transcript::apply(db, &s.id, update)?;
         }
-        if s.agy.as_ref().is_some_and(|a| matches!(a.facts_from, AgySource::SummaryDb | AgySource::Transcript)) {
+        // a favorite's log facts are its copy's: the ledger keeps what it read of the original
+        if !s.favorite && s.agy.as_ref().is_some_and(|a| matches!(a.facts_from, AgySource::SummaryDb | AgySource::Transcript)) {
             let mut kept = ledger_row(&s, source_root.clone());
             if let Some(had) = p.ledger.get(&id).filter(|_| p.titles_unread.contains(&id)) {
                 kept.title = had.title.clone();
@@ -651,8 +805,14 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
             }
         }
     }
-    if p.authoritative {
-        let mut gone: Vec<&String> = current.keys().filter(|id| !listed.contains(*id)).collect();
+    let scanned_favorites = !matches!(p.favorites_scan, FavoritesScan::Unconfigured);
+    if p.authoritative || scanned_favorites {
+        let mut gone: Vec<&String> = current.iter()
+            .filter(|(id, row)| !listed.contains(*id) && match row.session.snapshot.is_some() {
+                true => scanned_favorites && !p.favorites_scan.retains(id),
+                false => p.authoritative,
+            })
+            .map(|(id, _)| id).collect();
         gone.sort();
         for id in gone {
             db.delete_session(&SessionId::agy(id.as_str()))?;
@@ -673,10 +833,14 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
     Ok(report)
 }
 
-fn settle_rebuild(db: &Db, root: Option<&str>) -> Result<bool> {
+/// After `Db::clear_all` the index has kept its agy rows and the root they came from. A scan of
+/// that root goes on from them; one that cannot reach a root keeps them; a scan of another root
+/// drops them, except the favorites when their folder cannot be listed.
+fn settle_rebuild(db: &Db, root: Option<&str>, keep_snapshots: bool) -> Result<bool> {
     let Some(before) = db.meta(AGY_ROOT_BEFORE_REBUILD)? else { return Ok(false) };
     db.delete_meta(AGY_ROOT_BEFORE_REBUILD)?;
     match root {
+        Some(root) if root != before && keep_snapshots => Ok(db.delete_agy_original_rows()? > 0),
         Some(root) if root != before => Ok(db.delete_agy_rows()? > 0),
         Some(_) => Ok(false),
         None => {

@@ -29,7 +29,7 @@ pub struct Indexer {
     favorites: Option<ClaudeDir>,
     /// Codex's home, when this indexer reads Codex threads too (`index::codex`).
     codex: Option<CodexDir>,
-    codex_favorites: Option<PathBuf>,
+    favorite_packages: Option<PathBuf>,
     /// Antigravity CLI's data directory, when this indexer reads agy conversations too (`index::agy`).
     agy: Option<AgyDir>,
     /// Test-only synchronization hook invoked right after `agy::prepare` and before entering the
@@ -111,7 +111,7 @@ struct Parsed {
 
 impl Indexer {
     pub fn new(claude: ClaudeDir, favorites: Option<ClaudeDir>) -> Self {
-        Indexer { claude, favorites, codex: None, codex_favorites: None, agy: None, agy_after_prepare: None }
+        Indexer { claude, favorites, codex: None, favorite_packages: None, agy: None, agy_after_prepare: None }
     }
 
     /// The same indexer, reading the Codex threads of `codex` too. The index records the Codex
@@ -121,9 +121,10 @@ impl Indexer {
         self
     }
 
-    /// Read `root/codex` alongside the Codex home, including when that home is absent.
-    pub fn with_codex_favorites(mut self, root: PathBuf) -> Self {
-        self.codex_favorites = Some(root);
+    /// Read the favorite packages under `root` (`root/codex`, `root/agy`) alongside the Codex home
+    /// and the agy root, including when those are absent.
+    pub fn with_favorite_packages(mut self, root: PathBuf) -> Self {
+        self.favorite_packages = Some(root);
         self
     }
 
@@ -226,11 +227,11 @@ impl Indexer {
         report.elapsed_parse = t.elapsed();
         let (sessions, subagents): (Vec<&Parsed>, Vec<&Parsed>) = parsed.iter().partition(|p| p.file.agent.is_empty());
         let codex = match (&self.codex, codex_root) {
-            (Some(dir), Some(root)) => Some(super::codex::prepare(dir, db, root, self.codex_favorites.as_deref())?),
+            (Some(dir), Some(root)) => Some(super::codex::prepare(dir, db, root, self.favorite_packages.as_deref())?),
             _ => None,
         };
         let agy = match (&self.agy, agy_root) {
-            (Some(dir), Some(root)) => Some(super::agy::prepare(dir, db, root)?),
+            (Some(dir), Some(root)) => Some(super::agy::prepare(dir, db, root, self.favorite_packages.as_deref())?),
             _ => None,
         };
         if let Some(hook) = &self.agy_after_prepare {

@@ -14,7 +14,8 @@
 //! reason, and the reason Copy resume gives), `menu-resumable` and `menu-cannot-resume` (the
 //! context menu of each: what is greyed out and why), `usage-agy` (the Usage view with Source =
 //! Antigravity). `ASM_AUTOPLAY_SESSION` / `ASM_AUTOPLAY_BLOCKED` (a native id prefix) pick the
-//! rows of `resumable` / `cannot-resume`.
+//! rows of `resumable` / `cannot-resume`. `ASM_AGY_AUTOPLAY=read` is the reading tour
+//! (`agy_read_autoplay`), `ASM_AGY_AUTOPLAY=fav` the favorites one (`agy_favorite_autoplay`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -234,6 +235,148 @@ impl AppRoot {
                     cx.background_executor().timer(Duration::from_millis(400)).await;
                 }
             }
+            println!("autoplay-agy: done");
+        })
+    }
+
+    /// `ASM_AGY_AUTOPLAY=fav`: an agy conversation kept as a favorite (agy-p2-fav). Steps:
+    /// `fav-star` (Source = Antigravity, the conversation `ASM_AUTOPLAY_SESSION` names, or the
+    /// first one with a log, made a favorite: the star in its header), `fav-cleaned` (after the
+    /// script has taken the original out of its clone of agy's root and made the file
+    /// `ASM_AGY_FAV_GATE`, a scan: the favorite's row and its Metadata, which agy can no longer
+    /// resume), `fav-hit` (a regex search of `ASM_AUTOPLAY_QUERY` in every scope, the favorite
+    /// opened on its first hit, then `n` to the next), `fav-confirm` (once the script has made
+    /// `<gate>-confirm`, Favorite again: the confirmation before its last copy goes to the trash,
+    /// left open; the script quits the app, so nothing is trashed). Prints
+    /// `agy-fav: <native id>` once the favorite is saved: the conversation to clean up.
+    pub(crate) fn agy_favorite_autoplay(&mut self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        let wanted = std::env::var("ASM_AUTOPLAY_SESSION").ok().filter(|v| !v.is_empty());
+        let query = std::env::var("ASM_AUTOPLAY_QUERY").ok().filter(|q| !q.is_empty()).unwrap_or_else(|| "README".into());
+        let gate = std::env::var_os("ASM_AGY_FAV_GATE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        cx.spawn_in(window, async move |this, cx| {
+            let fail = |what: &str| println!("autoplay-agy: failed {what}");
+            let Some(gate) = gate else { return fail("without ASM_AGY_FAV_GATE") };
+            if !autoplay_wait(&this, cx, 6000, |this, _| matches!(this.index_status, IndexStatus::Idle(_)) && !this.scan_in_flight).await {
+                return fail("waiting for the index");
+            }
+            cx.background_executor().timer(Duration::from_millis(800)).await;
+            let shown = |name: &str, this: &AppRoot| {
+                let row = this.selected.as_ref().map(|r| r.id.to_string()).unwrap_or_default();
+                let a = &this.detail.actions;
+                println!("agy-tour: {name} {row} favorite={:?} hits={:?} reveal={:?} resume={:?}", this.selected.as_ref().map(|r| r.favorite), this.detail.hit_position(), a.reveal_path, a.copy_resume);
+            };
+
+            // fav-star
+            let picked = this.update_in(cx, |this, window, cx| {
+                this.set_source(Source::Agy, cx);
+                this.set_detail_tab(DetailTab::Conversation, cx);
+                let pick = |row: &SessionRow, a: &actions::SessionActions| !row.favorite && a.favorite.is_ok() && wanted.as_deref().is_none_or(|p| row.session_id.native().starts_with(p));
+                if !this.agy_select(pick, cx) {
+                    return None;
+                }
+                let id = this.selected.as_ref()?.id.to_string();
+                this.favorite_session(&id, window, cx);
+                Some(id)
+            }).ok().flatten();
+            let Some(id) = picked else { return fail("finding an agy conversation to favorite") };
+            if !autoplay_wait(&this, cx, 600, |this, _| this.selected.as_ref().is_some_and(|r| r.id == id && r.favorite) && this.detail_settled()).await {
+                return fail("fav-star");
+            }
+            cx.background_executor().timer(Duration::from_millis(900)).await;
+            this.update(cx, |this, _| {
+                shown("fav-star", this);
+                println!("agy-fav: {}", this.selected.as_ref().map(|r| r.session_id.native().to_string()).unwrap_or_default());
+            }).ok();
+            println!("autoplay-agy: fav-star");
+
+            // fav-cleaned: the script removes the original, then makes the gate
+            for _ in 0..6000 {
+                if gate.exists() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            if !gate.exists() {
+                return fail("waiting for the gate");
+            }
+            let scans = this.update(cx, |this, _| {
+                this.store.request(crate::store::StoreRequest::Scan { quiet: false });
+                this.scans_done
+            }).unwrap_or_default();
+            if !autoplay_wait(&this, cx, 6000, |this, _| this.scans_done > scans && !this.scan_in_flight).await {
+                return fail("the scan after the cleanup");
+            }
+            let select = |this: &mut AppRoot, cx: &mut Context<AppRoot>| {
+                let at = this.table.read(cx).delegate().position_of(&id);
+                if let Some(ix) = at {
+                    this.table.update(cx, |table, cx| table.scroll_to_row(ix, cx));
+                    this.select_row(ix, cx);
+                }
+                at.is_some()
+            };
+            // its Metadata: the reason agy can no longer resume it, and where the favorite is
+            let found = this.update(cx, |this, cx| {
+                this.set_detail_tab(DetailTab::Metadata, cx);
+                select(this, cx)
+            });
+            if !found.unwrap_or(false) {
+                return fail("finding the favorite after the cleanup");
+            }
+            if !autoplay_wait(&this, cx, 600, |this, _| this.detail_settled() && this.selected.as_ref().is_some_and(|r| r.favorite) && this.detail.actions.copy_resume.is_err()).await {
+                return fail("fav-cleaned");
+            }
+            cx.background_executor().timer(Duration::from_millis(900)).await;
+            this.update(cx, |this, _| shown("fav-cleaned", this)).ok();
+            println!("autoplay-agy: fav-cleaned");
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+
+            // fav-hit
+            this.update_in(cx, |this, window, cx| {
+                this.set_detail_tab(DetailTab::Conversation, cx);
+                this.search_opts = crate::search::SearchOptions {
+                    mode: crate::search::SearchMode::Regex,
+                    scope: crate::model::ScopeSet { user: true, assistant: true, tools: true },
+                    ..Default::default()
+                };
+                this.set_query(&query, window, cx);
+            }).ok();
+            if !autoplay_wait(&this, cx, 600, |this, _| this.search_summary.is_some() && !this.search_pending).await {
+                return fail("the search");
+            }
+            if !this.update(cx, |this, cx| select(this, cx)).unwrap_or(false) {
+                return fail("finding the favorite in the search");
+            }
+            if !autoplay_wait(&this, cx, 600, |this, _| this.detail_settled() && this.detail.hit_position().is_some_and(|(at, _)| at == 1)).await {
+                return fail("the favorite's first hit");
+            }
+            this.update(cx, |this, cx| this.step_hit(true, cx)).ok();
+            if !autoplay_wait(&this, cx, 100, |this, _| this.detail.hit_position().is_some_and(|(at, n)| at == 2 || n == 1)).await {
+                return fail("the favorite's next hit");
+            }
+            cx.background_executor().timer(Duration::from_millis(900)).await;
+            this.update(cx, |this, _| shown("fav-hit", this)).ok();
+            println!("autoplay-agy: fav-hit");
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+
+            // fav-confirm: agy no longer has the log it was saved from. macOS brings the app to the
+            // front when the sheet opens, so the script makes `<gate>-confirm` only once the user
+            // has been idle a while
+            let confirm_gate = std::path::PathBuf::from(format!("{}-confirm", gate.display()));
+            // as long as the script waits for the user (30 minutes)
+            for _ in 0..18000 {
+                if confirm_gate.exists() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            if !confirm_gate.exists() {
+                return fail("waiting for the confirmation's gate");
+            }
+            this.update_in(cx, |this, window, cx| this.favorite_session(&id, window, cx)).ok();
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, _| shown("fav-confirm", this)).ok();
+            println!("autoplay-agy: fav-confirm");
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
             println!("autoplay-agy: done");
         })
     }

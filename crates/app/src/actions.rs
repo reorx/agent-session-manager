@@ -15,7 +15,8 @@
 //! has none come from core (`session::agy_resume_command`, `reason_for(Provider::Agy)`), checked
 //! against its conversation database as it is now; Finder shows only its own transcript log,
 //! never agy's shared `conversation_summaries.db`; export reads its log while the log is there
-//! (`agy::conversation::read_transcript`); it cannot be a favorite yet (agy-p2-fav).
+//! (`agy::conversation::read_transcript`), a favorite's from its package's copy; it can be made a
+//! favorite while its log is there (`agy::snapshot::save`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,8 +143,9 @@ pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<Pat
 /// What Antigravity conversation `s` allows, as things are on disk now: `dir_exists`, its
 /// working directory is there; `has_conv_db`, agy's `conversations/<id>.db` still is (without it
 /// `agy --resume` silently starts a new session); `transcript`, where its transcript log is now
-/// (`AgyDir::locate_transcript`). `agy` is the root the row was read from: only agy's default
-/// root can be resumed. Every reason is core's, in Antigravity's words (C6).
+/// (`AgyDir::locate_transcript`; a favorite's: its package's copy, when that is there). `agy` is
+/// the root the row was read from: only agy's default root can be resumed. Every reason is
+/// core's, in Antigravity's words (C6).
 pub fn available_agy(s: &SessionSummary, dir_exists: bool, has_conv_db: bool, transcript: Option<PathBuf>, agy: &AgyDir) -> SessionActions {
     // core's order of reasons (deleted, recorded blocker, no database, id, root) on the database
     // as it is now: one gone since the scan blocks as one the scan found missing
@@ -175,8 +177,10 @@ pub fn available_agy(s: &SessionSummary, dir_exists: bool, has_conv_db: bool, tr
         Some(_) => Err(Unreadable::Gone.reason_for(Provider::Agy).into()),
         None => Err(locator.unreadable_reason().unwrap_or_else(|| UNSUPPORTED.to_string()).into()),
     };
+    // a favorite can always be taken out; a conversation is saved from its log as it is now
+    let favorite = if s.favorite { Ok(()) } else { export.clone() };
     SessionActions {
-        favorite: reason(crate::model::AGY_NO_FAVORITE),
+        favorite,
         copy_resume: command.as_ref().map(|_| ()).map_err(|blocker| blocker.reason_for(Provider::Agy).into()),
         copy_id: Ok(()),
         reveal,
@@ -193,7 +197,11 @@ pub fn check(row: &SessionRow, claude: &ClaudeDir, codex: &CodexDir, agy: &AgyDi
     if let Some(s) = &row.agy {
         let dir_exists = s.cwd.as_deref().map(Path::new).is_some_and(|d| d.is_absolute() && d.is_dir());
         let id = s.id.native();
-        return available_agy(s, dir_exists, agy.has_conv_db(id), agy.locate_transcript(id), agy);
+        let transcript = match s.favorite {
+            true => s.locator().agy_log().filter(|log| log.is_file()).map(Path::to_path_buf),
+            false => agy.locate_transcript(id),
+        };
+        return available_agy(s, dir_exists, agy.has_conv_db(id), transcript, agy);
     }
     if let Some(s) = &row.codex {
         let dir_exists = s.cwd.as_deref().map(Path::new).is_some_and(|d| d.is_absolute() && d.is_dir());
@@ -652,16 +660,16 @@ mod tests {
 
     /// S3: a conversation of the default root with its database: the command changes into its
     /// one workspace, quoted; Finder shows its transcript log, never the shared state database;
-    /// it exports its log (agy-p2-app) and cannot be a favorite yet.
+    /// it exports its log (agy-p2-app) and can be made a favorite from it (agy-p2-fav).
     #[test]
     fn an_agy_conversation_resumes_in_its_workspace_quoted_and_finder_shows_its_log() {
         let a = available_agy(&conversation(), true, true, Some(LOG.into()), &default_agy());
-        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
+        assert_eq!(enabled(&a), [true, true, true, true, true, true]);
         assert_eq!(a.resume.as_deref(), Some(r"cd '/Users/me/My Code/O'\''Brien' && agy --resume a1000001-a999-4000-8000-000000000001"));
         assert_eq!(a.reveal_path.as_deref(), Some(Path::new(LOG)));
         assert_ne!(a.reveal_path, Some(default_agy().summary_db()), "never the database every conversation shares");
         assert_eq!(a.folder.as_deref(), Some(Path::new(QUOTED)));
-        assert_eq!(a.favorite, no(crate::model::AGY_NO_FAVORITE));
+        assert_eq!(a.favorite, Ok(()));
         assert_eq!(export_source(&builtin_row(&conversation())), Some(ExportSource::Agy(PathBuf::from(format!("/agy/brain/{CONV}/.system_generated/logs/transcript_full.jsonl")))));
         // a working directory gone, or two workspaces: the command alone, no `cd`
         let gone = available_agy(&conversation(), false, true, Some(LOG.into()), &default_agy());
@@ -679,7 +687,7 @@ mod tests {
         let custom = AgyDir::new("/tmp/agy copy").with_home(Path::new("/Users/me"));
         let a = available_agy(&conversation(), true, true, Some(LOG.into()), &custom);
         assert_eq!((a.copy_resume.clone(), a.resume.clone()), (agy_reason(ResumeBlocker::NotDefaultRoot), None));
-        assert_eq!(enabled(&a), [false, false, true, true, true, true]);
+        assert_eq!(enabled(&a), [true, false, true, true, true, true]);
 
         // its conversation database: missing at the scan, or gone since
         let mut no_db = conversation();
@@ -718,6 +726,7 @@ mod tests {
         assert_eq!(a.copy_resume, agy_reason(ResumeBlocker::Deleted));
         assert_eq!(a.reveal, no(&Unreadable::Deleted.reason_for(Provider::Agy)));
         assert_eq!(a.export, no(&Unreadable::Deleted.reason_for(Provider::Agy)));
+        assert_eq!(a.favorite, a.export, "nothing to save it from, and why");
         let never_seen = agy_deleted_summary(CONV, None, 5000);
         assert_eq!(available_agy(&never_seen, false, false, None, &default_agy()).open_folder, no(AGY_NO_CWD));
 
@@ -765,7 +774,7 @@ mod tests {
         let (claude, codex) = (ClaudeDir::new(dir.path().join("claude")), CodexDir::new(dir.path().join("codex")));
 
         let a = check(&row, &claude, &codex, &agy);
-        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
+        assert_eq!(enabled(&a), [true, true, true, true, true, true]);
         assert_eq!(a.reveal_path, Some(logs.join("transcript.jsonl")));
         assert!(a.resume.unwrap().starts_with(&format!("cd '{}' && agy --resume ", cwd.display().to_string().replace('\'', r"'\''"))));
         std::fs::write(logs.join("transcript_full.jsonl"), b"").unwrap();
@@ -779,6 +788,40 @@ mod tests {
         assert_eq!(a.reveal_path, None, "not the summary database, which is still there");
         assert_eq!(a.export, no(&Unreadable::Gone.reason_for(Provider::Agy)), "its log is gone now");
         assert_eq!(a.open_folder, no(NO_FOLDER));
+        assert_eq!(a.favorite, a.export, "nothing to save it from now");
+    }
+
+    /// A favorite of an agy conversation (agy-p2-fav) exports its package's copy of the log and
+    /// shows its package in Finder, also once agy has cleaned the conversation up; it can always
+    /// be taken out of the favorites. A copy gone from the package exports nothing.
+    #[test]
+    fn an_agy_favorite_exports_its_own_copy_and_can_always_be_taken_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let agy = AgyDir::new(home.join(".gemini/antigravity-cli")).with_home(&home);
+        let package = dir.path().join("favorites/agy").join(CONV);
+        std::fs::create_dir_all(&package).unwrap();
+        let copy = package.join("transcript_full.jsonl");
+        std::fs::write(&copy, b"").unwrap();
+        let mut s = agy_summary(CONV, None, 5000);
+        s.favorite = true;
+        s.file_path = Some(copy.clone());
+        let facts = s.agy.as_mut().unwrap();
+        facts.transcript_path = Some(copy.clone());
+        facts.snapshot = Some(agent_session_core::model::SnapshotRef { path: package.clone(), generation: "g1".into() });
+        facts.has_conv_db = false;
+        facts.resume_blocker = Some(ResumeBlocker::Deleted);
+        let row = builtin_row(&s);
+        let (claude, codex) = (ClaudeDir::new(dir.path().join("claude")), CodexDir::new(dir.path().join("codex")));
+
+        let a = check(&row, &claude, &codex, &agy);
+        assert_eq!(enabled(&a), [true, false, true, true, false, true]);
+        assert_eq!(a.reveal_path.as_deref(), Some(package.as_path()), "the package, not agy's (cleaned up) folder");
+        assert_eq!(export_source(&row), Some(ExportSource::Agy(copy.clone())));
+        assert_eq!(a.copy_resume, agy_reason(ResumeBlocker::Deleted));
+        std::fs::remove_file(&copy).unwrap();
+        let a = check(&row, &claude, &codex, &agy);
+        assert_eq!((a.export, a.favorite), (no(&Unreadable::Gone.reason_for(Provider::Agy)), Ok(())));
     }
 
     #[test]

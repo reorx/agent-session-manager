@@ -6,8 +6,6 @@ use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,14 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{CodexDir, conversation::open_history, history::{HistoryDb, ItemFilter, ThreadRead}, items::related_threads, paths::RolloutFiles};
 use crate::{
-    favorites::{Trash, copy_tree_with, trash_paths, validate_component},
+    favorites::{Trash, copy_verbatim, generation, path_exists, publish, trash_paths, validate_component},
     model::{HistoryView, Provider, RolloutForm, SessionId, SessionSummary, SnapshotRef, Unreadable},
 };
 
 const VERSION: u32 = 1;
 const MANIFEST: &str = "manifest.json";
 const CONVERSATION: &str = "conversation.json";
-static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Manifest {
@@ -210,77 +207,6 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     writer.flush()?;
     writer.get_ref().sync_all()?;
     Ok(())
-}
-
-fn generation() -> Result<String> {
-    Ok(format!("{}-{}-{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)))
-}
-
-pub(crate) fn path_exists(path: &Path) -> Result<bool> {
-    match path.symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Move one published package, preserving the rollout byte for byte even across volumes.
-pub(crate) fn move_package(from: &Path, to: &Path) -> Result<()> {
-    let parent = to.parent().context("no Codex favorites directory")?;
-    fs::create_dir_all(parent)?;
-    match publish(from, to) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.raw_os_error() == Some(libc::EXDEV)) => {}
-        Err(error) => return Err(error),
-    }
-    let name = format!(".migration-{}", generation()?);
-    let staged = parent.join(&name);
-    let result = copy_tree_with(from, &staged, copy_verbatim).and_then(|()| publish(&staged, to));
-    if let Err(error) = result {
-        if staged.is_dir() { fs::remove_dir_all(&staged)?; }
-        return Err(error);
-    }
-
-    // Moving the old package out of discovery is atomic on its own volume. If that fails,
-    // leave the old package intact and withdraw the newly published copy.
-    let retired = from.with_file_name(name);
-    if let Err(error) = publish(from, &retired) {
-        fs::remove_dir_all(to).context("withdraw the new Codex package after migration failed")?;
-        return Err(error);
-    }
-    let _ = fs::remove_dir_all(retired);
-    Ok(())
-}
-
-fn copy_verbatim(from: &Path, to: &Path) -> Result<()> {
-    fs::copy(from, to)?;
-    let file = File::open(to)?;
-    file.set_modified(fs::metadata(from)?.modified()?)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-/// A complete package must never replace another entry, even when two writers race.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let from_c = CString::new(from.as_os_str().as_bytes())?;
-    let to_c = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: the two path pointers refer to live, NUL-terminated strings.
-    #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(target_os = "linux")]
-    let result = unsafe { libc::renameat2(libc::AT_FDCWD, from_c.as_ptr(), libc::AT_FDCWD, to_c.as_ptr(), libc::RENAME_NOREPLACE) };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("publish Codex favorite at {}", to.display()));
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
-    ensure!(!path_exists(to)?, "favorite destination already exists");
-    Ok(fs::rename(from, to)?)
 }
 
 pub(crate) fn manifest(path: &Path, id: &str) -> Result<Manifest> {

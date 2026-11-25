@@ -33,6 +33,8 @@ pub(crate) enum Tour {
     Codex,
     /// `ASM_AGY_AUTOPLAY=read`
     AgyRead,
+    /// `ASM_AGY_AUTOPLAY=fav`
+    AgyFavorite,
     /// `ASM_AGY_AUTOPLAY`, any other value
     Agy,
     /// `ASM_USAGE_AUTOPLAY=<gate directory>`
@@ -65,7 +67,11 @@ impl Tour {
         } else if set("ASM_CODEX_AUTOPLAY") {
             Some(Tour::Codex)
         } else if let Some(mode) = var("ASM_AGY_AUTOPLAY") {
-            Some(if mode == "read" { Tour::AgyRead } else { Tour::Agy })
+            Some(match mode.to_str() {
+                Some("read") => Tour::AgyRead,
+                Some("fav") => Tour::AgyFavorite,
+                _ => Tour::Agy,
+            })
         } else if let Some(dir) = gate("ASM_USAGE_AUTOPLAY") {
             Some(Tour::Usage(dir))
         } else if let Some(dir) = gate("ASM_RESIDENT_AUTOPLAY") {
@@ -175,6 +181,7 @@ mod tests {
             (&[("ASM_CODEX_AUTOPLAY", "favorite-save")][..], Tour::Codex),
             (&[("ASM_AGY_AUTOPLAY", "1")][..], Tour::Agy),
             (&[("ASM_AGY_AUTOPLAY", "read")][..], Tour::AgyRead),
+            (&[("ASM_AGY_AUTOPLAY", "fav")][..], Tour::AgyFavorite),
             (&[("ASM_USAGE_AUTOPLAY", "/tmp/gate")][..], Tour::Usage("/tmp/gate".into())),
             (&[("ASM_USAGE_VIEW_AUTOPLAY", "/tmp/gate")][..], Tour::UsageView("/tmp/gate".into())),
         ] {

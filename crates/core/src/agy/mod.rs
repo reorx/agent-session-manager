@@ -11,6 +11,7 @@
 //!   reader of it shares (wrappers, pairing calls with results)
 //! - `conversation`: a log's cards and its TXT export, and the cards of a conversation of which
 //!   only `history.jsonl` is left
+//! - `snapshot`: a favorite's self-contained copy (`favorites/agy/<id>/`): metadata, log, media
 //!
 //! What a scan makes of them is in `index::agy` (the log's rows: `index::agy_transcript`). Nothing
 //! here writes to the agy data directory.
@@ -19,6 +20,7 @@ pub mod conversation;
 pub mod ledger;
 pub mod paths;
 pub mod side;
+pub mod snapshot;
 pub mod store;
 pub mod transcript;
 

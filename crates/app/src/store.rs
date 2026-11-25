@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use agent_session_core::agy::{AgyDir, conversation as agy_conversation};
+use agent_session_core::agy::{AgyDir, conversation as agy_conversation, snapshot as agy_snapshot};
 use agent_session_core::claude::conversation::{conversation_from_history, read_conversation};
 use agent_session_core::claude::history::history_prompts;
 use agent_session_core::claude::paths::ClaudeDir;
@@ -87,7 +87,9 @@ pub enum StoreEvent {
     /// could not be parsed and were left out, or what went wrong.
     Exported { dest: PathBuf, result: Result<usize, String> },
     FavoriteChanged { id: String, favorite: bool },
-    ConfirmCodexUnfavorite { id: SessionId, generation: String },
+    /// The favorite package (`generation`) of a Codex thread or an agy conversation is the last
+    /// copy of it: taking it out needs a confirmation (`StoreRequest::UnfavoriteConfirmed`).
+    ConfirmUnfavorite { id: SessionId, generation: String },
     FavoritesDirChanged { dir: PathBuf, moved: usize, skipped: usize },
     RebuildingRoots,
     Failed(String),
@@ -467,7 +469,7 @@ fn run(claude: ClaudeDir, codex: CodexDir, agy: AgyDir, db_path: PathBuf, favori
 /// report (`CodexState::NoRoot`, `AgyState::NoRoot`); agy's ledger is then not even opened.
 fn indexer(claude: &ClaudeDir, codex: &CodexDir, agy: &AgyDir, favorites: &FavoritesDir) -> Indexer {
     Indexer::new(claude.clone(), Some(favorites.claude())).with_codex(codex.clone())
-        .with_codex_favorites(favorites.root.clone())
+        .with_favorite_packages(favorites.root.clone())
         .with_agy(agy.clone())
 }
 
@@ -519,20 +521,26 @@ impl Worker {
     }
 
     fn favorite(&mut self, id: SessionId, remove: bool, confirmed: Option<&str>) -> Result<()> {
-        // agy conversations have no favorite copy yet (agy-p2-fav): the UI greys Favorite out
-        // with the reason; this guards any other way in
-        ensure!(id.provider() != Provider::Agy, "{}", crate::model::AGY_NO_FAVORITE);
         let s = self.db.session(&id)?.ok_or_else(|| anyhow!("session not found"))?;
-        if id.provider() == Provider::Codex {
-            if remove && !self.unfavorite_codex(&s, confirmed)? {
-                return Ok(());
+        match id.provider() {
+            Provider::Codex => {
+                if remove && !self.unfavorite_codex(&s, confirmed)? {
+                    return Ok(());
+                }
+                if !remove {
+                    let threads = self.db.list_sessions(&ListFilter { provider: Some(Provider::Codex), ..Default::default() })?;
+                    snapshot::save(&self.favorites.root, &self.codex, &s, &threads)?;
+                }
             }
-            if !remove {
-                let threads = self.db.list_sessions(&ListFilter { provider: Some(Provider::Codex), ..Default::default() })?;
-                snapshot::save(&self.favorites.root, &self.codex, &s, &threads)?;
+            Provider::Agy => {
+                if remove && !self.unfavorite_agy(&s, confirmed)? {
+                    return Ok(());
+                }
+                if !remove {
+                    agy_snapshot::save(&self.favorites.root, &self.agy, &s)?;
+                }
             }
-        } else {
-            self.favorite_claude(&s, remove)?;
+            Provider::Claude => self.favorite_claude(&s, remove)?,
         }
         self.scan(false, false)?;
         self.events.send_blocking(StoreEvent::FavoriteChanged { id: id.native().to_string(), favorite: !remove })?;
@@ -555,10 +563,24 @@ impl Worker {
         if let Some(confirmed) = confirmed {
             ensure!(confirmed == generation, "the Codex favorite has changed");
         } else if !snapshot::original_exists(&self.codex, &view) {
-            self.events.send_blocking(StoreEvent::ConfirmCodexUnfavorite { id: row.id.clone(), generation: generation.clone() })?;
+            self.events.send_blocking(StoreEvent::ConfirmUnfavorite { id: row.id.clone(), generation: generation.clone() })?;
             return Ok(false);
         }
         snapshot::remove_generation(&self.favorites.root, &row.id, generation, &self.favorites.trash)?;
+        Ok(true)
+    }
+
+    /// Take agy conversation `row` out of the favorites, once confirmed (`confirmed`: the
+    /// generation the user saw) when agy no longer has the log it was saved from.
+    fn unfavorite_agy(&self, row: &SessionSummary, confirmed: Option<&str>) -> Result<bool> {
+        let saved = row.locator().snapshot().cloned().ok_or_else(|| anyhow!("not an Antigravity favorite"))?;
+        if let Some(confirmed) = confirmed {
+            ensure!(confirmed == saved.generation, "the Antigravity favorite has changed");
+        } else if !agy_snapshot::original_exists(&self.agy, &saved, &row.id) {
+            self.events.send_blocking(StoreEvent::ConfirmUnfavorite { id: row.id.clone(), generation: saved.generation })?;
+            return Ok(false);
+        }
+        agy_snapshot::remove_generation(&self.favorites.root, &row.id, &saved.generation, &self.favorites.trash)?;
         Ok(true)
     }
 
@@ -1573,25 +1595,46 @@ mod tests {
         std::iter::from_fn(|| events.try_recv().ok()).collect()
     }
 
-    /// An agy conversation has no favorite copy yet (agy-p2-fav), so the store keeps no favorite
-    /// of one, however it is asked (the UI greys Favorite out): it says why in Antigravity's
-    /// words and writes nothing.
+    /// An agy conversation is saved as a package under `favorites/agy/` and taken out to the
+    /// trash (agy-p2-fav); once agy no longer has the log it was saved from, taking it out waits
+    /// for a confirmation of the copy the user saw, and a copy that has changed since is refused.
     #[test]
-    fn the_store_keeps_no_favorite_of_an_agy_conversation() {
+    fn the_store_keeps_an_agy_favorite_and_confirms_trashing_the_last_copy() {
         let dir = tempfile::tempdir().unwrap();
-        crate::keyboard_tests::copy_agy_to(dir.path(), &dir.path().join("agy"));
+        let agy_root = dir.path().join("agy");
+        crate::keyboard_tests::copy_agy_to(dir.path(), &agy_root);
         let (mut worker, _claude, events) = scanned_worker(dir.path());
         let agy = worker.db.list_sessions(&ListFilter { provider: Some(Provider::Agy), ..Default::default() }).unwrap();
-        // one with its transcript log: the copy a favorite would make
-        let id = agy.iter().find(|s| s.file_path.is_some()).expect("an agy conversation with its log").id.clone();
-        for request in [StoreRequest::Favorite(id.clone()), StoreRequest::Unfavorite(id.clone())] {
-            worker.serve(request);
-            let seen = drain(&events);
-            assert!(matches!(&seen[..], [StoreEvent::Failed(m)] if m == crate::model::AGY_NO_FAVORITE), "{seen:?}");
-        }
-        let kept = std::fs::read_dir(dir.path().join("favorites")).map(|d| d.count()).unwrap_or(0);
-        assert_eq!(kept, 0, "nothing in the favorites folder");
-        assert!(!worker.db.session(&id).unwrap().unwrap().favorite, "not marked a favorite");
+        let s = agy.iter().find(|s| s.file_path.is_some()).expect("an agy conversation with its log").clone();
+        let (id, package) = (s.id.clone(), dir.path().join("favorites/agy").join(s.id.native()));
+        let changed = |seen: &[StoreEvent], favorite: bool| seen.iter().any(|e| matches!(e, StoreEvent::FavoriteChanged { id: i, favorite: f } if i == id.native() && *f == favorite));
+        let trashed = || std::fs::read_dir(dir.path().join("trash")).map(|d| d.count()).unwrap_or(0);
+
+        worker.serve(StoreRequest::Favorite(id.clone()));
+        assert!(changed(&drain(&events), true));
+        assert!(package.join("manifest.json").is_file() && worker.db.session(&id).unwrap().unwrap().favorite);
+        // agy still has the log: out at once
+        worker.serve(StoreRequest::Unfavorite(id.clone()));
+        assert!(changed(&drain(&events), false));
+        assert!(!package.exists() && !worker.db.session(&id).unwrap().unwrap().favorite);
+        assert_eq!(trashed(), 1);
+
+        worker.serve(StoreRequest::Favorite(id.clone()));
+        drain(&events);
+        let generation = worker.db.session(&id).unwrap().unwrap().locator().snapshot().unwrap().generation.clone();
+        let log = s.file_path.clone().unwrap();
+        std::fs::rename(&log, dir.path().join("log-away")).unwrap();
+        worker.serve(StoreRequest::Unfavorite(id.clone()));
+        let seen = drain(&events);
+        assert!(matches!(&seen[..], [StoreEvent::ConfirmUnfavorite { id: i, generation: g }] if *i == id && *g == generation), "{seen:?}");
+        assert!(package.is_dir(), "kept until confirmed");
+        worker.serve(StoreRequest::UnfavoriteConfirmed { id: id.clone(), generation: "another copy".into() });
+        assert!(matches!(&drain(&events)[..], [StoreEvent::Failed(m)] if m.contains("changed")));
+        assert!(package.is_dir());
+        worker.serve(StoreRequest::UnfavoriteConfirmed { id: id.clone(), generation });
+        assert!(changed(&drain(&events), false));
+        assert!(!package.exists());
+        assert_eq!(trashed(), 2);
     }
 
     #[test]

@@ -493,10 +493,6 @@ fn agy_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
     meta
 }
 
-/// Why an Antigravity row cannot be a favorite: ASM keeps no copy of an agy conversation yet
-/// (agy-p2-fav).
-pub const AGY_NO_FAVORITE: &str = "Antigravity conversations cannot be favorites yet";
-
 impl SessionRow {
     pub fn provider(&self) -> Provider {
         self.session_id.provider()

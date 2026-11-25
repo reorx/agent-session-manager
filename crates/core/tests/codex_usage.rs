@@ -1299,7 +1299,7 @@ fn two_entrances_at_once_and_a_retry_after_a_partial_commit_count_each_call_once
 fn favorites_compression_archiving_deletion_and_rebuilds_leave_the_ledger_s_calls_alone() {
     let h = Home::new();
     let favorites = h.sb.fav_root();
-    let indexer = || h.indexer().with_codex_favorites(favorites.clone());
+    let indexer = || h.indexer().with_favorite_packages(favorites.clone());
     let mut db = h.open();
     indexer().scan(&mut db, &mut |_| {}).unwrap();
     let once = (ledger_calls(&h.ledger()), ledger_hours(&h.ledger()));

@@ -76,7 +76,9 @@ impl App {
             config::set_favorites_dir(&self.db_path, if reset { None } else { Some(&new) })
         }))?;
         self.refresh_with(&self.indexer_with_favorites(new.clone()), &mut db)?;
-        writeln!(self.out, "{} (moved {}, skipped {})", new.display(), report.moved, report.skipped)?; Ok(())
+        // agy's packages move with the folder; until P4 the CLI counts no agy (decision 8)
+        let (moved, skipped) = (report.moved - report.agy_moved, report.skipped - report.agy_skipped);
+        writeln!(self.out, "{} (moved {moved}, skipped {skipped})", new.display())?; Ok(())
     }
 
     /// Unlike the other commands, `index` fails when the app holds the write lock: writing the
