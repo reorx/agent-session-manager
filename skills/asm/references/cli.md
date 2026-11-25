@@ -875,10 +875,14 @@ drop counts. Codex supplies no rebuild cause, cost or TTL.
 Overview statistics include live subagent calls once, under their executing thread, and retained
 calls of deleted children under their owner. ID mode uses the chosen thread's own calls. Each
 Codex detail entry carries `thread_id`, `response_id`, zero-based `seq`, `turn_id`, `time`, `model`,
-`tokens`, `comparable`, `dropped` and the observations `context` (compacted, model_changed,
-rolled_back). The detail `read_drops` array holds just the calls with a drop, and `calls` holds all
-own calls when requested. Group membership and bounded ranges use the time of the later call
-in a compared pair, including when its predecessor is outside the range.
+`tokens`, `comparable`, `dropped`, one-based `thread_call` and the observations `context`
+(compacted, model_changed, rolled_back). An observation belongs to the boundary **before** its
+numbered call. A read drop uses P3's continuous pair ending at `thread_call`. Its nearby
+observations are boundaries immediately before the preceding or following call, one call away.
+Text gives both call numbers. Each entry in `read_drops` has `nearby_observations`, an array of
+`{thread_call, context}` at those boundaries. With `--calls`, text and JSON also show each own
+call and its context, including distant boundaries. Group membership and bounded ranges use the
+time of the later call in a compared pair, including when its predecessor is outside the range.
 
 Exit/error behavior matches session: 0 success (including empty), 1 runtime or
 lookup error, 2 invalid arguments; JSON runtime errors carry `error.code` of
@@ -1202,7 +1206,9 @@ A Codex client token total without per-response usage makes actual and hypotheti
 partial even when all counted responses can be fully priced. The client total contributes
 neither dollars nor a response to coverage counts. An unavailable amount is `—` (JSON null).
 Text marks positive partial estimates with `*` and displays amounts under one cent as
-`<$0.01*`. A complete zero estimate displays `$0.00`. JSON amounts keep their precision.
+`<$0.01*`. The footnote appears when a displayed amount carries this marker. A Codex row
+with an unavailable estimate says `no priceable calls`. A complete zero estimate displays
+`$0.00`. JSON amounts keep their precision.
 A selected Codex child can be inspected by ID. Overview totals count attributed
 calls on their owner only, even if a filter excludes the owner.
 

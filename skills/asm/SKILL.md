@@ -53,6 +53,8 @@ you need.
 - **Search both sources when the source is unknown.** Use `--provider claude` or
   `--provider codex` when known. Take both the source and full ID from search results and pass
   them to `session`, `transcript`, `cache`, or `cost`. An ambiguous match lists candidates.
+  If a Codex ID comes from an index row key such as `codex:<id>`, take the part after `codex:`
+  as the ID and pass `--provider codex`, for example `asm session ID --provider codex`.
 - **The current session is left out** of `search`, `projects` and the `cache` overview.
   The CLI reads `CLAUDE_CODE_SESSION_ID` and `CODEX_THREAD_ID`. Add `--include-self` when the
   user asks about the current conversation.

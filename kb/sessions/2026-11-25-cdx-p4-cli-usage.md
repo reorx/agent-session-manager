@@ -24,6 +24,18 @@
 - Python parity 21 项逐字通过。P0 的 14 组索引和账本导出一致，命令导出仅有已记录的三类差异。
 - 验证证据在 `tmp/2026-11-23-codex-integration/cdx-p4-cli-usage/r1/`。
 
+## 协调者摘要（cdx-p4-polish）
+
+- 验收第 1 条：Usage 空数据启动给 Claude 和 Codex 各建一个空根，并清空该次启动的 `CODEX_SQLITE_HOME`。`bash -n` 和 `fresh-env.sh` 环境探针通过。
+- 验收第 2 条：Codex 读取下降带一基调用号，随行观察只保留调用号相差一的边界。`--calls` 在各次调用上显示边界。测试 `codex_cache_drop_shows_only_neighboring_call_boundaries`。
+- 验收第 3 条：CLI 生成的会话标识使用裸 ID。skill 说明遇到界面或索引提供的 `codex:<id>` 时，取裸 ID 并加 `--provider codex`。冻结两源输出验证 `frozen-output.py` 通过。
+- 验收第 4 条：`cost` 只在显示带 `*` 的金额时打印脚注。Codex 缺估价时显示 `no priceable calls`。测试 `cost_without_priceable_calls_has_no_partial_amount_footnote`。
+- 验收第 5 条：两份 skill 参考在搜索和缓存总览命令旁说明 `--include-self` 只用于询问当前对话。skill 元数据验证通过。
+- 两项回归先复现再通过。`make test` 1,061 项通过、19 项忽略，其中 `spec.rs` 三项通过。
+- 纯 Claude 与 `0519ecb` 对照 89 组，含 `cache` 和 `cost` 各 11 组。归一化耗时与隔离路径后全部逐字一致。
+- Python parity 21 项逐字通过。P0 的 14 组索引和账本导出均一致，命令导出沿用 r1 记录的三处差异。
+- 验证证据在 `tmp/2026-11-23-codex-integration/cdx-p4-cli-usage/polish/`。
+
 ## 概要
 
 「找与读」的来源过滤和 ID 解析已在 `1d77981`、`9c1ebdc` 落地。这次先更新 CLI 契约，再写五个行为测试，将同一组规则接到用量和管理命令。两套收藏快照沿用原迁移与冲突处理。共享收藏目录从应用侧改动后，CLI 仍可正常刷新。
@@ -122,3 +134,19 @@ C2 新会话、C3 性能与桌面实机按协调者的验收安排继续。
 按 brief 在 Claude 冻结克隆上执行 `make parity` 的 `scripts/compare-with-python.sh` 流程，21 项逐字通过，包括 7 项列表、3 项会话读取和 11 项搜索。见 `r1/parity.log`。用 P0 `export.sh` 复核，14 组索引和账本导出一致。63 组命令输出沿用前次的三类差异，分别为隔离收藏目录路径、P2 的 AUTO 卡多一个命中、本次物理索引大小为 344.0M（P0 为 341.9M）。与 `0519ecb` 的 `stats` 对照通过。见 `r1/p0-baseline.diff`。
 
 验证后清理本轮的冻结克隆、隔离索引、账本和 `0519ecb` 构建目录，保留原冻结样本及 `r1/` 内的验证脚本、输出和日志。
+
+## 验收后修正
+
+修正 P4 验收的前五项。先补 CLI 规范和行为测试，再修改实现。`polish/red.log` 复现第 10 次调用的下降和第 52 次前的压缩混排，以及无估价金额时仍打印部分估价脚注。修复后 `cli_usage` 10 项通过，见 `polish/green.log`。全量结果见 `polish/make-test.log`。[P4 验收记录](2026-11-25-cdx-p4-verify.md)
+
+缓存诊断继续使用 P3 的连续调用对。JSON 保留零基 `seq`，增加一基 `thread_call`，并在每次下降上给出 `nearby_observations`。文本同时给出下降与观察的调用号。回归样本验证第 10 次的下降只列第 9 次和第 11 次调用之前的边界。第 52 次之前的压缩随 `--calls` 显示在第 52 次调用上。费用回归涵盖没有逐响应用量的线程和没有对应模型价格的调用，JSON 仍保留覆盖状态。
+
+按 CLI 的来源标签、候选项、排除项和结果的生成路径核对，内部索引键与 CLI 会话标识在输出层分开。保留现有输入契约，skill 用同一条规则说明怎样把外部索引键传给查找和阅读命令。搜索和缓存参考的示例旁写明启用 `--include-self` 时当前对话会进入查询范围。见 `polish/skill-validation.log`。
+
+`polish/frozen-output.py` 冷建混合索引，验证搜索命中的 15 个裸 ID、歧义错误的 1,079 个裸候选和缓存总览的当前会话排除。点名查询的文本和 JSON 都把冻结线程 `01a1b0ac` 的 15,104 个 token 下降标在第 7 次调用。详情、费用、阅读、收藏和取消收藏均可使用同一裸 ID 和来源。见 `polish/frozen-output.log`。
+
+Usage 脚本的空启动段在 stub 中执行一次，确认两种根为空、索引和状态文件都指向本轮目录，继承的 SQLite 路径只在该次启动内清空。见 `polish/fresh-env.log`。按任务范围，本轮以环境探针验收空启动。
+
+两份 release 二进制从各自空索引读同一 Claude 冻结克隆。和 `0519ecb` 比较 89 组退出码、stdout 和 stderr，63 组原样一致，归一化耗时和隔离路径后 89 组、1,162,976 字节逐字一致。其中 `cache` 覆盖总览、分组、日期、模型、项目、点名、逐调用和当前会话排除，`cost` 覆盖估价、换模型、客户端比较和上下文窗口。见 `polish/claude-diff.log`。
+
+按 brief 在冻结克隆运行 `make parity` 的比对脚本，7 项列表、3 项会话读取和 11 项搜索逐字通过，见 `polish/parity.log`。P0 的 14 组索引和账本导出一致。63 组命令输出保留隔离收藏路径、P2 的 AUTO 卡多一个命中、索引物理大小 341.9M → 344.0M 三处既有差异，见 `polish/p0-baseline.diff`。验证后清理本轮数据克隆、构建目录、索引与账本，保留日志、脚本和导出。

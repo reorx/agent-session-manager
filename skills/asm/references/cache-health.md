@@ -12,11 +12,15 @@ asm cache --provider codex -d 7 --by day --sort hit
 asm cache ID --provider codex --calls
 ```
 
+Add `--include-self` to an overview only when the user asks about the current conversation.
+It adds the conversation where the question was asked to the statistics.
+
 - A **read drop** means an eligible call read at least 10,000 fewer cached tokens than
   its preceding call. Eligible pairs are in the same main thread and model with
   continuous context. The drop is dated by the later call.
-- A model change, compaction or rollback breaks the comparison. If shown next to
-  a drop, report it as a neighboring observation. The cause of the read drop is unknown.
+- A model change, compaction or rollback breaks the comparison. Compare the drop's `thread call N`
+  with each `before thread call M` observation. Those boundaries are one call away. Use `--calls`
+  to see distant boundaries at their own call numbers. The cause of the read drop is unknown.
   Codex exposes no rebuild cost or TTL in these records. For the session's separate
   API estimate and pricing coverage, run `asm cost ID --provider codex`.
 - A read-drop count of zero means comparisons found no drop. `—` or JSON
@@ -73,6 +77,9 @@ asm cache            # last 7 days
 asm cache -d 30      # a longer range, to see whether this week is unusual
 ```
 
+Use `--include-self` only for a question about the current conversation, whose calls then
+count in the overview.
+
 ```
 last 7 days (default) · 412 sessions · 18,233 main-thread calls
 input 1,420,518,337 tokens: cache read 97.9% · cache write 2.1% (1h 93.4%) · uncached 0.0%
@@ -99,7 +106,6 @@ showing 10 of 412 sessions, use -n for more
   rate, rebuilds and rebuild cost within the range, title. Unknown values print `—`, the cost
   of a model without a price `unpriced`.
 - `0 calls in range`: nothing was called in the range; widen it.
-- The session you run `asm` from is left out; `--include-self` puts it back.
 
 ## 2. Find where it happens
 

@@ -247,9 +247,10 @@ PID=
 if [ "${USAGE_VIEW_FRESH:-1}" != 0 ] && [ -z "${ASM_USAGE_VIEW_STEPS:-}" ]; then
   # an empty data directory: the ledger holds nothing yet
   FRESH=$(mktemp -d "$OUT/fresh-$STAMP.XXXX")
-  mkdir -p "$FRESH/claude"
+  mkdir -p "$FRESH/claude" "$FRESH/codex"
   FRESH_LOG="$OUT/app-$STAMP-fresh.log"
-  ASM_DB="$FRESH/index.sqlite" ASM_CLAUDE_DIR="$FRESH/claude" ASM_STATE="$FRESH/state.json" ASM_USAGE_VIEW_STEPS=today launch "$FRESH_LOG" "$FRESH"
+  ASM_DB="$FRESH/index.sqlite" ASM_CLAUDE_DIR="$FRESH/claude" ASM_CODEX_DIR="$FRESH/codex" \
+    CODEX_SQLITE_HOME= ASM_STATE="$FRESH/state.json" ASM_USAGE_VIEW_STEPS=today launch "$FRESH_LOG" "$FRESH"
   n=$((n + 1))
   step "$FRESH_LOG" "$FRESH" "$(printf %02d "$n")" today
   mv "$OUT/$(printf %02d "$n")-today.png" "$OUT/$(printf %02d "$n")-no-usage.png" 2>/dev/null || true

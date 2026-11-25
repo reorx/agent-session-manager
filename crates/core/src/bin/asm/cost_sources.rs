@@ -126,11 +126,17 @@ impl App {
 
     fn cost_sources_text(&mut self, rows: &[Value], totals: &EstimateTotal, predicted: &EstimateTotal, target: Option<&str>, count: usize) -> Result<()> {
         writeln!(self.out, "API-equivalent estimates (USD)")?;
+        let mut starred = false;
+        let mut estimate = |usd, partial| {
+            let amount = estimate_text(usd, partial);
+            starred |= amount.ends_with('*');
+            amount
+        };
         for row in rows {
             let label = |name: &str| row[name].as_str().unwrap_or("—");
-            let actual = estimate_text(row["estimated_usd"].as_f64(), row["partial"].as_bool() == Some(true));
+            let actual = estimate(row["estimated_usd"].as_f64(), row["partial"] == true);
             let alternate = target.map(|target| {
-                let amount = estimate_text(row["as_estimated_usd"].as_f64(), row["as_partial"].as_bool() == Some(true));
+                let amount = estimate(row["as_estimated_usd"].as_f64(), row["as_partial"] == true);
                 format!(" · as {target} {amount}")
             }).unwrap_or_default();
             let ctx = row["context_ratio"].as_f64().map_or_else(|| "—".into(), |r| {
@@ -141,16 +147,17 @@ impl App {
                 format!(" · responses {} complete / {} partial / {} unknown", c["complete"], c["partial"], c["unknown"])
             }).unwrap_or_default();
             let owner = if row["included_in_totals"] == false { " · attributed to parent" } else { "" };
+            let unavailable = if row["provider"] == "codex" && row["estimated_usd"].is_null() { " · no priceable calls" } else { "" };
             let recorded = row["client_recorded_usd"].as_f64().map(|usd| format!(" · CC {}", fmt_usd(usd))).unwrap_or_default();
-            writeln!(self.out, "{actual}{alternate}{recorded} · Ctx {ctx} · {} · {} · {} · {} · {} · {}{coverage}{owner}",
+            writeln!(self.out, "{actual}{alternate}{recorded} · Ctx {ctx} · {} · {} · {} · {} · {} · {}{coverage}{unavailable}{owner}",
                 label("provider"), label("session_id"), label("updated_at"), label("model"), label("project"), label("title"))?;
         }
         let shown = if rows.len() < count { format!(" (top {} shown)", rows.len()) } else { String::new() };
-        writeln!(self.out, "\n{count} sessions · estimated {}{shown}", totals.text())?;
+        writeln!(self.out, "\n{count} sessions · estimated {}{shown}", totals.text(&estimate(totals.usd, totals.partial)))?;
         if let Some(target) = target {
-            writeln!(self.out, "as {target}: {}", predicted.text())?;
+            writeln!(self.out, "as {target}: {}", predicted.text(&estimate(predicted.usd, predicted.partial)))?;
         }
-        if totals.partial || predicted.partial || rows.iter().any(|row| row["partial"] == true || row["as_partial"] == true) {
+        if starred {
             writeln!(self.out, "* Partial estimate")?;
         }
         Ok(())
@@ -242,8 +249,7 @@ impl EstimateTotal {
         self.partial |= estimate.partial;
     }
 
-    fn text(&self) -> String {
-        let amount = estimate_text(self.usd, self.partial);
+    fn text(&self, amount: &str) -> String {
         let coverage = self.codex.map(|c| format!(" · Codex responses: {} complete / {} partial / {} unknown", c.complete, c.partial, c.unknown)).unwrap_or_default();
         format!("{amount} · {} sessions without an estimate{coverage}", self.missing)
     }

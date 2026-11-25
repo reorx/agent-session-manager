@@ -73,6 +73,9 @@ from Claude Code, use `asm search --provider codex 'ECONNRESET' -d 30`.
 asm search '<concept A>' ['<concept B>'] -d 30
 ```
 
+Add `--include-self` only when the user asks about the current conversation. It puts the
+conversation where the question was asked into the search results.
+
 The first line says how many sessions matched, which kinds were searched, the range and the
 time taken; `showing 20 of 222 sessions` means the list was cut.
 
@@ -342,7 +345,7 @@ Report the session, turn 3 for the fix and turn 1 for the summary, and the resum
 ## Pitfalls
 
 - **Search excludes the active session** using `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`
-  for the corresponding source. Add `--include-self` when the user asks about this conversation.
+  for the corresponding source.
 - **Project names are rarely in the text**: use `-p`, not a TERM.
 - **Thinking is mostly empty**: about nine blocks in ten kept only a signature.
 - **`other` repeats**: compact summaries restate earlier turns, so the same fact can hit twice.

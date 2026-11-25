@@ -11,6 +11,7 @@ const STATE: &str = "019a0062-c0de-7000-8000-000000000062";
 const UNKNOWN: &str = "019a0063-c0de-7000-8000-000000000063";
 const PARENT: &str = "019a0064-c0de-7000-8000-000000000064";
 const CHILD: &str = "019a0065-c0de-7000-8000-000000000065";
+const STATE_WITHOUT_ROLLOUT: &str = "019a006c-c0de-7000-8000-00000000006c";
 const HISTORY: &str = "019a0041-c0de-7000-8000-000000000041";
 
 struct Data {
@@ -177,6 +178,82 @@ fn cost_compare_distinguishes_missing_zero_and_positive_recorded_amounts() {
     let (text, _) = d.run(&["cost", "--compare", "--no-scan"], 0);
     assert!(text.contains(&format!("{missing} without a recorded cost")), "{text}");
     assert!(text.contains("1 with a recorded cost of $0.00"), "{text}");
+}
+
+#[test]
+fn cost_without_priceable_calls_has_no_partial_amount_footnote() {
+    let d = Data::new("codex_usage", MAIN);
+    for id in [STATE_WITHOUT_ROLLOUT, UNKNOWN] {
+        let args = ["cost", id, "--provider", "codex", "--as", "gpt-6.1-terra"];
+        let report = d.json(&args, 0);
+        assert!(report["results"][0]["estimated_usd"].is_null());
+        assert!(report["results"][0]["as_estimated_usd"].is_null());
+        assert_eq!(report["results"][0]["partial"], true);
+        assert_eq!(report["totals"]["sessions_without_estimate"], 1);
+        let (text, _) = d.run(&args, 0);
+        assert!(!text.contains("* Partial estimate"), "{text}");
+        assert!(text.lines().any(|line| line.contains(id) && line.contains("no priceable calls")), "{text}");
+        assert!(text.contains("estimated —"), "{text}");
+    }
+}
+
+#[test]
+fn codex_cache_drop_shows_only_neighboring_call_boundaries() {
+    let d = Data::new("codex_usage", MAIN);
+    let mut sample = include_str!("fixtures/codex_cache.jsonl").lines();
+    let mut rollout = format!("{}\n{}\n", sample.next().unwrap(), sample.next().unwrap()).into_bytes();
+    let response: Value = serde_json::from_str(sample.next().unwrap()).unwrap();
+    let ts = &response["timestamp"];
+    let mut total_cached = 0;
+    for n in 1..=53 {
+        if n == 9 || n == 52 {
+            writeln!(rollout, "{}", json!({"timestamp": ts, "type":"compacted", "payload":{"message":"summary"}})).unwrap();
+        }
+        if n == 11 {
+            writeln!(rollout, "{}", json!({"timestamp": ts, "type":"turn_context", "payload":{"turn_id":"t1","model":"gpt-6-astra"}})).unwrap();
+        }
+        let cached = if n < 10 { 40_000 } else { 20_000 };
+        total_cached += cached;
+        let usage = |input, read, output| json!({"input_tokens":input,"cached_input_tokens":read,
+            "cache_write_input_tokens":0,"output_tokens":output,"reasoning_output_tokens":0,"total_tokens":input + output});
+        let mut call = response.clone();
+        call["payload"]["response_id"] = json!(format!("response-{n}"));
+        call["payload"]["usage"] = usage(50_000, cached, 1);
+        let totals = usage(50_000 * n, total_cached, n);
+        call["payload"]["turn_token_usage"] = totals.clone();
+        call["payload"]["thread_token_usage"] = totals;
+        writeln!(rollout, "{call}").unwrap();
+    }
+    fs::write(d.rollout(MAIN), rollout).unwrap();
+
+    let args = ["cache", MAIN, "--provider", "codex"];
+    let report = d.json(&args, 0);
+    let drops = report["codex"]["read_drops"].as_array().unwrap();
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0]["seq"], 9);
+    assert_eq!(drops[0]["dropped"], 20_000);
+    let text = d.run(&args, 0).0;
+    assert!(text.lines().any(|line| line.contains("thread call 10 ·") && line.contains("20,000 fewer tokens")), "{text}");
+    assert!(text.contains("before thread call 9 · context compacted"), "{text}");
+    assert!(text.contains("before thread call 11 · model changed"), "{text}");
+    assert!(!text.contains("thread call 52"), "{text}");
+
+    assert_eq!(drops[0]["thread_call"], 10);
+    let observations = drops[0]["nearby_observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!((observations[0]["thread_call"].as_u64(), observations[0]["context"]["compacted"].as_bool()), (Some(9), Some(true)));
+    assert_eq!((observations[1]["thread_call"].as_u64(), observations[1]["context"]["model_changed"].as_bool()), (Some(11), Some(true)));
+    assert_eq!(report["codex"]["calls"], json!([]));
+
+    let verbose = ["cache", MAIN, "--provider", "codex", "--calls"];
+    let report = d.json(&verbose, 0);
+    assert_eq!(report["codex"]["read_drops"], json!(drops));
+    let compacted = &report["codex"]["calls"][51];
+    assert_eq!(compacted["thread_call"], 52);
+    assert_eq!(compacted["context"]["compacted"], true);
+    assert_eq!(compacted["comparable"], false);
+    let text = d.run(&verbose, 0).0;
+    assert!(text.lines().any(|line| line.contains("thread call 52 ·") && line.contains("context compacted before this call")), "{text}");
 }
 
 #[test]

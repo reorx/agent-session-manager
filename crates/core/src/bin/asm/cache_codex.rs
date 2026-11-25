@@ -1,7 +1,7 @@
 //! Codex statistics use rollout calls and P3's continuity observations.
 use std::collections::{BTreeMap, HashMap};
 
-use agent_session_core::codex::cache::CacheCall;
+use agent_session_core::codex::cache::{CacheCall, CacheContext};
 use agent_session_core::index::Db;
 use agent_session_core::model::{CodexCall, SessionId};
 use chrono::{Local, TimeZone};
@@ -13,7 +13,7 @@ pub(super) struct CodexCache {
     pub totals: CodexStats,
     pub sessions: HashMap<SessionId, CodexStats>,
     groups: BTreeMap<Option<String>, CodexStats>,
-    pub details: Vec<CacheCall>,
+    details: Vec<CacheCall>,
 }
 
 #[derive(Default)]
@@ -99,17 +99,36 @@ impl CodexCache {
     pub fn json(&self, show_calls: bool) -> Value {
         let groups: Vec<_> = self.groups.range(Some(String::new())..).chain(self.groups.get_key_value(&None))
             .map(|(key, stats)| json!({"key":key,"stats":stats.json()})).collect();
-        let drops: Vec<_> = self.details.iter().filter(|c| c.dropped.is_some()).map(call_json).collect();
+        let drops: Vec<_> = self.details.iter().enumerate().filter(|(_, c)| c.dropped.is_some())
+            .map(|(i, c)| {
+                let nearby: Vec<_> = i.checked_sub(1).into_iter().chain([i + 1])
+                    .filter_map(|neighbor| self.details.get(neighbor))
+                    .filter(|neighbor| neighbor.call.seq.abs_diff(c.call.seq) == 1 && neighbor.context != CacheContext::default())
+                    .map(|neighbor| json!({"thread_call":thread_call(neighbor),"context":neighbor.context}))
+                    .collect();
+                let mut drop = call_json(c);
+                drop["nearby_observations"] = json!(nearby);
+                drop
+            }).collect();
         let calls: Vec<_> = self.details.iter().filter(|_| show_calls).map(call_json).collect();
         json!({"totals":self.totals.json(),"groups":groups,"read_drops":drops,"calls":calls})
     }
 }
 
+fn thread_call(c: &CacheCall) -> u64 {
+    u64::from(c.call.seq) + 1
+}
+
 fn call_json(c: &CacheCall) -> Value {
     let call = &c.call;
-    json!({"thread_id":call.thread_id,"response_id":call.response_id,"seq":call.seq,"turn_id":call.turn_id,
+    json!({"thread_id":call.thread_id,"response_id":call.response_id,"seq":call.seq,"thread_call":thread_call(c),"turn_id":call.turn_id,
         "time":(call.ts != 0).then(|| rfc3339(call.ts)).flatten(),"model":call.model,"tokens":call.tokens,
         "comparable":c.comparable,"dropped":c.dropped,"context":c.context})
+}
+
+fn context_labels(context: &Value) -> impl Iterator<Item = &'static str> + '_ {
+    [("compacted", "context compacted"), ("model_changed", "model changed"), ("rolled_back", "thread rolled back")]
+        .into_iter().filter_map(|(key, label)| (context[key] == true).then_some(label))
 }
 
 fn known_tokens(v: &Value, partial: bool) -> String {
@@ -128,30 +147,27 @@ pub(super) fn metrics(s: &Value) -> String {
 }
 
 impl App {
-    pub(super) fn codex_cache_text(&mut self, value: &Value, details: &[CacheCall]) -> Result<()> {
+    pub(super) fn codex_cache_text(&mut self, value: &Value) -> Result<()> {
         writeln!(self.out, "Codex · {}", metrics(&value["totals"]))?;
         for g in value["groups"].as_array().unwrap() {
             writeln!(self.out, "Codex · {} · {}", string(&g["key"]), metrics(&g["stats"]))?;
         }
         for c in value["read_drops"].as_array().unwrap() {
-            writeln!(self.out, "turn {} · {} · {} · cache read drop · {} fewer tokens · cause unknown",
-                string(&c["turn_id"]), time(&c["time"]), string(&c["model"]), count(&c["dropped"]))?;
-        }
-        for c in details {
-            let context = c.context;
-            let observed: Vec<_> = [
-                (context.compacted, "context compacted"),
-                (context.model_changed, "model changed"),
-                (context.rolled_back, "thread rolled back"),
-            ].into_iter().filter_map(|(present, label)| present.then_some(label)).collect();
-            if !observed.is_empty() {
-                writeln!(self.out, "before thread call {} · {}", u64::from(c.call.seq) + 1, observed.join(" · "))?;
+            writeln!(self.out, "thread call {} · turn {} · {} · {} · cache read drop · {} fewer tokens · cause unknown",
+                c["thread_call"], string(&c["turn_id"]), time(&c["time"]), string(&c["model"]), count(&c["dropped"]))?;
+            for observation in c["nearby_observations"].as_array().unwrap() {
+                let labels = context_labels(&observation["context"]).collect::<Vec<_>>().join(" · ");
+                writeln!(self.out, "  before thread call {} · {labels}", observation["thread_call"])?;
             }
         }
         for c in value["calls"].as_array().unwrap() {
-            writeln!(self.out, "{} · turn {} · {} · {} · prompt {} · read {} · written {}",
-                time(&c["time"]), string(&c["turn_id"]), string(&c["model"]), string(&c["response_id"]),
+            write!(self.out, "thread call {} · {} · turn {} · {} · {} · prompt {} · read {} · written {}",
+                c["thread_call"], time(&c["time"]), string(&c["turn_id"]), string(&c["model"]), string(&c["response_id"]),
                 count(&c["tokens"]["input"]), count(&c["tokens"]["cached"]), count(&c["tokens"]["cache_write"]))?;
+            for label in context_labels(&c["context"]) {
+                write!(self.out, " · {label} before this call")?;
+            }
+            writeln!(self.out)?;
         }
         Ok(())
     }

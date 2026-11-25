@@ -1,6 +1,6 @@
 //! Cache overview and lifetime details; all statistics come from core index queries.
 use std::{cmp::Ordering, collections::HashMap, io::Write, time::Instant};
-use agent_session_core::{claude::paths::home_dir, codex::cache::CacheCall, format::{fmt_usd, fmt_datetime, parse_ts}, model::*, pricing::normalize,
+use agent_session_core::{claude::paths::home_dir, format::{fmt_usd, fmt_datetime, parse_ts}, model::*, pricing::normalize,
     search::sessions::{ProjectMatcher, SessionFilter, select_sessions}};
 use anyhow::Result;
 use clap::{Args, ValueEnum};
@@ -118,11 +118,11 @@ impl App {
             value["codex"] = codex.json(a.calls);
         }
         if a.json { self.write_json(&value) } else {
-            self.cache_text(&value, show_claude.then_some(&claude.totals), &range.label, &gaps, &codex.details)
+            self.cache_text(&value, show_claude.then_some(&claude.totals), &range.label, &gaps)
         }
     }
 
-    fn cache_text(&mut self, v: &Value, s: Option<&CacheStats>, range: &str, gaps: &HashMap<String, Option<i64>>, details: &[CacheCall]) -> Result<()> {
+    fn cache_text(&mut self, v: &Value, s: Option<&CacheStats>, range: &str, gaps: &HashMap<String, Option<i64>>) -> Result<()> {
         let mut heading = format!("{range} · {}", counted(v["meta"]["total"].as_u64().unwrap(), "session", "sessions"));
         if let Some(s) = s {
             let source = if v["meta"].get("provider").is_some() { "Claude " } else { "" };
@@ -134,7 +134,7 @@ impl App {
             self.cache_claude_text(v, s)?;
         }
         if let Some(codex) = v.get("codex") {
-            self.codex_cache_text(codex, details)?;
+            self.codex_cache_text(codex)?;
         }
         if !v["results"].as_array().unwrap().is_empty() { writeln!(self.out, "top sessions by {}:", string(&v["meta"]["sort"]))?; }
         for r in v["results"].as_array().unwrap() { self.cache_session_line(r, Some(&r["stats"]))?; }
