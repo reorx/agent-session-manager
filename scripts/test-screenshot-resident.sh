@@ -18,9 +18,25 @@ state=$FAKE_STATE
 line() { echo "autoplay-resident: $*"; }
 after='$1 | Today  $1.11 | In 689k · Out 16k | Scanned 14:45'
 title='$0'
-[ "$FAKE_SCENARIO" = bad-title ] && title='$3'
+today='$0.09'
+case "$FAKE_SCENARIO" in
+  bad-title) title='$3' ;;
+  claude-unpriced) today='$0.09 (1 unpriced)' ;;
+  complete-estimate) title='$1,204'; today='$1203.78 (API estimate)' ;;
+  no-ledger) title=''; today='—' ;;
+  unpriced) title='—'; today='— (2 calls unpriced)' ;;
+  sub-cent-estimate) title='<$1*'; today='<$0.01* (estimated subtotal · 1 calls unpriced)' ;;
+  partial-under-dollar) title='<$1*'; today='$0.93* (estimated subtotal · 1 calls unpriced)' ;;
+  partial-over-dollar) title='$1,204*'; today='$1203.78* (estimated subtotal · 1 calls unpriced)' ;;
+  partial-dollar-from-below) title='<$1*'; today='$1.00* (estimated subtotal · 1 calls unpriced)' ;;
+  partial-dollar-exact) title='$1*'; today='$1.00* (estimated subtotal · 1 calls unpriced)' ;;
+  partial-half-dollar-from-below) title='$2*'; today='$2.50* (estimated subtotal · 1 calls unpriced)' ;;
+  partial-wrong-amount) title='$3*'; today='$1.78* (estimated subtotal · 1 calls unpriced)' ;;
+  partial-missing-marker) title='$2'; today='$1.78* (estimated subtotal · 1 calls unpriced)' ;;
+  complete-extra-marker) title='$2*'; today='$1.78 (API estimate)' ;;
+esac
 touch "$state/window"
-line "shown · $title | Today  \$0.09 | In 53k · Out 1k | Scanned 14:44 · status bar Today \$0.09"
+line "shown · $title | Today  $today | In 53k · Out 1k | Scanned 14:44 · status bar Today $today"
 n=1
 while :; do
   f=
@@ -123,6 +139,19 @@ check no-scan fail "scan: no scan finished"
 check same-today fail "Today stayed 'Today  \$0.09' after RESIDENT_BEFORE_SCAN" RESIDENT_BEFORE_SCAN=:
 check not-active fail "open: the window is not in front"
 check bad-title fail "the title \$3 is not the status bar's Today"
+check claude-unpriced pass "all checks passed"
+check complete-estimate pass "all checks passed"
+check no-ledger pass "all checks passed"
+check unpriced pass "all checks passed"
+check sub-cent-estimate pass "all checks passed"
+check partial-under-dollar pass "all checks passed"
+check partial-over-dollar pass "all checks passed"
+check partial-dollar-from-below pass "all checks passed"
+check partial-dollar-exact pass "all checks passed"
+check partial-half-dollar-from-below pass "all checks passed"
+check partial-wrong-amount fail "the title"
+check partial-missing-marker fail "the title"
+check complete-extra-marker fail "the title"
 # the frontmost window under Scan Now is not the app's menu: no click
 check click-elsewhere fail "is '1 Window Server', not the app's menu; not clicking" RESIDENT_CLICK=1
 

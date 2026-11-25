@@ -17,9 +17,10 @@
 # `autoplay-resident: <step> · $N | Today … | In … · Out … | Scanned …` carry the item's title and
 # the menu's three lines at each step, the `shown` one also the status bar's Today.
 #
-# Every step is checked: the title is the status bar's Today rounded to dollars, the close hid
-# the window (gone from the screen, the process alive), a scan finished (and changed Today after
-# RESIDENT_BEFORE_SCAN), each menu was on screen when captured, Open Sessions brought the window
+# Every step is checked: the title reflects the status bar's Today in whole dollars with any
+# partial-estimate marker, the close hid the window (gone from the screen, the process alive),
+# a scan finished (and changed Today after RESIDENT_BEFORE_SCAN), each menu was on screen
+# when captured, Open Sessions brought the window
 # back in front with the table focused, Quit ended the process with exit status 0. A failed check
 # is printed at once and the run goes on for the rest of the evidence, then exits 1 listing
 # them; a failure that makes the rest meaningless (no window, the close did not hide it, the app
@@ -185,18 +186,32 @@ strips() {
 # the fields of a step line: 1 is the title (after `· `), 2 the Today line
 field() { awk -F ' [|] ' -v n="$2" '{ sub(/^[^·]*· /, "", $1); print $n }' <<< "$1"; }
 
-# The title is the status bar's Today rounded to dollars, nothing without a ledger (acceptance 1).
+# The title uses the same Today total as the status bar, with whole-dollar precision.
 check_title() {
-  local title today want
+  local title today amount dollars want= alternate=
   title=$(field "$1" 1)
   title=${title// /}
-  today=$(sed -n 's/.*· status bar Today \([^ ]*\).*/\1/p' <<< "$1")
+  today=$(sed -n 's/.*· status bar Today //p' <<< "$1")
+  amount=${today%% *}
   case "$today" in
-    '$'*) want=$(awk -v v="${today//[\$,]/}" 'BEGIN { printf "%d", int(v + 0.5) }') ;;
-    *) want= ;;
+    '— ('*) want='—' ;;
+    '<$0.01*'*) want='<$1*' ;;
+    '$'*)
+      dollars=${amount//[\$,*]/}
+      want=$(awk -v v="$dollars" 'BEGIN { printf "$%d", int(v + 0.5) }')
+      if [[ "$amount" == *'*' ]]; then
+        want+='*'
+        # The status bar rounds to cents, so $1.00 and half-dollar amounts can straddle a title boundary.
+        case "$dollars" in
+          0.*) want='<$1*' ;;
+          1.00) alternate='<$1*' ;;
+          *.50) alternate="\$${dollars%.*}*" ;;
+        esac
+      fi
+      ;;
   esac
-  title=${title//[\$,]/}
-  if [ "$title" != "$want" ]; then fail_check "shown: the title \$$title is not the status bar's Today $today rounded"; fi
+  if [[ "${title//,/}" == "$want" || ( -n "$alternate" && "${title//,/}" == "$alternate" ) ]]; then return; fi
+  fail_check "shown: the title $title is not the status bar's Today $today rounded"
 }
 
 # The menu opened by the last `menu` step: its top-left corner is in that line (`open at X,Y`).
