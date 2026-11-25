@@ -26,14 +26,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use agent_session_core::agy::AgyDir;
+use agent_session_core::agy::{AgyDir, conversation as agy_conversation};
 use agent_session_core::claude::conversation::{conversation_from_history, read_conversation};
 use agent_session_core::claude::history::history_prompts;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side, snapshot};
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
-use agent_session_core::model::{CodexCall, Conversation, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::model::{CodexCall, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
 use agent_session_core::usage::CodexUsageUpdate;
@@ -151,6 +151,12 @@ enum ReadRequest {
     History { lane: ReadLane, seq: u64, session_id: SessionId, encoded_dir: String, matcher: Option<Matcher> },
     Codex { lane: ReadLane, seq: u64, session_id: SessionId, view: HistoryView, project_path: String, matcher: Option<Matcher>, scope: Option<CodexScope> },
     CodexPrompts { lane: ReadLane, seq: u64, session_id: SessionId, matcher: Option<Matcher> },
+    /// An agy conversation's log (`Locator::agy_log`), its hits marked within the search's
+    /// scope as the search counted them.
+    Agy { lane: ReadLane, seq: u64, session_id: SessionId, path: PathBuf, project_path: String, matcher: Option<Matcher>, scope: Option<CodexScope> },
+    /// The follow-up prompts agy's `history.jsonl` keeps of a conversation without a log, and
+    /// `why` it has none (`Locator::unreadable_reason`).
+    AgyPrompts { lane: ReadLane, seq: u64, session_id: SessionId, matcher: Option<Matcher>, why: String },
     Refused { lane: ReadLane, seq: u64, session_id: SessionId, reason: String },
     Export { session_id: SessionId, src: ExportSource, dest: PathBuf },
 }
@@ -164,6 +170,8 @@ impl ReadRequest {
             | ReadRequest::History { lane, seq, .. }
             | ReadRequest::Codex { lane, seq, .. }
             | ReadRequest::CodexPrompts { lane, seq, .. }
+            | ReadRequest::Agy { lane, seq, .. }
+            | ReadRequest::AgyPrompts { lane, seq, .. }
             | ReadRequest::Refused { lane, seq, .. } => Some((*lane, *seq)),
             ReadRequest::Export { .. } => None,
         }
@@ -177,14 +185,14 @@ impl Store {
         let (reads, read_rx) = mpsc::channel();
         let newest = Arc::new(Newest::default());
         let (reader_newest, reader_events, reader_claude, reader_codex) = (newest.clone(), event_tx.clone(), claude.clone(), codex.clone());
-        let reader_db = db_path.clone();
+        let (reader_db, reader_agy) = (db_path.clone(), agy.clone());
         std::thread::Builder::new()
             .name("asm-store".into())
             .spawn(move || run(claude, codex, agy, db_path, favorites, request_rx, event_tx))
             .expect("failed to spawn the store thread");
         std::thread::Builder::new()
             .name("asm-reader".into())
-            .spawn(move || serve_reads(read_rx, reader_newest, reader_events, reader_claude, reader_codex, Some(&reader_db)))
+            .spawn(move || serve_reads(read_rx, reader_newest, reader_events, Roots { claude: reader_claude, codex: reader_codex, agy: reader_agy }, Some(&reader_db)))
             .expect("failed to spawn the reader thread");
         (Store { requests, reads, newest }, events)
     }
@@ -224,6 +232,18 @@ impl Store {
         seq
     }
 
+    fn read_agy(&self, lane: ReadLane, session_id: SessionId, path: PathBuf, project_path: String, matcher: Option<Matcher>, scope: Option<CodexScope>) -> u64 {
+        let seq = self.newest.issue(lane);
+        self.reads.send(ReadRequest::Agy { lane, seq, session_id, path, project_path, matcher, scope }).ok();
+        seq
+    }
+
+    fn read_agy_prompts(&self, lane: ReadLane, session_id: SessionId, matcher: Option<Matcher>, why: String) -> u64 {
+        let seq = self.newest.issue(lane);
+        self.reads.send(ReadRequest::AgyPrompts { lane, seq, session_id, matcher, why }).ok();
+        seq
+    }
+
     /// Resolve the row's locator once, before handing the work to the reader thread.
     pub fn read_row(&self, lane: ReadLane, row: &SessionRow, matcher: Option<Matcher>, scope: Option<CodexScope>) -> u64 {
         let session_id = row.session_id.clone();
@@ -236,6 +256,10 @@ impl Store {
             }
             Reader::History if row.is_codex() => self.read_codex_prompts(lane, session_id, matcher),
             Reader::History => self.read_history(lane, session_id, row.encoded_dir.as_deref().unwrap_or_default().to_string(), matcher),
+            Reader::AgyTranscript if let Some(path) = row.agy_log() => {
+                self.read_agy(lane, session_id, path.to_path_buf(), row.project_path.to_string(), matcher, scope)
+            }
+            Reader::AgyHistory => self.read_agy_prompts(lane, session_id, matcher, row.unreadable_reason()),
             _ => {
                 let seq = self.newest.issue(lane);
                 self.reads.send(ReadRequest::Refused { lane, seq, session_id, reason: row.unreadable_reason() }).ok();
@@ -250,13 +274,17 @@ impl Store {
     }
 }
 
+/// The data roots the reader thread reads conversations and exports from.
+struct Roots {
+    claude: ClaudeDir,
+    codex: CodexDir,
+    agy: AgyDir,
+}
+
 /// Reader thread body: of the conversation and history requests only the newest of each lane is
 /// read; whatever queued up before it, or was superseded while being read, is dropped. Every
 /// export runs in order. Codex conversation requests also read the latest committed cache facts.
-fn serve_reads(
-    requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, events: Sender<StoreEvent>,
-    claude: ClaudeDir, codex: CodexDir, index: Option<&std::path::Path>,
-) {
+fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, events: Sender<StoreEvent>, roots: Roots, index: Option<&std::path::Path>) {
     while let Ok(first) = requests.recv() {
         let mut queued = vec![first];
         queued.extend(requests.try_iter());
@@ -264,11 +292,11 @@ fn serve_reads(
         for (ix, request) in queued.into_iter().enumerate() {
             let event = match request.lane_and_seq() {
                 None => match request {
-                    ReadRequest::Export { session_id, src, dest } => export(&session_id, src, dest, &codex),
+                    ReadRequest::Export { session_id, src, dest } => export(&session_id, src, dest, &roots.codex),
                     _ => continue,
                 },
                 Some((lane, seq)) if last_of[lane.ix()] != Some(ix) || newest.is_stale(lane, seq) => continue,
-                Some(_) => read(request, &claude, &codex, index),
+                Some(_) => read(request, &roots, index),
             };
             if !event_is_stale(&event, &newest) {
                 events.send_blocking(event).ok();
@@ -281,10 +309,21 @@ fn event_is_stale(event: &StoreEvent, newest: &Newest) -> bool {
     matches!(event, StoreEvent::Conversation { seq, .. } if !newest.is_current(*seq))
 }
 
-fn read(request: ReadRequest, claude: &ClaudeDir, codex: &CodexDir, index: Option<&std::path::Path>) -> StoreEvent {
+/// What a read's cards are built with besides the conversation: the Codex thread's notes and
+/// cache, the note of Codex's or agy's prompts in `history.jsonl`, agy's hit places.
+enum Built {
+    Plain,
+    Codex(HistoryView),
+    CodexPrompts,
+    Agy,
+    AgyPrompts(String),
+}
+
+fn read(request: ReadRequest, roots: &Roots, index: Option<&std::path::Path>) -> StoreEvent {
+    let Roots { claude, codex, agy } = roots;
     let started = Instant::now();
-    let mut codex_view = None;
-    let mut codex_prompts = false;
+    let mut built = Built::Plain;
+    let agy_error = |e: agent_session_core::model::Unreadable| anyhow!(e.reason_for(Provider::Agy));
     let (seq, session_id, project_path, matcher, conversation) = match request {
         // the Claude readers below never read another source's session, whatever path it names
         ReadRequest::Conversation { seq, session_id, .. }
@@ -310,8 +349,27 @@ fn read(request: ReadRequest, claude: &ClaudeDir, codex: &CodexDir, index: Optio
             } else {
                 codex_conversation::read_conversation(codex, &view, matcher.as_ref()).map_err(Into::into)
             };
-            codex_view = Some(view);
+            built = Built::Codex(view);
             (seq, session_id, project_path, matcher, conversation)
+        }
+        ReadRequest::Agy { seq, session_id, path, project_path, matcher, scope, .. } => {
+            let conversation = if session_id.provider() != Provider::Agy {
+                Err(anyhow!(UNSUPPORTED))
+            } else if let (Some(matcher), Some(scope)) = (&matcher, scope) {
+                agy_conversation::read_conversation_scoped(&path, matcher, &|role, label, text| scope.accepts(role, label, text)).map_err(agy_error)
+            } else {
+                agy_conversation::read_conversation(&path, matcher.as_ref()).map_err(agy_error)
+            };
+            built = Built::Agy;
+            (seq, session_id, project_path, matcher, conversation)
+        }
+        ReadRequest::AgyPrompts { seq, session_id, matcher, why, .. } => {
+            let conversation = match session_id.provider() {
+                Provider::Agy => agy_conversation::conversation_from_history(agy, session_id.native(), matcher.as_ref()).map_err(agy_error),
+                _ => Err(anyhow!(UNSUPPORTED)),
+            };
+            built = Built::AgyPrompts(why);
+            (seq, session_id, String::new(), matcher, conversation)
         }
         ReadRequest::CodexPrompts { seq, session_id, matcher, .. } => {
             let conversation = if session_id.provider() == Provider::Codex {
@@ -322,37 +380,39 @@ fn read(request: ReadRequest, claude: &ClaudeDir, codex: &CodexDir, index: Optio
             } else {
                 Err(anyhow!(UNSUPPORTED))
             };
-            codex_prompts = true;
+            built = Built::CodexPrompts;
             (seq, session_id, String::new(), matcher, conversation)
         }
         ReadRequest::Export { .. } => unreachable!("exports are not read for the detail panel"),
     };
     let read = started.elapsed();
     let conversation = conversation.map(|conv| {
-        let mut view = view_of(&conv, &project_path, matcher.as_ref());
-        if let Some(history_view) = &codex_view {
-            view.add_codex_notes(&conv, history_view);
-            if let Some(index) = index {
-                match Db::open_read_only(index).and_then(|db| db.codex_cache(&session_id)) {
-                    Ok(calls) => view.add_codex_cache(&conv, &calls),
-                    Err(error) => {
-                        eprintln!("codex cache: {session_id}: {error:#}");
-                        view.notes.push("Cache diagnostics unavailable: the index could not be read.".into());
+        let today = Local::now().date_naive();
+        let mut view = match built {
+            Built::Agy | Built::AgyPrompts(_) => conversation::build_agy(&conv, &project_path, today),
+            _ => conversation::build(&conv, &project_path, today),
+        };
+        view.pattern = matcher.as_ref().map(|m| m.pattern().to_string());
+        match &built {
+            Built::Codex(history_view) => {
+                view.add_codex_notes(&conv, history_view);
+                if let Some(index) = index {
+                    match Db::open_read_only(index).and_then(|db| db.codex_cache(&session_id)) {
+                        Ok(calls) => view.add_codex_cache(&conv, &calls),
+                        Err(error) => {
+                            eprintln!("codex cache: {session_id}: {error:#}");
+                            view.notes.push("Cache diagnostics unavailable: the index could not be read.".into());
+                        }
                     }
                 }
             }
-        } else if codex_prompts {
-            view.notes = vec![conversation::CODEX_HISTORY_NOTE.into()];
+            Built::CodexPrompts => view.notes = vec![conversation::CODEX_HISTORY_NOTE.into()],
+            Built::AgyPrompts(why) => view.notes = vec![conversation::agy_history_note(why).into()],
+            Built::Plain | Built::Agy => {}
         }
         Arc::new(view)
     }).map_err(|e| format!("{e:#}"));
     StoreEvent::Conversation { seq, session_id, conversation, read, build: started.elapsed() - read }
-}
-
-fn view_of(conv: &Conversation, project_path: &str, matcher: Option<&Matcher>) -> ConversationView {
-    let mut view = conversation::build(conv, project_path, Local::now().date_naive());
-    view.pattern = matcher.map(|m| m.pattern().to_string());
-    view
 }
 
 fn export(session_id: &SessionId, src: ExportSource, dest: PathBuf, codex: &CodexDir) -> StoreEvent {
@@ -360,6 +420,9 @@ fn export(session_id: &SessionId, src: ExportSource, dest: PathBuf, codex: &Code
         ExportSource::Transcript(src) if session_id.provider() == Provider::Claude => read_transcript(&src),
         ExportSource::Codex(view) if session_id.provider() == Provider::Codex && session_id.native() == view.thread => {
             codex_conversation::read_transcript(codex, &view).map_err(Into::into)
+        }
+        ExportSource::Agy(log) if session_id.provider() == Provider::Agy => {
+            agy_conversation::read_transcript(&log, session_id.native()).map_err(|e| anyhow!(e.reason_for(Provider::Agy)))
         }
         _ => Err(anyhow!(UNSUPPORTED)),
     };
@@ -456,9 +519,9 @@ impl Worker {
     }
 
     fn favorite(&mut self, id: SessionId, remove: bool, confirmed: Option<&str>) -> Result<()> {
-        // nothing reads an agy conversation yet, so there is nothing to keep a copy of (the UI
-        // greys Favorite out with the reason; this guards any other way in)
-        ensure!(id.provider() != Provider::Agy, "{}", crate::model::AGY_UNREADABLE);
+        // agy conversations have no favorite copy yet (agy-p2-fav): the UI greys Favorite out
+        // with the reason; this guards any other way in
+        ensure!(id.provider() != Provider::Agy, "{}", crate::model::AGY_NO_FAVORITE);
         let s = self.db.session(&id)?.ok_or_else(|| anyhow!("session not found"))?;
         if id.provider() == Provider::Codex {
             if remove && !self.unfavorite_codex(&s, confirmed)? {
@@ -830,7 +893,7 @@ mod tests {
             requests.send(ReadRequest::Conversation { lane: ReadLane::Table, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex(), None);
+        serve_reads(queue, newest(3, 0), event_tx, roots(no_codex()), None);
         let served: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| conversation_of(&e).0).collect();
         assert_eq!(served, [3]);
 
@@ -856,6 +919,11 @@ mod tests {
         CodexDir::new("/nonexistent/asm-tests/codex")
     }
 
+    /// The reader's roots: the fixture's Claude data, `codex`, no agy root.
+    fn roots(codex: CodexDir) -> Roots {
+        Roots { claude: fixture_claude(), codex, agy: AgyDir::new("/nonexistent/asm-tests/agy") }
+    }
+
     #[test]
     fn reads_of_the_two_panels_do_not_supersede_each_other() {
         // queued: the session table's #1, the Usage drawer's #2, the table's #3. A newer read
@@ -866,7 +934,7 @@ mod tests {
             requests.send(ReadRequest::Conversation { lane, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), no_codex(), None);
+        serve_reads(queue, newest(3, 2), event_tx, roots(no_codex()), None);
         let served: Vec<(u64, String)> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| { let (seq, id, _) = conversation_of(&e); (seq, id.to_string()) }).collect();
         assert_eq!(served, [(2, S2.to_string()), (3, S1.to_string())]);
 
@@ -875,7 +943,7 @@ mod tests {
         let (event_tx, events) = async_channel::unbounded();
         requests.send(ReadRequest::Conversation { lane: ReadLane::Usage, seq: 4, session_id: SessionId::claude(S2), path: transcript(S2), project_path: ALPHA.into(), matcher: None }).unwrap();
         drop(requests);
-        serve_reads(queue, newest(3, 5), event_tx, fixture_claude(), no_codex(), None);
+        serve_reads(queue, newest(3, 5), event_tx, roots(no_codex()), None);
         assert!(events.try_recv().is_err(), "the drawer asked again since");
 
         // through the store: each panel's read is answered although the other asked in between
@@ -1128,7 +1196,7 @@ mod tests {
             requests.send(ReadRequest::Codex { lane, seq, session_id: SessionId::codex(rid(n)), view, project_path: ALPHA.into(), matcher: None, scope: None }).unwrap();
         }
         drop(requests);
-        serve_reads(queue, newest(3, 2), event_tx, fixture_claude(), codex, None);
+        serve_reads(queue, newest(3, 2), event_tx, roots(codex), None);
         let served: Vec<(u64, String)> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| { let (seq, id, view) = conversation_of(&e); assert!(view.is_ok()); (seq, id.to_string()) }).collect();
         assert_eq!(served, [(2, format!("codex:{}", rid(0x49))), (3, format!("codex:{}", rid(0x44)))]);
     }
@@ -1179,6 +1247,190 @@ mod tests {
         assert!(!gone.exists());
     }
 
+    // ---- agy conversations (agy-p2-app) ----------------------------------------------------
+
+    /// gen_fixtures.py, agy_conv_main: `aid(n)`. 0x31 the rich log, 0x33 a log ending in half a
+    /// line, 0x34 an empty log, 0x35 a plain one, 0x36 only in agy's `history.jsonl`, 0x37 no log
+    /// but a follow-up prompt in `history.jsonl`, 0x38 Chinese.
+    fn aid(n: u32) -> String {
+        format!("a100{n:04x}-a999-4000-8000-{n:012x}")
+    }
+
+    /// The store on the fixture's Claude data and a copy of core's `agy_conv` as its agy root
+    /// (`<dir>/agy`, where `spawn` looks).
+    fn spawn_agy(dir: &std::path::Path) -> (Store, Receiver<StoreEvent>, AgyDir) {
+        crate::keyboard_tests::copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy_conv")), &dir.join("agy"));
+        let (store, events) = spawn(fixture_claude(), dir.join("index.sqlite"));
+        (store, events, AgyDir::new(dir.join("agy")))
+    }
+
+    fn agy_row(sessions: &[SessionSummary], n: u32) -> SessionRow {
+        let s = sessions.iter().find(|s| s.id == SessionId::agy(aid(n))).unwrap_or_else(|| panic!("conversation {n:#x} is listed"));
+        crate::model::tests::builtin_row(s)
+    }
+
+    fn regex_everywhere() -> crate::search::SearchOptions {
+        use crate::search::{SearchMode, SearchOptions};
+        SearchOptions { mode: SearchMode::Regex, scope: crate::model::ScopeSet { user: true, assistant: true, tools: true }, ..Default::default() }
+    }
+
+    /// An agy conversation is read from its log on either lane: the cards of core's reader, its
+    /// hits marked within the search's scope (as many places as the search counts: the system
+    /// message, the two commands and the edit of `Cargo.toml` that say `cargo`); unmarked
+    /// without a search (the Usage drawer).
+    #[test]
+    fn an_agy_conversation_is_read_from_its_log_on_either_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, _) = spawn_agy(dir.path());
+        let rows = last_loaded(&until_settled(&events)).to_vec();
+        let rich = agy_row(&rows, 0x31);
+        assert_eq!(rich.reader, Reader::AgyTranscript);
+        let log = rich.agy.as_ref().unwrap().locator().agy_log().unwrap().to_path_buf();
+        let core = agent_session_core::agy::conversation::read_conversation(&log, None).unwrap();
+        let opts = regex_everywhere();
+        let counted = agent_session_core::search::agy::search_log(&log, "cargo", &opts.regex_options()).unwrap().count;
+        assert_eq!(counted, 4);
+        for lane in ReadLane::ALL {
+            let seq = store.read_row(lane, &rich, opts.matcher("cargo"), Some(opts.codex_scope("cargo")));
+            let seen = until_conversation(&events, seq);
+            let (_, id, _) = conversation_of(seen.last().unwrap());
+            assert_eq!(id, rich.id.as_ref());
+            let view = ok_view(seen.last().unwrap());
+            assert_eq!(view.cards.len(), core.items.len(), "{lane:?}");
+            assert_eq!(view.hits.len(), counted, "{lane:?}");
+            assert_eq!(view.pattern.as_deref(), opts.matcher("cargo").as_ref().map(|m| m.pattern()));
+            assert_eq!(view.summary.as_ref(), "4 turns · 2 auto · 10 tool calls");
+            assert!(view.notes.is_empty() && view.empty_note.is_none() && !view.history);
+        }
+        let seq = store.read_row(ReadLane::Usage, &rich, None, None);
+        let seen = until_conversation(&events, seq);
+        let view = ok_view(seen.last().unwrap());
+        assert_eq!((view.cards.len(), view.hits.len()), (core.items.len(), 0));
+    }
+
+    /// A search's text mode marks the texts its index rows hold: prompts and replies with every
+    /// word, not thinking or calls.
+    #[test]
+    fn an_agy_conversation_read_for_a_text_search_marks_what_the_index_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, _) = spawn_agy(dir.path());
+        let rows = last_loaded(&until_settled(&events)).to_vec();
+        let cjk = agy_row(&rows, 0x38);
+        let opts = crate::search::SearchOptions::default();
+        // the prompt, the progress text and the reply; not the thinking, not the command
+        let seq = store.read_row(ReadLane::Table, &cjk, opts.matcher("解析器"), Some(opts.codex_scope("解析器")));
+        let seen = until_conversation(&events, seq);
+        let view = ok_view(seen.last().unwrap());
+        assert_eq!(view.hits.len(), 3);
+        assert!((0..3).all(|i| view.tool_part(i).is_none()), "no tool text");
+    }
+
+    /// What an agy row without a readable log shows: the prompts `history.jsonl` keeps of it
+    /// (with why there is no more, in Antigravity's words); a note for an empty log; the reason
+    /// for a row with neither; for a log gone since the scan, Antigravity's reason too.
+    #[test]
+    fn agy_rows_without_a_readable_log_say_why_in_antigravity_s_words() {
+        use agent_session_core::model::Unreadable;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, _) = spawn_agy(dir.path());
+        let rows = last_loaded(&until_settled(&events)).to_vec();
+        let read = |row: &SessionRow, lane| {
+            let seq = store.read_row(lane, row, None, None);
+            let seen = until_conversation(&events, seq);
+            conversation_of(seen.last().unwrap()).2.clone()
+        };
+
+        // only in history.jsonl: its two prompts, one card each; why there is no more
+        let hist = agy_row(&rows, 0x36);
+        assert_eq!(hist.reader, Reader::AgyHistory);
+        for lane in ReadLane::ALL {
+            let view = read(&hist, lane).unwrap();
+            assert!(view.history && view.cards.len() == 2, "{lane:?}");
+            assert_eq!(view.summary.as_ref(), "2 prompts from history.jsonl");
+            assert_eq!(view.notes, [gpui_kit::SharedString::from(crate::conversation::agy_history_note(&Unreadable::Deleted.reason_for(Provider::Agy)))]);
+        }
+        // no log, a follow-up prompt in history.jsonl
+        let nolog = agy_row(&rows, 0x37);
+        let view = read(&nolog, ReadLane::Table).unwrap();
+        assert_eq!(view.cards.len(), 1);
+        assert_eq!(view.notes, [gpui_kit::SharedString::from(crate::conversation::agy_history_note(&Unreadable::NoTranscript.reason_for(Provider::Agy)))]);
+        assert!(view.notes[0].contains("Antigravity") && !view.notes[0].contains("Codex") && !view.notes[0].contains("Claude"));
+
+        // an empty log: no cards, a note in Antigravity's words
+        let empty = agy_row(&rows, 0x34);
+        assert_eq!(empty.reader, Reader::AgyTranscript);
+        let view = read(&empty, ReadLane::Usage).unwrap();
+        assert!(view.cards.is_empty());
+        assert_eq!(view.empty_note.as_deref(), Some(crate::conversation::AGY_EMPTY_LOG));
+
+        // neither a log nor a prompt: refused with the row's reason
+        let mut bare = nolog.agy.as_deref().unwrap().clone();
+        bare.agy.as_mut().unwrap().input_history = false;
+        let bare = crate::model::tests::builtin_row(&bare);
+        assert_eq!(bare.reader, Reader::Unsupported);
+        assert_eq!(read(&bare, ReadLane::Table).err(), Some(Unreadable::NoTranscript.reason_for(Provider::Agy)));
+
+        // the log gone since the scan
+        let plain = agy_row(&rows, 0x35);
+        std::fs::remove_file(plain.agy.as_ref().unwrap().locator().agy_log().unwrap()).unwrap();
+        assert_eq!(read(&plain, ReadLane::Table).err(), Some(Unreadable::Gone.reason_for(Provider::Agy)));
+    }
+
+    /// An agy conversation's TXT export is what core writes for its log (`asm transcript` will
+    /// read the same, P4); a log gone writes nothing and says why in Antigravity's words; an
+    /// export never reads one source's file for another's session.
+    #[test]
+    fn an_agy_export_is_core_s_text_of_its_log() {
+        use agent_session_core::model::Unreadable;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, _) = spawn_agy(dir.path());
+        let rows = last_loaded(&until_settled(&events)).to_vec();
+        for n in [0x31, 0x33, 0x34, 0x38] {
+            let row = agy_row(&rows, n);
+            let src = crate::actions::export_source(&row).expect("an agy row with a log exports it");
+            let ExportSource::Agy(log) = &src else { panic!("{src:?}") };
+            let dest = dir.path().join(format!("{n:x}.txt"));
+            store.export(row.session_id.clone(), src.clone(), dest.clone());
+            let expected = agent_session_core::agy::conversation::read_transcript(log, &aid(n)).unwrap();
+            assert_eq!(until_exported(&events), (dest.clone(), Ok(expected.skipped_lines)));
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected.text, "{n:#x}");
+        }
+        let rich = agy_row(&rows, 0x31);
+        let text = std::fs::read_to_string(dir.path().join("31.txt")).unwrap();
+        assert!(text.starts_with(&format!("<transcript session_id=\"{}\">", aid(0x31))) && text.contains("Fix the parser"), "{text}");
+
+        // one source's file for another source's session: refused, nothing written
+        let ExportSource::Agy(log) = crate::actions::export_source(&rich).unwrap() else { unreachable!() };
+        let wrong = dir.path().join("wrong.txt");
+        store.export(SessionId::claude(aid(0x31)), ExportSource::Agy(log.clone()), wrong.clone());
+        assert_eq!(until_exported(&events), (wrong.clone(), Err(UNSUPPORTED.to_string())));
+        store.export(rich.session_id.clone(), ExportSource::Transcript(transcript(S1)), wrong.clone());
+        assert_eq!(until_exported(&events), (wrong.clone(), Err(UNSUPPORTED.to_string())));
+        assert!(!wrong.exists());
+
+        std::fs::remove_file(&log).unwrap();
+        let gone = dir.path().join("gone.txt");
+        store.export(rich.session_id.clone(), ExportSource::Agy(log), gone.clone());
+        assert_eq!(until_exported(&events), (gone.clone(), Err(Unreadable::Gone.reason_for(Provider::Agy))));
+        assert!(!gone.exists());
+    }
+
+    /// The readers of one source never read another's session: an agy read of a Claude id, and
+    /// the Claude reader on an agy id, are refused.
+    #[test]
+    fn an_agy_read_of_another_source_s_session_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, events, _) = spawn_agy(dir.path());
+        let rows = last_loaded(&until_settled(&events)).to_vec();
+        let log = agy_row(&rows, 0x31).agy.as_ref().unwrap().locator().agy_log().unwrap().to_path_buf();
+        let seq = store.read_agy(ReadLane::Table, SessionId::claude(aid(0x31)), log.clone(), ALPHA.into(), None, None);
+        assert_eq!(conversation_of(until_conversation(&events, seq).last().unwrap()).2.as_ref().err().map(String::as_str), Some(UNSUPPORTED));
+        let seq = store.read_agy_prompts(ReadLane::Table, SessionId::codex(aid(0x36)), None, String::new());
+        assert_eq!(conversation_of(until_conversation(&events, seq).last().unwrap()).2.as_ref().err().map(String::as_str), Some(UNSUPPORTED));
+        let seq = store.read_conversation(ReadLane::Table, SessionId::agy(aid(0x31)), log, ALPHA.into(), None);
+        assert_eq!(conversation_of(until_conversation(&events, seq).last().unwrap()).2.as_ref().err().map(String::as_str), Some(UNSUPPORTED));
+    }
+
     /// The status bar's message count is of both sources now that Codex's conversations are read
     /// and searched; with Claude's data only it is what it was.
     #[test]
@@ -1205,7 +1457,7 @@ mod tests {
         requests.send(conversation(2, S2)).unwrap();
         requests.send(conversation(3, S1)).unwrap();
         drop(requests);
-        serve_reads(queue, newest(3, 0), event_tx, fixture_claude(), no_codex(), None);
+        serve_reads(queue, newest(3, 0), event_tx, roots(no_codex()), None);
 
         let served: Vec<StoreEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(matches!(&served[..], [StoreEvent::Exported { result: Ok(_), .. }, StoreEvent::Conversation { seq: 3, .. }]), "{served:?}");
@@ -1321,8 +1573,9 @@ mod tests {
         std::iter::from_fn(|| events.try_recv().ok()).collect()
     }
 
-    /// Nothing reads an agy conversation yet, so the store keeps no favorite of one, however it is
-    /// asked (the UI greys Favorite out): it says why in Antigravity's words and writes nothing.
+    /// An agy conversation has no favorite copy yet (agy-p2-fav), so the store keeps no favorite
+    /// of one, however it is asked (the UI greys Favorite out): it says why in Antigravity's
+    /// words and writes nothing.
     #[test]
     fn the_store_keeps_no_favorite_of_an_agy_conversation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1334,7 +1587,7 @@ mod tests {
         for request in [StoreRequest::Favorite(id.clone()), StoreRequest::Unfavorite(id.clone())] {
             worker.serve(request);
             let seen = drain(&events);
-            assert!(matches!(&seen[..], [StoreEvent::Failed(m)] if m == crate::model::AGY_UNREADABLE), "{seen:?}");
+            assert!(matches!(&seen[..], [StoreEvent::Failed(m)] if m == crate::model::AGY_NO_FAVORITE), "{seen:?}");
         }
         let kept = std::fs::read_dir(dir.path().join("favorites")).map(|d| d.count()).unwrap_or(0);
         assert_eq!(kept, 0, "nothing in the favorites folder");

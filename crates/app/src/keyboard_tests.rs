@@ -4734,7 +4734,7 @@ fn a_hidden_project_hides_its_agy_conversations_after_a_restart(cx: &mut TestApp
 
 /// What each agy conversation allows, in Antigravity's words, the same in the header, the
 /// context menu and the Usage drawer: resumable at agy's default root; no conversation database;
-/// gone from agy; no workspace; no log. Nothing can be read, exported or kept as a favorite yet.
+/// gone from agy; no workspace; no log. One with its log exports it; none can be a favorite yet.
 #[gpui_kit::test]
 fn each_agy_conversation_offers_what_its_facts_allow(cx: &mut TestAppContext) {
     use crate::actions::{AGY_NO_CWD, NO_FOLDER};
@@ -4752,8 +4752,8 @@ fn each_agy_conversation_offers_what_its_facts_allow(cx: &mut TestAppContext) {
     assert_eq!(plain.resume.as_deref(), Some(format!("agy --resume {}", a_plain()).as_str()), "no cd: alpha is not a folder here");
     assert_eq!((plain.copy_resume.clone(), plain.copy_id.clone(), plain.reveal.clone()), (Ok(()), Ok(()), Ok(())));
     assert_eq!(plain.open_folder, no(NO_FOLDER.into()));
-    assert_eq!(plain.export, no(crate::model::AGY_UNREADABLE.into()));
-    assert_eq!(plain.favorite, no(crate::model::AGY_UNREADABLE.into()));
+    assert_eq!(plain.export, Ok(()), "its log is there");
+    assert_eq!(plain.favorite, no(crate::model::AGY_NO_FAVORITE.into()));
 
     let noconv = actions(cx, &a_noconv());
     assert_eq!(noconv.copy_resume, no(ResumeBlocker::NoRecord.reason_for(agy)));
@@ -4837,7 +4837,7 @@ fn command_c_shift_command_c_finder_and_command_d_on_an_agy_conversation(cx: &mu
     assert_eq!(h.app.read_with(cx, |app, _| app.handed_to_finder.last().cloned()), Some((quoted, false)), "its workspace");
 
     press(cx, &h, "cmd-d");
-    assert_eq!(notices(cx, &h).last().map(String::as_str), Some(crate::model::AGY_UNREADABLE));
+    assert_eq!(notices(cx, &h).last().map(String::as_str), Some(crate::model::AGY_NO_FAVORITE));
     assert!(!h.app.read_with(cx, |app, _| app.selected.as_ref().unwrap().favorite));
 
     select(cx, &h, &agy_key(&a_noconv()));
@@ -4987,4 +4987,195 @@ fn without_agy_the_source_filter_offers_claude_and_codex_only(cx: &mut TestAppCo
         assert_eq!(offered, ["All", "Claude", "Codex"]);
         assert_eq!(app.agy_notice, None);
     });
+}
+
+/// The agy tour clicks the Labels trigger where the toolbar recorded it; the record is the
+/// trigger's own box, and a click there opens the menu (focus leaves the table for it).
+#[gpui_kit::test]
+fn the_labels_trigger_s_recorded_bounds_are_where_a_click_opens_its_menu(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    h.app.update(cx, |app, cx| {
+        app.search_opts.mode = crate::search::SearchMode::Regex;
+        app.labels_bounds = Some(std::rc::Rc::new(std::cell::Cell::new(None)));
+        cx.notify();
+    });
+    let mut window = gpui_kit::VisualTestContext::from_window(h.window, cx);
+    window.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+    window.run_until_parked();
+    let drawn = window.debug_bounds("toolbar-labels").expect("the Labels trigger");
+    let recorded = h.app.read_with(cx, |app, _| app.labels_bounds.as_ref().unwrap().get()).expect("recorded");
+    assert_eq!(recorded, drawn);
+    assert_eq!(focus(cx, &h), (false, true));
+    in_window(cx, &h, |window, cx| crate::agy_tour::click(window, recorded.center(), gpui_kit::MouseButton::Left, cx));
+    cx.run_until_parked();
+    assert_eq!(focus(cx, &h), (false, false), "the menu took focus");
+}
+
+// ---- agy conversations in the detail panel (agy-p2-app) ----------------------------------------
+
+/// gen_fixtures.py, agy_conv_main: `aid(n)`. 0x31 the rich log, 0x34 an empty log, 0x36 only in
+/// agy's `history.jsonl`, 0x37 no log but a follow-up prompt in `history.jsonl`.
+fn conv_aid(n: u32) -> String {
+    format!("a100{n:04x}-a999-4000-8000-{n:012x}")
+}
+
+/// The app on the fixture's Claude sessions and core's agy fixture `agy_conv` (conversations whose
+/// logs carry every record form) at the harness's default agy root, once they are listed.
+fn launch_agy_conv(cx: &mut TestAppContext) -> Harness {
+    let h = start(
+        cx,
+        |dir| copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy_conv")), default_agy(dir).root()),
+        |dir| dir.join("index.sqlite"),
+    );
+    wait_until(cx, &h, "the agy conversations", |app, cx| {
+        matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().rows.iter().any(|r| r.is_agy())
+    });
+    shows_empty(cx, &h);
+    h
+}
+
+/// The detail panel shows the selected conversation as read for the current search.
+fn read_for_search(app: &AppRoot, _: &App) -> bool {
+    !app.conversation_pending && !app.search_pending && app.detail.load == crate::detail::Load::Ready
+        && app.detail.pattern() == app.matcher.as_ref().map(|m| m.pattern())
+}
+
+/// R2: an agy conversation found by a search opens on its first hit, with as many hit places as
+/// its row counts, in both modes; `n` / `⇧N` step through them, a call's input and its output
+/// apart, and wrap round.
+#[gpui_kit::test]
+fn an_agy_conversation_found_by_a_search_opens_on_its_first_hit_and_n_steps_through_them(cx: &mut TestAppContext) {
+    use crate::model::ScopeSet;
+    use crate::search::SearchMode;
+    let h = launch_agy_conv(cx);
+    let rich = agy_key(&conv_aid(0x31));
+    for (mode, query) in [(SearchMode::Text, "parser"), (SearchMode::Regex, "parse"), (SearchMode::Regex, "cargo")] {
+        in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+            app.search_opts.mode = mode;
+            app.search_opts.scope = ScopeSet { user: true, assistant: true, tools: true };
+            app.set_query(query, window, cx);
+        }));
+        wait_until(cx, &h, "the search", search_done);
+        select(cx, &h, &rich);
+        wait_until(cx, &h, "the conversation read for the search", read_for_search);
+        let count = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().hit(&rich).map(|hit| hit.count as usize)).expect("a hit");
+        h.app.read_with(cx, |app, _| {
+            assert_eq!(app.detail.hit_position(), Some((1, count)), "{mode:?} {query}");
+            assert_eq!(app.detail.current_place(), app.detail.view.as_ref().unwrap().hits.first(), "the first hit");
+        });
+        let mut seen = vec![h.app.read_with(cx, |app, _| (app.detail.current_place().cloned(), app.detail.current_tool_part()))];
+        for position in 2..=count {
+            press(cx, &h, "n");
+            assert_eq!(h.app.read_with(cx, |app, _| app.detail.hit_position()), Some((position, count)));
+            seen.push(h.app.read_with(cx, |app, _| (app.detail.current_place().cloned(), app.detail.current_tool_part())));
+        }
+        press(cx, &h, "n");
+        assert_eq!(h.app.read_with(cx, |app, _| app.detail.hit_position()), Some((1, count)), "n wraps round");
+        press(cx, &h, "shift-n");
+        assert_eq!(h.app.read_with(cx, |app, _| app.detail.hit_position()), Some((count, count)), "and ⇧N back");
+        if query == "parse" {
+            // the read of parse.rs: its `Path` field, then its output `fn parse() {}`
+            assert!(seen.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 == Some(0) && w[1].1 == Some(3)), "{seen:?}");
+        }
+    }
+
+    // Labels alone (the same pattern) read it again, its marks as narrow as the search
+    let wide = h.app.read_with(cx, |app, _| app.detail.hit_position()).unwrap().1;
+    in_window(cx, &h, |window, cx| h.app.update(cx, |app, cx| {
+        app.search_opts.labels = vec!["tool_use:edit_file".into()];
+        app.set_query("cargo", window, cx);
+    }));
+    wait_until(cx, &h, "the narrower read", |app, cx| {
+        read_for_search(app, cx) && app.conversation_scoped_options.as_ref() == Some(&app.search_opts)
+    });
+    h.app.read_with(cx, |app, cx| {
+        let hit = app.table.read(cx).delegate().hit(&rich).expect("the edit of Cargo.toml");
+        assert_eq!((app.detail.hit_position(), hit.label.as_ref()), (Some((1, hit.count as usize)), "tool_use:edit_file"));
+        assert!((hit.count as usize) < wide);
+    });
+}
+
+/// `]` / `[` move through an agy conversation's cards as through a Claude session's.
+#[gpui_kit::test]
+fn brackets_jump_between_the_cards_of_an_agy_conversation(cx: &mut TestAppContext) {
+    use crate::conversation::Row::Head;
+    let h = launch_agy_conv(cx);
+    select(cx, &h, &agy_key(&conv_aid(0x31)));
+    wait_until(cx, &h, "the rich conversation", conversation_shown);
+    assert!(h.app.read_with(cx, |app, _| app.detail.view.as_ref().unwrap().cards.len()) >= 4);
+    cx.simulate_window_resize(h.window, gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(300.)));
+    assert_eq!(h.app.read_with(cx, top_row), Some(Head(0)));
+    for expected in [Head(1), Head(2), Head(3)] {
+        press(cx, &h, "]");
+        assert_eq!(h.app.read_with(cx, top_row), Some(expected));
+    }
+    press(cx, &h, "[");
+    assert_eq!(h.app.read_with(cx, top_row), Some(Head(2)));
+}
+
+/// What an agy conversation without a readable log shows, in Antigravity's words, in the detail
+/// panel and the Usage drawer alike: an empty log, the prompts `history.jsonl` keeps of one agy
+/// deleted, of one without a log. One with its log reads in the drawer too, unmarked.
+#[gpui_kit::test]
+fn agy_conversations_without_a_readable_log_say_why_in_the_panel_and_the_drawer(cx: &mut TestAppContext) {
+    use agent_session_core::model::{Provider, Unreadable};
+    use crate::conversation::{AGY_EMPTY_LOG, agy_history_note};
+    let h = launch_agy_conv(cx);
+    let note = |why: Unreadable| vec![gpui_kit::SharedString::from(agy_history_note(&why.reason_for(Provider::Agy)))];
+    let cases = [
+        (0x34, 0, None, vec![], Some(AGY_EMPTY_LOG)),
+        (0x36, 2, Some(true), note(Unreadable::Deleted), None),
+        (0x37, 1, Some(true), note(Unreadable::NoTranscript), None),
+        (0x31, 6, Some(false), vec![], None),
+    ];
+    for (n, cards, history, notes, empty) in cases {
+        let id = agy_key(&conv_aid(n));
+        select(cx, &h, &id);
+        wait_until(cx, &h, "the detail panel", |app, cx| table_detail_ready(app, cx) && app.selected.as_ref().is_some_and(|r| r.id == id) && !app.conversation_pending);
+        open_in_drawer(cx, &h, &id);
+        wait_until(cx, &h, "the drawer", drawer_ready);
+        h.app.read_with(cx, |app, _| {
+            for (panel, detail) in [("panel", &app.detail), ("drawer", &app.usage_drawer.detail)] {
+                let view = detail.view.as_ref().unwrap_or_else(|| panic!("{n:#x} {panel}: {:?}", detail.load));
+                assert_eq!(view.cards.len(), cards, "{n:#x} {panel}");
+                if let Some(history) = history {
+                    assert_eq!(view.history, history, "{n:#x} {panel}");
+                }
+                assert_eq!(view.notes, notes, "{n:#x} {panel}");
+                assert_eq!(view.empty_note.as_deref(), empty, "{n:#x} {panel}");
+                assert!(view.hits.is_empty());
+            }
+        });
+    }
+}
+
+/// The header's and the context menu's Export TXT of an agy conversation writes what core writes
+/// of its log (`asm transcript` reads the same, P4); one without a log says why and writes nothing.
+#[gpui_kit::test]
+fn exporting_an_agy_conversation_writes_core_s_text_of_its_log(cx: &mut TestAppContext) {
+    use agent_session_core::model::{Provider, Unreadable};
+    let h = launch_agy_conv(cx);
+    let dir = h._dir.path().to_path_buf();
+    let native = conv_aid(0x31);
+    let log = default_agy(&dir).brain_session_dir(&native).join(".system_generated/logs/transcript_full.jsonl");
+    let expected = agent_session_core::agy::conversation::read_transcript(&log, &native).unwrap().text;
+    let id = agy_key(&native);
+    let dest = dir.join("rich.txt");
+    select(cx, &h, &id);
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.export_transcript_to(None, Some(dest.clone()), window, cx)));
+    wait_until(cx, &h, "the export", |_, _| std::fs::read_to_string(&dest).is_ok_and(|text| text == expected));
+    assert!(expected.contains("Fix the parser"));
+    // the context menu names the row
+    let menu_dest = dir.join("menu.txt");
+    select(cx, &h, &agy_key(&conv_aid(0x38)));
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.export_transcript_to(Some(&id), Some(menu_dest.clone()), window, cx)));
+    wait_until(cx, &h, "the menu's export", |_, _| std::fs::read_to_string(&menu_dest).is_ok_and(|text| text == expected));
+
+    let nolog = agy_key(&conv_aid(0x37));
+    let none = dir.join("none.txt");
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.export_transcript_to(Some(&nolog), Some(none.clone()), window, cx)));
+    cx.run_until_parked();
+    assert_eq!(notices(cx, &h).last().cloned(), Some(Unreadable::NoTranscript.reason_for(Provider::Agy)));
+    assert!(!none.exists());
 }

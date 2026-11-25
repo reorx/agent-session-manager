@@ -40,6 +40,31 @@ const SIZE_SHOWN_BYTES: usize = 512;
 
 const HISTORY_NOTE: &str = "Claude Code cleaned up this session's transcript. Only its prompts in history.jsonl are left: no replies, tool calls or cost.";
 pub const CODEX_HISTORY_NOTE: &str = "Codex deleted this thread. Only its prompts in history.jsonl are left.";
+/// In place of the cards of an agy conversation whose log has no record yet (agy has just
+/// created it, or is writing its first line).
+pub const AGY_EMPTY_LOG: &str = "Antigravity has written no messages to this conversation's transcript log yet";
+
+/// Above the cards of an agy conversation without a log: `why` it has none
+/// (`Locator::unreadable_reason`), and why its first prompt is not among them.
+pub fn agy_history_note(why: &str) -> String {
+    format!("{why}. Only its follow-up prompts in agy's history.jsonl are shown: agy writes a conversation's first prompt there without its id (it is in the Metadata tab).")
+}
+
+/// In place of the cards when a log has records but none this version reads.
+fn agy_unread_log(skipped: usize) -> String {
+    format!("{AGY_EMPTY_LOG}: {} could not be read", count(skipped, "line", "lines"))
+}
+
+/// The step names of agy's records shown as steps, not calls (`agy::conversation`): a system
+/// message while the agent worked, an API error, a result no call waited for, a record without a
+/// type. A record of a type this version does not know is named by its type, which agy writes
+/// in capitals (`USER_INPUT`), unlike its tools (`run_command`, `mcp_…`).
+fn agy_record_step(call: &ToolCall) -> bool {
+    use agent_session_core::agy::conversation::{ERROR_STEP, RESULT_STEP, SYSTEM_STEP};
+    call.input.is_empty()
+        && (matches!(call.name.as_str(), SYSTEM_STEP | ERROR_STEP | RESULT_STEP | "unknown record")
+            || !call.name.chars().any(|c| c.is_ascii_lowercase()))
+}
 
 /// A session's conversation, ready to render.
 #[derive(Debug, Default)]
@@ -57,9 +82,12 @@ pub struct ConversationView {
     /// The prompts of a history-only session (`history.jsonl`): prompt-only cards, no replies.
     pub history: bool,
     pub notes: Vec<SharedString>,
+    /// What the panel says when there are no cards; `None`: the general `No messages` note.
+    pub empty_note: Option<SharedString>,
     anchors: Vec<ItemAnchor>,
-    /// For Codex only, parallel to `hits`: the field index in a tool input or the index just
-    /// after the fields for its output. Claude continues to park once per whole tool step.
+    /// For Codex and agy, parallel to `hits`: the field index in a tool input or the index just
+    /// after the fields for its output (agy: its input's first matching field). Claude continues
+    /// to park once per whole tool step.
     tool_parts: Vec<Option<usize>>,
 }
 
@@ -516,10 +544,31 @@ impl Row {
 }
 
 pub fn build(conv: &Conversation, project_path: &str, today: NaiveDate) -> ConversationView {
-    let (hits, tool_parts) = match &conv.codex {
+    let places = match &conv.codex {
         Some(_) => codex_hit_places(conv),
         None => (conv.hit_places(), Vec::new()),
     };
+    build_with(conv, project_path, today, places)
+}
+
+/// `build` for an agy conversation read from its log (`agy::conversation`): one hit place per
+/// text its search counts (`agy_hit_places`), its calls counted without the records it shows as
+/// steps, and a note in place of the cards when its log has none yet.
+pub fn build_agy(conv: &Conversation, project_path: &str, today: NaiveDate) -> ConversationView {
+    let mut view = build_with(conv, project_path, today, agy_hit_places(conv));
+    if !conv.history_only {
+        view.summary = summary_counting(conv, |call| !agy_record_step(call)).into();
+        if view.cards.is_empty() {
+            view.empty_note = Some(match conv.skipped_lines {
+                0 => AGY_EMPTY_LOG.into(),
+                n => agy_unread_log(n).into(),
+            });
+        }
+    }
+    view
+}
+
+fn build_with(conv: &Conversation, project_path: &str, today: NaiveDate, (hits, tool_parts): (Vec<HitPlace>, Vec<Option<usize>>)) -> ConversationView {
     let mut places = vec![0; conv.items.len()];
     for place in &hits {
         places[place.item] += 1;
@@ -550,7 +599,46 @@ pub fn build(conv: &Conversation, project_path: &str, today: NaiveDate) -> Conve
         summary: summary(conv).into(),
         cards, hits, pattern: None, bytes: conv.bytes, history: conv.history_only, tool_parts,
         notes: if conv.history_only { vec![HISTORY_NOTE.into()] } else { Vec::new() },
+        empty_note: None,
         anchors: conv.codex.as_ref().map_or_else(Vec::new, |reading| reading.anchors.clone()),
+    }
+}
+
+/// agy counts one match per text it searches (`agy::conversation::search_pieces`): a prompt, a
+/// step's text, a call's input whichever of its fields matched (parked on the first of them),
+/// a call's or a record step's output, a reply.
+fn agy_hit_places(conv: &Conversation) -> (Vec<HitPlace>, Vec<Option<usize>>) {
+    let mut hits = Vec::new();
+    let mut parts = Vec::new();
+    for place in conv.hit_places() {
+        match tool_at(conv, &place) {
+            Some(call) => {
+                if let Some(field) = call.input.iter().position(|l| !l.text.ranges.is_empty()) {
+                    hits.push(place.clone());
+                    parts.push(Some(field));
+                }
+                if call.result.as_ref().is_some_and(|r| !r.output.hits.is_empty()) {
+                    hits.push(place);
+                    parts.push(Some(call.input.len()));
+                }
+            }
+            None => {
+                hits.push(place);
+                parts.push(None);
+            }
+        }
+    }
+    (hits, parts)
+}
+
+/// The tool call a hit place is in, if it is in one.
+fn tool_at<'a>(conv: &'a Conversation, place: &HitPlace) -> Option<&'a ToolCall> {
+    match (&conv.items[place.item], place.part) {
+        (ConvItem::Turn(turn), Part::Step(step)) => match &turn.steps[step].kind {
+            StepKind::Tool(call) => Some(call),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -559,14 +647,7 @@ fn codex_hit_places(conv: &Conversation) -> (Vec<HitPlace>, Vec<Option<usize>>) 
     let mut hits = Vec::new();
     let mut parts = Vec::new();
     for place in conv.hit_places() {
-        let tool = match (&conv.items[place.item], place.part) {
-            (ConvItem::Turn(turn), Part::Step(step)) => match &turn.steps[step].kind {
-                StepKind::Tool(call) => Some(call),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(call) = tool {
+        if let Some(call) = tool_at(conv, &place) {
             let mut push = |ix| {
                 hits.push(place.clone());
                 parts.push(Some(ix));
@@ -718,11 +799,16 @@ fn summary(conv: &Conversation) -> String {
     if conv.history_only {
         return format!("{} from history.jsonl", count(conv.items.len(), "prompt", "prompts"));
     }
+    summary_counting(conv, |_| true)
+}
+
+/// `9 turns · 2 auto · 214 tool calls`, of the tool steps `is_call` takes.
+fn summary_counting(conv: &Conversation, is_call: impl Fn(&ToolCall) -> bool) -> String {
     let (mut turns, mut autos, mut tools, mut rebuilds) = (0, 0, 0, 0);
     for item in &conv.items {
         let ConvItem::Turn(t) = item else { continue };
         if t.number.is_some() { turns += 1 } else { autos += 1 }
-        tools += t.steps.iter().filter(|s| matches!(s.kind, StepKind::Tool(_))).count();
+        tools += t.steps.iter().filter(|s| matches!(&s.kind, StepKind::Tool(call) if is_call(call))).count();
         rebuilds += t.cache_breaks.len();
     }
     let mut parts = vec![count(turns, "turn", "turns")];
@@ -1206,6 +1292,83 @@ pub mod tests {
     use agent_session_core::search::{Highlighted, Matcher};
 
     const PROJECT: &str = "/Users/me/Code/alpha";
+
+    // ---- agy (agy-p2-app) ------------------------------------------------------------------
+
+    /// The log of conversation `aid(n)` of core's fixture `agy_conv` (gen_fixtures.py,
+    /// agy_conv_main): 0x31 the rich one, 0x34 an empty file, 0x33 one ending in half a line.
+    pub fn agy_log(n: u32) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!(
+            "{}/../core/tests/fixtures/agy_conv/brain/a100{n:04x}-a999-4000-8000-{n:012x}/.system_generated/logs/transcript_full.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+    }
+
+    fn agy_read(n: u32, matcher: Option<&Matcher>) -> Conversation {
+        agent_session_core::agy::conversation::read_conversation(&agy_log(n), matcher).unwrap()
+    }
+
+    /// The places of a card's step among the view's hits: the tool part each parks on.
+    fn parts_at(view: &ConversationView, item: usize, step: usize) -> Vec<Option<usize>> {
+        (0..view.hits.len()).filter(|&i| view.hits[i] == HitPlace { item, part: Part::Step(step) }).map(|i| view.tool_part(i)).collect()
+    }
+
+    /// agy's search counts a call's input and its output apart (`search_pieces`), so the panel
+    /// has a place for each: the read of `parse.rs` whose output is `fn parse() {}` is two
+    /// places (on its `Path` field, then after its three fields), one by Claude's rule.
+    #[test]
+    fn an_agy_call_s_input_and_output_are_two_hit_places() {
+        let matcher = Matcher::regex("parse", false);
+        let conv = agy_read(0x31, Some(&matcher));
+        let (item, step) = conv.items.iter().enumerate().find_map(|(item, it)| {
+            let ConvItem::Turn(t) = it else { return None };
+            t.steps.iter().position(|s| matches!(&s.kind, StepKind::Tool(c) if c.name == "read_file")).map(|step| (item, step))
+        }).expect("the read of parse.rs");
+        let (agy, claude) = (build_agy(&conv, PROJECT, today()), build(&conv, PROJECT, today()));
+        assert_eq!(parts_at(&agy, item, step), [Some(0), Some(3)]);
+        assert_eq!(parts_at(&claude, item, step), [None]);
+        assert!(agy.hits.len() > claude.hits.len());
+        // a card's count is of its places
+        let Card::Turn(card) = &agy.cards[item] else { panic!("a turn") };
+        assert_eq!(card.hits, agy.hits.iter().filter(|p| p.item == item).count());
+    }
+
+    /// The bar counts agy's calls, as the export and the index do, not the records the cards
+    /// show as steps: the system message while the agent worked, the API error it retried, the
+    /// `CHECKPOINT` record of a type no version knows, the result no call waited for.
+    #[test]
+    fn an_agy_summary_counts_its_calls_not_the_records_shown_as_steps() {
+        let conv = agy_read(0x31, None);
+        let steps: usize = conv.items.iter().map(|it| match it {
+            ConvItem::Turn(t) => t.steps.iter().filter(|s| matches!(s.kind, StepKind::Tool(_))).count(),
+            ConvItem::Compact(_) => 0,
+        }).sum();
+        assert_eq!(steps, 14, "10 calls and 4 records shown as steps");
+        assert_eq!(build_agy(&conv, PROJECT, today()).summary, "4 turns · 2 auto · 10 tool calls");
+        assert_eq!(build(&conv, PROJECT, today()).summary, "4 turns · 2 auto · 14 tool calls", "Claude's rule: every tool step");
+    }
+
+    /// An agy log with no record yet has no cards; the panel says so in Antigravity's words
+    /// instead of a blank page. One with only half a line (being written) is the same.
+    #[test]
+    fn an_empty_agy_log_says_it_has_no_messages_yet() {
+        let view = build_agy(&agy_read(0x34, None), PROJECT, today());
+        assert!(view.cards.is_empty() && view.hits.is_empty());
+        assert_eq!(view.empty_note.as_deref(), Some(AGY_EMPTY_LOG));
+        assert!(AGY_EMPTY_LOG.contains("Antigravity"));
+        let dir = tempfile::tempdir().unwrap();
+        let half = dir.path().join("transcript_full.jsonl");
+        std::fs::write(&half, br#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>hal"#).unwrap();
+        let conv = agent_session_core::agy::conversation::read_conversation(&half, None).unwrap();
+        assert_eq!(build_agy(&conv, PROJECT, today()).empty_note.as_deref(), Some(AGY_EMPTY_LOG));
+        // lines this version cannot read: said, not passed off as an empty log
+        std::fs::write(&half, b"not json\n[1,2]\n").unwrap();
+        let conv = agent_session_core::agy::conversation::read_conversation(&half, None).unwrap();
+        let note = build_agy(&conv, PROJECT, today()).empty_note.unwrap();
+        assert!(note.starts_with(AGY_EMPTY_LOG) && note.ends_with("2 lines could not be read"), "{note}");
+        // Claude's and Codex's empty conversations keep the general note
+        assert_eq!(build(&agy_read(0x34, None), PROJECT, today()).empty_note, None);
+    }
 
     #[test]
     fn codex_cache_card_does_not_round_partial_reads_up() {

@@ -79,7 +79,7 @@ screenshot-cost: build ## Tour the Cost tab (Opus 5.5 by context as Fable 5.2 an
 screenshot-codex: build ## Tour the Codex table, or set ASM_CODEX_AUTOPLAY=read to exercise conversation, hits, fork gaps, history and TXT export; needs isolated ASM_DB and ASM_CODEX_DIR
 	scripts/screenshot-codex.sh "$(BIN)" "$(SHOT_DIR)"
 
-screenshot-agy: build ## Tour Antigravity (agy) conversations: Source = Antigravity, a project of three sources, Metadata and context menus of a resumable and a blocked one, Usage; needs isolated ASM_DB, ASM_CODEX_DIR and ASM_AGY_DIR (HOME as a throwaway home to show a resumable one)
+screenshot-agy: build ## Tour Antigravity (agy) conversations: Source = Antigravity, a project of three sources, Metadata and context menus of a resumable and a blocked one, Usage (AGY_TOUR=read: search hits, Labels menu, notes, status bar); needs isolated ASM_DB, ASM_CODEX_DIR and ASM_AGY_DIR (HOME as a throwaway home to show a resumable one)
 	scripts/screenshot-agy.sh "$(BIN)" "$(SHOT_DIR)"
 
 bin: ## Print the path of the debug binary

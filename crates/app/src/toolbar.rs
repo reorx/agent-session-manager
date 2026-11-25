@@ -31,6 +31,18 @@ const SEARCH_W: f32 = 220.;
 const SEARCH_MIN_W: f32 = 160.;
 /// Typing pause before a search starts.
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+/// What the Labels menu leaves of the window for the toolbar above it (a wrapped row included)
+/// and a gap below, and the least it is cut to.
+const LABELS_MENU_RESERVE: f32 = 2. * TOOLBAR_H;
+const LABELS_MENU_MIN_H: f32 = 160.;
+
+/// The Labels menu's height cap in a window whose content is `viewport_h` tall. Its 15 labels
+/// and the note under them stand taller than the 420pt the long menus scroll at, so it is capped
+/// by the window it opens in instead: whole at the default size, scrolling only in a window too
+/// short to show it.
+pub(crate) fn labels_menu_max_h(viewport_h: Pixels) -> Pixels {
+    (viewport_h - px(LABELS_MENU_RESERVE)).max(px(LABELS_MENU_MIN_H))
+}
 
 /// `Label value ▾` trigger button styled like the mockup.
 pub(crate) fn trigger(id: &'static str, label: &'static str, value: SharedString, cx: &App) -> Button {
@@ -344,8 +356,7 @@ impl AppRoot {
         let pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
         if let Some(row) = self.selected.clone()
             && (pattern != self.conversation_pattern
-                || (row.reader == agent_session_core::model::Reader::CodexHistory
-                    && self.matcher.is_some() && self.conversation_codex_options.as_ref() != Some(&self.search_opts)))
+                || (row.reads_scoped() && self.matcher.is_some() && self.conversation_scoped_options.as_ref() != Some(&self.search_opts)))
         {
             self.read_conversation(&row);
         }
@@ -607,8 +618,8 @@ impl AppRoot {
     fn label_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.entity().downgrade();
         let picked = self.search_opts.labels.clone();
-        move |menu, _, _| {
-            let mut menu = menu.min_w(px(200.));
+        move |menu, window, _| {
+            let mut menu = menu.min_w(px(200.)).max_h(labels_menu_max_h(window.viewport_size().height)).scrollable(true);
             for (label, hint) in LABELS {
                 let this = this.clone();
                 menu = menu.item(menu_item(label.into(), hint.into(), false, picked.iter().any(|l| l == label), move |cx| {
@@ -837,7 +848,16 @@ impl AppRoot {
                 el.child(toggle("case", "Aa", self.search_opts.case_sensitive, "Match case (⌥⌘C)", cx).on_click(move |_, _, cx| {
                     this.update(cx, |app, cx| app.toggle_case(cx)).ok();
                 }))
-                .child(trigger("labels", "Labels", self.search_opts.labels_label().into(), cx).dropdown_menu(self.label_menu(cx)))
+                .child({
+                    let labels = trigger("labels", "Labels", self.search_opts.labels_label().into(), cx).dropdown_menu(self.label_menu(cx));
+                    // the agy tour clicks it where it was drawn (`agy_tour.rs`)
+                    match self.labels_bounds.clone() {
+                        Some(store) => div().relative().child(labels)
+                            .child(canvas(move |bounds, _, _| store.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                            .into_any_element(),
+                        None => labels.into_any_element(),
+                    }
+                })
             })
             .child(
                 div().ml_auto().child(
@@ -1048,4 +1068,27 @@ fn usage_kinds(source: Source, counts: &[usize; Kind::ALL.len()]) -> Vec<Kind> {
         Source::Agy => matches!(kind, Kind::Cli | Kind::Subagent),
         _ => matches!(kind, Kind::Cli | Kind::Sdk | Kind::Background),
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    /// About what the 15 labels and the note under them stand (`agy-p2-app` screenshots: 440pt).
+    const LABELS_MENU_H: f32 = 15. * (MENU_ITEM_H + 2.) + 60.;
+
+    #[test]
+    fn the_labels_menu_is_whole_at_the_default_size_and_capped_by_a_short_window() {
+        for viewport in [900., 770., 560.] {
+            assert!(labels_menu_max_h(px(viewport)) > px(LABELS_MENU_H), "{viewport}pt shows it whole");
+        }
+        for viewport in [480., 440.] {
+            let cap = labels_menu_max_h(px(viewport));
+            assert!(cap < px(LABELS_MENU_H), "{viewport}pt scrolls it");
+            assert!(cap + px(TOOLBAR_H) < px(viewport), "{viewport}pt holds it under the toolbar");
+        }
+        assert_eq!(labels_menu_max_h(px(120.)), px(LABELS_MENU_MIN_H));
+    }
 }

@@ -151,7 +151,7 @@ impl AppRoot {
         if seq != self.usage_drawer.seq || !self.usage_drawer.session.as_ref().is_some_and(|row| row.session_id == *session_id) {
             return false;
         }
-        let unsupported = self.usage_drawer.session.as_ref().is_some_and(|row| row.reader == Reader::Unsupported);
+        let unsupported = self.usage_drawer.session.as_ref().is_some_and(|row| row.reader == Reader::Unsupported || row.is_agy());
         match conversation {
             Ok(view) => self.usage_drawer.detail.set_conversation(view, false),
             Err(reason) if unsupported => self.usage_drawer.detail.unreadable(reason),
@@ -164,7 +164,7 @@ impl AppRoot {
     }
 
     /// New rows came in (a scan, a favorite): the drawer's session as the table has it now, and
-    /// what its buttons allow. Read again if a Codex row changed carriers or history views.
+    /// what its buttons allow. Read again if a Codex or agy row now reads from elsewhere.
     pub(crate) fn refresh_drawer_row(&mut self, cx: &App) {
         let Some(id) = self.usage_drawer.row_key() else { return };
         let old = self.usage_drawer.session.as_ref();
@@ -174,7 +174,7 @@ impl AppRoot {
             }
             return;
         };
-        if row.is_codex() && old.is_none_or(|old| row.reader != old.reader || row.codex_history_view() != old.codex_history_view()) {
+        if (row.is_codex() || row.is_agy()) && old.is_none_or(|old| row.reads_elsewhere_than(old)) {
             self.read_for_drawer(&row);
         }
         self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex, &self.agy);

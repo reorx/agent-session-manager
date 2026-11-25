@@ -111,7 +111,7 @@ impl SearchOptions {
 
     /// A picked label brings its role along: `thinking` lives in assistant records, the tool
     /// labels in tool pieces, whatever the Scope dropdown says.
-    fn regex_options(&self) -> RegexOptions {
+    pub(crate) fn regex_options(&self) -> RegexOptions {
         let mut roles = RoleSet { user: self.scope.user, assistant: self.scope.assistant, tool: self.scope.tools };
         roles.assistant |= self.labels.iter().any(|l| l == "thinking");
         roles.tool |= self.labels.iter().any(|l| l.starts_with("tool"));
@@ -778,6 +778,82 @@ mod tests {
     /// gen_fixtures.py, agy_conv_main: `aid(n)`.
     fn agy_conv(n: u32) -> String {
         format!("agy:a100{n:04x}-a999-4000-8000-{n:012x}")
+    }
+
+    /// The label a search gives the text of the detail panel's hit place `i` (`match_label`):
+    /// `user` for a prompt or a system message, `assistant` for a progress text or a reply, the
+    /// label of thinking, of a call's input or of an output otherwise.
+    fn agy_place_label(conv: &agent_session_core::model::Conversation, view: &crate::conversation::ConversationView, i: usize) -> String {
+        use agent_session_core::model::{ConvItem, Part, StepKind};
+        let place = &view.hits[i];
+        let ConvItem::Turn(t) = &conv.items[place.item] else { panic!("agy has no compactions") };
+        match place.part {
+            Part::Prompt => "user".into(),
+            Part::Reply => "assistant".into(),
+            Part::Step(s) => match &t.steps[s].kind {
+                StepKind::Text(_) => "assistant".into(),
+                StepKind::Thinking(_) => "thinking".into(),
+                StepKind::Tool(call) if view.tool_part(i) == Some(call.input.len()) => {
+                    if call.name == agent_session_core::agy::conversation::SYSTEM_STEP { "user".into() } else { "tool_result".into() }
+                }
+                StepKind::Tool(call) => format!("tool_use:{}", call.name),
+            },
+            other => panic!("no hit in {other:?}"),
+        }
+    }
+
+    /// The detail panel's places of agy conversation `path` for a search with `options`, read as
+    /// the reader thread reads it (`store.rs`), and the label of the first.
+    fn agy_places(path: &std::path::Path, query: &str, options: &SearchOptions) -> (usize, Option<String>) {
+        let Some(matcher) = options.matcher(query) else { return (0, None) };
+        let scope = options.codex_scope(query);
+        let conv = agent_session_core::agy::conversation::read_conversation_scoped(path, &matcher, &|role, label, text| scope.accepts(role, label, text)).unwrap();
+        let view = crate::conversation::build_agy(&conv, "/Users/me/Code/alpha", chrono::Local::now().date_naive());
+        (view.hits.len(), (!view.hits.is_empty()).then(|| agy_place_label(&conv, &view, 0)))
+    }
+
+    /// R2: the detail panel of an agy conversation has a place for every match its row counts,
+    /// the first where the row's first match is (its label); the same as a whole-log scan
+    /// counts. Every log of the fixture, both modes, every scope, labels, case.
+    #[test]
+    fn an_agy_conversation_s_cards_have_a_place_for_every_hit_its_row_counts() {
+        let f = fixture_with(false, true);
+        let targets: Vec<SearchTarget> = f.targets.iter().filter(|t| t.session_id.provider() == Provider::Agy).cloned().collect();
+        let logs: Vec<(String, PathBuf)> = targets.iter().filter_map(|t| Some((t.session_id.row_key().to_string(), t.path.clone()?))).collect();
+        assert_eq!(logs.len(), 6, "the fixture's logs");
+        let scopes: Vec<ScopeSet> = (0..8).map(|b| ScopeSet { user: b & 1 != 0, assistant: b & 2 != 0, tools: b & 4 != 0 }).collect();
+        let mut compared = 0;
+        let mut check = |query: &str, options: SearchOptions| {
+            let (hits, _) = run(&f, query, options.clone(), targets.clone());
+            for (id, path) in &logs {
+                let row = hit(&hits, id);
+                let (places, first) = agy_places(path, query, &options);
+                assert_eq!(places, row.map_or(0, |h| h.count as usize), "{id} {query:?} {options:?}");
+                assert_eq!(first.as_deref(), row.map(|h| h.label.as_ref()), "{id} {query:?} {options:?}");
+                if options.mode == SearchMode::Regex {
+                    let scanned = agent_session_core::search::agy::search_log(path, query, &options.regex_options()).unwrap().count;
+                    assert_eq!(places, scanned, "{id} {query:?} {options:?}");
+                }
+                compared += usize::from(places > 0);
+            }
+        };
+        for query in ["parser", "Fix the parser", "解析器", "tests", "cargo", "嵌套数组", "Ship it", "the", "Noted"] {
+            for scope in &scopes {
+                check(query, SearchOptions { scope: *scope, ..Default::default() });
+            }
+        }
+        let labels: [&[&str]; 5] = [&[], &["thinking"], &["tool_use:run_command"], &["tool_result"], &["tool_use:edit", "tool_result"]];
+        for query in ["cargo", "parse", "解析器", "fn parse", "API error", "TESTS", "Sunny", "e", "[a-z_]+\\.rs", "system", "Checkpoint", "running", "orphan"] {
+            for scope in &scopes {
+                for labels in labels {
+                    for case_sensitive in [false, true] {
+                        let labels = labels.iter().map(|l| l.to_string()).collect();
+                        check(query, SearchOptions { mode: SearchMode::Regex, case_sensitive, scope: *scope, labels });
+                    }
+                }
+            }
+        }
+        assert!(compared > 300, "{compared} conversations with hits compared");
     }
 
     fn hit<'a>(hits: &'a [(SharedString, Arc<RowHit>)], id: &str) -> Option<&'a RowHit> {

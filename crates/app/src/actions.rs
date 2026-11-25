@@ -14,7 +14,8 @@
 //! So has an Antigravity conversation (`available_agy`): its resume command and every reason it
 //! has none come from core (`session::agy_resume_command`, `reason_for(Provider::Agy)`), checked
 //! against its conversation database as it is now; Finder shows only its own transcript log,
-//! never agy's shared `conversation_summaries.db`; it cannot be read, exported or favorited yet.
+//! never agy's shared `conversation_summaries.db`; export reads its log while the log is there
+//! (`agy::conversation::read_transcript`); it cannot be a favorite yet (agy-p2-fav).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -154,6 +155,7 @@ pub fn available_agy(s: &SessionSummary, dir_exists: bool, has_conv_db: bool, tr
     let locator = s.locator();
     let cwd = s.cwd.as_deref().filter(|c| !c.is_empty());
     // a favorite's snapshot (P2), else the conversation's own log; never the shared state database
+    let transcript_now = transcript.is_some();
     let reveal_path = locator.snapshot().map(|snapshot| snapshot.path.clone()).or(transcript);
     let recorded = s.agy.as_ref().is_some_and(|a| a.transcript_path.is_some());
     let reveal = match (&reveal_path, locator.carrier) {
@@ -167,16 +169,20 @@ pub fn available_agy(s: &SessionSummary, dir_exists: bool, has_conv_db: bool, tr
         Some(_) if !dir_exists => reason(NO_FOLDER),
         Some(_) => Ok(()),
     };
-    // P1: nothing reads an agy conversation yet, so there is nothing to export or snapshot
-    let unreadable: Availability = Err(locator.unreadable_reason().unwrap_or_else(|| crate::model::AGY_UNREADABLE.to_string()).into());
+    // the log the scan found, while a log is there now; without one, why (core's reason)
+    let export = match locator.export_source() {
+        Some(_) if transcript_now => Ok(()),
+        Some(_) => Err(Unreadable::Gone.reason_for(Provider::Agy).into()),
+        None => Err(locator.unreadable_reason().unwrap_or_else(|| UNSUPPORTED.to_string()).into()),
+    };
     SessionActions {
-        favorite: unreadable.clone(),
+        favorite: reason(crate::model::AGY_NO_FAVORITE),
         copy_resume: command.as_ref().map(|_| ()).map_err(|blocker| blocker.reason_for(Provider::Agy).into()),
         copy_id: Ok(()),
         reveal,
         folder: open_folder.is_ok().then(|| cwd.map(PathBuf::from)).flatten(),
         open_folder,
-        export: unreadable,
+        export,
         resume: command.ok(),
         reveal_path,
     }
@@ -386,7 +392,7 @@ impl AppRoot {
 }
 
 pub(crate) fn export_source(row: &SessionRow) -> Option<ExportSource> {
-    if let Some(summary) = &row.codex {
+    if let Some(summary) = row.codex.as_ref().or(row.agy.as_ref()) {
         return summary.locator().export_source();
     }
     match row.reader {
@@ -646,18 +652,17 @@ mod tests {
 
     /// S3: a conversation of the default root with its database: the command changes into its
     /// one workspace, quoted; Finder shows its transcript log, never the shared state database;
-    /// it cannot be read, exported or favorited yet, in Antigravity's words.
+    /// it exports its log (agy-p2-app) and cannot be a favorite yet.
     #[test]
     fn an_agy_conversation_resumes_in_its_workspace_quoted_and_finder_shows_its_log() {
         let a = available_agy(&conversation(), true, true, Some(LOG.into()), &default_agy());
-        assert_eq!(enabled(&a), [false, true, true, true, true, false]);
+        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
         assert_eq!(a.resume.as_deref(), Some(r"cd '/Users/me/My Code/O'\''Brien' && agy --resume a1000001-a999-4000-8000-000000000001"));
         assert_eq!(a.reveal_path.as_deref(), Some(Path::new(LOG)));
         assert_ne!(a.reveal_path, Some(default_agy().summary_db()), "never the database every conversation shares");
         assert_eq!(a.folder.as_deref(), Some(Path::new(QUOTED)));
-        for refused in [&a.export, &a.favorite] {
-            assert_eq!(refused, &no(crate::model::AGY_UNREADABLE));
-        }
+        assert_eq!(a.favorite, no(crate::model::AGY_NO_FAVORITE));
+        assert_eq!(export_source(&builtin_row(&conversation())), Some(ExportSource::Agy(PathBuf::from(format!("/agy/brain/{CONV}/.system_generated/logs/transcript_full.jsonl")))));
         // a working directory gone, or two workspaces: the command alone, no `cd`
         let gone = available_agy(&conversation(), false, true, Some(LOG.into()), &default_agy());
         assert_eq!((gone.resume.as_deref(), gone.open_folder.clone()), (Some("agy --resume a1000001-a999-4000-8000-000000000001"), no(NO_FOLDER)));
@@ -674,7 +679,7 @@ mod tests {
         let custom = AgyDir::new("/tmp/agy copy").with_home(Path::new("/Users/me"));
         let a = available_agy(&conversation(), true, true, Some(LOG.into()), &custom);
         assert_eq!((a.copy_resume.clone(), a.resume.clone()), (agy_reason(ResumeBlocker::NotDefaultRoot), None));
-        assert_eq!(enabled(&a), [false, false, true, true, true, false]);
+        assert_eq!(enabled(&a), [false, false, true, true, true, true]);
 
         // its conversation database: missing at the scan, or gone since
         let mut no_db = conversation();
@@ -724,6 +729,19 @@ mod tests {
         assert!(a.copy_resume.is_ok(), "a conversation without a log still resumes");
         let a = available_agy(&conversation(), true, true, None, &default_agy());
         assert_eq!(a.reveal, no(&Unreadable::Gone.reason_for(Provider::Agy)));
+        assert_eq!(a.export, no(&Unreadable::Gone.reason_for(Provider::Agy)), "a log gone since the scan exports nothing");
+
+        // agy deleted the conversation but not its log (C8): it exports what is left
+        let mut kept = agy_deleted_summary(CONV, Some(QUOTED), 5000);
+        kept.agy.as_mut().unwrap().transcript_path = Some(LOG.into());
+        let a = available_agy(&kept, true, false, Some(LOG.into()), &default_agy());
+        assert_eq!((a.export.clone(), a.reveal.clone()), (Ok(()), Ok(())));
+        assert_eq!(export_source(&builtin_row(&kept)), Some(ExportSource::Agy(LOG.into())));
+        // only its follow-up prompts in history.jsonl: nothing to export, and why
+        let mut prompts = no_log.clone();
+        prompts.agy.as_mut().unwrap().input_history = true;
+        assert_eq!(available_agy(&prompts, true, true, None, &default_agy()).export, no(&Unreadable::NoTranscript.reason_for(Provider::Agy)));
+        assert_eq!(export_source(&builtin_row(&prompts)), None);
     }
 
     /// `check` looks at agy's files as they are now: the workspace, the conversation database,
@@ -747,7 +765,7 @@ mod tests {
         let (claude, codex) = (ClaudeDir::new(dir.path().join("claude")), CodexDir::new(dir.path().join("codex")));
 
         let a = check(&row, &claude, &codex, &agy);
-        assert_eq!(enabled(&a), [false, true, true, true, true, false]);
+        assert_eq!(enabled(&a), [false, true, true, true, true, true]);
         assert_eq!(a.reveal_path, Some(logs.join("transcript.jsonl")));
         assert!(a.resume.unwrap().starts_with(&format!("cd '{}' && agy --resume ", cwd.display().to_string().replace('\'', r"'\''"))));
         std::fs::write(logs.join("transcript_full.jsonl"), b"").unwrap();
@@ -759,6 +777,7 @@ mod tests {
         let a = check(&row, &claude, &codex, &agy);
         assert_eq!(a.copy_resume, agy_reason(ResumeBlocker::NoRecord));
         assert_eq!(a.reveal_path, None, "not the summary database, which is still there");
+        assert_eq!(a.export, no(&Unreadable::Gone.reason_for(Provider::Agy)), "its log is gone now");
         assert_eq!(a.open_folder, no(NO_FOLDER));
     }
 

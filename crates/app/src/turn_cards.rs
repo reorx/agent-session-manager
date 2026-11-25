@@ -338,7 +338,10 @@ impl AppRoot {
         let body = match (&self.shown_detail().load, &self.shown_detail().view) {
             (Load::Failed(message), _) => conversation_note(message.clone(), style::error_text()).into_any_element(),
             (Load::Unreadable(reason), _) => conversation_note(format!("{reason}. The first and last prompts are in the Metadata tab.").into(), style::text_secondary()).into_any_element(),
-            (Load::Ready, Some(view)) if view.cards.is_empty() => conversation_note("No messages in this session".into(), style::muted_light()).into_any_element(),
+            (Load::Ready, Some(view)) if view.cards.is_empty() => match &view.empty_note {
+                Some(note) => conversation_note(format!("{note}.").into(), style::text_secondary()).into_any_element(),
+                None => conversation_note("No messages in this session".into(), style::muted_light()).into_any_element(),
+            },
             (Load::Ready, Some(_)) => self.render_list(cx).into_any_element(),
             _ => skeleton().into_any_element(),
         };

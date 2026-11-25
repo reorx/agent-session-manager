@@ -23,7 +23,7 @@ tags:
 | 主线程 | 全部行、过滤排序后的顺序、选中、视图状态、内存里的用量（`UsageData`）、菜单栏项（`resident::Resident`，GPUI 全局） | 渲染；过滤与排序；应用后台事件；算今天的费用；定时发起自动扫描；更新菜单栏项、执行它的菜单命令 |
 | `asm-store` | 索引的读写连接（`Db` 自带用量账本的连接）、模型目录 | 读索引、扫描并写索引（同时记账）、读账本、读取模型窗口、收藏与目录迁移 |
 | `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件；Codex 线程不带 Tools 时读本索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页读 Codex 的历史库（每次扫描在 rayon 线程上各开一组只读连接：历史库和索引，扫完即关） |
-| `asm-reader` | 读取 Codex 原线程详情或导出时开的历史库只读连接，构建 Codex 回合卡时开的索引只读连接 | 读 Claude 记录文件、Codex 历史库或收藏包，以及相应来源的 `history.jsonl`，转换成回合卡并写导出的 TXT |
+| `asm-reader` | 读取 Codex 原线程详情或导出时开的历史库只读连接，构建 Codex 回合卡时开的索引只读连接 | 读 Claude 记录文件、Codex 历史库或收藏包、agy 对话日志，以及相应来源的 `history.jsonl`，转换成回合卡并写导出的 TXT |
 | rayon 线程池 | 无 | 扫描时并行解析文件，正则搜索时并行扫文件和 Codex 线程 |
 
 界面向后台线程发请求，后台线程用事件回应。两个方向都是无界队列，发送方不等待接收方。主线程给每条后台线程配一个接收任务。
@@ -203,7 +203,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 
 ## 详情的读取
 
-`Store::read_row(lane, row, matcher, codex_scope)` 按行的定位器向 `asm-reader` 发请求，返回 `seq`。线程调用对应来源的 core 读取器，按 matcher 标记命中，转换成回合卡（app 的 `conversation::build`），发出 `Conversation` 事件。主线程用带来源与原始 ID 的 `SessionId` 和 `seq` 核对所选行。
+`Store::read_row(lane, row, matcher, codex_scope)` 按行的定位器向 `asm-reader` 发请求，返回 `seq`。线程调用对应来源的 core 读取器，按 matcher 标记命中，转换成回合卡（app 的 `conversation::build`，agy 用 `conversation::build_agy`），发出 `Conversation` 事件。主线程用带来源与原始 ID 的 `SessionId` 和 `seq` 核对所选行。读取线程拿着三个来源的根（`store.rs::Roots`）。
 
 读取线程处理这些请求：
 
@@ -212,23 +212,26 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 | `Conversation` | Claude 有记录文件 | 读 Claude transcript | `Conversation` |
 | `History` / `CodexPrompts` | 行只剩输入历史 | 按来源与原始 ID 读各自的 `history.jsonl`，Claude 还按 `encoded_dir` 分组 | `Conversation` |
 | `Codex` | 行有 `HistoryView` | 调用 `codex::conversation::read_conversation` 或带范围的版本读取对话，再查询本线程已索引的调用与缓存诊断。查询失败时保留可读对话并提示 | `Conversation` |
+| `Agy` | agy 行有对话日志（`SessionRow::agy_log`，扫描时找到的路径） | 调用 `agy::conversation::read_conversation` 或带范围的版本读日志。读不了时的原因用 `reason_for(Provider::Agy)`（`Unreadable` 的 `Display` 是 Codex 的措辞） | `Conversation` |
+| `AgyPrompts` | agy 行没有日志、`history.jsonl` 里有它的后续提示（`Reader::AgyHistory`） | `agy::conversation::conversation_from_history`，说明行写为什么没有日志（行的 `unreadable_reason`）以及首条提示为什么不在其中 | `Conversation` |
 | `Refused` | 定位器给出不可读的原因 | 回传 core 的原因 | `Conversation` |
-| `Export` | `Store::export(session_id, ExportSource, dest)` | 各自的 core `read_transcript` 写 TXT，Claude 输出与 `asm transcript` 逐字相同 | `Exported { dest, result }`，成功带跳过的坏行或条目数，失败带说明 |
+| `Export` | `Store::export(session_id, ExportSource, dest)` | 各自的 core `read_transcript` 写 TXT，Claude 输出与 `asm transcript` 逐字相同；agy 用 `agy::conversation::read_transcript(日志, 原始 ID)`。来源与 `ExportSource` 不符时拒绝 | `Exported { dest, result }`，成功带跳过的坏行或条目数，失败带说明 |
 
 - **详情请求按通道取代。** 会话表的详情面板（`Table`）和 Usage 的抽屉（`Usage`）各有一条 `ReadLane`，`seq` 从同一个全局计数器分配。读取线程在读前、读后各核对所在通道的 `seq`，只返回当时最新的结果。主线程再核对对应面板的 `seq` 和会话身份。导出没有 `seq`，按到达顺序执行。
 - **History session 走同一条通道。** `ConversationView.history` 为 true，每条输入一张 `prompt_only` 卡，只有卡头和输入。日期缺失时省略时间。顶栏写 `N prompts from history.jsonl`，下方说明只剩输入。表格搜索排除两种来源的纯历史行。
 - **转换也在读取线程上做。** 卡片上的全部字符串（时间、用时、统计行、结果摘要、折叠位置）都在转换时算好，主线程只拿 `Arc<ConversationView>` 生成行表（`conversation::rows`）和绘制。记录文件读完就在读取线程上释放，内存里只留截断后的文本。release 下 70MB 的 `5f6eea99` 读取约 18ms、转换 0.2ms；465 次工具调用的 `4e5802b6` 读取 21ms、转换 1.1ms
-- **`ConversationView.pattern` 记着读取时用的 `Matcher::pattern()`**（带大小写标记）。匹配式改变时重读。Codex 还按当前模式、Scope 和 Labels 选中能匹配的文本段。筛选在 core 选显示窗口前生效，工具的命令、字段和输出各自占一个命中位置。Claude 详情沿用 M4 的页内匹配。
+- **`ConversationView.pattern` 记着读取时用的 `Matcher::pattern()`**（带大小写标记）。匹配式改变时重读。Codex 和 agy（`SessionRow::reads_scoped`）还按当前模式、Scope 和 Labels 选中能匹配的文本段，读取时用的选项记在 `AppRoot::conversation_scoped_options`。筛选在 core 选显示窗口前生效。Codex 工具的命令、字段和输出各自占一个命中位置；agy 按它的搜索计数（每段一个）：一次调用的输入算一处（停在第一个有命中的字段），输出另算一处（`conversation.rs::agy_hit_places`），所以卡片的命中数等于该行的 `RowHit.count`。Claude 详情沿用 M4 的页内匹配（一个工具步骤一处）。
+- **agy 的空日志和读不了的日志。** 日志里还没有记录时卡片为空，`ConversationView.empty_note` 代替通用的 `No messages in this session`，写 agy 的措辞；日志在扫描后被删或读不了时，回应是 `Err(Antigravity 的原因)`，主线程按「读不了」显示（与 `Reader::Unsupported` 同样的说明样式，不当成失败）。
 - **读不了文件不会带走线程。** 文件被删、没有权限时，事件里是 `Err(说明)`，下一个请求照常处理
 
 界面这一侧（`main.rs`、`toolbar.rs`）：
 
 | 时机 | 做什么 |
 |---|---|
-| 选中换了 session 或 Codex 的阅读位置变了 | 清空详情，按新行的定位器发读取请求并记录 `seq` |
+| 选中换了 session，或扫描后 Codex / agy 行改读别处（读取器、`HistoryView` 或 agy 日志路径变了，`SessionRow::reads_elsewhere_than`；Usage 抽屉同样） | 清空详情，按新行的定位器发读取请求并记录 `seq` |
 | 收到 `Conversation` | 当前面板核对 `seq` 和 `SessionId`。同一个 session 重读时保留展开状态。没有搜索则在顶部 |
 | 搜索与阅读都就绪 | 用 Codex 结果的 `RowHit.at`（回合 ID、条目 ID、段序号）解析到回合卡并对齐首处命中。定位失效或命中数不符时，同一轮结果最多再读一次 |
-| 搜索重跑（`run_search`） | 匹配式改变时重读。Codex 的模式、Scope、Labels 有变化时也重读。重读期间旧内容留在屏幕上 |
+| 搜索重跑（`run_search`） | 匹配式改变时重读。Codex 和 agy 行的模式、Scope、Labels 有变化时也重读。重读期间旧内容留在屏幕上。agy 的命中没有地址，读完停在第一个命中（同 Claude），不做 Codex 的地址对齐 |
 | 扫描刷新了当前搜索 | 重读仍被选中的 Codex 命中行，同一首处命中下优先保留用户跳到的地址 |
 | 定位器判为不可读，或实际读取失败 | 对话区展示具体原因。已知不可读立即显示，读取时失败随事件返回。Usage 抽屉同样处理 |
 

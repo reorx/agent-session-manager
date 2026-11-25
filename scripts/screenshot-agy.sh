@@ -16,6 +16,12 @@
 # the copy ASM_AGY_DIR names (and ASM_CLAUDE_DIR set, which HOME would otherwise move).
 # ASM_AUTOPLAY_SESSION / ASM_AUTOPLAY_BLOCKED (native id prefixes) pick the conversation that can
 # be resumed and the one that cannot.
+# AGY_TOUR=read runs the reading tour instead (ASM_AGY_AUTOPLAY=read): a regex search of
+# ASM_AUTOPLAY_QUERY (default README) under Source = Antigravity with the agy row of the most hits
+# opened on its first, the next hit in a call, the Labels menu (the window as it is, then 440 px
+# tall, too short to show it whole), a conversation whose log is empty, one without a log, one with only follow-up prompts in
+# agy's history.jsonl, and the status bar at the default width. Steps with nothing to show (no such
+# conversation in the copy) are skipped.
 set -euo pipefail
 
 BIN=$1
@@ -24,7 +30,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 # shellcheck source=shot-lib.sh
 . "$HERE/shot-lib.sh"
-STEPS=(start agy-only mixed resumable cannot-resume menu-resumable menu-cannot-resume usage-agy)
+case "${AGY_TOUR:-}" in
+  "") MODE=1; STEPS=(start agy-only mixed resumable cannot-resume menu-resumable menu-cannot-resume usage-agy) ;;
+  read) MODE=read; STEPS=(read-search read-next-hit labels-menu labels-menu-short read-empty read-nolog read-history status-bar) ;;
+  *) echo "AGY_TOUR is empty or read, not $AGY_TOUR" >&2; exit 2 ;;
+esac
 
 # the account's own home, whatever HOME says (a throwaway home is allowed)
 REAL_HOME=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory | awk '{print $2}')
@@ -50,7 +60,7 @@ build_winid
 wake-screen
 
 export ASM_STATE="$OUT/state-$$.json"
-ASM_AGY_AUTOPLAY=1 "$BIN" > "$OUT/app.log" 2>&1 &
+ASM_AGY_AUTOPLAY=$MODE "$BIN" > "$OUT/app.log" 2>&1 &
 PID=$!
 trap 'kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EXIT
 caffeinate -d -w "$PID" &

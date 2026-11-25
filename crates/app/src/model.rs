@@ -493,10 +493,9 @@ fn agy_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
     meta
 }
 
-/// What an Antigravity row's Conversation tab, export and favorite say while it has a
-/// transcript log the interface does not read yet (core's `Reader::AgyTranscript`, shown as
-/// `Reader::Unsupported` until agy-p2-app).
-pub const AGY_UNREADABLE: &str = "Antigravity conversations cannot be read or exported here yet";
+/// Why an Antigravity row cannot be a favorite: ASM keeps no copy of an agy conversation yet
+/// (agy-p2-fav).
+pub const AGY_NO_FAVORITE: &str = "Antigravity conversations cannot be favorites yet";
 
 impl SessionRow {
     pub fn provider(&self) -> Provider {
@@ -522,11 +521,31 @@ impl SessionRow {
         self.codex.as_deref().and_then(SessionSummary::history_view)
     }
 
-    /// Why the Conversation tab has nothing to show, in the words of the row's source: an agy
-    /// row's from `Locator::unreadable_reason` (C6), else that agy rows are not read yet.
+    /// The log an agy row's conversation and export are read from, as the scan found it
+    /// (`Locator::agy_log`); `None` for another source's row and an agy row without one.
+    pub(crate) fn agy_log(&self) -> Option<&Path> {
+        self.agy.as_deref().and_then(|s| s.locator().agy_log())
+    }
+
+    /// Its conversation is read with the search's scope and labels (`CodexScope`), so that its
+    /// cards mark as many hits as the search counted: a Codex thread's, an agy conversation's log.
+    pub(crate) fn reads_scoped(&self) -> bool {
+        matches!(self.reader, Reader::CodexHistory | Reader::AgyTranscript)
+    }
+
+    /// A Codex or agy row that a scan moved to another reader or another carrier than `old` (a
+    /// log that turned up or went, a fork's history): its conversation is read again. Claude's
+    /// rows are not.
+    pub(crate) fn reads_elsewhere_than(&self, old: &SessionRow) -> bool {
+        (self.is_codex() || self.is_agy())
+            && (self.reader != old.reader || self.codex_history_view() != old.codex_history_view() || self.agy_log() != old.agy_log())
+    }
+
+    /// Why the Conversation tab has nothing (or only prompts) to show, in the words of the row's
+    /// source: an agy row's from `Locator::unreadable_reason` (C6).
     pub(crate) fn unreadable_reason(&self) -> String {
         if let Some(s) = &self.agy {
-            return s.locator().unreadable_reason().unwrap_or_else(|| AGY_UNREADABLE.to_string());
+            return s.locator().unreadable_reason().unwrap_or_else(|| crate::actions::UNSUPPORTED.to_string());
         }
         self.codex.as_ref().and_then(|s| s.locator().unreadable()).map_or_else(|| crate::actions::UNSUPPORTED.to_string(), |why| why.reason())
     }
@@ -607,9 +626,6 @@ impl SessionRow {
             transcript_path: s.locator().record_file().map(Path::to_path_buf),
             reader: match (s.locator().reader(), s.locator().carrier, s.locator().codex_holdings()) {
                 (Reader::Unsupported, Carrier::History, Some(facts)) if facts.input_history => Reader::History,
-                // core reads agy's logs and history (P2 reader); the detail panel, export and
-                // favorite take them up in agy-p2-app
-                (Reader::AgyTranscript | Reader::AgyHistory, _, _) => Reader::Unsupported,
                 (reader, _, _) => reader,
             },
             title: single_line(s.display_title()),
@@ -1797,7 +1813,8 @@ pub mod tests {
         assert_eq!((r.cost, r.context_pct, r.cache_hit, r.primary_model.clone()), (None, None, None, None));
         assert!(r.agy.is_some() && r.codex.is_none() && r.codex_meta.is_empty());
         assert_eq!(r.transcript_path, None, "a regex search does not scan agy's log as Claude's (P2)");
-        assert_eq!(r.reader, Reader::Unsupported);
+        assert_eq!(r.reader, Reader::AgyTranscript, "the detail panel reads its log");
+        assert_eq!(r.agy_log(), Some(Path::new("/agy/brain/a1000001-a999-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl")));
         let meta: HashMap<&str, &str> = r.agy_meta.iter().map(|(k, v)| (*k, v.as_ref())).collect();
         assert_eq!(meta["Source"], "Antigravity");
         assert_eq!(meta["Facts from"], "Antigravity's conversation_summaries.db");
@@ -1843,24 +1860,34 @@ pub mod tests {
         assert_eq!(builtin_row(&s).prompts_fmt.as_ref(), "0", "core counts agy's prompts itself: 0 is a count");
     }
 
-    /// C6: what the Conversation tab of an agy row says is Antigravity's reason, never Codex's.
+    /// C6: an agy row is read from its log whenever the scan found one, also when agy deleted the
+    /// conversation but not its log (C8); without one, from its prompts in agy's `history.jsonl`
+    /// if it has any; what the panel says of a row without its log is Antigravity's reason,
+    /// never Codex's.
     #[test]
     fn an_agy_row_says_why_it_cannot_be_read_in_antigravity_s_words() {
         use agent_session_core::model::Unreadable;
         let logged = builtin_row(&agy_summary("a", Some("/p/a"), 10_000));
-        assert_eq!(logged.unreadable_reason(), AGY_UNREADABLE);
+        assert_eq!((logged.reader, logged.agy_log().is_some()), (Reader::AgyTranscript, true));
         let mut no_log = agy_summary("n", Some("/p/a"), 10_000);
         no_log.agy.as_mut().unwrap().transcript_path = None;
         no_log.file_path = None;
+        assert_eq!((builtin_row(&no_log).reader, builtin_row(&no_log).agy_log()), (Reader::Unsupported, None));
         assert_eq!(builtin_row(&no_log).unreadable_reason(), Unreadable::NoTranscript.reason_for(Provider::Agy));
-        let gone = builtin_row(&agy_deleted_summary("g", None, 10_000));
-        assert_eq!(gone.unreadable_reason(), Unreadable::Deleted.reason_for(Provider::Agy));
-        // P1 verify ②: agy deleted the conversation but its log is there (C8): core reads it, so
-        // the row says the interface does not yet, not that the log is gone
+        no_log.agy.as_mut().unwrap().input_history = true;
+        assert_eq!(builtin_row(&no_log).reader, Reader::AgyHistory, "its follow-up prompts");
+        assert_eq!(builtin_row(&no_log).unreadable_reason(), Unreadable::NoTranscript.reason_for(Provider::Agy), "why only they are shown");
+        let mut gone = agy_deleted_summary("g", None, 10_000);
+        assert_eq!(builtin_row(&gone).reader, Reader::Unsupported);
+        assert_eq!(builtin_row(&gone).unreadable_reason(), Unreadable::Deleted.reason_for(Provider::Agy));
+        gone.agy.as_mut().unwrap().input_history = true;
+        assert_eq!((builtin_row(&gone).reader, builtin_row(&gone).unreadable_reason()), (Reader::AgyHistory, Unreadable::Deleted.reason_for(Provider::Agy)));
+        // P1 verify ②: agy deleted the conversation but its log is there (C8): read from it
         let mut deleted_logged = agy_deleted_summary("d", None, 10_000);
         deleted_logged.agy.as_mut().unwrap().transcript_path = Some("/x/brain/d/.system_generated/logs/transcript_full.jsonl".into());
-        assert_eq!(builtin_row(&deleted_logged).unreadable_reason(), AGY_UNREADABLE);
-        for r in [&logged, &builtin_row(&no_log), &gone] {
+        assert_eq!(builtin_row(&deleted_logged).reader, Reader::AgyTranscript);
+        assert_eq!(builtin_row(&deleted_logged).agy_log(), Some(Path::new("/x/brain/d/.system_generated/logs/transcript_full.jsonl")));
+        for r in [builtin_row(&no_log), builtin_row(&gone)] {
             assert!(r.unreadable_reason().contains("Antigravity") && !r.unreadable_reason().contains("Codex"), "{}", r.unreadable_reason());
         }
     }

@@ -223,7 +223,9 @@ pub struct AppRoot {
     /// `Matcher::pattern()` the last read of the selected session was asked to mark; the same
     /// search run again (a filter change, a reload) does not read the transcript again.
     conversation_pattern: Option<String>,
-    conversation_codex_options: Option<SearchOptions>,
+    /// The search options the last read of a Codex thread or an agy conversation marked its hits
+    /// within (`SessionRow::reads_scoped`): another scope, labels or case reads it again.
+    conversation_scoped_options: Option<SearchOptions>,
     /// First and current hit before a scan refreshed the same query.
     codex_refresh_cursor: Option<(ItemAddress, ItemAddress)>,
     /// At most one reread of this selected thread for each result set.
@@ -284,6 +286,9 @@ pub struct AppRoot {
     _search_events: Task<()>,
     _debounce: Option<Task<()>>,
     _autoplay: Option<Task<()>>,
+    /// The agy tour's `read` mode only: where the toolbar's Labels button was last drawn, for the
+    /// click the tour sends itself to open its menu (`agy_tour.rs`).
+    labels_bounds: Option<std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>>,
     _auto_scan: Task<()>,
     _menu_commands: Option<Task<()>>,
     /// How the session table's toolbar was last laid out: rows of controls, all of them inside
@@ -543,7 +548,7 @@ impl AppRoot {
             conversation_seq: 0,
             conversation_pending: false,
             conversation_pattern: None,
-            conversation_codex_options: None,
+            conversation_scoped_options: None,
             codex_refresh_cursor: None,
             codex_hit_retry: None,
             detail_timing: None,
@@ -583,6 +588,7 @@ impl AppRoot {
             _search_events: search_pump,
             _debounce: None,
             _autoplay: None,
+            labels_bounds: None,
             _auto_scan: auto_scan,
             _menu_commands: None,
             session_toolbar: Default::default(),
@@ -608,6 +614,8 @@ impl AppRoot {
             this._autoplay = Some(this.cost_autoplay(window, cx));
         } else if std::env::var_os("ASM_CODEX_AUTOPLAY").is_some() {
             this._autoplay = Some(this.codex_autoplay(window, cx));
+        } else if std::env::var("ASM_AGY_AUTOPLAY").is_ok_and(|mode| mode == "read") {
+            this._autoplay = Some(this.agy_read_autoplay(window, cx));
         } else if std::env::var_os("ASM_AGY_AUTOPLAY").is_some() {
             this._autoplay = Some(this.agy_autoplay(window, cx));
         } else if let Some(gate) = std::env::var_os("ASM_USAGE_AUTOPLAY").filter(|v| !v.is_empty()) {
@@ -822,9 +830,7 @@ impl AppRoot {
         });
         if let Some(row) = row {
             let same_session = self.selected.as_ref().is_some_and(|old| old.id == row.id);
-            let reader_changed = same_session && self.selected.as_ref().is_some_and(|old| {
-                row.is_codex() && (row.reader != old.reader || row.codex_history_view() != old.codex_history_view())
-            });
+            let reader_changed = same_session && self.selected.as_ref().is_some_and(|old| row.reads_elsewhere_than(old));
             if !same_session || reader_changed {
                 self.open_conversation(&row);
             }
@@ -868,8 +874,8 @@ impl AppRoot {
     pub(crate) fn read_conversation(&mut self, row: &SessionRow) {
         self.codex_refresh_cursor = None;
         self.conversation_pattern = self.matcher.as_ref().map(|m| m.pattern().to_string());
-        self.conversation_codex_options = (row.reader == Reader::CodexHistory && self.matcher.is_some()).then(|| self.search_opts.clone());
-        let scope = self.conversation_codex_options.as_ref().map(|opts| opts.codex_scope(&self.query));
+        self.conversation_scoped_options = (row.reads_scoped() && self.matcher.is_some()).then(|| self.search_opts.clone());
+        let scope = self.conversation_scoped_options.as_ref().map(|opts| opts.codex_scope(&self.query));
         self.conversation_seq = self.store.read_row(ReadLane::Table, row, self.matcher.clone(), scope);
         self.conversation_pending = true;
     }
@@ -907,7 +913,8 @@ impl AppRoot {
                     self.detail.restore_codex_cursor(first, &current);
                 }
             }
-            Err(reason) if self.selected.as_ref().is_some_and(|row| row.reader == Reader::Unsupported) => {
+            // an agy conversation's log gone or unreadable since the scan: Antigravity's reason
+            Err(reason) if self.selected.as_ref().is_some_and(|row| row.reader == Reader::Unsupported || row.is_agy()) => {
                 self.detail_timing = None;
                 self.detail.unreadable(reason);
             }
@@ -1870,6 +1877,13 @@ impl AppRoot {
             self.codex_notice.clone().map(|text| notice("codex-notice", " · Codex records not fully read", text)),
             self.agy_notice.clone().map(|text| notice("agy-notice", " · Antigravity records not fully read", text)),
         ];
+        // the middle of the bar, between the two ends: when it does not fit, the status text gives
+        // way (cut with an ellipsis) and the notices stay whole; centred while it fits, instead of
+        // overflowing the region and being clipped on both sides; padded so that, cut, it does not
+        // read on from the ends' text
+        let middle = |text: SharedString, notices: [Option<Stateful<Div>>; 2]| {
+            h_flex().min_w_0().px(px(8.)).child(div().min_w_0().truncate().child(text)).children(notices.into_iter().flatten())
+        };
         // `Today $…` opens today's usage, from either view
         let today = (!self.today_label.is_empty()).then(|| {
             div()
@@ -1881,7 +1895,7 @@ impl AppRoot {
                 .on_click(cx.listener(|this, _, window, cx| this.show_todays_usage(window, cx)))
         });
         if self.view == MainView::Usage {
-            return bar.left(h_flex().children(today)).child(h_flex().child(index).children(notices.into_iter().flatten())).right(crate::usage_view::BASIS);
+            return bar.left(h_flex().children(today)).child(middle(index, notices)).right(crate::usage_view::BASIS);
         }
         let (found, took) = self.search_status().unwrap_or_default();
         let status = if found.is_empty() { self.status.clone() } else { found };
@@ -1889,7 +1903,7 @@ impl AppRoot {
         let took = if took.is_empty() { String::new() } else { format!("{took} · ") };
         let first_rows = self.first_rows_ms.map(|ms| format!(" · first rows in {ms}ms")).unwrap_or_default();
         let counts = format!("{}{}", self.status_counts(cx), if today.is_some() { " · " } else { "" });
-        bar.left(h_flex().child(counts).children(today)).child(h_flex().child(center).children(notices.into_iter().flatten())).right(format!("{took}{}{first_rows}", self.db_info))
+        bar.left(h_flex().child(counts).children(today)).child(middle(center, notices)).right(format!("{took}{}{first_rows}", self.db_info))
     }
 }
 
