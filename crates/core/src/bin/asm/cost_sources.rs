@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use agent_session_core::claude::paths::home_dir;
 use agent_session_core::cost::{compare_codex, session_model};
+use agent_session_core::format::partial_cost;
 use agent_session_core::model::CostCoverage;
 use agent_session_core::pricing::openai_price;
 use agent_session_core::search::sessions::{ProjectMatcher, SessionFilter, select_sessions};
@@ -65,6 +66,7 @@ impl App {
                 "totals":{
                     "estimated_usd":totals.usd, "as_estimated_usd":predicted_totals.usd,
                     "codex_coverage":totals.codex, "as_codex_coverage":predicted_totals.codex,
+                    "partial":totals.partial, "as_partial":predicted_totals.partial,
                     "sessions_without_estimate":totals.missing,
                     "as_sessions_without_estimate":target.as_ref().map(|_| predicted_totals.missing),
                 },
@@ -155,7 +157,8 @@ impl App {
     }
 
     fn cost_compare_sources(&mut self, sessions: &[SessionSummary], catalog: &ModelCatalog, scope: SourceScope, args: &CostArgs) -> Result<()> {
-        let missing_recorded = sessions.iter().filter(|s| !s.total_cost_usd.is_some_and(|c| c > 0.0)).count();
+        let missing_recorded = sessions.iter().filter(|s| s.total_cost_usd.is_none()).count();
+        let zero_recorded = sessions.iter().filter(|s| s.total_cost_usd == Some(0.0)).count();
         let missing_estimate = sessions.iter().filter(|s| s.cost_usd.is_none()).count();
         let mut pairs: Vec<_> = sessions.iter().filter_map(|s| Some((s, s.cost_usd?, s.total_cost_usd.filter(|c| *c > 0.0)?))).collect();
         pairs.sort_by(|a, b| (b.1 - b.2).abs().total_cmp(&(a.1 - a.2).abs()));
@@ -166,13 +169,13 @@ impl App {
             let results: Vec<_> = pairs.iter().take(args.limit).map(|(s, _, _)| cost_row(s, catalog, Estimate::actual(s), Estimate::default(), true)).collect();
             return self.write_json(&json!({
                 "meta":cost_meta(args, scope, sessions.len(), results.len(), None),
-                "comparison":{"matched":matched,"missing_recorded":missing_recorded,"missing_estimate":missing_estimate,
+                "comparison":{"matched":matched,"missing_recorded":missing_recorded,"zero_recorded":zero_recorded,"missing_estimate":missing_estimate,
                     "estimated_usd":estimated,"recorded_usd":recorded},
                 "results":results
             }));
         }
         writeln!(self.out, "{matched} sessions with both an API estimate and a recorded cost")?;
-        writeln!(self.out, "{missing_recorded} without a recorded cost (Codex supplies none) · {missing_estimate} without an API estimate")?;
+        writeln!(self.out, "{missing_recorded} without a recorded cost (Codex supplies none) · {zero_recorded} with a recorded cost of $0.00 · {missing_estimate} without an API estimate")?;
         writeln!(self.out, "total: {} API estimate vs {} recorded", estimate_text(estimated, false), estimate_text(recorded, false))?;
         for (s, e, c) in pairs.into_iter().take(args.limit) {
             writeln!(self.out, "  {} vs {}  {}  {}", fmt_usd(e), fmt_usd(c), scope.id_line(&s.id), project_name(s))?;
@@ -191,7 +194,7 @@ struct Estimate {
 impl Estimate {
     fn actual(s: &SessionSummary) -> Self {
         if s.id.provider() == Provider::Codex {
-            return Self::from_codex(s.codex_usage.as_ref().map(|u| u.cost));
+            return Self::from_codex(s, s.codex_usage.as_ref().map(|u| u.cost));
         }
         Self { usd: s.cost_usd, partial: !s.unpriced_models.is_empty(), codex: None }
     }
@@ -202,19 +205,19 @@ impl Estimate {
                 usd: Some(c.predicted_total()), codex: None, partial: c.others.iter().any(|m| m.cost_usd.is_none()),
             })),
             Provider::Codex if s.codex_usage.as_ref().is_some_and(|u| u.primary_model().is_some()) => {
-                Ok(Self::from_codex(compare_codex(&db.codex_counted_calls(&s.id)?, target).map(|c| c.predicted)))
+                Ok(Self::from_codex(s, compare_codex(&db.codex_counted_calls(&s.id)?, target).map(|c| c.predicted)))
             }
             Provider::Codex => {
-                Ok(Self::from_codex(s.codex_usage.as_ref().map(|usage| CostCoverage {
+                Ok(Self::from_codex(s, s.codex_usage.as_ref().map(|usage| CostCoverage {
                     unknown: usage.cost.complete + usage.cost.partial + usage.cost.unknown, ..Default::default()
                 })))
             }
         }
     }
 
-    fn from_codex(coverage: Option<CostCoverage>) -> Self {
+    fn from_codex(s: &SessionSummary, coverage: Option<CostCoverage>) -> Self {
         Self { usd: coverage.and_then(|c| c.estimated_usd), codex: coverage,
-            partial: coverage.is_some_and(|c| c.partial > 0 || c.unknown > 0) }
+            partial: s.has_codex_client_total() || coverage.is_some_and(|c| c.partial > 0 || c.unknown > 0) }
     }
 }
 
@@ -247,7 +250,11 @@ impl EstimateTotal {
 }
 
 fn estimate_text(usd: Option<f64>, partial: bool) -> String {
-    usd.map_or_else(|| "—".into(), |usd| format!("{}{}", fmt_usd(usd), if usd > 0.0 && partial { "*" } else { "" }))
+    match usd {
+        Some(usd) if partial => partial_cost(usd, 0.01, fmt_usd),
+        Some(usd) => fmt_usd(usd),
+        None => "—".into(),
+    }
 }
 
 fn cost_meta(args: &CostArgs, scope: SourceScope, total: usize, shown: usize, target: Option<&str>) -> Value {

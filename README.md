@@ -40,13 +40,13 @@ asm stats --provider codex              # indexed Codex sessions and missing rec
 
 - The first command builds the CLI's own index (`index-cli-multi.sqlite` in the app's data directory,
   under a minute). The app and CLI share favorites.
-- Commands query both sources by default. Use `--provider claude` or `--provider codex`
-  to filter results or resolve an ambiguous ID. `search`, `session`, `projects`, `cache`
-  and `cost` take `--json`.
+- `search`, `session`, `projects`, `transcript`, `cache`, `cost` and `stats` query both sources by
+  default. Use `--provider claude` or `--provider codex` to filter results or resolve an ambiguous
+  ID. `search`, `session`, `projects`, `cache` and `cost` take `--json`.
 - The session you run `asm` from is left out of `search`, `projects` and the `cache` overview
   unless you add `--include-self`.
-- `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR` and `ASM_DB` override the sources and index. `asm --help` lists the
-  other commands (`list`, `cost`, `stats`, `index`, favorites), and
+- `list`, `search-old` and `session-old` query Claude Code only. `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR`
+  and `ASM_DB` override the sources and index. `asm --help` also lists the index and favorites commands, and
   [`skills/asm/references/cli.md`](skills/asm/references/cli.md) describes every option.
 
 Claude Code and Codex sessions started in this repository can discover the

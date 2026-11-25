@@ -15,6 +15,8 @@ use crate::model::{Kind, ModelEntry, Source, UNKNOWN_PROJECT_NAME};
 use crate::resident::thousands;
 use crate::usage_view::UsageQuery;
 
+pub use agent_session_core::format::partial_cost;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UsageTotals {
     pub responses: u64,
@@ -89,16 +91,6 @@ impl From<&CodexHourly> for UsageTotals {
 
 fn positive_estimate(coverage: CostCoverage) -> Option<f64> {
     coverage.estimated_usd.filter(|&amount| amount > 0.0)
-}
-
-pub fn partial_cost(usd: f64, smallest_unit: f64, fmt: impl FnOnce(f64) -> String) -> String {
-    if usd <= 0.0 {
-        "—".into()
-    } else if usd < smallest_unit {
-        format!("<{}*", fmt(smallest_unit))
-    } else {
-        format!("{}*", fmt(usd))
-    }
 }
 
 pub fn cache_bucket_tokens(known: u64, unsplit: u64) -> String {

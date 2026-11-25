@@ -12,6 +12,18 @@
 - 验证证据记录在 `tmp/2026-11-23-codex-integration/cdx-p4-cli-usage/`。
 - 协调者负责 C2 新会话实测、C3 性能与桌面整体验收。
 
+## 协调者摘要（cdx-p4-cli-usage-r1）
+
+- UR1 父线程只有客户端 token 总数时，实际及换模型估价的会话行与合计均标为部分估价，响应数和金额仍来自逐响应记录。测试 `cost_keeps_child_estimates_partial_when_parent_only_has_client_tokens`。
+- UR2 CLI 和界面共用部分金额格式。小于一美分的正金额显示 `<$0.01*`，未知显示 `—`，完整的零显示 `$0.00`。测试 `cost_formats_subcent_partial_unknown_and_complete_zero_amounts`。
+- UR3 `cost --compare` 将客户端显式零额计入 `zero_recorded`，缺值计入 `missing_recorded`，正额仍可进入比较。测试 `cost_compare_distinguishes_missing_zero_and_positive_recorded_amounts`。
+- UR4 README 列明默认查询双来源的命令，并注明 `list`、`search-old` 和 `session-old` 只查 Claude。已与 CLI 规范对照。
+- 三个回归测试先在 `687a15f` 复现，再通过。`make test` 1,059 项通过，19 项忽略，其中 `spec.rs` 三项通过。
+- 冻结数据复核通过。父线程 $0.394098 和换模型 $1.576392 都标为部分估价，保留 14 次完整响应。比较结果为缺记录 1,134、客户端零额 1,223、有效比较对 2,407。
+- 纯 Claude 与 `0519ecb` 对照 89 组，含 11 组 `cost`。归一化耗时与隔离路径后全部逐字一致。
+- Python parity 21 项逐字通过。P0 的 14 组索引和账本导出一致，命令导出仅有已记录的三类差异。
+- 验证证据在 `tmp/2026-11-23-codex-integration/cdx-p4-cli-usage/r1/`。
+
 ## 概要
 
 「找与读」的来源过滤和 ID 解析已在 `1d77981`、`9c1ebdc` 落地。这次先更新 CLI 契约，再写五个行为测试，将同一组规则接到用量和管理命令。两套收藏快照沿用原迁移与冲突处理。共享收藏目录从应用侧改动后，CLI 仍可正常刷新。
@@ -96,3 +108,17 @@ C2 新会话、C3 性能与桌面实机按协调者的验收安排继续。
 - [P3 实机与数字对照](2026-11-25-cdx-p3-verify.md)
 - [Codex 数据格式](../docs/codex-session-data-format.md)
 - [asm 命令规范](../../skills/asm/references/cli.md)
+
+## 返工 r1
+
+先更新 `skills/asm/references/cli.md`，再用 CLI 的正常入口写三个回归测试。`r1/red.log` 记录 `687a15f` 的实现将父线程标为完整估价、将正的部分估价显示为 `$0.00*`、将客户端显式零额算作缺值。修复后 `cargo test -p agent-session-core --test cli_usage` 8 项通过，见 `r1/green.log`。`r1/make-test.log` 中全仓测试通过 1,059 项、忽略 19 项，其中 `spec.rs` 三项通过。
+
+实际和换模型估价共用 `SessionSummary::has_codex_client_total()` 判断是否还存在无法拆成逐响应费用的用量。JSON 的 `totals.partial` 和 `totals.as_partial` 继承纳入汇总的会话行的覆盖标记。小额部分估价沿用原界面函数 `partial_cost`，函数移到 core 供两处调用。两类金额仍保留 JSON 精度。跨来源比较从 `total_cost_usd` 单独数缺值与显式零，比较对仍要求已知估价和正额记录。纯 Claude 的默认费用命令沿用旧输出路径。
+
+`r1/frozen-cost.py` 用两源冻结克隆复核审阅样本，见 `r1/frozen-cost.log`。从 Codex 克隆暂移父线程 `01a1a655-d419` 的 rollout 后冷建索引和账本。状态库保留 18,373,426 个客户端 token，子线程仍提供 14 次可完整估价的响应。JSON 行和合计保留实际 $0.394098、换模型 $1.576392，两类覆盖标记均为 `true`。文本行和合计都显示 `$0.39*`、`$1.58*`。只读 SQL 和 `cost --compare` 的 JSON 及文本核对了 1,134 条缺客户端金额、1,223 条显式零、2,407 个比较对和 1,632 条缺 API 估价。原报告中的 2,357 包含前两类。显式查询 Claude 会话 `5e7f4fdf` 时，客户端零额计 1，缺记录计 0。
+
+`r1/claude-diff.py` 用两份 release 二进制从空索引读同一 Claude 克隆，对照 `0519ecb` 的退出码、stdout 和 stderr。89 组中 63 组原样一致，归一化耗时与隔离路径后 89 组、1,161,928 字节逐字一致。11 组费用命令覆盖默认、日期范围、上下文排序、项目、模型、换模型、比较、窗口以及组合过滤与未知目标模型。见 `r1/claude-diff.log`。
+
+按 brief 在 Claude 冻结克隆上执行 `make parity` 的 `scripts/compare-with-python.sh` 流程，21 项逐字通过，包括 7 项列表、3 项会话读取和 11 项搜索。见 `r1/parity.log`。用 P0 `export.sh` 复核，14 组索引和账本导出一致。63 组命令输出沿用前次的三类差异，分别为隔离收藏目录路径、P2 的 AUTO 卡多一个命中、本次物理索引大小为 344.0M（P0 为 341.9M）。与 `0519ecb` 的 `stats` 对照通过。见 `r1/p0-baseline.diff`。
+
+验证后清理本轮的冻结克隆、隔离索引、账本和 `0519ecb` 构建目录，保留原冻结样本及 `r1/` 内的验证脚本、输出和日志。

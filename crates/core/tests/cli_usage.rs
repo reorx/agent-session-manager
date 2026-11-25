@@ -1,7 +1,7 @@
 //! Cross-source usage, management, and root changes through the installed CLI's entry points.
 mod common;
 
-use std::{fs, path::PathBuf, process::{Command, Output}};
+use std::{fs, io::Write, path::PathBuf, process::{Command, Output}};
 
 use common::*;
 use serde_json::{Value, json};
@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 const MAIN: &str = "019a0061-c0de-7000-8000-000000000061";
 const STATE: &str = "019a0062-c0de-7000-8000-000000000062";
 const UNKNOWN: &str = "019a0063-c0de-7000-8000-000000000063";
+const PARENT: &str = "019a0064-c0de-7000-8000-000000000064";
+const CHILD: &str = "019a0065-c0de-7000-8000-000000000065";
 const HISTORY: &str = "019a0041-c0de-7000-8000-000000000041";
 
 struct Data {
@@ -40,6 +42,12 @@ impl Data {
 
     fn json(&self, args: &[&str], code: i32) -> Value {
         serde_json::from_str(&check(self.asm().args(args).arg("--json").output().unwrap(), code).0).unwrap()
+    }
+
+    fn rollout(&self, id: &str) -> PathBuf {
+        let state = rusqlite::Connection::open(self.codex.join("state_5.sqlite")).unwrap();
+        state.query_row("SELECT rollout_path FROM threads WHERE id = ?", [id], |row| row.get::<_, String>(0))
+            .unwrap().into()
     }
 }
 
@@ -81,14 +89,103 @@ fn cost_filters_before_matching_and_distinguishes_unknown_and_partial_estimates(
 }
 
 #[test]
+fn cost_keeps_child_estimates_partial_when_parent_only_has_client_tokens() {
+    let d = Data::new("codex_usage", MAIN);
+    fs::remove_file(d.rollout(PARENT)).unwrap();
+    let args = ["cost", PARENT, "--provider", "codex", "--as", "gpt-6.2-astra"];
+    let child = d.json(&["cost", CHILD, "--provider", "codex", "--as", "gpt-6.2-astra"], 0);
+    let child = &child["results"][0];
+    let parent = d.json(&args, 0);
+    for estimate in [&parent["results"][0], &parent["totals"]] {
+        for key in ["estimated_usd", "as_estimated_usd", "codex_coverage", "as_codex_coverage"] {
+            assert_eq!(estimate[key], child[key], "{key}");
+        }
+        for key in ["codex_coverage", "as_codex_coverage"] {
+            assert_eq!(estimate[key]["complete"], 2);
+            assert_eq!(estimate[key]["partial"], 0);
+            assert_eq!(estimate[key]["unknown"], 0);
+        }
+        assert_eq!(estimate["partial"], true);
+        assert_eq!(estimate["as_partial"], true);
+    }
+    let actual = child["estimated_usd"].as_f64().unwrap();
+    let alternate = child["as_estimated_usd"].as_f64().unwrap();
+    assert!(actual > 0.01 && alternate > 0.01 && actual != alternate);
+    let (text, _) = d.run(&args, 0);
+    assert!(text.contains(&format!("\n${actual:.2}* · as gpt-6.2-astra ${alternate:.2}* ·")), "{text}");
+    assert!(text.contains(&format!("\n1 sessions · estimated ${actual:.2}* ·")), "{text}");
+    assert!(text.contains(&format!("\nas gpt-6.2-astra: ${alternate:.2}* ·")), "{text}");
+}
+
+#[test]
+fn cost_formats_subcent_partial_unknown_and_complete_zero_amounts() {
+    let d = Data::new("codex_usage", MAIN);
+    let path = d.rollout(MAIN);
+    let source = fs::read_to_string(&path).unwrap();
+    let prefix: Vec<_> = source.lines().take(4).collect();
+    fs::write(path, prefix.join("\n") + "\n").unwrap();
+    let args = ["cost", MAIN, "--provider", "codex", "--as", "gpt-6.1-terra"];
+    let report = d.json(&args, 0);
+    for estimate in [&report["results"][0], &report["totals"]] {
+        assert!((estimate["estimated_usd"].as_f64().unwrap() - 0.00266).abs() < 1e-12);
+        assert!((estimate["as_estimated_usd"].as_f64().unwrap() - 0.00133).abs() < 1e-12);
+    }
+    let (text, _) = d.run(&args, 0);
+    assert!(text.contains("\n<$0.01* · as gpt-6.1-terra <$0.01* ·"), "{text}");
+    assert!(text.contains("\n1 sessions · estimated <$0.01* ·"), "{text}");
+    assert!(text.contains("\nas gpt-6.1-terra: <$0.01* ·"), "{text}");
+
+    let (text, _) = d.run(&["cost", UNKNOWN, "--provider", "codex", "--as", "gpt-6.1-terra"], 0);
+    assert!(text.contains("\n— · as gpt-6.1-terra — ·"), "{text}");
+    assert!(text.contains("\n1 sessions · estimated — ·"), "{text}");
+    assert!(text.contains("\nas gpt-6.1-terra: — ·"), "{text}");
+
+    let zero = Data::new("codex_usage", MAIN);
+    let mut record: Value = serde_json::from_str(prefix[3]).unwrap();
+    for key in ["usage", "turn_token_usage", "thread_token_usage"] {
+        for tokens in record["payload"][key].as_object_mut().unwrap().values_mut() {
+            *tokens = json!(0);
+        }
+    }
+    fs::write(zero.rollout(MAIN), format!("{}\n{record}\n", prefix[..3].join("\n"))).unwrap();
+    let report = zero.json(&args, 0);
+    assert_eq!(report["results"][0]["codex_coverage"]["complete"], 1);
+    assert_eq!(report["results"][0]["estimated_usd"], 0.0);
+    let (text, _) = zero.run(&args, 0);
+    assert!(text.contains("\n$0.00 · as gpt-6.1-terra $0.00 ·"), "{text}");
+    assert!(text.contains("\n1 sessions · estimated $0.00 ·"), "{text}");
+    assert!(text.contains("\nas gpt-6.1-terra: $0.00 ·"), "{text}");
+}
+
+#[test]
+fn cost_compare_distinguishes_missing_zero_and_positive_recorded_amounts() {
+    let d = Data::new("codex_usage", MAIN);
+    let mut transcript = fs::OpenOptions::new().append(true).open(d.sb.transcript(ALPHA, S2)).unwrap();
+    writeln!(transcript, "{}", json!({"type":"cost-state","sessionId":S2,"totalCostUSD":0.0})).unwrap();
+    let report = d.json(&["cost", "--limit", "100"], 0);
+    let rows = report["results"].as_array().unwrap();
+    let missing = rows.iter().filter(|row| row["client_recorded_usd"].is_null()).count();
+    let zero = rows.iter().find(|row| row["session_id"] == S2).unwrap();
+    assert_eq!(zero["client_recorded_usd"], 0.0);
+    assert!(missing > 0);
+
+    let compared = d.json(&["cost", "--compare", "--no-scan"], 0);
+    assert_eq!(compared["comparison"]["missing_recorded"], missing);
+    assert_eq!(compared["comparison"]["zero_recorded"], 1);
+    assert_eq!(compared["comparison"]["matched"], 2);
+    assert!(compared["results"].as_array().unwrap().iter().all(|r| r["client_recorded_usd"] == 1.2345));
+    let (text, _) = d.run(&["cost", "--compare", "--no-scan"], 0);
+    assert!(text.contains(&format!("{missing} without a recorded cost")), "{text}");
+    assert!(text.contains("1 with a recorded cost of $0.00"), "{text}");
+}
+
+#[test]
 fn cache_keeps_codex_read_drops_separate_and_distinguishes_zero_from_no_pairs() {
     let d = Data::new("codex_usage", MAIN);
-    let state = rusqlite::Connection::open(d.codex.join("state_5.sqlite")).unwrap();
-    let rollout: String = state.query_row("SELECT rollout_path FROM threads WHERE id = ?", [MAIN], |row| row.get(0)).unwrap();
     let fixture = include_str!("fixtures/codex_cache.jsonl")
         .replace("2026-10-10T03:50:00.000Z", "2026-10-09T23:59:00.000Z")
         .replacen("2026-10-10T09:00:00.000Z", "2026-10-09T23:59:00.000Z", 7);
-    fs::write(rollout, fixture).unwrap();
+    fs::write(d.rollout(MAIN), fixture).unwrap();
 
     let mixed = d.json(&["cache", "-d", "0", "-n", "0", "--sort", "tokens"], 0);
     assert!(mixed["totals"]["rebuilds"].is_number());

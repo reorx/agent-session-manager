@@ -1198,8 +1198,12 @@ asm cost [ID] [--provider claude|codex] [-p PROJECT] [--since DATE] [--until DAT
 For example, `asm cost --provider codex`, `asm cost 019a --provider codex --as gpt-6.2-astra --json`
 and `asm cost --compare`. Amounts are API-equivalent estimates in USD. Claude's CC amount
 comes from `cost-state`. Codex coverage counts complete, partial and unknown responses.
-An unavailable amount is `—` (JSON null). A positive estimate with incomplete coverage has
-`*` in text. A selected Codex child can be inspected by ID. Overview totals count attributed
+A Codex client token total without per-response usage makes actual and hypothetical estimates
+partial even when all counted responses can be fully priced. The client total contributes
+neither dollars nor a response to coverage counts. An unavailable amount is `—` (JSON null).
+Text marks positive partial estimates with `*` and displays amounts under one cent as
+`<$0.01*`. A complete zero estimate displays `$0.00`. JSON amounts keep their precision.
+A selected Codex child can be inspected by ID. Overview totals count attributed
 calls on their owner only, even if a filter excludes the owner.
 
 Repricing switches only the main model and applies the target's pricing rules. Codex calls
@@ -1208,17 +1212,19 @@ leaves hypothetical Claude amounts unavailable. `--windows` compares Claude cata
 and reports how many Codex rows were skipped. Codex context use in the regular report is based
 on its recorded/effective window. `--compare` in source-aware mode compares only rows with an
 estimate and a positive client-recorded amount, with missing estimates and records counted
-separately. Default Claude-only text preserves the legacy comparison and formatting.
+separately. An explicit client-recorded zero has its own count and is excluded from the
+comparison pairs. Default Claude-only text preserves the legacy comparison and formatting.
 
 JSON estimate output has `meta` (command, query, provider, total, shown, target_model),
 `totals` (estimated_usd, as_estimated_usd, codex_coverage, as_codex_coverage,
-sessions_without_estimate, as_sessions_without_estimate) and `results`. Each result has
+partial, as_partial, sessions_without_estimate, as_sessions_without_estimate) and `results`. Each result has
 `session_id`, `provider`, `title`, `project`, `project_path`, `model`, `context_ratio`,
 `updated_at`, `estimated_usd`, `client_recorded_usd`, `codex_coverage`,
 `as_estimated_usd`, `as_codex_coverage`, `partial`, `as_partial` and
-`included_in_totals`. The partial flags mark incomplete pricing coverage. A coverage object is
+`included_in_totals`. The partial flags mark incomplete pricing coverage in a row or in any
+included row for totals. A coverage object is
 `{estimated_usd, complete, partial, unknown}`. Fields for unavailable amounts or inapplicable
-coverage are null. Comparison JSON has `meta`, `comparison` (matched, missing_recorded,
+coverage are null. Comparison JSON has `meta`, `comparison` (matched, missing_recorded, zero_recorded,
 missing_estimate, estimated_usd, recorded_usd over the matched rows), and `results` for
 the largest differences. Lookup errors use the same JSON contract as `session`.
 

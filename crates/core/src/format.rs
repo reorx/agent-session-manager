@@ -35,6 +35,17 @@ pub fn fmt_usd(usd: f64) -> String {
     format!("${usd:.2}")
 }
 
+/// Mark a known subtotal from incomplete pricing coverage, keeping sub-unit amounts visible.
+pub fn partial_cost(usd: f64, smallest_unit: f64, fmt: impl FnOnce(f64) -> String) -> String {
+    if usd <= 0.0 {
+        "—".into()
+    } else if usd < smallest_unit {
+        format!("<{}*", fmt(smallest_unit))
+    } else {
+        format!("{}*", fmt(usd))
+    }
+}
+
 /// `512`, `41k`, `1.2M`, `1M`, `12.7B` — token counts at a glance.
 pub fn fmt_tokens(n: u64) -> String {
     if n < 1000 {
