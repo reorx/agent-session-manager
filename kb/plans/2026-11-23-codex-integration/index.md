@@ -58,7 +58,7 @@ tags:
 | 用量 | 194 个明文文件共 31,314 条 `token_usage_record`、31,463 条 `event_msg.token_count`；抽查的压缩文件里同样有逐响应记录。`response_id` 全局无重复；4 个 fork 文件带 `history_base`，累计计数继承父线程 |
 | `history.jsonl` | 1009 个 `session_id`，其中 386 个已不在状态库（推测是被 `codex delete` 删掉的线程，未逐条证实）；只有 `session_id/text/ts`，没有工作目录 |
 
-压缩和删除来自本机的定时清理 `mac-dev-cleanup` 的 codex 步骤（7 天不用压缩，30 天不用执行 `codex delete --force`），不是 Codex 的默认行为，但 Codex 自己也带压缩功能，所以压缩文件是必须支持的载体。删除一步自 2026-11-23 起暂停，P3 入账完成后恢复，见 `kb/next-up.md`。此批没有已归档线程，须另用隔离目录实证。可复核的只读查询如下：
+压缩和删除来自本机的定时清理 `mac-dev-cleanup` 的 codex 步骤（7 天不用压缩，30 天不用执行 `codex delete --force`），不是 Codex 的默认行为，但 Codex 自己也带压缩功能，所以压缩文件是必须支持的载体。删除一步 2026-11-23 起暂停，2026-11-25 真实数据入账、待删线程逐响应核对通过后恢复（`tmp/2026-11-23-codex-integration/cdx-p3-cleanup-restore/summary.md`）。此批没有已归档线程，须另用隔离目录实证。可复核的只读查询如下：
 
 ```sql
 -- 在 Codex 状态库运行；由宿主检查 rollout_path 与 rollout_path || '.zst' 是否存在。
@@ -88,7 +88,7 @@ SELECT thread_id, next_rollout_byte_offset FROM thread_history_projection_state;
 - [x] [P0 来源身份与项目键](provider-identity.md)。只在 Claude 数据上引入来源身份、项目真实路径键、新索引文件名和按来源隔离的账本批次；用现有测试、`make parity` 和真实索引前后对比把关。同步 `kb/docs/app-architecture.md`。
 - [x] [P1 发现与恢复](sessions.md)。完成 Codex 根配置、扫描与 UI 表格；补双来源数据说明。
 - [x] [P2 搜索与阅读](conversation-search.md)。接通历史库对话及自包含收藏。更新搜索和导出说明、GPUI 验收入口。
-- [ ] [P3 用量与缓存](usage-cache.md)。按响应对账，通过新旧账本共存验证。更新费用、缓存与 Usage 口径。入账验证通过后恢复 `mac-dev-cleanup` 的 codex 删除（`kb/next-up.md`）。
+- [x] [P3 用量与缓存](usage-cache.md)。按响应对账，通过新旧账本共存验证。更新费用、缓存与 Usage 口径。入账验证通过后恢复 `mac-dev-cleanup` 的 codex 删除（`kb/next-up.md`）。
 - [ ] [P4 CLI 与整体验收](cli-parity.md)。更新 CLI 规范、skill 和 README，按矩阵核对双来源结果与 Claude 回归。每期通过后更新产品状态表与 AGENTS.md。
 
 ### 风险与验收边界

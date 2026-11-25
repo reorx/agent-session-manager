@@ -12,12 +12,6 @@
 - 来源：2026-11-17 usage-p4-drill 发现（`kb/sessions/2026-11-16-usage-p4-drill.md`「交给协调者（r1）」）
 - 第 3 期在工具栏加了 `Sessions | Usage` 切换后，脚本里写死的 x 坐标就偏了：现在 Project 在 164–270、Updated 在 381–523、Kind 在 529–614，脚本点的却是 54 / 274 / 383。要真点击才能校对，照 AGENTS.md「验收流程」的点击规则做。校对完删掉本条
 
-## Codex 用量入账（P3）对账通过后：恢复 `mac-dev-cleanup` 的 codex 删除
-
-- 来源：2026-11-23 review Codex 接入 plan（`kb/plans/2026-11-23-codex-integration/usage-cache.md`「风险与待定」）。Codex 的逐响应用量只在 rollout 里，线程被 `codex delete` 后就没有了，而 ASM 还没有把 Codex 用量写进账本。所以每天 06:00 的清理任务暂时带着 `--codex-delete-days 36500`，只压缩不删除
-- 恢复：删掉 `~/Code/scripts/skills/systools/launchd/com.reorx.mac-dev-cleanup.plist` 里 `ProgramArguments` 的这两个参数和上面的注释，然后 `launchctl bootout gui/$(id -u)/com.reorx.mac-dev-cleanup`、`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.reorx.mac-dev-cleanup.plist`。`launchctl print gui/$(id -u)/com.reorx.mac-dev-cleanup` 的 arguments 应只剩脚本路径；`mac-dev-cleanup --only codex --dry-run` 应重新列出待删的会话。在 scripts 仓库提交
-- 恢复前先确认真实数据已入账：待删会话的响应都在 `usage-ledger-codex.sqlite` 里。做完删掉本条，并勾掉 `usage-cache.md`「实施与验证」的最后一步
-
 ## 屏幕解锁后：Usage 抽屉的实机验收（截图和真点击）
 
 - 来源：2026-11-19 Usage 抽屉（`kb/docs/app-architecture.md`「Usage 抽屉」）。实现和测试都已做完，导览的逻辑判定全过（`drawer`、`jump-session`、`empty` 的状态行和日志），但没能 `Read` 截图看版面，也没能真点击。第一次跑时屏幕锁着；`wake-screen` 之后屏幕是亮的、没锁（`capture_ready=1`），`screencapture` 仍然报 `could not create image from display`（连整屏都不行，关掉沙箱也一样）：Vibench 派出来的 agent 进程链是 `vibench-dispatcher` → `claude`，它没有「系统设置 › 隐私与安全性 › 屏幕录制」的权限，`CGPreflightScreenCaptureAccess()` 为 false
