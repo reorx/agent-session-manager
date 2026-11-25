@@ -25,6 +25,7 @@ These go before or after the command name and apply to every command.
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `--claude-dir DIR` | directory | `$ASM_CLAUDE_DIR`, else `$CLAUDE_CONFIG_DIR`, else `~/.claude` | Claude Code data directory to read |
+| `--codex-dir DIR` | directory | `$ASM_CODEX_DIR`, else `$CODEX_HOME`, else `~/.codex` | Codex home to read. An explicit directory overrides the environment's choice of home. The rules for `sqlite_home` and `CODEX_SQLITE_HOME` within that home still apply |
 | `--db FILE` | file | `$ASM_DB`, else `~/Library/Application Support/dev.reorx.AgentSessionManager/index-cli-multi.sqlite` | The SQLite index, see Where the index is |
 | `--color WHEN` | `auto`, `always`, `never` | `auto` | ANSI colors. `auto`: only when stdout is a terminal and `NO_COLOR` is unset or empty. `always` wins over `NO_COLOR` |
 | `--no-color` | — | — | Same as `--color never`, and wins over `--color` when both are given |
@@ -100,12 +101,35 @@ An index holds the sessions of one Claude directory and one favorites directory,
 built from. A command run with others fails (exit 1) and suggests `--db` or `asm index --rebuild`,
 also when the other directory's build was written while it waited for the lock.
 
-The same holds for Codex: each refresh also reads the Codex home (`$ASM_CODEX_DIR`, else
-`$CODEX_HOME`, else `~/.codex`, read only), and an index built from one Codex home refuses
+The same holds for Codex: each refresh also reads the configured Codex home (read only),
+and an index built from one Codex home refuses
 another the same way. A Codex home that cannot be read (missing, locked by Codex, a directory
 above it nobody may enter) fails no command: the refresh leaves the Codex threads as they were.
-While Codex support is being added, every command answers from Claude's sessions only: Codex
-threads are indexed but never listed, counted or matched.
+`search`, `projects`, `session` and `transcript` read both sources. `list`, `search-old`
+and `session-old` use Claude data for Python parity. The other commands retain their
+existing scope.
+
+### Sources and session IDs
+
+`search`, `projects`, `session` and `transcript` accept `--provider claude|codex` after
+the command name. Omit it to query both sources. It applies before matching IDs and
+computing results, totals or limits. The index is still refreshed from both configured homes.
+An invalid provider or a provider that conflicts with an explicit transcript path exits 2.
+
+IDs are the original Claude session ID or Codex thread ID. Supply the full ID or a unique
+prefix. Exact matches take priority over prefix matches in source-aware lookups and
+`transcript`. The same exact ID in both sources
+is ambiguous. An ambiguous ID exits 1 and lists candidates with their source, ID and
+project. Use a longer prefix, or add `--provider` when the matches come from different sources.
+For example, `asm session --provider codex 019a --json` only resolves IDs in Codex.
+
+In source-aware JSON, a session is identified by `provider` (`claude` or `codex`) and
+`session_id` (the original ID). The same fields appear on ambiguity candidates, together
+with `project` and `project_path`. `meta.provider` is the explicit filter or `null`.
+These additions apply when the index contains Codex sessions or `--provider` is given.
+Text output labels sources under the same conditions. Default Claude-only output keeps its
+existing fields, project keys and error wording. Updated CLI help and its argument diagnostics
+reflect the new options.
 
 Several `asm` commands may run at once (an agent often starts them in parallel) next to the app:
 each refresh writes a file only if no other one indexed it since it looked, so nothing is indexed
@@ -151,11 +175,13 @@ The first line of the output names the range actually used:
 
 ### The current session
 
-When `asm` runs inside a Claude Code session, Claude Code sets `CLAUDE_CODE_SESSION_ID` for it.
-`search` and `projects` leave that session out of their results by default, so an agent never
-finds the conversation it is having. `--include-self` puts it back. `session ID` and
-`transcript ID` always show what they are asked for. When the variable is unset, nothing is
-left out.
+`search` and `projects` leave out the Claude ID in `CLAUDE_CODE_SESSION_ID` and the Codex
+ID in `CODEX_THREAD_ID`. If both variables are set, each excludes only its own source, even
+when the native IDs coincide. Empty or unset variables supply no ID. `--include-self`
+restores both. Explicit `session ID` and `transcript ID` lookups ignore these variables.
+The existing `meta.excluded_session` stays the excluded Claude ID or `null`. Source-aware output
+adds `meta.excluded_sessions`, an array of `{ "provider": "...", "session_id": "..." }`
+entries for the current IDs in the query's source scope, whether or not they would match.
 
 ### Text kinds
 
@@ -184,6 +210,12 @@ Hits are counted per item, and `--same-message` means one item:
   response as its own record, so a reply item is usually one block.
 - `tool-input`: one tool call (a `tool_use` block); `tool-output`: one tool result (a
   `tool_result` block).
+
+Codex uses one history item per prompt, agent message or reasoning summary. A tool call
+contributes one input item and one output item when it has those texts. The tool name is
+the item type (for example `commandExecution`) or the MCP tool's own name. Codex does
+not contribute `other` items. Search includes fork ancestor text that belongs to the
+thread's history view.
 
 Both ways of searching (index and scan, see `asm search`) count the same items, so `hits`,
 `term_hits` and `--same-message` do not depend on which one answers.
@@ -239,6 +271,10 @@ A session that starts from an accepted plan begins with the plan Claude Code wro
 the context (`Implement the following plan:…`); that record is turn 1. Other text Claude Code
 writes on its own, such as the note that a usage limit has reset, opens no turn.
 
+In Codex, each `userMessage` opens a turn, including a message with only an attachment.
+An automatic continuation after a prompt belongs to that numbered turn in CLI search
+and selective export. Text preceding the first prompt has a `null` snippet turn.
+
 ### Hit marks and snippets
 
 In text output, matched text is wrapped in `«` and `»`, with or without color (color makes it
@@ -285,6 +321,11 @@ When a command fails (exit 1) with `--json`, stdout carries
 
 ### asm search
 
+For example, `asm search --provider codex 'offline|连不上'`. A Codex snippet's
+`offset` is a logical reading position. Codex tool inputs match per call, with
+fields in reading order. Codex text comes from the thread history database or a
+favorite snapshot.
+
 Find sessions by their content. Each TERM is one concept that the session must contain; a TERM
 can list several ways of saying it (see TERMs).
 
@@ -297,13 +338,14 @@ asm search TERM... [--in KINDS] [--tool NAME]... [--regex] [--same-message]
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `TERM...` | one or more | required | A concept, written as in TERMs. A session is a result only when every TERM occurs somewhere in it (in different items is fine) |
+| `--provider` | `claude`, `codex` | both | Only this source's sessions |
 | `--in KINDS` | comma-separated: `prompt`, `reply`, `thinking`, `tool`, `tool-input`, `tool-output`, `other`, `all` | `prompt,reply,thinking`; `tool` with `--tool` | Which text kinds to search |
 | `--tool NAME` | tool name, repeatable | all tools | Only calls of these tools (exact name, case-insensitive, e.g. `Bash`, `mcp__context7__query-docs`). Without `--in`, search only these tools' inputs and outputs (as `--in tool`). With `--in`, narrow the tool kinds it names to these tools and leave its other kinds alone; an `--in` without a tool kind is an error (exit 2) |
 | `--regex` | — | off | Each TERM is a regular expression, see TERMs |
 | `--same-message` | — | off | All TERMs must occur in one item (see Items) |
 | `-d, --days N`, `--since DATE`, `--until DATE` | see Time range | all time when every kind searched is `prompt`, `reply`, `thinking` or `other` and `--regex` is off; else the last 30 days | Sessions active in this range |
 | `-p, --project P` | directory or text, repeatable | all projects | Only these projects, see Projects below. Several: any of them. The next word is always P, also one starting with `-` (an encoded directory name) |
-| `--model M` | model, e.g. `opus-5-5` or `claude-opus-5-5` | all | Only sessions whose main model (the one that cost the most, as in `asm cost --model`) is M |
+| `--model M` | model, e.g. `opus-5-5`, `claude-opus-5-5` or `gpt-5.6-sol` | all | Only sessions whose displayed main model is M. Claude uses the model that cost the most, as in `asm cost --model` |
 | `--favorites` | — | off | Only favorite sessions |
 | `--include-self` | — | off | Include the current session (see The current session) |
 | `--sort` | `recent`, `hits` | `recent` | `recent`: last activity, newest first. `hits`: most hits first, then newest |
@@ -312,13 +354,17 @@ asm search TERM... [--in KINDS] [--tool NAME]... [--regex] [--same-message]
 | `--json` | — | off | JSON output, see below |
 | `--no-scan` | — | off | Do not refresh the index first |
 
-How it searches: when every kind searched is in the index (`prompt`, `reply`, `thinking`,
-`other`) and `--regex` is off, the full-text index answers (tens of milliseconds). Tool kinds and
-`--regex` scan the transcript files of the sessions in range. Every file is read. A file that
+When every kind searched is in the index (`prompt`, `reply`, `thinking`, `other`) and
+`--regex` is off, the full-text index answers (tens of milliseconds). For tool kinds and
+`--regex`, the scan reads Claude transcript files and Codex history. Claude scans each file in range. A file that
 cannot contain every TERM is not parsed at all; in the others, the lines parsed are those that
 can contain a TERM and the user-side lines with text or media (they number the turns). Reading
 dominates, at about half a second per GB of transcripts in range (more when the files are not in
-the OS file cache), so give tool searches a time range. Subagent conversations are not searched.
+the OS file cache), so give tool searches a time range. Claude subagent transcript files
+are outside this search. Codex threads discovered as sessions can match independently.
+For Codex, scans with tool kinds read the history in pages. Other scans reuse current
+index rows and read newer history items, falling back to a paged read when needed.
+Scans use the saved history for favorite snapshots.
 
 Projects (`--project P`):
 
@@ -465,9 +511,9 @@ JSON output (`--json`):
 | `meta.tools` | `--tool` values |
 | `meta.range` | `label` as in the first line; `since` and `until` the instants it covers (`until` exclusive), `null` when open; `default` is true when no range option was given |
 | `meta.projects`, `meta.model`, `meta.favorites` | The filters as given |
-| `meta.excluded_session` | The current session's ID when it is left out (`CLAUDE_CODE_SESSION_ID` set, no `--include-self`), whether or not it would have matched; else `null` |
+| `meta.excluded_session` | The excluded Claude session ID when Claude is in scope and `--include-self` is absent, whether or not it would have matched; else `null` |
 | `meta.engine` | `index` or `scan` (see How it searches) |
-| `meta.scan` | With the `scan` engine, what it read: `files` (transcripts in range), `skipped_files` (skipped whole because a TERM is missing from their bytes), `bytes`, `skipped_bytes`; `null` with the index |
+| `meta.scan` | With the `scan` engine, what it read: `files` (Claude transcripts in range), `skipped_files` (Claude byte prefilter), `bytes`, `skipped_bytes`; `null` with the index. Source-aware scan output adds `codex_threads` read and `skipped_codex_threads` with unavailable history or a failed read |
 | `meta.total`, `meta.shown`, `meta.truncated` | Sessions found, sessions in `results`, whether the limit cut the list |
 | `meta.hints` | The `try:` suggestions of an empty result, each as a string; empty otherwise |
 | `title` | The session's title, else the first line of its first prompt, cut as in the text output (one line, at most 120 characters); `null` when there is neither |
@@ -478,13 +524,13 @@ JSON output (`--json`):
 | `cost_usd` | Cost priced from token usage, subagents included; `null` when no call could be priced |
 | `main_model` | Main model (the one that cost the most), `null` without API calls |
 | `kind` | `cli`, `sdk`, `background` or `history` (the app's Kind column) |
-| `transcript` | Path of the record file that was searched |
+| `transcript` | Claude record path or the Codex rollout or snapshot path, when available. Codex searches use history items |
 | `resume` | The resume command, `null` when the session cannot be resumed (see `asm session`) |
 | `hits` | `total`, then every kind with its count: `prompt`, `reply`, `thinking`, `tool_input`, `tool_output`, `other`; `null` for a kind not searched |
 | `term_hits` | Per TERM, how many items contain it |
 | `snippets[].kind`, `.tool` | Text kind; the tool name for tool kinds, else `null` |
 | `snippets[].turn`, `.time` | Turn number (`null` before the first prompt) and the item's time |
-| `snippets[].offset` | Byte offset, in `transcript`, of the JSONL line the item comes from |
+| `snippets[].offset` | Claude: byte offset of the JSONL line. Codex: integer key in logical reading order. Use `turn` to read the hit |
 | `snippets[].terms` | Indexes (into `meta.terms`) of the TERMs the item contains |
 | `snippets[].text` | The snippet, with `«»` marks |
 
@@ -493,6 +539,15 @@ kind in `--in`, a TERM with nothing to match (see TERMs), `--tool` with an `--in
 tool kind, `--days` with `--since`, `--since` later than `--until`.
 
 ### asm session
+
+For example, `asm session --provider codex 019a --json`. A Codex card uses the
+Codex resume rules. Its `transcript` path, when present, points to the rollout
+or snapshot and can be passed to `asm transcript`. A thread may have readable
+history without a rollout. Unknown Codex token fields are `null`. With an
+unknown cache split, `tokens.input` is total input and the cache fields and
+hit rate are `null`. `client_total_tokens` is the optional state-database
+counter. `cost_coverage` gives the estimate and counts of complete, partial
+and unknown response costs. Text adds `*` to a positive partial estimate.
 
 Show one session's metadata: what it was about, where it ran, how big it got, and how to resume
 it.
@@ -504,6 +559,7 @@ asm session ID [--json] [--no-scan]
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `ID` | full session ID or a unique prefix | required | The session. An empty or blank ID is an invalid argument (exit 2, `error: ID is empty`), not a prefix of every session |
+| `--provider` | `claude`, `codex` | both | Resolve the ID within this source |
 | `--json` | — | off | JSON output |
 | `--no-scan` | — | off | Do not refresh the index first |
 
@@ -617,12 +673,13 @@ JSON output:
 | `recorded_cost_usd` | What Claude Code recorded itself, `null` when nothing |
 | `tokens` | Token sums over every API response, subagents included; `input` is uncached input; `hit_rate` is cache reads over all input as an exact ratio (0–1, `null` without input) |
 | `context` | `last` and `peak` main-thread prompt tokens, `window` of the model; `null` each when unknown |
-| `transcript`, `transcript_bytes` | `null` for a history-only session |
+| `transcript`, `transcript_bytes` | An available Claude file, Codex rollout, or snapshot directory. A snapshot directory has no file size. Either field can be `null` |
 | `favorite_copy` | True when `transcript` is the copy kept by favoriting because the original is gone |
 | `resume` | `null` when the session cannot be resumed |
 
-The other fields are as in `asm search`. With an ambiguous prefix, stderr has only the first line
-(`prefix '3c7e' matches 3 sessions:`), and stdout carries
+The other fields are as in `asm search`. With an ambiguous prefix, default Claude-only
+stderr has the first line (`prefix '3c7e' matches 3 sessions:`). Source-aware stderr also
+lists candidates. In JSON mode stdout carries
 `{ "error": { "code": "ambiguous", "message": "...", "candidates": [{ "session_id": "...", "updated_at": "...", "title": "..." }] } }`
 (all candidates, not only 20); with no match, `code` is `not_found`.
 
@@ -630,6 +687,11 @@ Exit codes: 0; 1 when no session or several sessions match; 2 for invalid argume
 included.
 
 ### asm projects
+
+For example, `asm projects --provider codex --json`. Source-aware output groups
+known projects by real path (`project_key`) and falls back to the encoded
+directory or unknown-project key. Each result adds
+`sessions_by_provider: { "claude": N, "codex": M }`. Text shows the same counts.
 
 List the projects that have sessions, most recently active first. Use it to find the `--project`
 value when the user names an app or a repository loosely.
@@ -643,6 +705,7 @@ asm projects [-d N | --since DATE [--until DATE]] [-n N] [--include-self] [--jso
 | `-d, --days N`, `--since DATE`, `--until DATE` | see Time range | all time | Only projects with a session active in the range |
 | `-n, --limit N` | number | `50` | At most N projects; `0` for no limit |
 | `--include-self` | — | off | Count the current session too |
+| `--provider` | `claude`, `codex` | both | Count only this source's sessions |
 | `--json` | — | off | JSON output |
 | `--no-scan` | — | off | Do not refresh the index first |
 
@@ -681,7 +744,8 @@ JSON output:
 |---|---|
 | `project_path` | Project directory, `null` when unknown |
 | `project` | Last component of `project_path`, else `project_key` |
-| `project_key` | Encoded directory name under `projects/` |
+| `project_key` | Source-aware: real project path when known, otherwise its fallback key. Default Claude-only: encoded directory name under `projects/` |
+| `sessions_by_provider` | Source-aware: sessions counted for `claude` and `codex` after applying filters |
 | `sessions` | As in the text line |
 | `updated_at` | Last activity: the latest last update of the sessions counted |
 
@@ -794,6 +858,17 @@ and returns indexed data with meta.index_refresh=busy; no-scan reports skipped.
 
 ### asm transcript
 
+For example, `asm transcript --provider codex 019a --turns 2 --thinking --tools`.
+All reading options work on Codex threads. Explicit paths can point to a Claude
+record file, a plain or zstd-compressed Codex rollout, or a Codex favorite package
+(its directory, manifest, conversation or packaged rollout). A rollout supplies
+its thread ID from its first record. Codex text comes from the configured history
+database or a saved snapshot. An exact saved ID takes precedence over the live
+copy. If that history cannot be read, the command exits 1
+and reports why. The command needs no ASM index, including for prefix resolution.
+The default treats an existing file without a Codex header or package manifest
+as a Claude transcript. Claude-only ID lookup keeps its legacy diagnostics.
+
 Export a session's transcript as compact text with XML-style tags, whole or in part. Without
 reading options the output is the full export, unchanged: each turn's prompt, a one-line summary
 of the tools called, and the agent's final reply. The reading options let an agent look at the
@@ -807,6 +882,7 @@ asm transcript INPUT [--outline] [--turns RANGE] [--grep TERM... [--regex] [--co
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `INPUT` | transcript path, full session ID or unique prefix | required | The session. Put it before `--grep`, which takes every following word up to the next option |
+| `--provider` | `claude`, `codex` | both | Resolve the ID within this source. An explicit path must belong to this source |
 | `-o, --output FILE` | file | stdout | Write to FILE instead; FILE must not exist yet |
 | `--outline` | — | off | One line per turn instead of the text |
 | `--turns RANGE` | `N`, `N-M`, `N-` (turns start at 1) | all | Only these turns (`N-`: from N to the end) |

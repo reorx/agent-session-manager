@@ -52,6 +52,17 @@ pub struct Tool {
     pub changed: Vec<String>,
 }
 
+impl Tool {
+    /// The tool-input item shared by the CLI's search and selective transcript export.
+    pub(crate) fn input_text(&self) -> String {
+        self.fields.iter().filter(|(_, text)| !text.is_empty()).map(|(kind, text)| match kind {
+            ToolLineKind::Description => format!("# {text}"),
+            ToolLineKind::Command => format!("$ {text}"),
+            ToolLineKind::Field(name) => format!("{name}: {text}"),
+        }).collect::<Vec<_>>().join("\n")
+    }
+}
+
 /// A text of an item a search looks at (`Item::search_texts`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchText<'a> {

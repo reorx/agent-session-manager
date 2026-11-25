@@ -23,6 +23,7 @@ use crate::model::{
 use crate::search::Highlighted;
 use crate::search::Matcher;
 use crate::search::regex::{MatchRole, ToolLine};
+use crate::transcript::{TranscriptOptions, reading::Reader};
 
 /// Read the conversation of `view`, its hits of `matcher` marked.
 pub fn read_conversation(dir: &CodexDir, view: &HistoryView, matcher: Option<&Matcher>) -> Result<Conversation, Unreadable> {
@@ -40,6 +41,44 @@ pub fn read_conversation_scoped(
 /// The compact export of `view` (`transcript::read_transcript`'s format).
 pub fn read_transcript(dir: &CodexDir, view: &HistoryView) -> Result<TranscriptExport, Unreadable> {
     Ok(transcript_of(&view.thread, &read_all(dir, view)?))
+}
+
+/// The same numbered conversation as the details and search, with the CLI's reading options.
+pub fn read_transcript_with(dir: &CodexDir, view: &HistoryView, opts: &TranscriptOptions) -> anyhow::Result<TranscriptExport> {
+    if opts.is_full() {
+        return Ok(read_transcript(dir, view)?);
+    }
+    let assembled = assemble(&read_all(dir, view)?);
+    let mut reader = Reader::new(opts);
+    for entry in assembled.entries {
+        let card = match entry {
+            Entry::Card(card) => card,
+            Entry::Compact(ts) => {
+                reader.observe_time(ts);
+                continue;
+            }
+        };
+        reader.observe_time(card.last_ts);
+        if card.number.is_some() {
+            let media = card.attachments.iter().filter_map(|kind| match kind.as_str() {
+                "image" => Some("[Image omitted]"),
+                "document" => Some("[Document omitted]"),
+                _ => None,
+            }).collect();
+            reader.start(card.ts, card.prompt, media);
+        }
+        for step in card.steps {
+            match step.kind {
+                CardStepKind::Text(text) => reader.codex_text(text, false),
+                CardStepKind::Thinking(text) => reader.codex_text(text, true),
+                CardStepKind::Tool(tool) => reader.codex_tool(tool),
+            }
+        }
+        if !matches!(card.end, TurnEnd::NoReply) || card.reply.is_some() {
+            reader.codex_reply(card.reply.map(|(_, text)| text));
+        }
+    }
+    reader.export(&view.thread, assembled.skipped)
 }
 
 /// A range of numbered turns from the same sequence as the full export.

@@ -1111,20 +1111,14 @@ fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
     cmd
 }
 
-/// With Codex threads' text in the index (prompts and replies that have the queried words), `asm
-/// search` prints what it prints without them, in both engines and as JSON.
+/// The legacy Python-parity command remains Claude-only, even when Codex text is indexed.
 #[test]
-fn asm_search_answers_as_without_codex_threads_in_the_index() {
+fn asm_search_old_answers_as_without_codex_threads_in_the_index() {
     let h = Home::new();
     let with = h.sb.tmp.path().join("with/index.sqlite");
     let without = h.sb.tmp.path().join("without/index.sqlite");
     let none = h.sb.tmp.path().join("no-codex");
     for args in [
-        vec!["search", "parser", "--include-self", "-d", "0"],
-        vec!["search", "解析器", "-d", "0"],
-        vec!["search", "tests", "--in", "all", "-d", "0"],
-        vec!["search", "cargo", "--in", "tool", "-d", "0"],
-        vec!["search", "parser|answer", "--json", "-d", "0"],
         vec!["search-old", "parser"],
         vec!["search-old", "--index", "parser"],
     ] {

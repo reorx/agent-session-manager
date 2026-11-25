@@ -1653,9 +1653,9 @@ fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
     cmd
 }
 
-/// `asm` indexes Codex threads, and answers every query as without them (P4 changes its spec).
+/// Python-parity and usage commands still answer Claude-only, even with a mixed index.
 #[test]
-fn the_cli_answers_from_claude_s_sessions_only() {
+fn legacy_and_usage_commands_answer_from_claude_s_sessions_only() {
     let b = Both::new();
     let with = b.sb.tmp.path().join("with/index.sqlite");
     let without = b.sb.tmp.path().join("without/index.sqlite");
@@ -1665,10 +1665,6 @@ fn the_cli_answers_from_claude_s_sessions_only() {
         vec!["list", "alpha"],
         vec!["session-old", &S1[..8]],
         vec!["search-old", "parser"],
-        vec!["search", "parser", "--include-self", "--since", "2026-01-01"],
-        vec!["search", "parser", "--json", "--include-self", "--since", "2026-01-01"],
-        vec!["projects", "--json", "--include-self", "--since", "2026-01-01"],
-        vec!["session", S1, "--json"],
         vec!["cache", "--json", "--since", "2026-01-01"],
         vec!["cost"],
         vec!["stats"],

@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agent_session_core::claude::paths::{ClaudeDir, default_cli_db_path};
+use agent_session_core::codex::CodexDir;
 use agent_session_core::index::{Db, Indexer, Progress, ScanReport, is_busy};
 use agent_session_core::search::Highlighted;
 use anyhow::Result;
@@ -34,16 +35,18 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// (2026-11), and agents' shell tools commonly give up on a command after two minutes.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 const BUSY_NOTICE: &str = "index busy, results may miss the last few minutes";
-/// The sessions `asm` answers about: Claude's only until its spec covers Codex (plan
-/// `2026-11-23-codex-integration`, P4). Its index has the Codex threads all the same.
+/// Python parity and the commands still using the Claude-only contract.
 pub(crate) const CLI_PROVIDER: Option<agent_session_core::model::Provider> = Some(agent_session_core::model::Provider::Claude);
 
 #[derive(Parser)]
-#[command(name = "asm", version, about = "Index, list and search Claude Code sessions")]
+#[command(name = "asm", version, about = "Find and read Claude Code and Codex sessions")]
 struct Cli {
     /// Claude data directory (default: $CLAUDE_CONFIG_DIR or ~/.claude)
     #[arg(long, env = "ASM_CLAUDE_DIR", global = true)]
     claude_dir: Option<PathBuf>,
+    /// Codex home (default: $ASM_CODEX_DIR, $CODEX_HOME or ~/.codex)
+    #[arg(long, global = true, value_name = "DIR")]
+    codex_dir: Option<PathBuf>,
     /// SQLite index file (default: index-cli-multi.sqlite in ~/Library/Application Support/dev.reorx.AgentSessionManager,
     /// next to the app's index-multi.sqlite)
     #[arg(long, env = "ASM_DB", global = true)]
@@ -148,6 +151,7 @@ impl Palette {
 
 struct App {
     claude: ClaudeDir,
+    codex: CodexDir,
     db_path: PathBuf,
     pal: Palette,
     out: std::io::BufWriter<std::io::Stdout>,
@@ -161,12 +165,16 @@ fn main() -> ExitCode {
         None => ClaudeDir::from_env(),
     };
     let db_path = cli.db.clone().unwrap_or_else(default_cli_db_path);
-    let mut app = App { claude, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()) };
+    let mut codex = CodexDir::from_env();
+    if let Some(dir) = cli.codex_dir {
+        codex = codex.with_root(dir);
+    }
+    let mut app = App { claude, codex, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()) };
     let result = match cli.cmd {
         Cmd::Search(args) => app.find_sessions(args),
         Cmd::Session(args) => app.session_card(args),
         Cmd::Projects(args) => app.list_projects(args),
-        Cmd::Transcript(args) => transcript::run(args, &app.claude, &app.db_path, &mut app.out),
+        Cmd::Transcript(args) => app.read_transcript(args),
         Cmd::Index { rebuild } => app.index(rebuild),
         Cmd::List(args) => app.list(args),
         Cmd::SessionOld(args) => app.session_old(args),
@@ -183,7 +191,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         // invalid arguments found after parsing: exit 2, worded like clap's own
-        Err(e) if e.is::<agent::UsageError>() || e.is::<transcript::UsageError>() => {
+        Err(e) if e.is::<agent::UsageError>() => {
             eprintln!("error: {e}");
             ExitCode::from(2)
         }
@@ -228,10 +236,10 @@ impl App {
     }
 
     /// The indexer of Claude's sessions with their favorites in `favorites`, and of the Codex
-    /// threads of `ASM_CODEX_DIR` / `CODEX_HOME` / `~/.codex`.
+    /// threads of the configured Codex home.
     fn indexer_with_favorites(&self, favorites: PathBuf) -> Indexer {
         Indexer::new(self.claude.clone(), Some(ClaudeDir::new(favorites.join("claude"))))
-            .with_codex(agent_session_core::codex::CodexDir::from_env())
+            .with_codex(self.codex.clone())
             .with_codex_favorites(favorites)
     }
 

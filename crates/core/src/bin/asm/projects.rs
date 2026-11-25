@@ -3,25 +3,29 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::Path;
 use std::time::Instant;
 
 use agent_session_core::format::fmt_datetime;
-use agent_session_core::search::sessions::{SessionFilter, select_sessions};
+use agent_session_core::model::Provider;
+use agent_session_core::search::sessions::{SessionFilter, resolve_symlinks, select_sessions};
 use anyhow::Result;
 use clap::Args;
 use serde_json::{Value, json};
 
-use crate::agent::{RangeArgs, excluded_session, now_ms, plural, rfc3339};
+use crate::agent::{ProviderArgs, RangeArgs, now_ms, plural, rfc3339};
 use crate::App;
 
 #[derive(Args)]
 pub struct ProjectsArgs {
     #[command(flatten)]
+    source: ProviderArgs,
+    #[command(flatten)]
     range: RangeArgs,
     /// At most N projects; 0 for no limit
     #[arg(short = 'n', long, value_name = "N", default_value_t = 50)]
     limit: usize,
-    /// Count the session asm runs inside (CLAUDE_CODE_SESSION_ID) too
+    /// Count the active Claude and Codex sessions too
     #[arg(long)]
     include_self: bool,
     /// JSON output
@@ -37,6 +41,7 @@ struct Project {
     key: String,
     path: Option<String>,
     sessions: usize,
+    codex_sessions: usize,
     updated_at: i64,
 }
 
@@ -62,24 +67,36 @@ impl App {
     fn list_projects_inner(&mut self, args: &ProjectsArgs) -> Result<()> {
         let started = Instant::now();
         let range = args.range.resolve(now_ms(), None)?;
-        let excluded = excluded_session(args.include_self);
         let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
+        let scope = args.source.scope(&db)?;
+        let excluded = scope.excluded(args.include_self);
         let filter = SessionFilter {
-            provider: crate::CLI_PROVIDER,
+            provider: scope.provider,
             since_ms: range.since_ms,
             until_ms: range.until_ms,
             exclude: excluded.clone(),
             ..SessionFilter::default()
         };
         let mut by_key: BTreeMap<String, Project> = BTreeMap::new();
+        let mut real_paths = BTreeMap::new();
         for s in select_sessions(&db, &filter)? {
-            // grouped and keyed by Claude's directory name, as `project_key` is documented (cli.md)
-            let key = s.encoded_dir.clone().unwrap_or_else(|| s.project_key.clone());
-            let p = by_key.entry(key.clone()).or_insert_with(|| Project { key, path: None, sessions: 0, updated_at: i64::MIN });
+            let mut path = s.project_path;
+            let key = match (&path, scope.show_provider) {
+                (Some(project), true) if !project.is_empty() => {
+                    let real = real_paths.entry(project.clone()).or_insert_with(|| {
+                        resolve_symlinks(Path::new(project)).map_or_else(|| project.clone(), |p| p.to_string_lossy().into_owned())
+                    });
+                    path = Some(real.clone());
+                    real.clone()
+                }
+                _ => s.encoded_dir.unwrap_or(s.project_key),
+            };
+            let p = by_key.entry(key.clone()).or_insert_with(|| Project { key, path: None, sessions: 0, codex_sessions: 0, updated_at: i64::MIN });
             p.sessions += 1;
+            p.codex_sessions += usize::from(s.id.provider() == Provider::Codex);
             p.updated_at = p.updated_at.max(s.updated_at);
             if p.path.is_none() {
-                p.path = s.project_path.clone();
+                p.path = path;
             }
         }
         let mut projects: Vec<Project> = by_key.into_values().collect();
@@ -91,26 +108,31 @@ impl App {
         let shown = projects.len();
         let elapsed_ms = started.elapsed().as_millis();
         if args.json {
-            let meta = json!({
+            let mut meta = json!({
                 "command": "projects",
                 "range": range.json(),
-                "excluded_session": excluded,
+                "excluded_session": excluded.iter().find(|id| id.provider() == Provider::Claude),
                 "index_refresh": refresh.as_str(),
                 "elapsed_ms": elapsed_ms,
                 "total": total,
                 "shown": shown,
                 "truncated": shown < total,
             });
+            scope.json_meta(&mut meta, Some(&excluded));
             let results: Vec<Value> = projects
                 .iter()
                 .map(|p| {
-                    json!({
+                    let mut value = json!({
                         "project_path": p.path,
                         "project": p.name(),
                         "project_key": p.key,
                         "sessions": p.sessions,
                         "updated_at": rfc3339(p.updated_at),
-                    })
+                    });
+                    if scope.show_provider {
+                        value["sessions_by_provider"] = json!({ "claude": p.sessions - p.codex_sessions, "codex": p.codex_sessions });
+                    }
+                    value
                 })
                 .collect();
             return self.write_json(&json!({ "meta": meta, "results": results }));
@@ -123,7 +145,12 @@ impl App {
         let width = projects.iter().map(|p| p.sessions.to_string().len()).max().unwrap_or(0).max(3);
         for p in &projects {
             let noun = if p.sessions == 1 { "session" } else { "sessions" };
-            writeln!(self.out, "{}  {:>width$} {noun:<8}  {}", fmt_datetime(Some(p.updated_at)), p.sessions, p.shown_path())?;
+            let sources = if scope.show_provider {
+                format!("  (claude {}, codex {})", p.sessions - p.codex_sessions, p.codex_sessions)
+            } else {
+                String::new()
+            };
+            writeln!(self.out, "{}  {:>width$} {noun:<8}  {}{sources}", fmt_datetime(Some(p.updated_at)), p.sessions, p.shown_path())?;
         }
         if shown < total {
             writeln!(self.out, "showing {shown} of {total} projects, use -n for more")?;

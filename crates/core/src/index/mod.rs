@@ -1,7 +1,7 @@
 //! SQLite index.
 pub mod db;
 pub mod indexer;
-pub use codex::{CodexScanReport, CodexState};
+pub use codex::{CodexScanReport, CodexState, codex_transcript_candidates};
 pub use codex_history::HistoryScan;
 pub use codex_usage::UsageScan;
 pub use db::*;

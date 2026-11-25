@@ -13,10 +13,10 @@ use crate::claude::clean::clean_prompt;
 use crate::claude::discover::discover_all;
 use crate::claude::parse::{Content, parse_content, user_text};
 use crate::claude::paths::{ClaudeDir, expand_user};
-use crate::model::TranscriptExport;
+use crate::model::{SessionSummary, TranscriptExport};
 use crate::search::query::Query;
 
-mod reading;
+pub(crate) mod reading;
 
 /// What part of a transcript to export, and how (`asm transcript`'s reading options). The
 /// default is the full export of `read_transcript`.
@@ -107,6 +107,38 @@ pub fn resolve_transcript(claude: &ClaudeDir, favorites: Option<&ClaudeDir>, inp
         [] => bail!("no transcript matches '{input}' in {} (history-only sessions cannot be exported)", claude.projects_dir().display()),
         _ => bail!("ambiguous transcript ID '{input}'; use a full ID or file path:\n{}", hits.iter().map(|f| f.path.display().to_string()).collect::<Vec<_>>().join("\n")),
     }
+}
+
+/// Claude files matching a prefix, with their project for cross-source lookup errors.
+pub fn claude_transcript_candidates(claude: &ClaudeDir, favorites: &ClaudeDir, prefix: &str) -> Result<Vec<SessionSummary>> {
+    Ok(discover_all(claude, Some(favorites))?.sessions.into_iter()
+        .filter(|file| file.session_id.starts_with(prefix))
+        .map(|file| {
+            let mut row = SessionSummary::transcript(&file.session_id, &file.encoded_dir, &file.path);
+            row.project_path = first_cwd(&file.path).unwrap_or_default();
+            row.updated_at = file.mtime_ms;
+            row
+        }).collect())
+}
+
+fn first_cwd(path: &Path) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Location {
+        cwd: Option<String>,
+    }
+    let mut file = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    // Normally the first or second record. The encoded project remains as a fallback.
+    for _ in 0..32 {
+        line.clear();
+        if file.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if let Some(cwd) = serde_json::from_slice::<Location>(&line).ok().and_then(|r| r.cwd).filter(|cwd| !cwd.is_empty()) {
+            return Ok(Some(cwd));
+        }
+    }
+    Ok(None)
 }
 
 /// Cache metadata is an unstable internal format. Capture the complete JSON value first,

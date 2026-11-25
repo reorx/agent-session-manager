@@ -1,17 +1,25 @@
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use agent_session_core::claude::paths::ClaudeDir;
+use agent_session_core::claude::paths::{ClaudeDir, expand_user};
+use agent_session_core::codex::{conversation, rollout::transcript_header, snapshot};
+use agent_session_core::index::codex_transcript_candidates;
+use agent_session_core::model::{HistoryView, Provider, SessionSummary, TranscriptExport};
 use agent_session_core::search::query::Query;
-use agent_session_core::transcript::{TranscriptOptions, TurnRange, read_transcript_with, resolve_transcript};
-use anyhow::{Context, Result};
+use agent_session_core::transcript::{TranscriptOptions, TurnRange, claude_transcript_candidates, read_transcript_with, resolve_transcript};
+use anyhow::{Context, Result, bail};
 use clap::Args;
+
+use crate::App;
+use crate::agent::{ProviderArgs, resolve_id, usage};
 
 #[derive(Args)]
 pub struct ReaderArgs {
-    /// Transcript path, full Claude Code session ID, or unique ID prefix (put it before --grep)
+    /// Claude file, Codex rollout or snapshot path, raw session ID or unique prefix (before --grep)
     pub input: String,
+    #[command(flatten)]
+    source: ProviderArgs,
     /// Write to a new text file with XML-style tags (.txt) instead of stdout (never overwrite)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
@@ -40,23 +48,11 @@ pub struct ReaderArgs {
     pub tools: bool,
 }
 
-/// Invalid arguments found after parsing (exit 2).
-#[derive(Debug)]
-pub struct UsageError(pub String);
-
-impl std::fmt::Display for UsageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UsageError {}
-
 impl ReaderArgs {
     fn options(&self) -> Result<TranscriptOptions> {
         let grep = match self.grep.is_empty() {
             true => None,
-            false => Some(Query::parse(&self.grep, self.regex, false).map_err(|e| UsageError(e.to_string()))?),
+            false => Some(Query::parse(&self.grep, self.regex, false).map_err(usage)?),
         };
         Ok(TranscriptOptions {
             outline: self.outline,
@@ -69,30 +65,97 @@ impl ReaderArgs {
     }
 }
 
-pub fn run(args: ReaderArgs, claude: &ClaudeDir, db: &std::path::Path, out: &mut impl Write) -> Result<()> {
-    let opts = args.options()?;
-    for i in opts.grep.iter().flat_map(Query::regex_fallback) {
-        eprintln!("term {} is not a valid regular expression, matched as literal text", i + 1);
+impl App {
+    pub(crate) fn read_transcript(&mut self, args: ReaderArgs) -> Result<()> {
+        let opts = args.options()?;
+        for i in opts.grep.iter().flat_map(Query::regex_fallback) {
+            eprintln!("term {} is not a valid regular expression, matched as literal text", i + 1);
+        }
+        let favorites = agent_session_core::config::favorites_dir(&self.db_path)?;
+        let export = self.transcript_export(&args.input, args.source.provider(), &favorites, &opts)?;
+        if export.tool_hits_hidden > 0 {
+            let n = export.tool_hits_hidden;
+            let (turns, have) = if n == 1 { ("turn", "has") } else { ("turns", "have") };
+            eprintln!("note: {n} {turns} {have} hits only in tool calls; add --tools to read them");
+        }
+        if let Some(output) = args.output {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&output)
+                .with_context(|| format!("create {} (output must not already exist)", output.display()))?;
+            file.write_all(export.text.as_bytes())?;
+            file.flush()?;
+        } else {
+            self.out.write_all(export.text.as_bytes())?;
+            self.out.flush()?;
+        }
+        Ok(())
     }
-    let favorites = ClaudeDir::new(agent_session_core::config::favorites_dir(db)?.join("claude"));
-    let path = resolve_transcript(claude, Some(&favorites), &args.input)?;
-    let export = read_transcript_with(&path, &opts)?;
+
+    fn transcript_export(&self, input: &str, provider: Option<Provider>, favorites: &Path, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+        let path = expand_user(input);
+        if let Some(row) = snapshot::transcript_at(&path)? {
+            check_source(provider, Provider::Codex)?;
+            return self.codex_export(&row, opts);
+        }
+        if path.is_file() {
+            if let Some((form, meta)) = transcript_header(&path)? {
+                check_source(provider, Provider::Codex)?;
+                let id = meta.id.clone().filter(|s| !s.is_empty()).context("Codex rollout header has no thread ID")?;
+                let rows = codex_transcript_candidates(&self.codex, favorites, &id, Some((&path, form, meta)))?;
+                return self.codex_export(&resolve_id(&id, rows, true)?, opts);
+            }
+            check_source(provider, Provider::Claude)?;
+            return claude_export(&path, opts);
+        }
+        let claude_favorites = ClaudeDir::new(favorites.join("claude"));
+        if input.contains('/') || input.ends_with(".jsonl") {
+            bail!("transcript file not found: {}", path.display());
+        }
+        if input.is_empty() {
+            bail!("transcript ID must not be empty");
+        }
+        let mut rows = if provider != Some(Provider::Claude) {
+            codex_transcript_candidates(&self.codex, favorites, input, None)?
+        } else {
+            Vec::new()
+        };
+        if provider.is_none() && rows.is_empty() {
+            // The Claude-only ID lookup keeps its original errors and discovery order.
+            return claude_export(&resolve_transcript(&self.claude, Some(&claude_favorites), input)?, opts);
+        }
+        if provider != Some(Provider::Codex) {
+            rows.extend(claude_transcript_candidates(&self.claude, &claude_favorites, input)?);
+        }
+        let row = resolve_id(input, rows, true)?;
+        match row.id.provider() {
+            Provider::Claude => claude_export(row.file_path.as_deref().expect("Claude transcript path"), opts),
+            Provider::Codex => self.codex_export(&row, opts),
+        }
+    }
+
+    fn codex_export(&self, row: &SessionSummary, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+        let view = row.history_view().unwrap_or_else(|| {
+            let thread = row.codex.as_ref().expect("Codex metadata");
+            HistoryView { thread: row.id.native().to_string(), prefix: thread.history_prefix.clone(), gap: thread.history_gap.clone(), snapshot: None }
+        });
+        let export = conversation::read_transcript_with(&self.codex, &view, opts)?;
+        if export.skipped_lines > 0 {
+            eprintln!("warning: {} malformed history items in Codex thread {}", export.skipped_lines, row.id.native());
+        }
+        Ok(export)
+    }
+}
+
+fn check_source(requested: Option<Provider>, actual: Provider) -> Result<()> {
+    if let Some(requested) = requested.filter(|p| *p != actual) {
+        return Err(usage(format!("--provider {} conflicts with the {} transcript path", requested.as_str(), actual.as_str())));
+    }
+    Ok(())
+}
+
+fn claude_export(path: &Path, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+    let export = read_transcript_with(path, opts)?;
     if export.skipped_lines > 0 {
         eprintln!("warning: skipped {} malformed/incomplete JSONL records in {}", export.skipped_lines, path.display());
     }
-    if export.tool_hits_hidden > 0 {
-        let n = export.tool_hits_hidden;
-        let (turns, have) = if n == 1 { ("turn", "has") } else { ("turns", "have") };
-        eprintln!("note: {n} {turns} {have} hits only in tool calls; add --tools to read them");
-    }
-    if let Some(output) = args.output {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&output)
-            .with_context(|| format!("create {} (output must not already exist)", output.display()))?;
-        file.write_all(export.text.as_bytes())?;
-        file.flush()?;
-    } else {
-        out.write_all(export.text.as_bytes())?;
-        out.flush()?;
-    }
-    Ok(())
+    Ok(export)
 }

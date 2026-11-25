@@ -663,7 +663,7 @@ fn home_and_current_session_and_favorites_and_model_filters() {
     let tilde = ProjectMatcher::parse("~/Code", Path::new("/"), Path::new("/Users/me"));
     assert_eq!(selected(&w, &SessionFilter { projects: vec![tilde], ..Default::default() }), vec![SC, SB, SA]);
     let _ = home;
-    assert_eq!(selected(&w, &SessionFilter { exclude: Some(SessionId::claude(SB)), ..Default::default() }), vec![SC, SA]);
+    assert_eq!(selected(&w, &SessionFilter { exclude: vec![SessionId::claude(SB)], ..Default::default() }), vec![SC, SA]);
     w.db.conn().execute("UPDATE sessions SET favorite = 1 WHERE id = ?1", [SA]).unwrap();
     assert_eq!(selected(&w, &SessionFilter { favorites: true, ..Default::default() }), vec![SA]);
     assert_eq!(selected(&w, &SessionFilter { model: Some("opus-5-5".into()), ..Default::default() }).len(), 3);

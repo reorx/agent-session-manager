@@ -5,6 +5,7 @@
 //! database (`regex::scan_targets` scans them with Claude's transcripts).
 
 pub mod codex;
+mod codex_sessions;
 pub mod fts;
 mod prefilter;
 pub mod pyjson;

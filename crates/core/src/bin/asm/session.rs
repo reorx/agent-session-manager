@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::model_catalog::ModelCatalog;
-use agent_session_core::cost::primary_model;
+use agent_session_core::cost::session_model;
 use agent_session_core::format::{fmt_datetime, fmt_tokens, fmt_usd};
-use agent_session_core::model::{Reader, SessionSummary};
+use agent_session_core::model::{Provider, SessionSummary};
 use agent_session_core::pricing::context_window;
 use agent_session_core::search::sessions::{last_prompt, turn_count};
 use agent_session_core::session::{SessionKind, files_touched};
@@ -16,7 +16,7 @@ use anyhow::Result;
 use clap::Args;
 use serde_json::{Map, Value, json};
 
-use crate::agent::{LookupError, favorite_copy_only, json_prompt, plural, project_name, resume, resume_text, rfc3339, title, usage};
+use crate::agent::{ProviderArgs, SourceScope, favorite_copy_only, json_prompt, plural, project_name, resolve_id, rfc3339, session_cost_text, title, transcript_path, usage};
 use crate::App;
 
 /// Characters of a prompt in text output.
@@ -27,6 +27,8 @@ const NONE: &str = "—";
 
 #[derive(Args)]
 pub struct SessionArgs {
+    #[command(flatten)]
+    source: ProviderArgs,
     /// Full session ID or a unique prefix
     #[arg(value_name = "ID")]
     id: String,
@@ -63,33 +65,36 @@ impl App {
             return Err(usage("ID is empty"));
         }
         let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
-        let mut found = db.find_by_prefix_in(crate::CLI_PROVIDER, &args.id)?;
-        let s = match found.len() {
-            0 => return Err(LookupError::NotFound(args.id.clone()).into()),
-            1 => found.remove(0),
-            _ => {
-                found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-                return Err(LookupError::Ambiguous { prefix: args.id.clone(), candidates: found }.into());
-            }
-        };
-        let catalog = ModelCatalog::load(&self.claude);
+        let scope = args.source.scope(&db)?;
+        let s = resolve_id(&args.id, db.find_by_prefix_in(scope.provider, &args.id)?, scope.show_provider)?;
+        let codex = s.id.provider() == Provider::Codex;
         let card = Card {
             turns: turn_count(&db, &s.id)?,
             last_prompt: if s.history_only() { s.last_prompt.clone() } else { last_prompt(&db, &s.id)? },
-            window: s.context_model.as_deref().and_then(|m| context_window(&catalog, m)),
-            favorite_copy: favorite_copy_only(&s, &self.claude),
+            window: if codex { s.codex_context_window } else {
+                let catalog = ModelCatalog::load(&self.claude);
+                s.context_model.as_deref().and_then(|m| context_window(&catalog, m))
+            },
+            favorite_copy: if codex {
+                s.locator().snapshot().is_some() && s.history_view().is_some_and(|view| {
+                    !agent_session_core::codex::snapshot::original_exists(&self.codex, &view)
+                })
+            } else {
+                favorite_copy_only(&s, &self.claude)
+            },
         };
         match args.json {
             true => {
-                let meta = json!({ "command": "session", "query": args.id, "index_refresh": refresh.as_str(), "elapsed_ms": started.elapsed().as_millis() });
-                let session = self.card_json(&s, &card);
+                let mut meta = json!({ "command": "session", "query": args.id, "index_refresh": refresh.as_str(), "elapsed_ms": started.elapsed().as_millis() });
+                scope.json_meta(&mut meta, None);
+                let session = self.card_json(&s, &card, scope);
                 self.write_json(&json!({ "meta": meta, "session": session }))
             }
-            false => self.card_text(&s, &card),
+            false => self.card_text(&s, &card, scope),
         }
     }
 
-    fn card_text(&mut self, s: &SessionSummary, card: &Card) -> Result<()> {
+    fn card_text(&mut self, s: &SessionSummary, card: &Card, scope: SourceScope) -> Result<()> {
         let prompt = |p: Option<&str>| p.map(str::trim).filter(|p| !p.is_empty()).map_or(NONE.to_string(), |p| one_line(p, PROMPT_LEN));
         let or_none = |v: Option<&str>| v.filter(|v| !v.is_empty()).unwrap_or(NONE).to_string();
         let mut rows: Vec<(&str, String)> = vec![
@@ -112,32 +117,32 @@ impl App {
             ("models", models_text(s)),
             ("subagents", s.subagent_count.to_string()),
         ];
-        let transcript = match s.locator().record_file() {
-            None if s.locator().reader() == Reader::Unsupported => "none (this source cannot be read here yet)".into(),
+        let transcript = match transcript_path(s) {
             Some(path) => {
-                let size = s.file_size.map(|b| format!(" ({})", byte_size(b))).unwrap_or_default();
+                let size = transcript_bytes(s).map(|b| format!(" ({})", byte_size(b))).unwrap_or_default();
                 let copy = if card.favorite_copy { " (favorite copy)" } else { "" };
                 format!("{}{size}{copy}", path.display())
             }
-            _ => "none (history only)".into(),
+            None if s.history_view().is_some() => "Codex history database".into(),
+            None if let Some(why) = s.locator().unreadable() => format!("none ({})", why.reason()),
+            None => "none (history only)".into(),
         };
         rows.push(("transcript", transcript));
-        rows.push(("resume", resume_text(s, &self.claude)));
-        writeln!(self.out, "{}{}{}", self.pal.bold, s.id, self.pal.reset)?;
+        rows.push(("resume", self.resume_text(s)));
+        writeln!(self.out, "{}{}{}", self.pal.bold, scope.id_line(&s.id), self.pal.reset)?;
         for (label, value) in rows {
             writeln!(self.out, "  {:<14}{value}", format!("{label}:"))?;
         }
         Ok(())
     }
 
-    fn card_json(&self, s: &SessionSummary, card: &Card) -> Value {
+    fn card_json(&self, s: &SessionSummary, card: &Card, scope: SourceScope) -> Value {
         let mut tools = Map::new();
         for (name, n) in tools_by_use(s) {
             tools.insert(name.to_string(), n.into());
         }
-        let history = s.history_only();
-        json!({
-            "session_id": s.id,
+        let mut value = json!({
+            "session_id": s.id.native(),
             "title": title(s),
             "first_prompt": json_prompt(Some(&s.first_prompt)),
             "last_prompt": json_prompt(card.last_prompt.as_deref()),
@@ -155,23 +160,43 @@ impl App {
             "files": files_touched(s),
             "cost_usd": s.cost_usd,
             "recorded_cost_usd": s.total_cost_usd,
-            "tokens": {
-                "input": s.tokens_in,
-                "output": s.tokens_out,
-                "cache_read": s.tokens_cache_read,
-                "cache_write": s.tokens_cache_write,
-                "hit_rate": s.cache_hit_ratio(),
-            },
+            "tokens": tokens_json(s),
             "context": { "last": s.context_tokens, "peak": s.context_peak, "window": card.window },
-            "main_model": primary_model(&s.model_usage),
+            "main_model": session_model(s),
             "models": models(s),
             "subagents": s.subagent_count,
-            "transcript": s.locator().record_file().map(|p| p.display().to_string()),
-            "transcript_bytes": s.file_size.filter(|_| !history),
+            "transcript": transcript_path(s).map(|p| p.display().to_string()),
+            "transcript_bytes": transcript_bytes(s),
             "favorite_copy": card.favorite_copy,
-            "resume": resume(s, &self.claude).ok(),
-        })
+            "resume": self.resume(s).ok(),
+        });
+        scope.json_provider(&mut value, &s.id);
+        if s.id.provider() == Provider::Codex {
+            value["cost_coverage"] = json!(s.codex_usage.as_ref().map(|u| u.cost));
+            value["client_total_tokens"] = json!(s.codex.as_ref().and_then(|thread| thread.tokens_used));
+        }
+        value
     }
+}
+
+fn transcript_bytes(s: &SessionSummary) -> Option<u64> {
+    s.file_size.filter(|_| !s.history_only() && s.locator().snapshot().is_none())
+}
+
+fn tokens_json(s: &SessionSummary) -> Value {
+    let known = s.id.provider() == Provider::Claude || s.codex_usage.is_some();
+    let split = known && tokens_split(s);
+    json!({
+        "input": known.then(|| if split { s.tokens_in } else { s.input_tokens_total() }),
+        "output": known.then_some(s.tokens_out),
+        "cache_read": split.then_some(s.tokens_cache_read),
+        "cache_write": split.then_some(s.tokens_cache_write),
+        "hit_rate": split.then(|| s.cache_hit_ratio()).flatten(),
+    })
+}
+
+fn tokens_split(s: &SessionSummary) -> bool {
+    s.codex_usage.as_ref().is_none_or(|u| u.models.iter().all(|m| m.totals.unsplit == 0))
 }
 
 /// Calls per tool, most used first, then by name.
@@ -207,7 +232,7 @@ fn files_text(s: &SessionSummary) -> String {
 }
 
 fn cost_text(s: &SessionSummary) -> String {
-    let mut text = s.cost_usd.map_or(NONE.to_string(), fmt_usd);
+    let mut text = session_cost_text(s).unwrap_or_else(|| NONE.into());
     if let Some(recorded) = s.total_cost_usd {
         text.push_str(&format!(" (Claude Code recorded {})", fmt_usd(recorded)));
     }
@@ -217,6 +242,9 @@ fn cost_text(s: &SessionSummary) -> String {
 /// Cache reads over all input, per mille rounded down, as the app's detail panel.
 fn tokens_text(s: &SessionSummary) -> String {
     let total = s.input_tokens_total();
+    if !tokens_split(s) {
+        return format!("input total {} · out {} · cache split {}", fmt_tokens(total), fmt_tokens(s.tokens_out), NONE);
+    }
     if total == 0 && s.tokens_out == 0 {
         return NONE.into();
     }
@@ -261,7 +289,7 @@ fn models(s: &SessionSummary) -> Vec<String> {
 
 /// The main model first, marked, then the others.
 fn models_text(s: &SessionSummary) -> String {
-    let main = primary_model(&s.model_usage);
+    let main = session_model(s);
     let mut parts: Vec<String> = main.map(|m| format!("{m} (main)")).into_iter().collect();
     parts.extend(models(s).into_iter().filter(|m| Some(m.as_str()) != main));
     if parts.is_empty() { NONE.into() } else { parts.join(", ") }

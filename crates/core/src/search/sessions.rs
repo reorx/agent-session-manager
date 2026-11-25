@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use super::Highlighted;
 use super::query::{Query, TermMask, has_non_ascii_case, indexes};
 use crate::claude::clean::clean_prompt;
-use crate::cost::primary_model;
+use crate::codex::CodexDir;
 use crate::index::Db;
 use crate::model::{SessionId, SessionSummary, TextKind};
 use crate::pricing::normalize;
@@ -68,7 +68,7 @@ impl Kind {
         }
     }
 
-    fn from_text_kind(k: TextKind) -> Kind {
+    pub(super) fn from_text_kind(k: TextKind) -> Kind {
         match k {
             TextKind::Prompt => Kind::Prompt,
             TextKind::Reply => Kind::Reply,
@@ -277,7 +277,7 @@ fn is_directory(arg: &str) -> bool {
 
 /// The path with symlinks resolved as far as it exists: its longest existing ancestor is
 /// resolved and the rest appended, so that a deleted `/tmp/x` is still `/private/tmp/x`.
-fn resolve_symlinks(path: &Path) -> Option<PathBuf> {
+pub fn resolve_symlinks(path: &Path) -> Option<PathBuf> {
     path.ancestors().find_map(|ancestor| {
         let real = ancestor.canonicalize().ok()?;
         let rest = path.strip_prefix(ancestor).expect("an ancestor is a prefix");
@@ -311,11 +311,11 @@ pub struct SessionFilter {
     /// `[since_ms, until_ms)`.
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
-    /// Main model, `opus-5-5` or `claude-opus-5-5`.
+    /// Main model, e.g. `opus-5-5`, `claude-opus-5-5` or `gpt-5.5`.
     pub model: Option<String>,
     pub favorites: bool,
-    /// The current session, left out.
-    pub exclude: Option<SessionId>,
+    /// Current sessions, left out by their source and native ID.
+    pub exclude: Vec<SessionId>,
 }
 
 impl SessionFilter {
@@ -336,16 +336,20 @@ pub fn select_sessions(db: &Db, filter: &SessionFilter) -> Result<Vec<SessionSum
         order: crate::index::Order::UpdatedDesc,
         ..Default::default()
     })?;
-    let model = filter.model.as_deref().map(|m| {
+    let claude_model = filter.model.as_deref().map(|m| {
         let id = if m.starts_with("claude-") { m.to_string() } else { format!("claude-{m}") };
         normalize(&id).to_string()
     });
     let mut real: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut resolve = |p: &str| real.entry(p.to_string()).or_insert_with(|| resolve_symlinks(Path::new(p))).clone();
     sessions.retain(|s| {
+        let model = match s.id.provider() {
+            crate::model::Provider::Claude => claude_model.as_deref(),
+            crate::model::Provider::Codex => filter.model.as_deref().map(normalize),
+        };
         filter.in_range(s)
-            && filter.exclude.as_ref() != Some(&s.id)
-            && model.as_deref().is_none_or(|m| primary_model(&s.model_usage).is_some_and(|p| normalize(p) == m))
+            && !filter.exclude.contains(&s.id)
+            && model.is_none_or(|m| crate::cost::session_model(s).is_some_and(|p| normalize(p) == m))
             && (filter.projects.is_empty()
                 || filter.projects.iter().any(|p| p.matches(s.project_path.as_deref(), s.encoded_dir.as_deref().unwrap_or(&s.project_key), &mut resolve)))
     });
@@ -368,11 +372,13 @@ pub struct SearchOptions {
     pub prefilter: bool,
     /// Bytes of transcripts the scan holds in memory at once (see `scan::Budget`).
     pub read_budget: u64,
+    /// The history source for a scan of selected Codex threads.
+    pub codex: Option<CodexDir>,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        SearchOptions { snippets: 3, sort: SortBy::Recent, limit: 0, engine: None, prefilter: true, read_budget: READ_BUDGET }
+        SearchOptions { snippets: 3, sort: SortBy::Recent, limit: 0, engine: None, prefilter: true, read_budget: READ_BUDGET, codex: None }
     }
 }
 
@@ -460,7 +466,11 @@ pub fn last_prompt(db: &Db, session_id: &SessionId) -> Result<Option<String>> {
     let mut stmt = db.conn().prepare_cached("SELECT text FROM messages WHERE session_id = ?1 AND kind = 'prompt' AND text <> '' ORDER BY byte_offset DESC")?;
     let mut rows = stmt.query([session_id.row_key()])?;
     while let Some(row) = rows.next()? {
-        let text = clean_prompt(&row.get::<_, String>(0)?);
+        let raw: String = row.get(0)?;
+        let text = match session_id.provider() {
+            crate::model::Provider::Claude => clean_prompt(&raw),
+            crate::model::Provider::Codex => raw,
+        };
         if !text.is_empty() {
             return Ok(Some(text));
         }
@@ -482,7 +492,13 @@ pub fn search(db: &Db, sessions: &[SessionSummary], query: &Query, kinds: &KindS
         }
         Engine::Scan => {
             // the snippets come with the reading, for every session found
-            let (mut results, stats) = super::scan::search_scan(sessions, query, kinds, opts);
+            let (mut results, mut stats) = super::scan::search_scan(sessions, query, kinds, opts);
+            if let Some(dir) = &opts.codex {
+                let (codex, read, skipped) = super::codex_sessions::scan(db, dir, sessions, query, kinds, opts.snippets);
+                stats.codex_threads = read;
+                stats.skipped_codex_threads = skipped;
+                results.extend(codex);
+            }
             results.sort_by(|a, b| opts.sort.order(a, b));
             let total = results.len();
             results.truncate(shown(opts.limit, total));

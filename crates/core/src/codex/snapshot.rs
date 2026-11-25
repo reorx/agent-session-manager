@@ -286,9 +286,37 @@ pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
 pub(crate) fn manifest(path: &Path, id: &str) -> Result<Manifest> {
     let file = path.join(MANIFEST);
     let manifest: Manifest = serde_json::from_reader(BufReader::new(File::open(&file).with_context(|| format!("open {}", file.display()))?))?;
-    ensure!(manifest.version == VERSION, "unsupported Codex favorite version {}", manifest.version);
-    ensure!(manifest.summary.id == SessionId::codex(id) && manifest.view.thread == id && manifest.view.snapshot.is_none(), "Codex favorite identity does not match {id}");
+    validate_manifest(&manifest, id)?;
     Ok(manifest)
+}
+
+fn validate_manifest(manifest: &Manifest, id: &str) -> Result<()> {
+    ensure!(manifest.version == VERSION, "unsupported Codex favorite version {}", manifest.version);
+    ensure!(!id.is_empty() && manifest.summary.id == SessionId::codex(id) && manifest.view.thread == id && manifest.view.snapshot.is_none(), "Codex favorite identity does not match {id}");
+    Ok(())
+}
+
+/// A published package or one of its public files, recognized by its manifest.
+pub fn transcript_at(path: &Path) -> Result<Option<SessionSummary>> {
+    let package = if path.is_dir() {
+        path
+    } else if path.is_file() && matches!(path.file_name().and_then(|n| n.to_str()), Some(MANIFEST | CONVERSATION | "rollout.jsonl" | "rollout.jsonl.zst")) {
+        path.parent().unwrap_or(Path::new(""))
+    } else {
+        return Ok(None);
+    };
+    let file = package.join(MANIFEST);
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(None) };
+    if !super::rollout::members(content).is_some_and(|m| ["summary", "view", "generation"].iter().all(|key| m.contains_key(*key))) {
+        return Ok(None);
+    }
+    let manifest: Manifest = serde_json::from_str(content).with_context(|| format!("read {}", file.display()))?;
+    validate_manifest(&manifest, &manifest.view.thread)?;
+    Ok(Some(manifest.into_row(package.to_path_buf())))
 }
 
 /// Only a complete package of this identity is safe to keep instead of migrating the source.

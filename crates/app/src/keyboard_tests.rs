@@ -1650,8 +1650,10 @@ fn a_reload_in_usage_defers_the_search_until_sessions_is_shown(cx: &mut TestAppC
     let base = h.app.read_with(cx, |app, _| app.scans_done);
     append_response(&h._dir.path().join("claude"), S1, "msg_search", "claude-opus-5", now_ms());
     h.app.update(cx, |app, cx| app.rescan(false, cx));
-    wait_until(cx, &h, "the scan and its reload", |app, _| app.scans_done > base && !app.scan_in_flight);
-    cx.run_until_parked();
+    // ScanDone precedes the Loaded event that marks the search stale.
+    wait_until(cx, &h, "the scan and its reload", |app, _| {
+        app.scans_done > base && app.search_stale == Some(crate::StaleSearch::Refresh)
+    });
     assert_eq!(h.app.read_with(cx, |app, _| app.search_seq), seq, "no search while Usage is shown");
 
     press(cx, &h, "ctrl-1");

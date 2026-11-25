@@ -74,7 +74,7 @@ impl App {
                 1 => found,
                 _ => {
                     found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-                    return Err(LookupError::Ambiguous { prefix: id.clone(), candidates: found }.into());
+                    return Err(LookupError::Ambiguous { prefix: id.clone(), candidates: found, show_provider: false }.into());
                 }
             }
         } else {
@@ -82,7 +82,7 @@ impl App {
             select_sessions(&db, &SessionFilter {
                 provider: crate::CLI_PROVIDER,
                 projects: a.projects.iter().map(|p| ProjectMatcher::parse(p, &cwd, &home_dir())).collect(),
-                exclude: excluded.clone(), ..Default::default()
+                exclude: excluded.iter().cloned().collect(), ..Default::default()
             })?
         };
         let model = a.model.as_deref().map(|m| normalize(m).to_string());

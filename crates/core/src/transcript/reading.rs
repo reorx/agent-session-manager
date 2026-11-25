@@ -61,18 +61,8 @@ pub(super) fn read(path: &Path, opts: &TranscriptOptions) -> Result<TranscriptEx
             Err(_) => skipped_lines += 1,
         }
     }
-    reader.finish();
-    let total = reader.total;
-    if let Some(range) = opts.turns {
-        let past = if range.first > total { Some(range.first) } else { range.last.filter(|last| *last > total) };
-        if let Some(turn) = past {
-            bail!("turn {turn} is beyond the last turn ({total})");
-        }
-    }
     let id = path.file_stem().unwrap_or_default().to_string_lossy();
-    let tool_hits_hidden = reader.tool_hits_hidden;
-    let text = if opts.outline { reader.outline(&id) } else { reader.xml(&id) };
-    Ok(TranscriptExport { text, skipped_lines, tool_hits_hidden })
+    reader.export(&id, skipped_lines)
 }
 
 /// A tool call's result.
@@ -275,7 +265,7 @@ impl Kept {
     }
 }
 
-struct Reader<'o> {
+pub(crate) struct Reader<'o> {
     opts: &'o TranscriptOptions,
     total: u32,
     turn: Option<Turn>,
@@ -288,14 +278,12 @@ struct Reader<'o> {
 }
 
 impl<'o> Reader<'o> {
-    fn new(opts: &'o TranscriptOptions) -> Self {
+    pub(crate) fn new(opts: &'o TranscriptOptions) -> Self {
         Reader { opts, total: 0, turn: None, names: HashMap::new(), first_ts: None, last_ts: None, kept: Kept::default(), tool_hits_hidden: 0 }
     }
 
     fn record(&mut self, r: &Record, filter: &mut RecordFilter) {
-        if let Some(ts) = r.timestamp.as_deref().and_then(parse_ts) {
-            self.last_ts = Some(self.last_ts.map_or(ts, |last| last.max(ts)));
-        }
+        self.observe_time(r.timestamp.as_deref().and_then(parse_ts));
         let content = r.content();
         let user_input = r.is_user_input(content.as_ref());
         // every record takes its uuid, so the turns are numbered like the index's
@@ -402,7 +390,42 @@ impl<'o> Reader<'o> {
         }
     }
 
-    fn start(&mut self, ts: Option<i64>, prompt: String, media: Vec<&'static str>) {
+    pub(crate) fn observe_time(&mut self, ts: Option<i64>) {
+        self.last_ts = self.last_ts.max(ts);
+    }
+
+    pub(crate) fn codex_text(&mut self, text: String, thinking: bool) {
+        let Some(turn) = &mut self.turn else { return };
+        turn.answered = true;
+        turn.parts.push(if thinking { Part::Thinking(text) } else { Part::Agent(text) });
+    }
+
+    pub(crate) fn codex_tool(&mut self, tool: crate::codex::items::Tool) {
+        let Some(turn) = &mut self.turn else { return };
+        turn.answered = true;
+        *turn.tool_counts.entry(tool.name.clone()).or_default() += 1;
+        if self.opts.tools || self.opts.grep.is_some() {
+            let input = tool.input_text();
+            let output = tool.output.map(|text| Output { text, error: tool.failed });
+            let part = Part::Tool { name: tool.name, input: (!input.is_empty()).then_some(input), output };
+            if self.opts.tools {
+                turn.parts.push(part);
+            } else if let Some(query) = &self.opts.grep {
+                turn.tool_hit_hidden |= part.has_hit(query);
+            }
+        }
+    }
+
+    pub(crate) fn codex_reply(&mut self, reply: Option<String>) {
+        let Some(turn) = &mut self.turn else { return };
+        turn.final_reply = reply.is_some();
+        if let Some(text) = reply {
+            turn.answered = true;
+            turn.parts.push(Part::Agent(text));
+        }
+    }
+
+    pub(crate) fn start(&mut self, ts: Option<i64>, prompt: String, media: Vec<&'static str>) {
         self.finish();
         self.total += 1;
         if self.total == 1 {
@@ -420,6 +443,20 @@ impl<'o> Reader<'o> {
             final_reply: false,
             tool_hit_hidden: false,
         });
+    }
+
+    pub(crate) fn export(mut self, id: &str, skipped_lines: usize) -> Result<TranscriptExport> {
+        self.finish();
+        let total = self.total;
+        if let Some(range) = self.opts.turns {
+            let past = if range.first > total { Some(range.first) } else { range.last.filter(|last| *last > total) };
+            if let Some(turn) = past {
+                bail!("turn {turn} is beyond the last turn ({total})");
+            }
+        }
+        let tool_hits_hidden = self.tool_hits_hidden;
+        let text = if self.opts.outline { self.outline(id) } else { self.xml(id) };
+        Ok(TranscriptExport { text, skipped_lines, tool_hits_hidden })
     }
 
     /// Keep the current turn, hold it as possible context, or drop it.

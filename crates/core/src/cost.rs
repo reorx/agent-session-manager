@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{CodexCall, CodexModelUsage, CodexSessionCost, CostCoverage, ModelUsage, Tokens};
+use crate::model::{CodexCall, CodexModelUsage, CodexSessionCost, CostCoverage, ModelUsage, Provider, SessionSummary, Tokens};
 use crate::pricing::{CodexCostLines, CostLines, PromptTier, openai_price, price, price_codex_as_claude, price_openai_tokens, price_tokens};
 
 /// A model of the session other than the main one, priced as it ran.
@@ -195,4 +195,14 @@ pub fn compare_codex(calls: &[CodexCall], target: &str) -> Option<CodexCompariso
         actual: session.cost,
         predicted,
     })
+}
+
+/// The model shown for a session, using the best available facts for its provider.
+pub fn session_model(s: &SessionSummary) -> Option<&str> {
+    match s.id.provider() {
+        Provider::Claude => primary_model(&s.model_usage),
+        Provider::Codex => s.codex_usage.as_deref().and_then(CodexSessionCost::display_model)
+            .and_then(|model| model.model.as_deref())
+            .or_else(|| s.models.iter().next().map(String::as_str)),
+    }
 }

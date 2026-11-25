@@ -41,6 +41,12 @@ impl CodexDir {
         CodexDir { root, home, sqlite_home_env: var("CODEX_SQLITE_HOME") }
     }
 
+    /// Override the home while keeping the database-directory environment.
+    pub fn with_root(mut self, root: PathBuf) -> Self {
+        self.root = root;
+        self
+    }
+
     /// The same directory, for a user whose home is `home`.
     pub fn with_home(mut self, home: &Path) -> Self {
         self.home = home.to_path_buf();

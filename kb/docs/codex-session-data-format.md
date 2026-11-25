@@ -15,7 +15,7 @@ P1 接入线程发现和恢复。P2 的 core 从历史库读对话、建消息�
 
 ## 1. 数据源
 
-Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from_env`）。数据库目录另算：根下 `config.toml` 的 `sqlite_home`（`~` 展开，相对路径按根）> `CODEX_SQLITE_HOME` > 根。实测两者同时设时配置文件优先；设了 `CODEX_SQLITE_HOME` 后 Codex 不再读根里的旧库，而是在新目录建库、从 rollout 回填线程，所以「库在哪」只按这个优先级找，不要因为根里也有库就去读它。
+Codex 根：`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`（`codex::CodexDir::from_env`）。CLI 的全局 `--codex-dir DIR` 优先于环境变量。数据库目录另算：根下 `config.toml` 的 `sqlite_home`（`~` 展开，相对路径按根）> `CODEX_SQLITE_HOME` > 根。实测两者同时设时配置文件优先；设了 `CODEX_SQLITE_HOME` 后 Codex 不再读根里的旧库，而是在新目录建库、从 rollout 回填线程，所以「库在哪」只按这个优先级找，不要因为根里也有库就去读它。
 
 | 位置 | 内容 | ASM 怎么用 |
 |---|---|---|
@@ -360,6 +360,12 @@ app 和 `asm` 的索引共用这份账本。`meta.observed` 记有几次扫描�
 热缓存是 4 个查询各自的中位数的范围；第一次读是新的 APFS 克隆上（系统按文件缓存页，克隆的页不在缓存里；读索引行时索引也换成克隆），读索引行是 3 个查询的中位数，其余是 `解析器`。「首个结果」是扫描交出第一批结果的时刻，之后还有 app 的事件通道和一帧绘制，没有量。
 
 读历史库时按类型过滤省不了多少读：`item_type` 存在 `item_json` 之后，要读到这一列 SQLite 就得顺着大条目的溢出页链走（链不连续，指针图猜不中），全表按类型过滤时 SQLite 要读 9.1 万页（375 MB），系统预读再放大到 600 MB 上下。它省的是解析和匹配：热缓存下不带 Tools 只要带 Tools 的一半时间。所以不带 Tools 改读索引的行。带 Tools 第一次读仍要 1 s 左右，留到 P4 的性能验收。
+
+### 8.4 CLI 按会话搜索与读取
+
+`asm search` 在两种来源的候选会话上使用同一套 TERM、计数、片段排序和限额。Codex 的文字由 §8.1 的消息行提供。走扫描时，`search/codex_sessions.rs` 复用 §8.2 的索引校验和历史库分页，并按 CLI 的规则把工具字段合成一个输入项，输出算另一项。收藏从快照读历史条目。搜索片段的回合号按读序中已出现的 `userMessage` 计算，压缩或自动续跑不会另编号。
+
+`asm transcript` 直接查状态库、历史库、rollout 首行与收藏目录定位线程。传入明文或 zstd rollout 时取首行 ID。传入快照时按 manifest 确认身份，目录改名后也能读。全文继续用原导出格式，阅读选项把原有回合卡里的条目交给 Claude 共用的格式化器。工具输入的格式也与 CLI 搜索共用。
 
 ## 9. 收藏快照
 

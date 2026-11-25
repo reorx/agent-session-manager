@@ -53,6 +53,21 @@ pub fn read_session_meta(path: &Path, form: RolloutForm) -> Result<Option<Sessio
     Ok(parse_session_meta(&line))
 }
 
+/// Recognize a direct rollout by its header, also when the caller renamed the file.
+pub fn transcript_header(path: &Path) -> Result<Option<(RolloutForm, SessionMeta)>> {
+    let mut file = BufReader::new(std::fs::File::open(path)?);
+    let form = if file.fill_buf()?.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        RolloutForm::Compressed
+    } else {
+        RolloutForm::Plain
+    };
+    let line = match form {
+        RolloutForm::Plain => first_line(file)?,
+        RolloutForm::Compressed => first_line(zstd::stream::read::Decoder::with_buffer(file)?)?,
+    };
+    Ok(parse_session_meta(&line).map(|meta| (form, meta)))
+}
+
 fn first_line(reader: impl Read) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     BufReader::new(reader.take(FIRST_LINE_CAP)).read_until(b'\n', &mut line)?;

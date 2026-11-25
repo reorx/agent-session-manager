@@ -29,7 +29,7 @@
 //!   first and last prompt and changed files are its conversation's once it was read. A fork's
 //!   view (its ancestors' parts, `history_prefix`) is worked out here with the other relations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -542,6 +542,94 @@ fn read_state_db(db_dir: &Path) -> Result<StateRead> {
     let path = store::find_db(db_dir, "state").ok_or_else(|| anyhow!("no state database in {}", db_dir.display()))?;
     let conn = store::open(&path)?;
     store::read_state(&conn)?.ok_or_else(|| anyhow!("{} has no threads table", path.display()))
+}
+
+/// Resolve a native ID/prefix using the Codex home and published favorites, without an ASM
+/// index or ledger. An explicitly supplied rollout can live outside that home.
+pub fn codex_transcript_candidates(
+    dir: &CodexDir, favorites: &Path, prefix: &str, rollout: Option<(&Path, RolloutForm, SessionMeta)>,
+) -> Result<Vec<SessionSummary>> {
+    let mut matches = HashMap::new();
+    for (id, path) in snapshot::discover(favorites)? {
+        if id.starts_with(prefix) {
+            let row = match snapshot::manifest(&path, &id) {
+                Ok(manifest) => manifest.into_row(path),
+                // Keep the identity for ambiguity checks. The reader will report the
+                // damaged package if this candidate is selected.
+                Err(_) => SessionSummary::codex(&id, None, CodexThread {
+                    snapshot: Some(crate::model::SnapshotRef { path, generation: String::new() }),
+                    ..Default::default()
+                }),
+            };
+            matches.insert(id, row);
+        }
+    }
+    if matches.contains_key(prefix) {
+        return Ok(matches.into_values().collect());
+    }
+    if !dir.root().is_dir() && !dir.db_dir().0.is_dir() && rollout.is_none() {
+        return Ok(matches.into_values().collect());
+    }
+    let history = HistoryDb::open(dir).ok().flatten();
+    let inputs = Inputs {
+        dir,
+        prompts: read_history(&dir.history_file()).ok().flatten(),
+        names: read_session_index(&dir.session_index_file()).ok().flatten(),
+        known: HashMap::new(),
+        history_db: codex_history::threads(history.as_ref()),
+        files: RolloutFiles::find(dir),
+        stored: &HashMap::new(),
+        ledger: &HashMap::new(),
+    };
+    let db_dir = dir.db_dir().0;
+    let state = read_state_db(&db_dir).unwrap_or_default();
+    let by_id: HashMap<&str, &StateThread> = state.threads.iter().map(|t| (t.id.as_str(), t)).collect();
+    let parents: HashMap<&str, &str> = state.edges.iter().map(|(parent, child)| (child.as_str(), parent.as_str())).collect();
+    let ids: BTreeSet<&str> = by_id.keys().copied()
+        .chain(inputs.files.ids())
+        .chain(inputs.prompts.iter().flat_map(|p| p.keys().map(String::as_str)))
+        .chain(inputs.history_db.iter().flat_map(|p| p.iter().map(String::as_str)))
+        .chain(rollout.is_some().then_some(prefix))
+        .filter(|id| id.starts_with(prefix)).collect();
+    let exact = ids.contains(prefix);
+    let mut pending: Vec<String> = ids.into_iter()
+        .filter(|id| !exact || *id == prefix).map(str::to_string).collect();
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rollout = rollout;
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let direct = if id == prefix { rollout.take() } else { None };
+        let t = by_id.get(id.as_str());
+        let row = if let Some((path, form, meta)) = direct {
+            rollout_row(&id, path.to_path_buf(), form, meta, &inputs)
+        } else if let Some(t) = t {
+            let found = inputs.files.locate(&id, t.rollout_path.as_deref().map(Path::new));
+            let meta = meta_for(t, found.as_ref(), inputs.stored).map(|(meta, _)| meta).unwrap_or_default();
+            state_row(t, found, meta, &state, &parents, &inputs)
+        } else if let Some((path, form)) = inputs.files.get(&id) {
+            let meta = read_session_meta(&path, form).ok().flatten().unwrap_or_default();
+            rollout_row(&id, path, form, meta, &inputs)
+        } else {
+            let prompts = inputs.prompts.as_ref().and_then(|p| p.get(&id));
+            let in_history = inputs.in_history_db(&id);
+            if prompts.is_none() && !in_history {
+                continue;
+            }
+            history_row(&id, prompts.map(Vec::as_slice).unwrap_or_default(), None, in_history)
+        };
+        if let Some(parent) = row.codex.as_ref().and_then(|thread| thread.forked_from.as_ref()) {
+            pending.push(parent.clone());
+        }
+        rows.push(row);
+    }
+    relate(&mut rows, &inputs);
+    for row in rows.into_iter().filter(|s| s.id.native().starts_with(prefix)) {
+        matches.entry(row.id.native().to_string()).or_insert(row);
+    }
+    Ok(matches.into_values().collect())
 }
 
 /// The rows of the state database's threads, then of the threads only `history.jsonl` has.

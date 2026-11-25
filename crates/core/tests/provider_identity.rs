@@ -517,9 +517,7 @@ fn asm_on(sb: &Sandbox) -> assert_cmd::Command {
     cmd
 }
 
-/// R8: the CLI as it is run. Since Codex P1 `asm` answers about Claude's sessions only (its spec
-/// covers Codex in P4): a command naming the shared id takes Claude's session, never the twin,
-/// and the twin is neither listed nor searched.
+/// R8: find commands distinguish the indexed twin, and Claude-only commands take Claude's row.
 #[test]
 fn the_cli_never_takes_the_twin_for_claude_s_session() {
     let sb = sandbox();
@@ -530,9 +528,16 @@ fn the_cli_never_takes_the_twin_for_claude_s_session() {
     drop(db);
     let twin_key = codex.row_key();
 
-    // `asm` answers about Claude's sessions only until its spec covers Codex (Codex P1): the id
-    // is Claude's session's, never ambiguous with the twin
-    for args in [vec!["session", S1], vec!["session", &S1[..8]], vec!["cache", S1], vec!["session", S1, "--no-scan"]] {
+    let mixed = asm_on(&sb).args(["session", S1, "--json", "--no-scan"]).output().unwrap();
+    assert_eq!(mixed.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "ambiguous");
+    let candidates = error["error"]["candidates"].as_array().unwrap();
+    for provider in ["claude", "codex"] {
+        assert!(candidates.iter().any(|s| s["session_id"] == S1 && s["provider"] == provider));
+    }
+
+    for args in [vec!["session", S1, "--provider", "claude"], vec!["session", &S1[..8], "--provider", "claude"], vec!["cache", S1]] {
         let out = asm_on(&sb).args(&args).output().unwrap();
         let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success(), "{args:?}: {err}");
@@ -543,12 +548,12 @@ fn the_cli_never_takes_the_twin_for_claude_s_session() {
     let text = String::from_utf8_lossy(&old.stdout);
     assert!(old.status.success() && text.contains(&format!("  {S1}  ")) && !text.contains(&*twin_key), "{text}");
 
-    // what the twin indexed is not searched
-    let out = asm_on(&sb).args(["search", "zebracorn", "--json", "--include-self"]).output().unwrap();
+    // Selecting Claude excludes text that belongs to Codex's twin.
+    let out = asm_on(&sb).args(["search", "zebracorn", "--provider", "claude", "--json", "--include-self"]).output().unwrap();
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["results"].as_array().unwrap_or_else(|| panic!("{json}")).len(), 0, "{json}");
 
-    // the transcript command reads Claude's files only (its own contract)
+    // The index-free transcript reader sees only Claude's actual record in this fixture.
     let out = asm_on(&sb).args(["transcript", S1]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && !text.contains(ROLLOUT_MARKER), "{text}");

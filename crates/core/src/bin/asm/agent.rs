@@ -4,15 +4,15 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use agent_session_core::search::sessions::ProjectMatcher;
-
 use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::favorites::original_exists;
 use agent_session_core::format::fmt_datetime;
-use agent_session_core::model::{Reader, Resumable, SessionId, SessionSummary};
+use agent_session_core::index::Db;
+use agent_session_core::model::{Provider, Reader, Resumable, SessionId, SessionSummary};
 use agent_session_core::search::Highlighted;
-use agent_session_core::session::resume_command;
+use agent_session_core::search::sessions::ProjectMatcher;
+use agent_session_core::session::{codex_resume_command, resume_command};
 use anyhow::Result;
 use chrono::{Local, NaiveDate, SecondsFormat, TimeZone};
 use clap::Args;
@@ -162,6 +162,64 @@ pub fn excluded_session(include_self: bool) -> Option<SessionId> {
     (!include_self).then(|| SessionId::claude(id))
 }
 
+#[derive(Args)]
+pub struct ProviderArgs {
+    /// Only sessions from this source
+    #[arg(long, value_parser = ["claude", "codex"])]
+    provider: Option<String>,
+}
+
+impl ProviderArgs {
+    pub fn provider(&self) -> Option<Provider> {
+        self.provider.as_deref().and_then(Provider::parse)
+    }
+
+    pub fn scope(&self, db: &Db) -> Result<SourceScope> {
+        let provider = self.provider();
+        let show_provider = provider.is_some() || db.has_sessions_for(Provider::Codex)?;
+        Ok(SourceScope { provider, show_provider })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SourceScope {
+    pub provider: Option<Provider>,
+    pub show_provider: bool,
+}
+
+impl SourceScope {
+    pub fn excluded(self, include_self: bool) -> Vec<SessionId> {
+        let claude = excluded_session(include_self);
+        let codex = (!include_self).then(|| std::env::var("CODEX_THREAD_ID").ok()).flatten()
+            .filter(|id| !id.trim().is_empty()).map(SessionId::codex);
+        claude.into_iter().chain(codex)
+            .filter(|id| self.provider.is_none_or(|p| p == id.provider())).collect()
+    }
+
+    pub fn json_meta(self, meta: &mut Value, excluded: Option<&[SessionId]>) {
+        if !self.show_provider {
+            return;
+        }
+        meta["provider"] = json!(self.provider.map(Provider::as_str));
+        if let Some(ids) = excluded {
+            meta["excluded_sessions"] = json!(ids.iter().map(|id| {
+                json!({ "provider": id.provider().as_str(), "session_id": id.native() })
+            }).collect::<Vec<_>>());
+        }
+    }
+
+    pub fn json_provider(self, value: &mut Value, id: &SessionId) {
+        if self.show_provider {
+            value["provider"] = json!(id.provider().as_str());
+        }
+    }
+
+    pub fn id_line(self, id: &SessionId) -> String {
+        let native = id.native();
+        if self.show_provider { format!("{native} · {}", id.provider().as_str()) } else { native.to_string() }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sessions
 
@@ -192,7 +250,7 @@ pub fn favorite_copy_only(s: &SessionSummary, claude: &ClaudeDir) -> bool {
 }
 
 /// The command that resumes the session in Claude Code, or why there is none.
-pub fn resume(s: &SessionSummary, claude: &ClaudeDir) -> Result<String, &'static str> {
+fn claude_resume(s: &SessionSummary, claude: &ClaudeDir) -> Result<String, &'static str> {
     match s.locator().reader() {
         Reader::Unsupported => return Err("not supported for this source yet"),
         _ if s.locator().resumable() == Resumable::No => return Err("history only"),
@@ -206,11 +264,27 @@ pub fn resume(s: &SessionSummary, claude: &ClaudeDir) -> Result<String, &'static
     resume_command(&s.id, dir, exists).ok_or("no plain session id")
 }
 
-/// `resume: …` in text output.
-pub fn resume_text(s: &SessionSummary, claude: &ClaudeDir) -> String {
-    match resume(s, claude) {
-        Ok(cmd) => cmd,
-        Err(why) => format!("none ({why})"),
+impl App {
+    pub fn resume(&self, s: &SessionSummary) -> Result<String, String> {
+        match s.id.provider() {
+            Provider::Claude => claude_resume(s, &self.claude).map_err(str::to_string),
+            Provider::Codex => {
+                let exists = s.cwd.as_deref().is_some_and(|p| Path::new(p).is_dir());
+                codex_resume_command(s, exists, &self.codex).map_err(|why| why.reason())
+            }
+        }
+    }
+
+    pub fn resume_text(&self, s: &SessionSummary) -> String {
+        self.resume(s).unwrap_or_else(|why| format!("none ({why})"))
+    }
+}
+
+pub fn transcript_path(s: &SessionSummary) -> Option<&Path> {
+    let locator = s.locator();
+    match s.id.provider() {
+        Provider::Claude => locator.record_file(),
+        Provider::Codex => locator.reveal_path(),
     }
 }
 
@@ -247,7 +321,31 @@ pub fn marked(h: &Highlighted, pal: &Palette) -> String {
 pub enum LookupError {
     NotFound(String),
     /// Most recently updated first.
-    Ambiguous { prefix: String, candidates: Vec<SessionSummary> },
+    Ambiguous { prefix: String, candidates: Vec<SessionSummary>, show_provider: bool },
+}
+
+/// Resolve native IDs from either index or direct discovery after narrowing by source.
+pub fn resolve_id(prefix: &str, mut candidates: Vec<SessionSummary>, show_provider: bool) -> Result<SessionSummary> {
+    if show_provider && candidates.iter().any(|s| s.id.native() == prefix) {
+        candidates.retain(|s| s.id.native() == prefix);
+    }
+    match candidates.len() {
+        0 => Err(LookupError::NotFound(prefix.into()).into()),
+        1 => Ok(candidates.remove(0)),
+        _ => {
+            candidates.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id))
+                .then_with(|| project_dir(a).cmp(&project_dir(b))));
+            Err(LookupError::Ambiguous { prefix: prefix.into(), candidates, show_provider }.into())
+        }
+    }
+}
+
+/// A partial Codex estimate uses the same marker as the session table.
+pub fn session_cost_text(s: &SessionSummary) -> Option<String> {
+    s.cost_usd.map(|usd| {
+        let partial = usd > 0.0 && s.codex_usage.as_ref().is_some_and(|usage| usage.cost.complete_usd().is_none());
+        format!("{}{}", agent_session_core::format::fmt_usd(usd), if partial { "*" } else { "" })
+    })
 }
 
 /// Candidates listed on stderr.
@@ -258,7 +356,7 @@ impl LookupError {
     pub fn message(&self) -> String {
         match self {
             LookupError::NotFound(prefix) => format!("no session matches '{prefix}'"),
-            LookupError::Ambiguous { prefix, candidates } => format!("prefix '{prefix}' matches {} sessions:", candidates.len()),
+            LookupError::Ambiguous { prefix, candidates, .. } => format!("prefix '{prefix}' matches {} sessions:", candidates.len()),
         }
     }
 }
@@ -267,10 +365,15 @@ impl LookupError {
 impl std::fmt::Display for LookupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.message())?;
-        if let LookupError::Ambiguous { candidates, .. } = self {
+        if let LookupError::Ambiguous { candidates, show_provider, .. } = self {
             for s in candidates.iter().take(CANDIDATES_SHOWN) {
                 let title = title(s).unwrap_or_else(|| NO_PROMPT.into());
-                write!(f, "\n  {}  {}  {title}", s.id, fmt_datetime(Some(s.updated_at)))?;
+                if *show_provider {
+                    let project = project_dir(s).or(s.encoded_dir.as_deref()).unwrap_or("(unknown project)");
+                    write!(f, "\n  {}  {}  {project}  {title}", s.id.provider().as_str(), s.id.native())?;
+                } else {
+                    write!(f, "\n  {}  {}  {title}", s.id, fmt_datetime(Some(s.updated_at)))?;
+                }
             }
             if candidates.len() > CANDIDATES_SHOWN {
                 write!(f, "\n  … {} more", candidates.len() - CANDIDATES_SHOWN)?;
@@ -303,13 +406,22 @@ impl App {
                 let message = e.to_string();
                 (json!({ "code": "not_found", "message": message }), message)
             }
-            Some(lookup @ LookupError::Ambiguous { candidates, .. }) => {
-                let message = lookup.message();
+            Some(lookup @ LookupError::Ambiguous { candidates, show_provider, .. }) => {
                 let candidates: Vec<Value> = candidates
                     .iter()
-                    .map(|s| json!({ "session_id": s.id, "updated_at": rfc3339(s.updated_at), "title": title(s) }))
+                    .map(|s| {
+                        let mut value = json!({ "session_id": s.id.native(), "updated_at": rfc3339(s.updated_at), "title": title(s) });
+                        if *show_provider {
+                            value["provider"] = json!(s.id.provider().as_str());
+                            value["project"] = json!(project_name(s));
+                            value["project_path"] = json!(project_dir(s));
+                        }
+                        value
+                    })
                     .collect();
-                (json!({ "code": "ambiguous", "message": message, "candidates": candidates }), message)
+                let message = lookup.message();
+                let stderr = if *show_provider { lookup.to_string() } else { message.clone() };
+                (json!({ "code": "ambiguous", "message": message, "candidates": candidates }), stderr)
             }
             None => {
                 let message = e.to_string();

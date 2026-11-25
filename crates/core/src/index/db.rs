@@ -894,6 +894,11 @@ impl Db {
         self.find_by_prefix_in(None, prefix)
     }
 
+    pub fn has_sessions_for(&self, provider: Provider) -> Result<bool> {
+        Ok(self.conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM sessions WHERE provider = ?1)")?
+            .query_row([provider.as_str()], |r| r.get(0))?)
+    }
+
     /// `find_by_prefix` among one source's sessions (`None`: every source's).
     pub fn find_by_prefix_in(&self, provider: Option<Provider>, prefix: &str) -> Result<Vec<SessionSummary>> {
         // `native_id >= ?1` lets the lookup start in `sessions_native`

@@ -53,7 +53,7 @@ pub const PAGE: usize = 512;
 /// The item types read without the Tools scope.
 const PROMPT_TYPES: &[&str] = &["userMessage"];
 const ASSISTANT_TYPES: &[&str] = &["agentMessage", "reasoning"];
-const TEXT_TYPES: &[&str] = &["userMessage", "agentMessage", "reasoning"];
+pub(super) const TEXT_TYPES: &[&str] = &["userMessage", "agentMessage", "reasoning"];
 
 /// Where a scan reads Codex threads from.
 #[derive(Clone, Debug)]
@@ -337,7 +337,7 @@ fn scan_view(db: &HistoryDb, view: &HistoryView, re: &Regex, opts: &RegexOptions
 /// Go through the items of `thread` that `filter` lets through, `page` at a time, in ordinal
 /// order; `cancelled` is looked at before each page. `false` when cancelled, or when `each` says
 /// to stop.
-fn pages(db: &HistoryDb, thread: &str, mut filter: ItemFilter, page: usize, cancelled: &(dyn Fn() -> bool + Sync), mut each: impl FnMut(&HistoryItem) -> Result<bool>) -> Result<bool> {
+pub(super) fn pages(db: &HistoryDb, thread: &str, mut filter: ItemFilter, page: usize, cancelled: &(dyn Fn() -> bool + Sync), mut each: impl FnMut(&HistoryItem) -> Result<bool>) -> Result<bool> {
     loop {
         if cancelled() {
             return Ok(false);

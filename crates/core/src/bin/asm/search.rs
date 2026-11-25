@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use agent_session_core::claude::clean::one_line;
 use agent_session_core::claude::paths::home_dir;
-use agent_session_core::cost::primary_model;
-use agent_session_core::format::{fmt_datetime, fmt_time, fmt_usd};
-use agent_session_core::model::{SessionId, SessionSummary};
+use agent_session_core::cost::session_model;
+use agent_session_core::format::{fmt_datetime, fmt_time};
+use agent_session_core::model::{Provider, SessionId, SessionSummary};
 use agent_session_core::search::query::Query;
 use agent_session_core::search::sessions::{
     Engine, Hit, Kind, KindSet, ProjectMatcher, SearchOptions, SearchOutcome, SessionFilter, SessionHits, SortBy, search, select_sessions,
@@ -20,8 +20,8 @@ use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::agent::{
-    current_dir_for, NO_PROMPT, Range, RangeArgs, excluded_session, has_own_title, json_prompt, marked, now_ms, plural, project_name, resume, resume_text,
-    rfc3339, title, usage,
+    current_dir_for, NO_PROMPT, ProviderArgs, Range, RangeArgs, SourceScope, has_own_title, json_prompt, marked, now_ms, plural,
+    project_name, rfc3339, session_cost_text, title, transcript_path, usage,
 };
 use crate::{App, Refresh};
 
@@ -38,6 +38,8 @@ enum SortArg {
 
 #[derive(Args)]
 pub struct SearchArgs {
+    #[command(flatten)]
+    source: ProviderArgs,
     /// A concept the session must contain; `|` separates ways of saying it (put `--` before a
     /// TERM that starts with `-`)
     #[arg(value_name = "TERM", required = true)]
@@ -67,7 +69,7 @@ pub struct SearchArgs {
     /// Only favorite sessions
     #[arg(long)]
     favorites: bool,
-    /// Include the session asm runs inside (CLAUDE_CODE_SESSION_ID)
+    /// Include the active Claude and Codex sessions
     #[arg(long)]
     include_self: bool,
     /// recent: last activity first; hits: most hits first
@@ -93,7 +95,8 @@ struct Found<'a> {
     query: &'a Query,
     kinds: &'a KindSet,
     range: Range,
-    excluded: Option<SessionId>,
+    scope: SourceScope,
+    excluded: Vec<SessionId>,
     /// `--project` was given and selects no session at all, at any time.
     no_such_project: bool,
     refresh: Refresh,
@@ -118,10 +121,12 @@ impl App {
         for i in query.regex_fallback() {
             eprintln!("term {} is not a valid regular expression, matched as literal text", i + 1);
         }
-        let excluded = excluded_session(args.include_self);
         let (cwd, home) = (current_dir_for(&args.projects)?, home_dir());
+        let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
+        let scope = args.source.scope(&db)?;
+        let excluded = scope.excluded(args.include_self);
         let filter = SessionFilter {
-            provider: crate::CLI_PROVIDER,
+            provider: scope.provider,
             projects: args.projects.iter().map(|p| ProjectMatcher::parse(p, &cwd, &home)).collect(),
             since_ms: range.since_ms,
             until_ms: range.until_ms,
@@ -129,17 +134,16 @@ impl App {
             favorites: args.favorites,
             exclude: excluded.clone(),
         };
-        let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
         let selected = select_sessions(&db, &filter)?;
         let sort = match args.sort {
             SortArg::Recent => SortBy::Recent,
             SortArg::Hits => SortBy::Hits,
         };
-        let opts = SearchOptions { snippets: args.snippets, sort, limit: args.limit, ..SearchOptions::default() };
+        let opts = SearchOptions { snippets: args.snippets, sort, limit: args.limit, codex: Some(self.codex.clone()), ..SearchOptions::default() };
         let outcome = search(&db, &selected, &query, &kinds, &opts)?;
         let no_such_project = outcome.total == 0
             && !filter.projects.is_empty()
-            && select_sessions(&db, &SessionFilter { provider: crate::CLI_PROVIDER, projects: filter.projects.clone(), ..SessionFilter::default() })?
+            && select_sessions(&db, &SessionFilter { provider: scope.provider, projects: filter.projects.clone(), ..SessionFilter::default() })?
                 .is_empty();
         let sessions = selected.iter().map(|s| (s.id.row_key(), s)).collect();
         let found = Found {
@@ -147,6 +151,7 @@ impl App {
             query: &query,
             kinds: &kinds,
             range,
+            scope,
             excluded,
             no_such_project,
             refresh,
@@ -197,7 +202,7 @@ impl App {
         for hits in &f.outcome.sessions {
             let s = f.sessions[hits.session_id.row_key()];
             writeln!(self.out)?;
-            self.session_text(s, hits)?;
+            self.session_text(s, hits, f.scope)?;
         }
         if shown < total {
             writeln!(self.out, "\nshowing {shown} of {total} sessions, use -n for more")?;
@@ -205,8 +210,8 @@ impl App {
         Ok(())
     }
 
-    fn session_text(&mut self, s: &SessionSummary, hits: &SessionHits) -> Result<()> {
-        writeln!(self.out, "{}{}{}", self.pal.bold, s.id, self.pal.reset)?;
+    fn session_text(&mut self, s: &SessionSummary, hits: &SessionHits, scope: SourceScope) -> Result<()> {
+        writeln!(self.out, "{}{}{}", self.pal.bold, scope.id_line(&s.id), self.pal.reset)?;
         let mut line = format!("updated {}", fmt_datetime(Some(s.updated_at)));
         if let Some(started) = s.started_at {
             line.push_str(&format!(" · started {}", fmt_datetime(Some(started))));
@@ -216,8 +221,8 @@ impl App {
             line.push_str(&format!(" ({branch})"));
         }
         line.push_str(&format!(" · {}", plural(hits.turns as usize, "turn", "turns")));
-        if let Some(cost) = s.cost_usd {
-            line.push_str(&format!(" · {}", fmt_usd(cost)));
+        if let Some(cost) = session_cost_text(s) {
+            line.push_str(&format!(" · {cost}"));
         }
         writeln!(self.out, "  {line}")?;
         writeln!(self.out, "  title: {}", title(s).unwrap_or_else(|| NO_PROMPT.into()))?;
@@ -229,16 +234,21 @@ impl App {
         for hit in &hits.snippets {
             writeln!(self.out, "  [{}] {}", snippet_label(hit), marked(&hit.text, &self.pal))?;
         }
-        writeln!(self.out, "  resume: {}", resume_text(s, &self.claude))?;
+        writeln!(self.out, "  resume: {}", self.resume_text(s))?;
         Ok(())
     }
 
     fn search_json(&mut self, f: &Found) -> Result<()> {
         let (total, shown) = (f.outcome.total, f.outcome.sessions.len());
         let scan = f.outcome.scan.as_ref().map(|s| {
-            json!({ "files": s.files, "skipped_files": s.skipped_files, "bytes": s.bytes, "skipped_bytes": s.skipped_bytes })
+            let mut counts = json!({ "files": s.files, "skipped_files": s.skipped_files, "bytes": s.bytes, "skipped_bytes": s.skipped_bytes });
+            if f.scope.show_provider {
+                counts["codex_threads"] = json!(s.codex_threads);
+                counts["skipped_codex_threads"] = json!(s.skipped_codex_threads);
+            }
+            counts
         });
-        let meta = json!({
+        let mut meta = json!({
             "command": "search",
             "terms": f.query.terms().iter().map(|t| t.alternatives.clone()).collect::<Vec<_>>(),
             "regex": f.query.regex,
@@ -250,7 +260,7 @@ impl App {
             "projects": f.args.projects,
             "model": f.args.model,
             "favorites": f.args.favorites,
-            "excluded_session": f.excluded,
+            "excluded_session": f.excluded.iter().find(|id| id.provider() == Provider::Claude),
             "sort": match f.args.sort { SortArg::Recent => "recent", SortArg::Hits => "hits" },
             "engine": f.outcome.engine.as_str(),
             "scan": scan,
@@ -261,11 +271,12 @@ impl App {
             "truncated": shown < total,
             "hints": if total == 0 { hints(f) } else { Vec::new() },
         });
-        let results: Vec<Value> = f.outcome.sessions.iter().map(|h| self.result_json(f.sessions[h.session_id.row_key()], h)).collect();
+        f.scope.json_meta(&mut meta, Some(&f.excluded));
+        let results: Vec<Value> = f.outcome.sessions.iter().map(|h| self.result_json(f.sessions[h.session_id.row_key()], h, f.scope)).collect();
         self.write_json(&json!({ "meta": meta, "results": results }))
     }
 
-    fn result_json(&self, s: &SessionSummary, hits: &SessionHits) -> Value {
+    fn result_json(&self, s: &SessionSummary, hits: &SessionHits, scope: SourceScope) -> Value {
         let count = |k: Kind| hits.counts.get(&k).map_or(Value::Null, |n| (*n).into());
         let snippets: Vec<Value> = hits
             .snippets
@@ -282,8 +293,8 @@ impl App {
                 })
             })
             .collect();
-        json!({
-            "session_id": s.id,
+        let mut value = json!({
+            "session_id": s.id.native(),
             "title": title(s),
             "first_prompt": json_prompt(Some(&s.first_prompt)),
             "project": project_name(s),
@@ -294,11 +305,11 @@ impl App {
             "updated_at": rfc3339(s.updated_at),
             "turns": hits.turns,
             "cost_usd": s.cost_usd,
-            "main_model": primary_model(&s.model_usage),
+            "main_model": session_model(s),
             "kind": SessionKind::of(s).as_str(),
             "favorite": s.favorite,
-            "transcript": s.locator().record_file().map(|p| p.display().to_string()),
-            "resume": resume(s, &self.claude).ok(),
+            "transcript": transcript_path(s).map(|p| p.display().to_string()),
+            "resume": self.resume(s).ok(),
             "hits": {
                 "total": hits.total(),
                 "prompt": count(Kind::Prompt),
@@ -310,7 +321,12 @@ impl App {
             },
             "term_hits": hits.term_hits,
             "snippets": snippets,
-        })
+        });
+        scope.json_provider(&mut value, &s.id);
+        if s.id.provider() == Provider::Codex {
+            value["cost_coverage"] = json!(s.codex_usage.as_ref().map(|u| u.cost));
+        }
+        value
     }
 }
 
