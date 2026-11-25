@@ -22,6 +22,7 @@
 //! or opening the app again from Finder, shows the same window again (`show_window`).
 
 mod actions;
+mod agy_tour;
 mod codex_tour;
 mod conversation;
 mod cost_tab;
@@ -54,8 +55,9 @@ use agent_session_core::claude::paths::{ClaudeDir, default_db_path};
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::format::{fmt_change, fmt_usd, human_size};
 use agent_session_core::pricing::display_name;
+use agent_session_core::agy::AgyDir;
 use agent_session_core::codex::CodexDir;
-use agent_session_core::index::{CodexState, ScanReport};
+use agent_session_core::index::{AgyState, CodexState, ScanReport};
 use agent_session_core::model::{ItemAddress, Reader};
 use agent_session_core::search::Matcher;
 use agent_session_core::usage::{CodexUsageData, UsageData, UsageRange};
@@ -164,6 +166,10 @@ pub struct AppRoot {
     /// The Codex home the index reads (`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`): resume
     /// commands name it, Finder looks rollouts up in it.
     codex: CodexDir,
+    /// The Antigravity CLI root the index reads (`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` >
+    /// `~/.gemini/antigravity-cli`): only the default one can be resumed; actions look its
+    /// conversation databases and transcript logs up in it.
+    agy: AgyDir,
     catalog: Arc<ModelCatalog>,
     favorites: agent_session_core::favorites::FavoritesDir,
     table: Entity<TableState<SessionTableDelegate>>,
@@ -180,6 +186,8 @@ pub struct AppRoot {
     /// Why the last scan could not read all of Codex's records (`CodexState` locked, degraded or
     /// unreachable), shown in the status bar until a scan reads them again.
     codex_notice: Option<SharedString>,
+    /// The same for Antigravity's (`AgyState` locked, degraded or unreachable).
+    agy_notice: Option<SharedString>,
     /// Main models of the listed sessions, for the Model dropdown.
     models: Vec<ModelEntry>,
     /// What the Cost tab prices the selected session as (a model with a price).
@@ -295,16 +303,18 @@ pub struct AppRoot {
 pub struct AppPaths {
     pub claude: ClaudeDir,
     pub codex: CodexDir,
+    pub agy: AgyDir,
     pub db: PathBuf,
     pub state: PathBuf,
     pub favorites: agent_session_core::favorites::FavoritesDir,
 }
 
 impl AppPaths {
-    /// `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR` (else `CODEX_HOME`), `ASM_DB` and `ASM_STATE`, or their
-    /// defaults.
+    /// `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR` (else `CODEX_HOME`), `ASM_AGY_DIR` (else
+    /// `ANTIGRAVITY_APP_DATA_DIR`), `ASM_DB` and `ASM_STATE`, or their defaults: the roots as core
+    /// and `asm` resolve them.
     fn from_env() -> Self {
-        AppPaths { claude: ClaudeDir::from_env(), codex: CodexDir::from_env(), db: default_db_path(), state: default_state_path(),
+        AppPaths { claude: ClaudeDir::from_env(), codex: CodexDir::from_env(), agy: AgyDir::from_env(), db: default_db_path(), state: default_state_path(),
             favorites: agent_session_core::favorites::FavoritesDir {
                 root: agent_session_core::config::favorites_dir(&default_db_path()).expect("read favorites config"),
                 trash: agent_session_core::favorites::Trash::from_env(),
@@ -313,13 +323,27 @@ impl AppPaths {
     }
 }
 
-/// No transcript was new, changed or gone, history.jsonl brought nothing, and no Codex row or
-/// conversation row was written or removed.
+/// No transcript was new, changed or gone, history.jsonl brought nothing, and no Codex or
+/// Antigravity row or conversation row was written or removed.
 fn scan_changed_nothing(report: &ScanReport) -> bool {
     report.files_parsed + report.files_appended + report.files_rebuilt == 0
         && report.files_missing == 0
         && report.history_sessions == 0
         && !report.codex.as_ref().is_some_and(|c| c.changed())
+        && !report.agy.as_ref().is_some_and(|a| a.changed())
+}
+
+/// What the status bar says while a scan could not read all of Antigravity's records (its
+/// summary database locked, read from transcript logs only, or its folder unreachable); `None`
+/// when it read them, or there is no agy root. The rows the index has stay as they were.
+fn agy_notice(report: &ScanReport) -> Option<SharedString> {
+    let why = match &report.agy.as_ref()?.state {
+        AgyState::Read | AgyState::NoRoot => return None,
+        AgyState::Locked => "its database is locked".to_string(),
+        AgyState::Degraded(reason) => format!("read from transcript logs only: {reason}"),
+        AgyState::Unreachable(reason) => format!("its folder cannot be read: {reason}"),
+    };
+    Some(format!("Antigravity records not fully read ({why})").into())
 }
 
 /// What the status bar says while a scan could not read all of Codex's records; `None` when it
@@ -349,7 +373,7 @@ impl AppRoot {
         let state_path = paths.state;
         let saved = ViewState::load(&state_path);
         let usage_day = today_at(now_ms());
-        let mut delegate = SessionTableDelegate::new(paths.claude.clone(), paths.codex.clone());
+        let mut delegate = SessionTableDelegate::new(paths.claude.clone(), paths.codex.clone(), paths.agy.clone());
         delegate.mode = saved.mode;
         let (since_ms, until_ms) = saved.range.bounds_on(usage_day, saved.custom_range);
         delegate.set_filter(Filter {
@@ -441,7 +465,7 @@ impl AppRoot {
             }),
         ];
 
-        let (store, events) = Store::spawn(paths.claude.clone(), paths.codex.clone(), paths.db.clone(), paths.favorites.clone());
+        let (store, events) = Store::spawn(paths.claude.clone(), paths.codex.clone(), paths.agy.clone(), paths.db.clone(), paths.favorites.clone());
         let pump = cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = events.recv().await {
                 let mut batch = vec![first];
@@ -481,6 +505,7 @@ impl AppRoot {
         let mut this = Self {
             claude: paths.claude,
             codex: paths.codex,
+            agy: paths.agy,
             catalog: Arc::new(ModelCatalog::default()),
             favorites: paths.favorites,
             table,
@@ -492,6 +517,7 @@ impl AppRoot {
             kind_counts: [0; Kind::ALL.len()],
             source_counts: [0; Source::ALL.len()],
             codex_notice: None,
+            agy_notice: None,
             models: Vec::new(),
             compare_model: saved
                 .compare_model
@@ -582,6 +608,8 @@ impl AppRoot {
             this._autoplay = Some(this.cost_autoplay(window, cx));
         } else if std::env::var_os("ASM_CODEX_AUTOPLAY").is_some() {
             this._autoplay = Some(this.codex_autoplay(window, cx));
+        } else if std::env::var_os("ASM_AGY_AUTOPLAY").is_some() {
+            this._autoplay = Some(this.agy_autoplay(window, cx));
         } else if let Some(gate) = std::env::var_os("ASM_USAGE_AUTOPLAY").filter(|v| !v.is_empty()) {
             this._autoplay = Some(this.usage_autoplay(PathBuf::from(gate), window, cx));
         } else if let Some(gate) = std::env::var_os("ASM_RESIDENT_AUTOPLAY").filter(|v| !v.is_empty()) {
@@ -626,6 +654,11 @@ impl AppRoot {
                     if notice != self.codex_notice {
                         println!("codex notice: {}", notice.as_deref().unwrap_or("cleared"));
                         self.codex_notice = notice;
+                    }
+                    let notice = agy_notice(&report);
+                    if notice != self.agy_notice {
+                        println!("agy notice: {}", notice.as_deref().unwrap_or("cleared"));
+                        self.agy_notice = notice;
                     }
                     self.scans_done += 1;
                     self.scan_record.done(Local::now().time());
@@ -796,7 +829,7 @@ impl AppRoot {
                 self.open_conversation(&row);
             }
             // a few stats; the row may also have changed (favorited, the transcript cleaned up)
-            self.detail.actions = actions::check(&row, &self.claude, &self.codex);
+            self.detail.actions = actions::check(&row, &self.claude, &self.codex, &self.agy);
             self.wanted_id = None;
             self.selected = Some(row);
             if !same_session {
@@ -1824,15 +1857,19 @@ impl AppRoot {
             IndexStatus::Failed(message) => format!("index error: {message}").into(),
         };
         let bar = StatusBar::new().h(px(style::STATUS_BAR_H)).py_0().px(px(10.)).font_family(style::mono(cx)).text_size(px(11.)).text_color(style::head_fg());
-        // quiet, in both views, until a scan reads Codex's records again
-        let codex = self.codex_notice.clone().map(|text| {
+        // quiet, in both views, until a scan reads that source's records again
+        let notice = |id: &'static str, label: &'static str, text: SharedString| {
             div()
-                .id("codex-notice")
+                .id(id)
                 .flex_none()
-                .text_color(style::codex_notice())
-                .child(" · Codex records not fully read")
+                .text_color(style::source_notice())
+                .child(label)
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx))
-        });
+        };
+        let notices = [
+            self.codex_notice.clone().map(|text| notice("codex-notice", " · Codex records not fully read", text)),
+            self.agy_notice.clone().map(|text| notice("agy-notice", " · Antigravity records not fully read", text)),
+        ];
         // `Today $…` opens today's usage, from either view
         let today = (!self.today_label.is_empty()).then(|| {
             div()
@@ -1844,7 +1881,7 @@ impl AppRoot {
                 .on_click(cx.listener(|this, _, window, cx| this.show_todays_usage(window, cx)))
         });
         if self.view == MainView::Usage {
-            return bar.left(h_flex().children(today)).child(h_flex().child(index).children(codex)).right(crate::usage_view::BASIS);
+            return bar.left(h_flex().children(today)).child(h_flex().child(index).children(notices.into_iter().flatten())).right(crate::usage_view::BASIS);
         }
         let (found, took) = self.search_status().unwrap_or_default();
         let status = if found.is_empty() { self.status.clone() } else { found };
@@ -1852,7 +1889,7 @@ impl AppRoot {
         let took = if took.is_empty() { String::new() } else { format!("{took} · ") };
         let first_rows = self.first_rows_ms.map(|ms| format!(" · first rows in {ms}ms")).unwrap_or_default();
         let counts = format!("{}{}", self.status_counts(cx), if today.is_some() { " · " } else { "" });
-        bar.left(h_flex().child(counts).children(today)).child(h_flex().child(center).children(codex)).right(format!("{took}{}{first_rows}", self.db_info))
+        bar.left(h_flex().child(counts).children(today)).child(h_flex().child(center).children(notices.into_iter().flatten())).right(format!("{took}{}{first_rows}", self.db_info))
     }
 }
 
@@ -2136,10 +2173,15 @@ fn main() {
         resident::bring_forward();
         let _ = reopen.try_send(ResidentCommand::Reopen);
     });
+    // the agy tour runs while someone may be typing elsewhere: it never takes the foreground (or
+    // the keyboard) from them, and is captured by window id where it is (agy_tour.rs)
+    let background_tour = std::env::var_os("ASM_AGY_AUTOPLAY").is_some();
     app.run(move |cx| {
         gpui_kit::init(cx);
         style::install_theme(cx);
-        cx.activate(true);
+        if !background_tour {
+            cx.activate(true);
+        }
         cx.on_action(|_: &Quit, cx| cx.quit());
         bind_keys(cx);
         let updates = updater::install(cx);
@@ -2182,6 +2224,7 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some("Agent Session Manager".into()), ..Default::default() }),
+            focus: !background_tour,
             ..Default::default()
         };
         cx.spawn(async move |cx| {

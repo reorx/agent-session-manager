@@ -169,6 +169,9 @@ pub(crate) fn codex_model_tokens(t: CodexTotals) -> String {
     crate::usage_data::codex_tokens_line(t.responses, t.input + t.cache_read + t.cache_write, t.output, t.cache_read, t.unsplit)
 }
 
+/// The Cost tab of an agy conversation: its usage is read in a later version (P3).
+pub const AGY_COST_NOTE: &str = "Antigravity's usage is not read yet; its cost is not known";
+
 impl AppRoot {
     pub(crate) fn request_codex_cost(&mut self) {
         if self.shown_detail().tab != DetailTab::Cost
@@ -223,7 +226,7 @@ impl AppRoot {
 
     /// The status bar prices the table with the compared model while the Cost tab is in view.
     pub(crate) fn sync_projection(&mut self, cx: &mut Context<Self>) {
-        let target = (self.detail_visible && self.detail.tab == DetailTab::Cost && !self.selected.as_ref().is_some_and(|r| r.is_codex()))
+        let target = (self.detail_visible && self.detail.tab == DetailTab::Cost && self.selected.as_ref().is_none_or(|r| r.is_claude()))
             .then(|| self.compare_model.clone());
         self.table.update(cx, |table, _| table.delegate_mut().set_compare_model(target));
         self.request_codex_cost();
@@ -252,6 +255,9 @@ impl AppRoot {
     pub(crate) fn render_cost(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> AnyElement {
         if row.is_codex() {
             return self.render_codex_cost(row, cx);
+        }
+        if row.is_agy() {
+            return div().flex_1().flex().items_center().justify_center().text_color(style::muted()).child(AGY_COST_NOTE).into_any_element();
         }
         let Some(c) = compare(&row.model_usage, &self.compare_model) else {
             return div()

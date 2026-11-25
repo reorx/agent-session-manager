@@ -996,7 +996,7 @@ fn prompts_count_reads_user_input_incrementally_and_falls_back_to_history_and_le
     assert_eq!(row(&db, &a_plain()).user_msg_count, 3, "3 USER_INPUT lines, ignoring PLANNER_RESPONSE and malformed line");
     assert_eq!(row(&db, &a_running()).user_msg_count, 1, "single-prompt session has 1 USER_INPUT");
     assert_eq!(row(&db, &a_agent()).user_msg_count, 1, "transcript.jsonl fallback counts USER_INPUT");
-    assert_eq!(row(&db, &a_nolog()).user_msg_count, 0, "no transcript and no history");
+    assert_eq!(row(&db, &a_nolog()).user_msg_count, 1, "no transcript and no follow-up: its first prompt (C11)");
     assert_eq!(row(&db, &a_hist_only()).user_msg_count, 2, "history-only falls back to history.jsonl");
 
     // Second scan without transcript changes must NOT re-read any transcript file
@@ -1035,6 +1035,38 @@ fn prompts_count_reads_user_input_incrementally_and_falls_back_to_history_and_le
     std::fs::remove_dir_all(t.agy_root().join("brain").join(a_plain())).unwrap();
     t.scan(&mut db);
     assert_eq!(row(&db, &a_plain()).user_msg_count, 4, "ledger preserves last prompt count when transcript disappears");
+}
+
+/// C11: without a transcript log the count falls back to `history.jsonl`, whose lines with a
+/// `conversationId` are the follow-ups only: agy writes the first prompt without one. A known
+/// first prompt (the summary's `preview`) is counted on top, so a one-prompt conversation without
+/// a log is not 0 (and not an empty session); a 0-step one without a preview stays 0, and a
+/// conversation ASM never saw (history follow-ups only, first prompt unknown) counts what it has.
+/// The count the ledger keeps for a deleted conversation is the one with the first prompt.
+#[test]
+fn without_a_transcript_log_a_known_first_prompt_is_counted_with_the_follow_ups() {
+    let t = Three::new();
+    let mut db = t.open();
+    t.scan(&mut db);
+    assert_eq!(row(&db, &a_nolog()).user_msg_count, 1, "preview only: the first prompt");
+    assert_eq!(row(&db, &a_empty()).user_msg_count, 0, "0 steps, no preview: nothing");
+    assert_eq!(row(&db, &a_hist_only()).user_msg_count, 2, "never seen: the follow-ups history has");
+
+    // two follow-ups of a_nolog in history.jsonl: first prompt + 2
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(t.agy_root().join("history.jsonl")).unwrap();
+    for (n, at) in [(1, "2026-11-04T01:32:00Z"), (2, "2026-11-04T01:33:00Z")] {
+        writeln!(f, r#"{{"display":"follow-up {n}","timestamp":{},"workspace":"{WORK_ALPHA}","conversationId":"{}"}}"#, ms(at), a_nolog()).unwrap();
+    }
+    drop(f);
+    t.scan(&mut db);
+    assert_eq!(row(&db, &a_nolog()).user_msg_count, 3);
+
+    // deleted since: the ledger's count (with the first prompt) stays, history adds no more
+    delete_agy(&t, &a_nolog());
+    t.scan(&mut db);
+    let gone = row(&db, &a_nolog());
+    assert_eq!((kind(&db, &a_nolog()), gone.user_msg_count), ("history", 3));
 }
 
 #[test]

@@ -81,7 +81,7 @@ impl AppRoot {
         if !same {
             self.read_for_drawer(&row);
         }
-        self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
+        self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex, &self.agy);
         println!("drawer: {}", row.short_id);
         self.usage_drawer.session = Some(row);
         self.usage_drawer.ledger_only = None;
@@ -177,7 +177,7 @@ impl AppRoot {
         if row.is_codex() && old.is_none_or(|old| row.reader != old.reader || row.codex_history_view() != old.codex_history_view()) {
             self.read_for_drawer(&row);
         }
-        self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex);
+        self.usage_drawer.detail.actions = actions::check(&row, &self.claude, &self.codex, &self.agy);
         self.usage_drawer.session = Some(row);
         self.usage_drawer.ledger_only = None;
     }

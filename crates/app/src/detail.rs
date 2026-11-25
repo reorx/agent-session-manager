@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use agent_session_core::model::{HitPlace, ItemAddress, Part};
+use agent_session_core::model::{HitPlace, ItemAddress, Part, Provider};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -467,8 +467,12 @@ fn meta_pair(label: &'static str, value: AnyElement) -> Div {
 }
 
 /// A Codex thread's labels are longer (`thread_source`, `State updated`): one wider column for
-/// all its rows, so they line up and no label wraps into the next row.
+/// all its rows, so they line up and no label wraps into the next row. An agy conversation's
+/// (`Conversation DB`, `Subagent role`) use it too.
 const CODEX_LABEL_W: f32 = 96.;
+
+/// What an agy conversation's Metadata says of its usage before P3 reads it.
+pub const AGY_USAGE_NOTE: &str = "Antigravity's usage is not read yet: cost and token columns show —";
 
 fn meta_pair_w(label_w: f32, label: &'static str, value: AnyElement) -> Div {
     h_flex()
@@ -535,6 +539,7 @@ impl AppRoot {
             .child(self.render_detail_header(&row, cx))
             .child(match self.shown_detail().tab {
                 DetailTab::Metadata if row.is_codex() => self.render_codex_metadata(&row, cx).into_any_element(),
+                DetailTab::Metadata if row.is_agy() => self.render_agy_metadata(&row, cx).into_any_element(),
                 DetailTab::Metadata => self.render_metadata(&row, cx).into_any_element(),
                 DetailTab::Conversation => self.render_conversation(cx).into_any_element(),
                 DetailTab::Cost => self.render_cost(&row, cx).into_any_element(),
@@ -564,10 +569,10 @@ impl AppRoot {
 
     fn render_detail_header(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let dot = || div().text_color(style::dot_sep()).child("·");
-        // a Codex thread's tools are not read yet: its prompts as history.jsonl counts them
-        let summary = match row.is_codex() {
-            true => format!("{} prompts · {}", row.prompts_fmt, row.size_fmt),
-            false => format!("{} prompts · {} tools · {}", row.prompts, row.tools, row.size_fmt),
+        // a Codex thread's or agy conversation's tools are not read yet: its prompts as counted
+        let summary = match row.is_claude() {
+            false => format!("{} prompts · {}", row.prompts_fmt, row.size_fmt),
+            true => format!("{} prompts · {} tools · {}", row.prompts, row.tools, row.size_fmt),
         };
         let tab_ix = DetailTab::ALL.iter().position(|t| *t == self.shown_detail().tab).unwrap_or(0);
         v_flex()
@@ -598,6 +603,7 @@ impl AppRoot {
                     .child(row.branch.clone())
                     .children(style::kind_badge(row.kind, cx))
                     .when(row.is_codex(), |el| el.child(style::codex_badge(cx)))
+                    .when(row.is_agy(), |el| el.child(style::agy_badge(cx)))
                     .when(row.archived, |el| el.child(style::archived_badge(cx))),
             )
             .child(
@@ -633,7 +639,11 @@ impl AppRoot {
             false => icon(IconName::Star),
         };
         let favorite_tip = if row.favorite { "Unfavorite" } else { "Favorite" };
-        let reveal_tip = if row.is_codex() { "Reveal record file in Finder" } else { "Reveal transcript in Finder" };
+        let reveal_tip = match row.provider() {
+            Provider::Codex => "Reveal record file in Finder",
+            Provider::Agy => "Reveal transcript log in Finder",
+            Provider::Claude => "Reveal transcript in Finder",
+        };
         let id = row.id.clone();
         let shortcut = |action, context| hint(drawer, action, context);
         let on = |act: fn(&mut AppRoot, Option<&str>, &mut Window, &mut Context<AppRoot>)| {
@@ -786,6 +796,42 @@ impl AppRoot {
                             .children(usage.models.iter().map(model))
                     })
                     .children(codex)
+                    .child(meta_pair("Resume", self.resume_value(cx)))
+                    .child(section("First prompt", row.first_prompt_full.clone()))
+                    .child(section("Last prompt", row.last_prompt_full.clone())),
+            )
+    }
+
+    /// An Antigravity conversation's Metadata: what it shares with the other sources (project,
+    /// working directory, id, times, prompts, size, branch), its own facts (`agy_meta`: status,
+    /// agent, subagent role, parent, steps, workspaces, where its log is), the resume command or
+    /// why there is none, and its first and last prompts. No usage before P3.
+    fn render_agy_metadata(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pair_row = |a, b| h_flex().w_full().gap(px(8.)).child(a).child(b);
+        let mono = |value: &SharedString, cx: &App| mono_value(value.clone(), cx).into_any_element();
+        let meta_pair = |label, value| meta_pair_w(CODEX_LABEL_W, label, value);
+        let agy = row.agy_meta.iter().map(|(label, value)| meta_pair(label, mono(value, cx)));
+        div()
+            .id("metadata")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .pb(px(16.))
+                    .child(pair_row(
+                        meta_pair("Project", div().child(row.project.clone()).into_any_element()),
+                        meta_pair("Branch", mono(&row.branch, cx)),
+                    ))
+                    .child(meta_pair("Path", mono(&row.project_path, cx)))
+                    .child(meta_pair("ID", mono(&SharedString::from(row.session_id.native().to_string()), cx)))
+                    .child(pair_row(meta_pair("Started", mono(&row.started_full, cx)), meta_pair("Updated", mono(&row.updated_full, cx))))
+                    .child(pair_row(meta_pair("Prompts", mono(&row.prompts_fmt, cx)), meta_pair("Size", mono(&row.size_fmt, cx))))
+                    .child(meta_pair("Models", mono(&row.models, cx)))
+                    .child(meta_pair("Usage", div().text_size(px(11.)).text_color(style::muted()).child(AGY_USAGE_NOTE).into_any_element()))
+                    .children(agy)
                     .child(meta_pair("Resume", self.resume_value(cx)))
                     .child(section("First prompt", row.first_prompt_full.clone()))
                     .child(section("Last prompt", row.last_prompt_full.clone())),

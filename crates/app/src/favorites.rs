@@ -19,8 +19,13 @@ impl AppRoot {
     pub(crate) fn favorite_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((row, actions)) = self.action_target(Some(id), cx) else { return; };
         let id = row.session_id.clone();
-        if row.is_codex() {
-            if let Err(why) = actions.favorite { window.push_notification(why, cx); return; }
+        if !row.is_claude() {
+            // a Codex thread's snapshot needs its history view; an agy conversation is not read
+            // yet: `actions.favorite` says why it cannot be kept
+            if let Err(why) = actions.favorite {
+                self.say(why, window, cx);
+                return;
+            }
             self.store.request(if row.favorite { StoreRequest::Unfavorite(id) } else { StoreRequest::Favorite(id) });
             return;
         }

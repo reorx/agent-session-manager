@@ -372,13 +372,16 @@ fn summary_row(
         Some(path) => resolve_transcript_prompts(&c.id, path, inputs.stored, transcripts_counted),
         None => (None, None, None),
     };
+    // without a log: history.jsonl's lines with this id are the follow-ups only (agy writes the
+    // first prompt without one), so a known first prompt (`preview`) is counted on top (C11)
+    let first_known = u32::from(non_empty(&c.preview).is_some());
     let user_msg_count = transcript_prompts.unwrap_or_else(|| {
         inputs
             .ledger
             .get(&c.id)
             .map(|l| l.user_msg_count)
             .unwrap_or(0)
-            .max(prompts.count)
+            .max(prompts.count + first_known)
     });
 
     let first_prompt = non_empty(&c.preview).or(prompts.first).unwrap_or_default();

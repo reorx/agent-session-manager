@@ -10,16 +10,22 @@
 //! A Codex thread has rules of its own (`available_codex`): its resume command and the reason it
 //! has none come from core (`session::codex_resume_command`), Finder shows its rollout where it
 //! is now (Codex compresses and moves it), and export reads its history view.
+//!
+//! So has an Antigravity conversation (`available_agy`): its resume command and every reason it
+//! has none come from core (`session::agy_resume_command`, `reason_for(Provider::Agy)`), checked
+//! against its conversation database as it is now; Finder shows only its own transcript log,
+//! never agy's shared `conversation_summaries.db`; it cannot be read, exported or favorited yet.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agent_session_core::agy::AgyDir;
 use agent_session_core::claude::paths::{ClaudeDir, home_dir};
 use agent_session_core::codex::CodexDir;
 use agent_session_core::favorites;
-use agent_session_core::model::{Carrier, ExportSource, Reader, ResumeBlocker, SessionSummary};
+use agent_session_core::model::{Carrier, ExportSource, Provider, Reader, ResumeBlocker, SessionSummary, Unreadable};
 pub use agent_session_core::session::resume_command;
-use agent_session_core::session::codex_resume_command;
+use agent_session_core::session::{agy_resume_command, codex_resume_command};
 use gpui_kit::component::WindowExt;
 use gpui_kit::*;
 
@@ -39,6 +45,8 @@ pub const CODEX_DELETED: &str = "Codex deleted this thread; its record file is g
 /// Finder: the rollout is in none of the places Codex keeps it.
 pub const CODEX_NO_ROLLOUT: &str = "Codex's record file of this thread was not found";
 pub const CODEX_NO_CWD: &str = "No working directory is recorded for this thread";
+/// Open project folder: an agy conversation with no workspace (agy records none for some).
+pub const AGY_NO_CWD: &str = "No workspace is recorded for this conversation";
 const NOTHING_SELECTED: &str = "No session is selected";
 
 /// `Err` carries the reason shown in a tooltip or a notification.
@@ -130,8 +138,57 @@ pub fn available_codex(s: &SessionSummary, dir_exists: bool, rollout: Option<Pat
     }
 }
 
-/// `available` (or `available_codex`) for a row as things are on disk now.
-pub fn check(row: &SessionRow, claude: &ClaudeDir, codex: &CodexDir) -> SessionActions {
+/// What Antigravity conversation `s` allows, as things are on disk now: `dir_exists`, its
+/// working directory is there; `has_conv_db`, agy's `conversations/<id>.db` still is (without it
+/// `agy --resume` silently starts a new session); `transcript`, where its transcript log is now
+/// (`AgyDir::locate_transcript`). `agy` is the root the row was read from: only agy's default
+/// root can be resumed. Every reason is core's, in Antigravity's words (C6).
+pub fn available_agy(s: &SessionSummary, dir_exists: bool, has_conv_db: bool, transcript: Option<PathBuf>, agy: &AgyDir) -> SessionActions {
+    // core's order of reasons (deleted, recorded blocker, no database, id, root) on the database
+    // as it is now: one gone since the scan blocks as one the scan found missing
+    let mut now = s.clone();
+    if let Some(facts) = now.agy.as_mut() {
+        facts.has_conv_db &= has_conv_db;
+    }
+    let command = agy_resume_command(&now, dir_exists, agy);
+    let locator = s.locator();
+    let cwd = s.cwd.as_deref().filter(|c| !c.is_empty());
+    // a favorite's snapshot (P2), else the conversation's own log; never the shared state database
+    let reveal_path = locator.snapshot().map(|snapshot| snapshot.path.clone()).or(transcript);
+    let recorded = s.agy.as_ref().is_some_and(|a| a.transcript_path.is_some());
+    let reveal = match (&reveal_path, locator.carrier) {
+        (Some(_), _) => Ok(()),
+        (None, Carrier::History) => Err(Unreadable::Deleted.reason_for(Provider::Agy).into()),
+        (None, _) if recorded => Err(Unreadable::Gone.reason_for(Provider::Agy).into()),
+        (None, _) => Err(Unreadable::NoTranscript.reason_for(Provider::Agy).into()),
+    };
+    let open_folder = match cwd {
+        None => reason(AGY_NO_CWD),
+        Some(_) if !dir_exists => reason(NO_FOLDER),
+        Some(_) => Ok(()),
+    };
+    // P1: nothing reads an agy conversation yet, so there is nothing to export or snapshot
+    let unreadable: Availability = Err(locator.unreadable_reason().unwrap_or_else(|| crate::model::AGY_UNREADABLE.to_string()).into());
+    SessionActions {
+        favorite: unreadable.clone(),
+        copy_resume: command.as_ref().map(|_| ()).map_err(|blocker| blocker.reason_for(Provider::Agy).into()),
+        copy_id: Ok(()),
+        reveal,
+        folder: open_folder.is_ok().then(|| cwd.map(PathBuf::from)).flatten(),
+        open_folder,
+        export: unreadable,
+        resume: command.ok(),
+        reveal_path,
+    }
+}
+
+/// `available` (or `available_codex`, `available_agy`) for a row as things are on disk now.
+pub fn check(row: &SessionRow, claude: &ClaudeDir, codex: &CodexDir, agy: &AgyDir) -> SessionActions {
+    if let Some(s) = &row.agy {
+        let dir_exists = s.cwd.as_deref().map(Path::new).is_some_and(|d| d.is_absolute() && d.is_dir());
+        let id = s.id.native();
+        return available_agy(s, dir_exists, agy.has_conv_db(id), agy.locate_transcript(id), agy);
+    }
     if let Some(s) = &row.codex {
         let dir_exists = s.cwd.as_deref().map(Path::new).is_some_and(|d| d.is_absolute() && d.is_dir());
         // looked for again only when the scan had one: a thread it found none for (deleted, or
@@ -201,7 +258,7 @@ impl AppRoot {
             Some(id) => self.table.read(cx).delegate().rows.iter().find(|r| r.id == id).cloned(),
             None => self.selected.clone(),
         }?;
-        let actions = check(&row, &self.claude, &self.codex);
+        let actions = check(&row, &self.claude, &self.codex, &self.agy);
         Some((row, actions))
     }
 
@@ -243,7 +300,7 @@ impl AppRoot {
     }
 
     /// Select the transcript in Finder: the favorite copy for a favorite, a Codex thread's
-    /// rollout where it is now.
+    /// rollout where it is now, an agy conversation's transcript log.
     pub(crate) fn reveal_transcript(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.run_action(id, |a| &a.reveal, window, cx, |this, _, actions, _, cx| {
             if let Some(path) = &actions.reveal_path {
@@ -352,9 +409,14 @@ mod tests {
 
     use super::*;
 
-    use crate::model::tests::{builtin_row, codex_history_summary, codex_summary, summary};
+    use crate::model::tests::{agy_deleted_summary, agy_summary, builtin_row, codex_history_summary, codex_summary, summary};
 
     const ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+
+    /// An agy root that is not there: `check` on Claude's and Codex's rows never looks at it.
+    fn no_agy() -> AgyDir {
+        AgyDir::new("/nonexistent/agy-root-of-actions-tests").with_home(Path::new("/nonexistent/home"))
+    }
 
     fn transcript_row() -> SessionRow {
         builtin_row(&summary(ID, "/Users/me/Code/alpha", 5000))
@@ -508,14 +570,14 @@ mod tests {
         let claude = ClaudeDir::new(dir.path().join("claude"));
         let codex = CodexDir::new(&home);
 
-        let a = check(&row, &claude, &codex);
+        let a = check(&row, &claude, &codex, &no_agy());
         assert_eq!(enabled(&a), [true, true, true, true, true, true]);
         assert_eq!(a.reveal_path, Some(compressed.clone()));
         assert!(a.resume.unwrap().contains(&format!("-C '{}'", cwd.display().to_string().replace('\'', r"'\''"))));
 
         std::fs::remove_file(&compressed).unwrap();
         std::fs::remove_dir(&cwd).unwrap();
-        let a = check(&row, &claude, &codex);
+        let a = check(&row, &claude, &codex, &no_agy());
         assert_eq!(a.reveal, no(CODEX_NO_ROLLOUT));
         assert_eq!(a.copy_resume, no(&agent_session_core::model::ResumeBlocker::DirectoryGone.reason()));
         assert_eq!(a.open_folder, no(NO_FOLDER));
@@ -539,20 +601,20 @@ mod tests {
         s.codex.as_mut().unwrap().rollout = Some(recorded.clone());
         let row = builtin_row(&s);
         let (claude, codex) = (ClaudeDir::new(dir.path().join("claude")), CodexDir::new(&home));
-        assert!(check(&row, &claude, &codex).resume.is_some());
+        assert!(check(&row, &claude, &codex, &no_agy()).resume.is_some());
 
         // archived, then compressed there: found, still resumable
         let archived = home.join("archived_sessions").join(recorded.file_name().unwrap());
         std::fs::create_dir_all(archived.parent().unwrap()).unwrap();
         std::fs::rename(&recorded, &archived).unwrap();
-        let a = check(&row, &claude, &codex);
+        let a = check(&row, &claude, &codex, &no_agy());
         assert_eq!((a.reveal_path.as_ref(), a.copy_resume.is_ok()), (Some(&archived), true));
         let zst = PathBuf::from(format!("{}.zst", archived.display()));
         std::fs::rename(&archived, &zst).unwrap();
-        assert_eq!(check(&row, &claude, &codex).copy_resume, Ok(()));
+        assert_eq!(check(&row, &claude, &codex, &no_agy()).copy_resume, Ok(()));
 
         std::fs::remove_file(&zst).unwrap();
-        let a = check(&row, &claude, &codex);
+        let a = check(&row, &claude, &codex, &no_agy());
         assert_eq!((a.reveal.clone(), a.copy_resume.clone()), (no(CODEX_NO_ROLLOUT), no(&ResumeBlocker::NoRecord.reason())));
         assert_eq!((a.resume, a.open_folder), (None, Ok(())), "its folder is still there");
 
@@ -560,9 +622,144 @@ mod tests {
         let mut fork = s.clone();
         let ancestor = "019a0009-c0de-7000-8000-000000000009".to_string();
         fork.codex.as_mut().unwrap().resume_blocker = Some(ResumeBlocker::ForkAncestorMissing { ancestor: ancestor.clone() });
-        assert_eq!(check(&builtin_row(&fork), &claude, &codex).copy_resume, no(&ResumeBlocker::ForkAncestorMissing { ancestor }.reason()));
+        assert_eq!(check(&builtin_row(&fork), &claude, &codex, &no_agy()).copy_resume, no(&ResumeBlocker::ForkAncestorMissing { ancestor }.reason()));
         let gone = builtin_row(&codex_history_summary(THREAD, 5000));
-        assert_eq!(check(&gone, &claude, &codex).copy_resume, no(&ResumeBlocker::Deleted.reason()));
+        assert_eq!(check(&gone, &claude, &codex, &no_agy()).copy_resume, no(&ResumeBlocker::Deleted.reason()));
+    }
+
+    const CONV: &str = "a1000001-a999-4000-8000-000000000001";
+    const QUOTED: &str = "/Users/me/My Code/O'Brien";
+    const LOG: &str = "/Users/me/.gemini/antigravity-cli/brain/a1000001-a999-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl";
+
+    /// agy's default root of user `/Users/me`: the only one `agy --resume` reads.
+    fn default_agy() -> AgyDir {
+        AgyDir::new("/Users/me/.gemini/antigravity-cli").with_home(Path::new("/Users/me"))
+    }
+
+    fn conversation() -> SessionSummary {
+        agy_summary(CONV, Some(QUOTED), 5000)
+    }
+
+    fn agy_reason(blocker: ResumeBlocker) -> Availability {
+        Err(blocker.reason_for(Provider::Agy).into())
+    }
+
+    /// S3: a conversation of the default root with its database: the command changes into its
+    /// one workspace, quoted; Finder shows its transcript log, never the shared state database;
+    /// it cannot be read, exported or favorited yet, in Antigravity's words.
+    #[test]
+    fn an_agy_conversation_resumes_in_its_workspace_quoted_and_finder_shows_its_log() {
+        let a = available_agy(&conversation(), true, true, Some(LOG.into()), &default_agy());
+        assert_eq!(enabled(&a), [false, true, true, true, true, false]);
+        assert_eq!(a.resume.as_deref(), Some(r"cd '/Users/me/My Code/O'\''Brien' && agy --resume a1000001-a999-4000-8000-000000000001"));
+        assert_eq!(a.reveal_path.as_deref(), Some(Path::new(LOG)));
+        assert_ne!(a.reveal_path, Some(default_agy().summary_db()), "never the database every conversation shares");
+        assert_eq!(a.folder.as_deref(), Some(Path::new(QUOTED)));
+        for refused in [&a.export, &a.favorite] {
+            assert_eq!(refused, &no(crate::model::AGY_UNREADABLE));
+        }
+        // a working directory gone, or two workspaces: the command alone, no `cd`
+        let gone = available_agy(&conversation(), false, true, Some(LOG.into()), &default_agy());
+        assert_eq!((gone.resume.as_deref(), gone.open_folder.clone()), (Some("agy --resume a1000001-a999-4000-8000-000000000001"), no(NO_FOLDER)));
+        let mut two = conversation();
+        two.agy.as_mut().unwrap().workspaces.push("/Users/me/Code/beta".into());
+        assert_eq!(available_agy(&two, true, true, Some(LOG.into()), &default_agy()).resume.as_deref(), Some("agy --resume a1000001-a999-4000-8000-000000000001"));
+    }
+
+    /// S3: what keeps an agy conversation from being resumed greys Copy resume out with core's
+    /// reason in Antigravity's words; its other actions do not depend on it.
+    #[test]
+    fn an_agy_conversation_that_cannot_be_resumed_says_why_in_antigravity_s_words() {
+        // another root than agy's default: agy cannot be pointed at it
+        let custom = AgyDir::new("/tmp/agy copy").with_home(Path::new("/Users/me"));
+        let a = available_agy(&conversation(), true, true, Some(LOG.into()), &custom);
+        assert_eq!((a.copy_resume.clone(), a.resume.clone()), (agy_reason(ResumeBlocker::NotDefaultRoot), None));
+        assert_eq!(enabled(&a), [false, false, true, true, true, false]);
+
+        // its conversation database: missing at the scan, or gone since
+        let mut no_db = conversation();
+        no_db.agy.as_mut().unwrap().has_conv_db = false;
+        assert_eq!(available_agy(&no_db, true, false, Some(LOG.into()), &default_agy()).copy_resume, agy_reason(ResumeBlocker::NoRecord));
+        let since = available_agy(&conversation(), true, false, Some(LOG.into()), &default_agy());
+        assert_eq!((since.copy_resume, since.resume, since.reveal), (agy_reason(ResumeBlocker::NoRecord), None, Ok(())));
+
+        // an id that is no UUID never reaches a command line
+        let mut odd = conversation();
+        odd.id = agent_session_core::model::SessionId::agy("a1; rm -rf x");
+        assert_eq!(available_agy(&odd, true, true, None, &default_agy()).copy_resume, agy_reason(ResumeBlocker::NotAThreadId));
+
+        // no workspace recorded: no folder, the command without `cd`
+        let mut no_cwd = conversation();
+        no_cwd.cwd = None;
+        no_cwd.agy.as_mut().unwrap().workspaces.clear();
+        let a = available_agy(&no_cwd, false, true, Some(LOG.into()), &default_agy());
+        assert_eq!((a.open_folder, a.resume.as_deref()), (no(AGY_NO_CWD), Some("agy --resume a1000001-a999-4000-8000-000000000001")));
+
+        for reason in [ResumeBlocker::NotDefaultRoot, ResumeBlocker::NoRecord, ResumeBlocker::NotAThreadId, ResumeBlocker::Deleted] {
+            let text = reason.reason_for(Provider::Agy);
+            assert!(!text.contains("Codex") && !text.contains("thread"), "{text}");
+        }
+    }
+
+    /// S5: a conversation Antigravity deleted (a history row): only its id can be copied and a
+    /// workspace the ledger kept still opens; Finder and resume say it was deleted. A
+    /// conversation without a transcript log, or whose log is gone since the scan, says so.
+    #[test]
+    fn a_deleted_agy_conversation_can_copy_its_id_and_open_its_folder_only() {
+        use agent_session_core::model::Unreadable;
+        let deleted = agy_deleted_summary(CONV, Some(QUOTED), 5000);
+        let a = available_agy(&deleted, true, false, None, &default_agy());
+        assert_eq!(enabled(&a), [false, false, true, false, true, false]);
+        assert_eq!(a.copy_resume, agy_reason(ResumeBlocker::Deleted));
+        assert_eq!(a.reveal, no(&Unreadable::Deleted.reason_for(Provider::Agy)));
+        assert_eq!(a.export, no(&Unreadable::Deleted.reason_for(Provider::Agy)));
+        let never_seen = agy_deleted_summary(CONV, None, 5000);
+        assert_eq!(available_agy(&never_seen, false, false, None, &default_agy()).open_folder, no(AGY_NO_CWD));
+
+        let mut no_log = conversation();
+        no_log.agy.as_mut().unwrap().transcript_path = None;
+        no_log.file_path = None;
+        let a = available_agy(&no_log, true, true, None, &default_agy());
+        assert_eq!((a.reveal.clone(), a.export.clone()), (no(&Unreadable::NoTranscript.reason_for(Provider::Agy)), no(&Unreadable::NoTranscript.reason_for(Provider::Agy))));
+        assert!(a.copy_resume.is_ok(), "a conversation without a log still resumes");
+        let a = available_agy(&conversation(), true, true, None, &default_agy());
+        assert_eq!(a.reveal, no(&Unreadable::Gone.reason_for(Provider::Agy)));
+    }
+
+    /// `check` looks at agy's files as they are now: the workspace, the conversation database,
+    /// the transcript log (`transcript_full.jsonl`, else `transcript.jsonl`); never at the shared
+    /// state database, which is there for every conversation.
+    #[test]
+    fn check_looks_at_an_agy_conversation_s_database_and_log_as_they_are_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let agy = AgyDir::new(home.join(".gemini/antigravity-cli")).with_home(&home);
+        assert!(agy.is_default());
+        let cwd = dir.path().join("My Code").join("O'Brien");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(agy.conversations_dir()).unwrap();
+        std::fs::write(agy.conv_db(CONV), b"").unwrap();
+        std::fs::write(agy.summary_db(), b"").unwrap();
+        let logs = agy.brain_session_dir(CONV).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), b"").unwrap();
+        let row = builtin_row(&agy_summary(CONV, cwd.to_str(), 5000));
+        let (claude, codex) = (ClaudeDir::new(dir.path().join("claude")), CodexDir::new(dir.path().join("codex")));
+
+        let a = check(&row, &claude, &codex, &agy);
+        assert_eq!(enabled(&a), [false, true, true, true, true, false]);
+        assert_eq!(a.reveal_path, Some(logs.join("transcript.jsonl")));
+        assert!(a.resume.unwrap().starts_with(&format!("cd '{}' && agy --resume ", cwd.display().to_string().replace('\'', r"'\''"))));
+        std::fs::write(logs.join("transcript_full.jsonl"), b"").unwrap();
+        assert_eq!(check(&row, &claude, &codex, &agy).reveal_path, Some(logs.join("transcript_full.jsonl")), "the full log first");
+
+        std::fs::remove_file(agy.conv_db(CONV)).unwrap();
+        std::fs::remove_dir_all(agy.brain_session_dir(CONV)).unwrap();
+        std::fs::remove_dir(&cwd).unwrap();
+        let a = check(&row, &claude, &codex, &agy);
+        assert_eq!(a.copy_resume, agy_reason(ResumeBlocker::NoRecord));
+        assert_eq!(a.reveal_path, None, "not the summary database, which is still there");
+        assert_eq!(a.open_folder, no(NO_FOLDER));
     }
 
     #[test]
@@ -622,17 +819,17 @@ mod tests {
         std::fs::write(&original, "{}\n").unwrap();
 
         let codex = CodexDir::new(dir.path().join("codex"));
-        let a = check(&builtin_row(&s), &claude, &codex);
+        let a = check(&builtin_row(&s), &claude, &codex, &no_agy());
         assert_eq!(enabled(&a), [true; 6]);
         assert_eq!(a.resume, resume_command(&SessionId::claude(ID), project.to_str().unwrap(), true));
         assert_eq!((a.reveal_path.as_deref(), a.folder.as_deref()), (Some(Path::new("/tmp/x.jsonl")), Some(project.as_path())));
 
         s.favorite = true;
         std::fs::remove_file(&original).unwrap();
-        assert_eq!(check(&builtin_row(&s), &claude, &codex).copy_resume, no(FAVORITE_ONLY));
+        assert_eq!(check(&builtin_row(&s), &claude, &codex, &no_agy()).copy_resume, no(FAVORITE_ONLY));
         std::fs::remove_dir(&project).unwrap();
-        assert_eq!(check(&builtin_row(&s), &claude, &codex).open_folder, no(NO_FOLDER));
+        assert_eq!(check(&builtin_row(&s), &claude, &codex, &no_agy()).open_folder, no(NO_FOLDER));
         s.project_path = Some("alpha".into());
-        assert_eq!(check(&builtin_row(&s), &claude, &codex).open_folder, no(NO_FOLDER), "a relative path is no folder");
+        assert_eq!(check(&builtin_row(&s), &claude, &codex, &no_agy()).open_folder, no(NO_FOLDER), "a relative path is no folder");
     }
 }

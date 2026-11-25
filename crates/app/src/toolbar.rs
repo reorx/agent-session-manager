@@ -13,7 +13,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
 
-use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, Source, entry_for, model_key, model_name, offered_kinds};
+use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, Source, entry_for, model_key, model_name, offered_kinds, offered_sources};
 use crate::usage_view::{RANGE_BUTTONS, fmt_day_in};
 use agent_session_core::model::Provider;
 use agent_session_core::usage::UsageRange;
@@ -663,15 +663,16 @@ impl AppRoot {
         }
     }
 
-    /// All, Claude, Codex, with the sessions of each (as the table lists them, hidden projects
-    /// left out). Shared by both views.
+    /// All, Claude, Codex (and Antigravity when there is some, `offered_sources`), with the
+    /// sessions of each (as the table lists them, hidden projects left out). Shared by both views.
     fn source_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.entity().downgrade();
         let current = self.current_filter(cx).source;
         let counts = self.source_counts;
+        let offered = offered_sources(current, &counts);
         move |menu, _, _| {
             let mut menu = menu.min_w(px(160.));
-            for (ix, source) in Source::ALL.into_iter().enumerate() {
+            for (ix, source) in offered.iter().copied() {
                 let this = this.clone();
                 menu = menu.item(menu_item(source.label().into(), counts[ix].to_string().into(), true, current == source, move |cx| {
                     this.update(cx, |app, cx| app.set_source(source, cx)).ok();
@@ -716,7 +717,7 @@ impl AppRoot {
                 let (this, model, source) = (this.clone(), entry.model.clone(), entry.source);
                 let checked = filter.model_is_picked(source, &model);
                 let label = if entries.iter().any(|e| e.source != source && e.name == entry.name) {
-                    format!("{} · {}", entry.name, if source == Provider::Codex { "Codex" } else { "Claude" }).into()
+                    format!("{} · {}", entry.name, Source::of(source).label()).into()
                 } else {
                     entry.name.clone()
                 };
@@ -1043,6 +1044,8 @@ impl AppRoot {
 fn usage_kinds(source: Source, counts: &[usize; Kind::ALL.len()]) -> Vec<Kind> {
     Kind::ALL.into_iter().filter(|&kind| counts[kind as usize] > 0 || match source {
         Source::Codex => matches!(kind, Kind::Cli | Kind::Subagent | Kind::Exec | Kind::AppServer | Kind::Other),
+        // agy's kinds (`SessionKind::of`); none has usage before P3
+        Source::Agy => matches!(kind, Kind::Cli | Kind::Subagent),
         _ => matches!(kind, Kind::Cli | Kind::Sdk | Kind::Background),
     }).collect()
 }

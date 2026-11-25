@@ -233,13 +233,19 @@ pub fn codex_badge(cx: &App) -> AnyElement {
     badge("CODEX", hex(0x1f1f23), white(), false, cx)
 }
 
+/// The mark of an Antigravity CLI (`agy`) conversation before its title: white on navy, apart
+/// from Codex's black and from the Kind badges.
+pub fn agy_badge(cx: &App) -> AnyElement {
+    badge("AGY", hex(0x1e3a8a), white(), false, cx)
+}
+
 /// The mark of a thread Codex archived, next to its source: outlined, apart from Kind.
 pub fn archived_badge(cx: &App) -> AnyElement {
     badge("ARCHIVED", white(), hex(0x8a6d1c), true, cx)
 }
 
-/// The status bar's note that Codex's records were not all read.
-pub fn codex_notice() -> Hsla {
+/// The status bar's note that a source's records (Codex's, Antigravity's) were not all read.
+pub fn source_notice() -> Hsla {
     hex(0xa16207)
 }
 

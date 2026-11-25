@@ -39,7 +39,8 @@ use crate::model::{
 // 22: Codex thread rollbacks also reset the cache comparison baseline.
 // 23: Antigravity CLI conversations (agy_sessions).
 // 24: Antigravity CLI transcript prompt-count cache (size + mtime_ns) in agy_sessions.
-pub const SCHEMA_VERSION: i32 = 24;
+// 25: an agy conversation without a transcript log counts its known first prompt (C11).
+pub const SCHEMA_VERSION: i32 = 25;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";

@@ -78,8 +78,17 @@ pub struct ViewState {
     /// What the Usage view's chart shows.
     pub usage_metric: Metric,
     /// The Source filter (both views). An older version ignores it; a file it wrote restores
-    /// as `All`.
+    /// as `All`. A source this version does not know (a newer version's) also restores as `All`
+    /// and keeps the rest of the file (`lenient_source`).
+    #[serde(deserialize_with = "lenient_source")]
     pub source: Source,
+}
+
+/// `source` as saved, or `All` for a value this version has no source for: one unknown name
+/// must not throw the whole view state away (`load` falls back to the defaults on any error).
+fn lenient_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Source, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Source::deserialize(value).unwrap_or_default())
 }
 
 impl Default for ViewState {
@@ -240,6 +249,28 @@ mod tests {
         // an older version reading the new file skips what it does not know (serde's default)
         let saved = serde_json::to_value(&ViewState { source: Source::Codex, ..state.clone() }).unwrap();
         assert_eq!(saved["source"], "Codex");
+    }
+
+    /// S1: Source = Antigravity is saved as `"Agy"` and comes back; a file of the Codex version
+    /// (`"Codex"`) still loads as it was; a source this version does not know restores as All
+    /// and keeps the rest of the file.
+    #[test]
+    fn source_antigravity_is_saved_as_agy_and_an_unknown_source_restores_as_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let state = ViewState { source: Source::Agy, model_source: Some(Provider::Agy), model: Some("gemini-3-pro".into()), ..ViewState::default() };
+        state.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""source": "Agy""#), "{text}");
+        assert_eq!(ViewState::load(&path), state);
+
+        std::fs::write(&path, r#"{"mode":"Title","source":"Codex","hidden_projects":["/p/x"]}"#).unwrap();
+        assert_eq!(ViewState::load(&path).source, Source::Codex);
+        for unknown in [r#""Gemini""#, "3", "null"] {
+            std::fs::write(&path, format!(r#"{{"mode":"Title","source":{unknown},"hidden_projects":["/p/x"]}}"#)).unwrap();
+            let state = ViewState::load(&path);
+            assert_eq!((state.source, state.mode, state.hidden_projects.as_slice()), (Source::All, DisplayMode::Title, &["/p/x".to_string()][..]), "{unknown}");
+        }
     }
 
     #[test]

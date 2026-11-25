@@ -79,6 +79,9 @@ screenshot-cost: build ## Tour the Cost tab (Opus 5.5 by context as Fable 5.2 an
 screenshot-codex: build ## Tour the Codex table, or set ASM_CODEX_AUTOPLAY=read to exercise conversation, hits, fork gaps, history and TXT export; needs isolated ASM_DB and ASM_CODEX_DIR
 	scripts/screenshot-codex.sh "$(BIN)" "$(SHOT_DIR)"
 
+screenshot-agy: build ## Tour Antigravity (agy) conversations: Source = Antigravity, a project of three sources, Metadata and context menus of a resumable and a blocked one, Usage; needs isolated ASM_DB, ASM_CODEX_DIR and ASM_AGY_DIR (HOME as a throwaway home to show a resumable one)
+	scripts/screenshot-agy.sh "$(BIN)" "$(SHOT_DIR)"
+
 bin: ## Print the path of the debug binary
 	@echo "$(BIN)"
 
@@ -137,5 +140,5 @@ release-local: build-release ## The whole release chain locally into dist/releas
 clean: ## Remove this project's build artifacts only (the target dir is shared across projects)
 	cargo clean -p $(APP) -p $(CORE)
 
-.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident bin asm install-cli parity icon clean \
+.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident bin asm install-cli parity icon clean \
 	build-release notarize-app dmg notarize appcast test-release release-local

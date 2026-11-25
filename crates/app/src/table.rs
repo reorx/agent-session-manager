@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use agent_session_core::agy::AgyDir;
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::codex::CodexDir;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -84,6 +85,12 @@ pub struct SessionTableDelegate {
     claude: ClaudeDir,
     /// And where a Codex rollout is now.
     codex: CodexDir,
+    /// And whether an agy conversation's database and transcript log are there.
+    agy: AgyDir,
+    /// Where each drawn row's Preview cell was laid out (window coordinates), by row index;
+    /// `None` (always, but in a scripted tour) records nothing. A tour opens a row's context
+    /// menu with a right click of its own at the row (`agy_tour.rs`).
+    pub row_bounds: Option<std::rc::Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>>,
 }
 
 fn col(key: &'static str, name: &'static str, width: f32) -> Column {
@@ -106,7 +113,7 @@ pub struct ToggleColumn {
 pub struct ShowAllColumns;
 
 impl SessionTableDelegate {
-    pub fn new(claude: ClaudeDir, codex: CodexDir) -> Self {
+    pub fn new(claude: ClaudeDir, codex: CodexDir, agy: AgyDir) -> Self {
         let all_columns = vec![
             col("project", "Project", PROJECT_W).sortable(),
             col("preview", "Preview", 460.).resizable(false),
@@ -141,6 +148,8 @@ impl SessionTableDelegate {
             last_filter_ms: 0,
             claude,
             codex,
+            agy,
+            row_bounds: None,
         }
     }
 
@@ -151,7 +160,7 @@ impl SessionTableDelegate {
     /// What the context menu of row `row_ix` offers, as things are on disk now: the detail
     /// header's rule (`actions::check`).
     pub fn menu_actions(&self, row_ix: usize) -> actions::SessionActions {
-        actions::check(self.row(row_ix), &self.claude, &self.codex)
+        actions::check(self.row(row_ix), &self.claude, &self.codex, &self.agy)
     }
 
     /// Replace every row (a load from the index).
@@ -349,6 +358,9 @@ impl SessionTableDelegate {
                     continue;
                 }
                 self.shown_cost_incomplete |= summary.codex_usage.as_ref().is_none_or(|usage| usage.cost.complete_usd().is_none());
+            } else if row.is_agy() {
+                // an agy conversation's usage is not read yet (P3): the total leaves it out
+                self.shown_cost_incomplete = true;
             } else {
                 claude_unpriced |= !row.unpriced.is_empty();
             }
@@ -380,7 +392,7 @@ impl SessionTableDelegate {
         self.projection = self.compare_model.as_ref().map(|target| {
             let mut p = Projection { target: target.clone(), actual: 0.0, predicted: 0.0, claude_subtotal: false };
             for row in self.ix.iter().map(|&i| &self.rows[i]) {
-                if row.is_codex() {
+                if !row.is_claude() {
                     p.claude_subtotal = true;
                     continue;
                 }
@@ -521,8 +533,9 @@ pub struct Projection {
 }
 
 /// A context menu label with its shortcut on the right.
-/// The Preview cell's first line: ★ for a favorite, the source mark of a Codex thread and its
-/// archived mark, then the title. A Claude session carries no mark, as before Codex.
+/// The Preview cell's first line: ★ for a favorite, the source mark of a Codex thread (and its
+/// archived mark) or of an Antigravity conversation, then the title. A Claude session carries no
+/// mark, as before Codex. The Kind column says how it was started, apart from the source.
 pub fn title_line(row: &SessionRow, cx: &App) -> Div {
     div()
         .flex()
@@ -531,6 +544,7 @@ pub fn title_line(row: &SessionRow, cx: &App) -> Div {
         .line_height(px(15.))
         .when(row.favorite, |el| el.child(div().text_color(style::favorite()).child("★")))
         .when(row.is_codex(), |el| el.child(style::codex_badge(cx)))
+        .when(row.is_agy(), |el| el.child(style::agy_badge(cx)))
         .when(row.archived, |el| el.child(style::archived_badge(cx)))
         .child(div().truncate().child(row.title.clone()))
 }
@@ -632,13 +646,18 @@ impl TableDelegate for SessionTableDelegate {
                     Some(hit) => self.hit_line(hit, cx),
                     None => div().truncate().text_size(px(11.)).line_height(px(14.)).text_color(style::muted()).child(self.mode.preview(&row)),
                 };
+                let bounds = self.row_bounds.clone().map(|store| {
+                    canvas(move |bounds, _, _| { store.borrow_mut().insert(row_ix, bounds); }, |_, _, _, _| {}).absolute().size_full()
+                });
                 v_flex()
+                    .when(bounds.is_some(), |el| el.relative())
                     .w_full()
                     .h(px(ROW_H))
                     .justify_center()
                     .overflow_hidden()
                     .child(title_line(&row, cx))
                     .child(sub)
+                    .children(bounds)
                     .into_any_element()
             }
             MATCHES_KEY => {
@@ -675,7 +694,7 @@ mod tests {
     use crate::model::{Kind, KindSet};
 
     fn delegate() -> SessionTableDelegate {
-        SessionTableDelegate::new(ClaudeDir::new("/nonexistent"), CodexDir::new("/nonexistent"))
+        SessionTableDelegate::new(ClaudeDir::new("/nonexistent"), CodexDir::new("/nonexistent"), AgyDir::new("/nonexistent"))
     }
 
     fn ids(d: &SessionTableDelegate) -> Vec<&str> {

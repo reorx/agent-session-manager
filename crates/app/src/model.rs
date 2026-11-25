@@ -8,7 +8,7 @@ use std::sync::Arc;
 use agent_session_core::format::{fmt_datetime, fmt_time, fmt_tokens, fmt_usd};
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::cost::primary_model;
-use agent_session_core::model::{Carrier, CodexSource, HistoryView, ModelUsage, Provider, Reader, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT};
+use agent_session_core::model::{AgySource, Carrier, CodexSource, HistoryView, ModelUsage, Provider, Reader, RolloutForm, SessionId, SessionSummary, UNKNOWN_PROJECT};
 use agent_session_core::pricing::{context_window, display_name, normalize};
 use agent_session_core::session::{SessionKind, project_name};
 use agent_session_core::usage::{day_start_ms, usage_day};
@@ -25,7 +25,7 @@ pub enum Kind {
     Sdk,
     Background,
     History,
-    /// A Codex thread another thread spawned.
+    /// A Codex thread another thread spawned, or an Antigravity subagent conversation.
     Subagent,
     /// `codex exec`.
     Exec,
@@ -68,32 +68,32 @@ impl Kind {
     }
 }
 
-/// Which client's sessions the table and Usage show: both, or one (the Source filter).
+/// Which client's sessions the table and Usage show: all, or one (the Source filter). Saved in
+/// `state.json` by variant name (`"Agy"` for Antigravity).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Source {
     #[default]
     All,
     Claude,
     Codex,
+    /// The Antigravity CLI (`agy`).
+    Agy,
 }
 
 impl Source {
-    pub const ALL: [Source; 3] = [Source::All, Source::Claude, Source::Codex];
+    pub const ALL: [Source; 4] = [Source::All, Source::Claude, Source::Codex, Source::Agy];
 
     pub fn label(self) -> &'static str {
         match self {
             Source::All => "All",
             Source::Claude => "Claude",
             Source::Codex => "Codex",
+            Source::Agy => "Antigravity",
         }
     }
 
     pub fn matches(self, provider: Provider) -> bool {
-        match self {
-            Source::All => true,
-            Source::Claude => provider == Provider::Claude,
-            Source::Codex => provider == Provider::Codex,
-        }
+        self.provider().is_none_or(|picked| picked == provider)
     }
 
     pub fn provider(self) -> Option<Provider> {
@@ -101,6 +101,16 @@ impl Source {
             Self::All => None,
             Self::Claude => Some(Provider::Claude),
             Self::Codex => Some(Provider::Codex),
+            Self::Agy => Some(Provider::Agy),
+        }
+    }
+
+    /// The pick that shows only `provider`'s sessions.
+    pub fn of(provider: Provider) -> Source {
+        match provider {
+            Provider::Claude => Source::Claude,
+            Provider::Codex => Source::Codex,
+            Provider::Agy => Source::Agy,
         }
     }
 }
@@ -214,14 +224,20 @@ pub struct SessionRow {
     /// Codex only: the thread's summary, what its actions work from (`actions::check`: the
     /// resume command, the rollout found again). `None` for Claude's sessions.
     pub codex: Option<Arc<SessionSummary>>,
+    /// Antigravity only: the conversation's summary, what its actions work from
+    /// (`actions::check`: the resume command, the transcript log found again).
+    pub agy: Option<Arc<SessionSummary>>,
     /// Codex archived the thread: marked on its own, apart from Kind and source.
     pub archived: bool,
-    /// Not an empty session (the Empty sessions toggle): Claude recorded a prompt; for Codex, a
-    /// prompt in `history.jsonl` or a first prompt (threads of `codex exec`, app-server clients
-    /// and subagents have theirs only in the state database).
+    /// Not an empty session (the Empty sessions toggle): Claude recorded a prompt; for Codex and
+    /// Antigravity, a counted prompt or a first prompt (threads of `codex exec`, app-server
+    /// clients and subagents have theirs only in the state database; an agy conversation
+    /// without a transcript log may have only its summary's preview, C4).
     pub has_input: bool,
     /// Codex only: the Metadata tab's rows beyond the shared ones, label and value.
     pub codex_meta: Vec<(&'static str, SharedString)>,
+    /// Antigravity only: the Metadata tab's rows beyond the shared ones, label and value.
+    pub agy_meta: Vec<(&'static str, SharedString)>,
 }
 
 fn cut(text: &str, max_chars: usize) -> String {
@@ -423,6 +439,64 @@ fn codex_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
     meta
 }
 
+/// Where an Antigravity row's facts came from (`AgySession::facts_from`), said for the Metadata tab.
+fn agy_facts_from(from: AgySource) -> &'static str {
+    match from {
+        AgySource::SummaryDb => "Antigravity's conversation_summaries.db",
+        AgySource::Transcript => "its transcript log (conversation_summaries.db could not be read)",
+        AgySource::Ledger => "ASM's Antigravity ledger (Antigravity deleted the conversation)",
+        AgySource::History => "history.jsonl only (ASM never saw the conversation)",
+    }
+}
+
+/// `conversation_summaries.status` without agy's `CASCADE_RUN_STATUS_` prefix, lower case
+/// (`idle`, `running`), with whether it was killed or is not fully idle; a dash when unknown.
+fn agy_status(a: &agent_session_core::model::AgySession) -> SharedString {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(status) = a.status.as_deref().filter(|v| !v.is_empty()) {
+        parts.push(status.strip_prefix("CASCADE_RUN_STATUS_").map_or_else(|| status.to_string(), str::to_lowercase));
+    }
+    if a.killed {
+        parts.push("killed".into());
+    }
+    if a.not_fully_idle {
+        parts.push("not fully idle".into());
+    }
+    if parts.is_empty() { NONE.into() } else { parts.join(" · ").into() }
+}
+
+/// The Metadata rows only an Antigravity conversation has: where its facts came from, its Kind,
+/// run status, custom agent and subagent role, parent, steps (not the Prompts count), its
+/// workspaces, and what its actions go by: the transcript log Finder shows and whether agy's
+/// own conversation database is there (`agy --resume` needs it).
+fn agy_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
+    let Some(a) = &s.agy else { return Vec::new() };
+    let raw = |v: &Option<String>| or_none(v.as_deref());
+    let mut meta = vec![
+        ("Source", "Antigravity".into()),
+        ("Facts from", if s.favorite { "Favorite snapshot" } else { agy_facts_from(a.facts_from) }.into()),
+        ("Kind", SessionKind::of(s).as_str().into()),
+        ("Status", agy_status(a)),
+        ("Agent", raw(&a.agent_name)),
+        ("Subagent role", raw(&a.agent_role)),
+        ("Parent", raw(&a.parent_id)),
+        ("Depth", a.nesting_depth.to_string().into()),
+        ("Steps", a.step_count.to_string().into()),
+        ("Workspaces", if a.workspaces.is_empty() { NONE.into() } else { a.workspaces.join(" · ").into() }),
+        ("Transcript", a.transcript_path.as_ref().map_or(NONE.into(), |p| p.display().to_string().into())),
+        ("Conversation DB", yes_no(a.has_conv_db)),
+        ("Input history", yes_no(a.input_history)),
+    ];
+    if let Some(snapshot) = s.locator().snapshot() {
+        meta.push(("Favorite", snapshot.path.display().to_string().into()));
+    }
+    meta
+}
+
+/// What an Antigravity row's Conversation tab, export and favorite say while it has a
+/// transcript log this version cannot read yet (P1: `Reader::Unsupported`).
+pub const AGY_UNREADABLE: &str = "Antigravity conversations cannot be read or exported here yet";
+
 impl SessionRow {
     pub fn provider(&self) -> Provider {
         self.session_id.provider()
@@ -433,16 +507,31 @@ impl SessionRow {
         self.provider() == Provider::Codex
     }
 
+    /// An Antigravity conversation (`agy` holds its summary).
+    pub fn is_agy(&self) -> bool {
+        self.provider() == Provider::Agy
+    }
+
+    /// A Claude session: the only source with a directory of its own for its project (A9).
+    pub fn is_claude(&self) -> bool {
+        self.provider() == Provider::Claude
+    }
+
     pub(crate) fn codex_history_view(&self) -> Option<HistoryView> {
         self.codex.as_deref().and_then(SessionSummary::history_view)
     }
 
+    /// Why the Conversation tab has nothing to show, in the words of the row's source: an agy
+    /// row's from `Locator::unreadable_reason` (C6), else that agy rows are not read yet.
     pub(crate) fn unreadable_reason(&self) -> String {
+        if let Some(s) = &self.agy {
+            return s.locator().unreadable_reason().unwrap_or_else(|| AGY_UNREADABLE.to_string());
+        }
         self.codex.as_ref().and_then(|s| s.locator().unreadable()).map_or_else(|| crate::actions::UNSUPPORTED.to_string(), |why| why.reason())
     }
 
     /// The row belongs to `project` as a filter names it: by project key, or by the directory
-    /// name the saved state keeps (`dir_name`), Claude's and Codex's rows alike. A directory name
+    /// name the saved state keeps (`dir_name`), every source's rows alike. A directory name
     /// behind two paths covers both.
     pub fn in_project(&self, project: &str) -> bool {
         self.project_key.as_ref() == project || self.dir_name.as_deref() == Some(project)
@@ -452,6 +541,9 @@ impl SessionRow {
         let short_id = if s.id_known { s.id.native().chars().take(8).collect() } else { "(unknown)".to_string() };
         let files = files_touched(s);
         let codex = s.codex.is_some();
+        let agy = s.agy.is_some();
+        // a source whose counts, activity and first prompt come from its own records
+        let other = codex || agy;
         let u = s;
         let usage = s.codex_usage.as_deref();
         let context_pct = u.context_ratio(catalog).map(|r| r as f32);
@@ -466,6 +558,9 @@ impl SessionRow {
                 let missing = if unsplit > 0 { format!(" · {unsplit} calls missing input split") } else { String::new() };
                 format!("in {} · out {} · cache read {read_fmt}{hit}{missing}", fmt_tokens(u.input_tokens_total()), fmt_tokens(u.tokens_out)).into()
             })
+        } else if agy {
+            // an agy conversation's usage is not read yet (P3): a dash, not zeros
+            NONE.into()
         } else {
             tokens_summary(u)
         };
@@ -478,11 +573,16 @@ impl SessionRow {
         let primary = if codex {
             usage.and_then(|u| u.display_model()).and_then(|m| m.model.as_deref())
                 .or_else(|| s.models.iter().next().map(String::as_str))
+        } else if agy {
+            s.models.iter().next().map(String::as_str)
         } else {
             primary_model(&s.model_usage).map(normalize)
         };
-        // Codex's conversation counts are independent of rollout usage.
-        let unread = |known: SharedString| if codex { SharedString::from(NONE) } else { known };
+        // Codex's and agy's conversation counts are independent of rollout usage and not read yet.
+        let unread = |known: SharedString| if other { SharedString::from(NONE) } else { known };
+        // 0 is core's word for a Codex thread's or agy conversation's activity not known (no 1970
+        // date); it still sorts as the oldest
+        let no_activity = other && s.updated_at == 0;
         let project = match s.project_key.as_str() {
             UNKNOWN_PROJECT => UNKNOWN_PROJECT_NAME.to_string(),
             _ => project_name(s),
@@ -515,11 +615,9 @@ impl SessionRow {
             started_at: s.started_at.unwrap_or(i64::MIN),
             updated_at: s.updated_at,
             started_fmt: s.started_at.map_or(NONE.into(), |ms| fmt_time(Some(ms)).into()),
-            // 0 is core's word for a Codex thread's activity not known (no 1970 date); it still
-            // sorts as the oldest
-            updated_fmt: if codex && s.updated_at == 0 { NONE.into() } else { fmt_time(Some(s.updated_at)).into() },
+            updated_fmt: if no_activity { NONE.into() } else { fmt_time(Some(s.updated_at)).into() },
             started_full: s.started_at.map_or(NONE.into(), |ms| fmt_datetime(Some(ms)).into()),
-            updated_full: if codex && s.updated_at == 0 { NONE.into() } else { fmt_datetime(Some(s.updated_at)).into() },
+            updated_full: if no_activity { NONE.into() } else { fmt_datetime(Some(s.updated_at)).into() },
             prompts: s.user_msg_count,
             // a Codex count is of history.jsonl's prompts only, which may have none of them
             prompts_fmt: if codex && s.user_msg_count == 0 { NONE.into() } else { s.user_msg_count.to_string().into() },
@@ -527,7 +625,7 @@ impl SessionRow {
             size_fmt: format_size(s.file_size),
             cost: u.cost_usd,
             cost_fmt,
-            cc_cost_fmt: format_cost(s.total_cost_usd),
+            cc_cost_fmt: if agy { NONE.into() } else { format_cost(s.total_cost_usd) },
             context_pct,
             context_fmt: format_context(context_pct),
             context_detail: context_detail(u, catalog),
@@ -561,9 +659,11 @@ impl SessionRow {
             last_prompt_full: detail_text(s.last_prompt.as_deref()),
             last_message_full: detail_text(s.last_message.as_deref()),
             codex: codex.then(|| Arc::new(s.clone())),
+            agy: agy.then(|| Arc::new(s.clone())),
             archived: s.codex.as_ref().is_some_and(|t| t.archived),
-            has_input: s.user_msg_count > 0 || (codex && !s.first_prompt.trim().is_empty()),
+            has_input: s.user_msg_count > 0 || (other && !s.first_prompt.trim().is_empty()),
             codex_meta: codex_meta(s),
+            agy_meta: agy_meta(s),
         }
     }
 }
@@ -759,11 +859,19 @@ pub fn offered_kinds(kinds: &KindSet, counts: &[usize; Kind::ALL.len()]) -> Vec<
 /// Sessions per source as the Source dropdown counts them, indexed like `Source::ALL`.
 pub fn source_counts<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> [usize; Source::ALL.len()] {
     let mut counts = [0; Source::ALL.len()];
+    let ix = |source: Source| Source::ALL.iter().position(|s| *s == source).unwrap_or(0);
     for row in rows {
         counts[0] += 1;
-        counts[if row.is_codex() { 2 } else { 1 }] += 1;
+        counts[ix(Source::of(row.provider()))] += 1;
     }
     counts
+}
+
+/// The picks the Source dropdown lists, with their place in `Source::ALL` (and `counts`): All,
+/// Claude and Codex always; Antigravity when some session is agy's or it is the pick (so it can
+/// be undone). With Claude's and Codex's sessions only the dropdown is what it was before agy.
+pub fn offered_sources(current: Source, counts: &[usize; Source::ALL.len()]) -> Vec<(usize, Source)> {
+    Source::ALL.into_iter().enumerate().filter(|(ix, source)| *source != Source::Agy || counts[*ix] > 0 || current == *source).collect()
 }
 
 /// Sessions per kind, indexed by `Kind as usize`.
@@ -932,12 +1040,12 @@ impl ProjectAliases {
         self.names_of.get(key).into_iter().flatten()
     }
 
-    /// Give each Project dropdown entry with Codex threads among `rows` (those it was counted
-    /// from) every name of its project, as its Codex threads answer to all of them, not only
-    /// the names of `rows` (which leave out empty sessions while those are not shown). An entry
-    /// of Claude sessions only keeps the names of its rows, as before (A9).
+    /// Give each Project dropdown entry with Codex threads or Antigravity conversations among
+    /// `rows` (those it was counted from) every name of its project, as those answer to all of
+    /// them, not only the names of `rows` (which leave out empty sessions while those are not
+    /// shown). An entry of Claude sessions only keeps the names of its rows, as before (A9).
     pub fn fill<'a>(&self, entries: &mut [ProjectEntry], rows: impl Iterator<Item = &'a Arc<SessionRow>>) {
-        let with_codex: HashSet<&SharedString> = rows.filter(|r| r.is_codex()).map(|r| &r.project_key).collect();
+        let with_codex: HashSet<&SharedString> = rows.filter(|r| !r.is_claude()).map(|r| &r.project_key).collect();
         for entry in entries.iter_mut().filter(|e| with_codex.contains(&e.key)) {
             entry.aliases.extend(self.names_of(&entry.key).cloned());
         }
@@ -1013,20 +1121,22 @@ impl Filter {
     }
 
     /// `row` belongs to `project` as a filter names it: by its own key or directory name
-    /// (`SessionRow::in_project`); a Codex thread also by any name its project is known by
-    /// (`aliases`). A Claude session answers to its own directory only, as in 1.0 (A9: a path in
-    /// two Claude directories is two names, each of its own sessions).
+    /// (`SessionRow::in_project`); a Codex thread or an Antigravity conversation also by any
+    /// name its project is known by (`aliases`). A Claude session answers to its own directory
+    /// only, as in 1.0 (A9: a path in two Claude directories is two names, each of its own
+    /// sessions).
     pub fn in_project(&self, row: &SessionRow, project: &str) -> bool {
-        row.in_project(project) || (row.is_codex() && self.aliases.0.covers(project, &row.project_key))
+        row.in_project(project) || (!row.is_claude() && self.aliases.0.covers(project, &row.project_key))
     }
 
     /// `row`'s project is hidden: by its key, or by its directory name as the saved state keeps
-    /// it; a Codex thread also by any other name of its project (the Claude directory of its
-    /// path), a Claude session by its own directory only, as in 1.0 (A9).
+    /// it; a Codex thread or an Antigravity conversation also by any other name of its project
+    /// (the Claude directory of its path), a Claude session by its own directory only, as in 1.0
+    /// (A9).
     pub fn hides(&self, row: &SessionRow) -> bool {
         self.hidden_projects.contains(&row.project_key)
             || row.dir_name.as_ref().is_some_and(|dir| self.hidden_projects.contains(dir))
-            || (row.is_codex() && self.aliases.0.names_of(&row.project_key).any(|name| self.hidden_projects.contains(name)))
+            || (!row.is_claude() && self.aliases.0.names_of(&row.project_key).any(|name| self.hidden_projects.contains(name)))
     }
 
     fn updated_ok(&self, row: &SessionRow) -> bool {
@@ -1317,6 +1427,51 @@ pub mod tests {
         Arc::new(builtin_row(&summary(id, project_path, updated_at)))
     }
 
+    /// An Antigravity conversation working in `cwd` (`None`: not known), idle, with its
+    /// conversation database and a transcript log under `/agy/brain`, one prompt counted, as the
+    /// index reads it back (`index/agy.rs::summary_row`).
+    pub fn agy_summary(native: &str, cwd: Option<&str>, updated_at: i64) -> SessionSummary {
+        let transcript = PathBuf::from(format!("/agy/brain/{native}/.system_generated/logs/transcript_full.jsonl"));
+        let session = agent_session_core::model::AgySession {
+            status: Some("CASCADE_RUN_STATUS_IDLE".into()),
+            agent_name: Some("chat".into()),
+            step_count: 4,
+            has_conv_db: true,
+            transcript_path: Some(transcript.clone()),
+            workspaces: cwd.map(str::to_string).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut s = SessionSummary::agy(native, cwd, session);
+        s.cwd = cwd.map(str::to_string);
+        s.title = Some(format!("title of {native}"));
+        s.first_prompt = format!("prompt of {native}");
+        s.user_msg_count = 1;
+        s.started_at = Some(updated_at - 1000);
+        s.updated_at = updated_at;
+        s.file_path = Some(transcript);
+        s.file_size = Some(2048);
+        s
+    }
+
+    /// An agy conversation Antigravity deleted since ASM saw it (`index/agy.rs::deleted_row`):
+    /// its project, title and first prompt kept from ASM's ledger, no log, no database.
+    pub fn agy_deleted_summary(native: &str, cwd: Option<&str>, updated_at: i64) -> SessionSummary {
+        let mut s = agy_summary(native, cwd, updated_at);
+        let a = s.agy.as_mut().unwrap();
+        a.facts_from = AgySource::Ledger;
+        a.resume_blocker = Some(agent_session_core::model::ResumeBlocker::Deleted);
+        a.has_conv_db = false;
+        a.transcript_path = None;
+        s.file_path = None;
+        s.file_size = None;
+        s.origin = agent_session_core::model::Origin::History;
+        s
+    }
+
+    pub fn agy_row(native: &str, cwd: Option<&str>, updated_at: i64) -> Arc<SessionRow> {
+        Arc::new(builtin_row(&agy_summary(native, cwd, updated_at)))
+    }
+
     #[test]
     fn a_row_shows_the_project_folder_name_and_a_short_id() {
         let r = builtin_row(&summary("11111111-aaaa-4bbb-8ccc-000000000001", "/Users/me/Code/alpha", 5000));
@@ -1554,7 +1709,158 @@ pub mod tests {
         let alpha = Filter { project: Some("/p/alpha".into()), ..Default::default() };
         assert!(alpha.matches(&claude) && alpha.matches(&codex));
         let counts = source_counts([&claude, &codex, &row("d", "/p/beta", 1)].into_iter());
-        assert_eq!(counts, [3, 2, 1], "All, Claude, Codex");
+        assert_eq!(counts, [3, 2, 1, 0], "All, Claude, Codex, Antigravity");
+    }
+
+    /// S1: Antigravity is a fourth pick; it shows agy rows only, and the other picks show none
+    /// of them. A project by path holds all three sources' rows; the dropdown counts each source.
+    #[test]
+    fn the_source_filter_offers_antigravity_and_one_project_mixes_three_sources() {
+        let claude = row("c", "/p/alpha", 10_000);
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some("/p/alpha"), 10_000)));
+        let agy = agy_row("a", Some("/p/alpha"), 10_000);
+        assert_eq!((agy.id.as_ref(), agy.is_agy(), agy.is_claude(), agy.is_codex()), ("agy:a", true, false, false));
+        assert_eq!(Source::ALL.map(Source::label), ["All", "Claude", "Codex", "Antigravity"]);
+        let only = |source| Filter { source, ..Default::default() };
+        for (source, shown) in [(Source::All, [true, true, true]), (Source::Claude, [true, false, false]), (Source::Codex, [false, true, false]), (Source::Agy, [false, false, true])] {
+            assert_eq!([&claude, &codex, &agy].map(|r| only(source).matches(r)), shown, "{source:?}");
+        }
+        let alpha = Filter { project: Some("/p/alpha".into()), ..Default::default() };
+        assert!([&claude, &codex, &agy].iter().all(|r| alpha.matches(r)), "one project, by path, for all three");
+        let entries = project_entries([&claude, &codex, &agy].into_iter());
+        assert_eq!(entries.iter().map(|e| (e.key.as_ref(), e.name.as_ref(), e.count)).collect::<Vec<_>>(), [("/p/alpha", "alpha", 3)]);
+        let counts = source_counts([&claude, &codex, &agy, &row("d", "/p/beta", 1)].into_iter());
+        assert_eq!(counts, [4, 2, 1, 1], "All, Claude, Codex, Antigravity");
+        let labels = |current, counts: &[usize; 4]| offered_sources(current, counts).into_iter().map(|(_, s)| s.label()).collect::<Vec<_>>();
+        assert_eq!(labels(Source::All, &counts), ["All", "Claude", "Codex", "Antigravity"]);
+        let without = source_counts([&claude, &codex].into_iter());
+        assert_eq!(labels(Source::All, &without), ["All", "Claude", "Codex"], "no agy session: the dropdown of before");
+        assert_eq!(labels(Source::Agy, &without), ["All", "Claude", "Codex", "Antigravity"], "the pick stays listed, to be undone");
+        // from Usage, an agy row hidden by another pick relaxes the pick
+        let (relaxed, names) = only(Source::Codex).relaxed_for(&agy, CallsInRange::Picked);
+        assert_eq!((relaxed.source, names), (Source::All, vec!["Source"]));
+    }
+
+    /// S1: a hidden project hides its rows of all three sources, by path or by the directory
+    /// name the saved state keeps, Claude's long-path directory too (A7, the table's aliases);
+    /// under Source = Antigravity the project's agy rows stay hidden and another project's show.
+    #[test]
+    fn a_hidden_project_hides_all_three_sources() {
+        let path = "/Users/me/Code/a-very-long-project";
+        let dir = "-Users-me-Code-a-very-lo-1a2b3c";
+        let claude = claude_in("c", path, dir);
+        let codex = Arc::new(builtin_row(&codex_summary("x", Some(path), 10_000)));
+        let agy = agy_row("a", Some(path), 10_000);
+        let other = agy_row("o", Some("/Users/me/Code/other"), 10_000);
+        let rows = [&claude, &codex, &agy, &other];
+        for hidden in [path, dir] {
+            let hide = with_aliases(Filter { hidden_projects: [SharedString::from(hidden)].into(), ..Default::default() }, rows.into_iter());
+            for r in rows {
+                let inside = !Arc::ptr_eq(r, &other);
+                assert_eq!((hide.hides(r), hide.matches(r)), (inside, !inside), "{hidden}: {}", r.id);
+            }
+            let agy_only = Filter { source: Source::Agy, ..hide.clone() };
+            assert!(!agy_only.matches(&agy) && agy_only.matches(&other), "{hidden}");
+            let pick = with_aliases(Filter { project: Some(hidden.into()), ..Default::default() }, rows.into_iter());
+            assert_eq!(rows.map(|r| pick.matches(r)), [true, true, true, false], "picked by {hidden}");
+        }
+        // hidden through the Project menu (`hide_project`), by the row's key
+        let mut filter = Filter::default();
+        filter.hide_project(path.into(), rows.into_iter());
+        assert_eq!(rows.map(|r| filter.matches(r)), [false, false, false, true]);
+        let mut entries = project_entries([&agy, &other].into_iter());
+        filter.aliases.0.fill(&mut entries, [&agy, &other].into_iter());
+        assert!(entries.iter().any(|e| e.key.as_ref() == path), "an entry of agy rows only");
+    }
+
+    /// The usage columns of an agy row are dashes until P3 reads its usage; its counts are the
+    /// prompts core counted, its other columns as for Codex: tools and messages not read.
+    #[test]
+    fn an_agy_row_shows_missing_usage_as_dashes_and_its_own_metadata() {
+        let mut s = agy_summary("a1000001-a999-4000-8000-000000000001", Some("/Users/me/Code/alpha"), 10_000);
+        s.user_msg_count = 3;
+        s.git_branch = Some("main".into());
+        let r = builtin_row(&s);
+        assert_eq!(r.kind, Kind::Cli);
+        assert_eq!((r.title.as_ref(), r.prompts_fmt.as_ref(), r.size_fmt.as_ref(), r.branch.as_ref()), ("title of a1000001-a999-4000-8000-000000000001", "3", "2 KB", "main"));
+        for (name, value) in [
+            ("cost", &r.cost_fmt), ("CC cost", &r.cc_cost_fmt), ("context", &r.context_fmt), ("context detail", &r.context_detail),
+            ("tokens", &r.tokens_fmt), ("in", &r.input_fmt), ("out", &r.output_fmt), ("hit", &r.cache_read_fmt), ("hit%", &r.cache_hit_fmt),
+            ("tools", &r.tools_fmt), ("messages", &r.messages_fmt), ("duration", &r.duration_fmt),
+        ] {
+            assert_eq!(value.as_ref(), NONE, "{name}");
+        }
+        assert_eq!((r.cost, r.context_pct, r.cache_hit, r.primary_model.clone()), (None, None, None, None));
+        assert!(r.agy.is_some() && r.codex.is_none() && r.codex_meta.is_empty());
+        assert_eq!(r.transcript_path, None, "a regex search does not scan agy's log as Claude's (P2)");
+        assert_eq!(r.reader, Reader::Unsupported);
+        let meta: HashMap<&str, &str> = r.agy_meta.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        assert_eq!(meta["Source"], "Antigravity");
+        assert_eq!(meta["Facts from"], "Antigravity's conversation_summaries.db");
+        // the kind as core names it, as a Codex thread's Metadata shows it
+        assert_eq!((meta["Kind"], meta["Status"], meta["Agent"], meta["Steps"]), ("cli", "idle", "chat", "4"));
+        assert_eq!((meta["Parent"], meta["Subagent role"], meta["Workspaces"]), (NONE, NONE, "/Users/me/Code/alpha"));
+        assert!(meta["Transcript"].ends_with("/logs/transcript_full.jsonl"));
+        assert_eq!(meta["Conversation DB"], "yes");
+        assert!(builtin_row(&summary("c", "/p/a", 1)).agy_meta.is_empty());
+
+        // a subagent: its parent, role and depth; running and killed
+        let mut sub = s.clone();
+        let a = sub.agy.as_mut().unwrap();
+        a.parent_id = Some("a1000009-a999-4000-8000-000000000009".into());
+        a.agent_role = Some("Shell Command Runner".into());
+        a.nesting_depth = 1;
+        a.status = Some("CASCADE_RUN_STATUS_RUNNING".into());
+        a.killed = true;
+        a.workspaces = vec!["/w/one".into(), "/w/two".into()];
+        let sub = builtin_row(&sub);
+        let meta: HashMap<&str, &str> = sub.agy_meta.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        assert_eq!(sub.kind, Kind::Subagent);
+        assert_eq!((meta["Kind"], meta["Status"], meta["Subagent role"], meta["Depth"]), ("subagent", "running · killed", "Shell Command Runner", "1"));
+        assert_eq!((meta["Parent"], meta["Workspaces"]), ("a1000009-a999-4000-8000-000000000009", "/w/one · /w/two"));
+
+        // deleted since ASM saw it: History, its facts from the ledger
+        let gone = builtin_row(&agy_deleted_summary("g", Some("/Users/me/Code/alpha"), 10_000));
+        let meta: HashMap<&str, &str> = gone.agy_meta.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        assert_eq!((gone.kind, meta["Facts from"], meta["Conversation DB"], meta["Transcript"]), (Kind::History, "ASM's Antigravity ledger (Antigravity deleted the conversation)", "no", NONE));
+    }
+
+    /// C4: an agy conversation without a transcript log may know only its first prompt (its
+    /// summary's preview); it is not an empty session. A 0-step one without any is.
+    #[test]
+    fn an_agy_conversation_with_only_a_first_prompt_is_not_empty() {
+        let mut s = agy_summary("a", Some("/p/a"), 10_000);
+        s.user_msg_count = 0;
+        assert!(builtin_row(&s).has_input);
+        assert!(Filter::default().matches(&builtin_row(&s)));
+        s.first_prompt = "  ".into();
+        assert!(!builtin_row(&s).has_input);
+        assert!(!Filter::default().matches(&builtin_row(&s)) && Filter { show_empty: true, ..Default::default() }.matches(&builtin_row(&s)));
+        assert_eq!(builtin_row(&s).prompts_fmt.as_ref(), "0", "core counts agy's prompts itself: 0 is a count");
+    }
+
+    /// C6: what the Conversation tab of an agy row says is Antigravity's reason, never Codex's.
+    #[test]
+    fn an_agy_row_says_why_it_cannot_be_read_in_antigravity_s_words() {
+        use agent_session_core::model::Unreadable;
+        let logged = builtin_row(&agy_summary("a", Some("/p/a"), 10_000));
+        assert_eq!(logged.unreadable_reason(), AGY_UNREADABLE);
+        let mut no_log = agy_summary("n", Some("/p/a"), 10_000);
+        no_log.agy.as_mut().unwrap().transcript_path = None;
+        no_log.file_path = None;
+        assert_eq!(builtin_row(&no_log).unreadable_reason(), Unreadable::NoTranscript.reason_for(Provider::Agy));
+        let gone = builtin_row(&agy_deleted_summary("g", None, 10_000));
+        assert_eq!(gone.unreadable_reason(), Unreadable::Deleted.reason_for(Provider::Agy));
+        for r in [&logged, &builtin_row(&no_log), &gone] {
+            assert!(r.unreadable_reason().contains("Antigravity") && !r.unreadable_reason().contains("Codex"), "{}", r.unreadable_reason());
+        }
+    }
+
+    #[test]
+    fn an_agy_conversation_with_no_known_activity_shows_a_dash_not_1970() {
+        let r = builtin_row(&agy_summary("a", None, 0));
+        assert_eq!((r.updated_fmt.as_ref(), r.updated_full.as_ref()), (NONE, NONE));
+        assert_eq!((r.project.as_ref(), r.project_key.as_ref()), (UNKNOWN_PROJECT_NAME, UNKNOWN_PROJECT));
     }
 
     #[test]

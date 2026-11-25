@@ -176,6 +176,8 @@ pub enum Empty {
     NoCalls,
     /// This run has no ledger: the whole view is one sentence.
     Unavailable,
+    /// Source = Antigravity: agy's usage is not read yet (P3), whatever the ledgers hold.
+    NotRead,
 }
 
 impl Empty {
@@ -183,6 +185,7 @@ impl Empty {
     pub fn message(self) -> &'static str {
         match self {
             Empty::NoUsage => "No usage recorded yet",
+            Empty::NotRead => "Antigravity usage is not read yet",
             Empty::Unavailable => UNAVAILABLE,
             Empty::No | Empty::NoCalls => "No calls in this range",
         }
@@ -524,12 +527,15 @@ impl UsageSnapshot {
         let summary = if ready { data.summary(span) } else { Summary::default() };
         let groups = ModelGroups::new(&summary.by_model, data.dynamic_models());
         let chart = chart(&data, &groups, span, now_ms, today, tz);
+        let dashes = || CARD_LABELS.iter().map(|label| Card { label: (*label).into(), value: "—".into(), sub: Vec::new() }).collect();
+        if q.source == Source::Agy {
+            return UsageSnapshot { empty: Empty::NotRead, span: Some(span), range_label, cards: dashes(), chart, ..Default::default() };
+        }
         if available == Some(false) && !has_usage && q.source != Source::Codex {
             return UsageSnapshot { empty: Empty::Unavailable, span: Some(span), range_label, chart, ..Default::default() };
         }
         if !ready || !has_usage {
-            let cards = CARD_LABELS.iter().map(|label| Card { label: (*label).into(), value: "—".into(), sub: Vec::new() }).collect();
-            return UsageSnapshot { empty: Empty::NoUsage, span: Some(span), range_label, cards, chart, ..Default::default() };
+            return UsageSnapshot { empty: Empty::NoUsage, span: Some(span), range_label, cards: dashes(), chart, ..Default::default() };
         }
         let previous = previous_span(q.range, span, now_ms, tz).map(|p| (p, data.series(&[p], 0, |_, _| None).remove(0).totals));
         let comparison = previous.map(|(p, totals)| (comparison_label(q, span, p, tz), totals));
@@ -1160,7 +1166,7 @@ impl AppRoot {
         for (ix, (metric, label)) in METRIC_BUTTONS.iter().copied().enumerate() {
             metrics = metrics.child(segment(("usage-metric", ix), label, u.metric == metric).on_click(cx.listener(move |this, _, _, cx| this.set_usage_metric(metric, cx))));
         }
-        let no_usage = u.snapshot.empty == Empty::NoUsage;
+        let no_usage = matches!(u.snapshot.empty, Empty::NoUsage | Empty::NotRead);
         let area = div().id(CHART_ID).w_full().h(px(CHART_H)).flex_none();
         let area = if no_usage {
             area.flex().items_center().justify_center().text_size(px(12.5)).text_color(style::muted()).child(u.snapshot.empty.message())
@@ -1788,6 +1794,7 @@ impl AppRoot {
             Empty::NoUsage => "no-usage",
             Empty::NoCalls => "no-calls",
             Empty::Unavailable => "unavailable",
+            Empty::NotRead => "not-read",
         };
         let metric = match u.metric {
             Metric::Cost => "cost",
@@ -2025,6 +2032,21 @@ pub(crate) mod tests {
         q.source = Source::Claude;
         let claude = build(&two_days(), &q);
         assert_eq!((claude.empty, claude.totals.known_cost()), (Empty::No, build(&two_days(), &query(UsageRange::Today)).totals.known_cost()));
+    }
+
+    /// Source = Antigravity: no usage of agy is read before P3, whatever the ledgers hold, so
+    /// the view says so instead of that none was recorded; no other source's calls show. The
+    /// sentence does not depend on whether this run has a ledger.
+    #[test]
+    fn the_antigravity_source_says_its_usage_is_not_read_yet() {
+        let mut q = query(UsageRange::Today);
+        q.source = Source::Agy;
+        for available in [Some(true), Some(false), None] {
+            let snap = UsageSnapshot::build(&two_days(), available, &q, now(), day("2026-11-16"), &tz());
+            assert_eq!((snap.empty, snap.empty.message()), (Empty::NotRead, "Antigravity usage is not read yet"), "{available:?}");
+            assert!(snap.cards.iter().all(|c| c.value == "—"), "{:?}", snap.cards);
+            assert!(snap.sessions.is_empty() && snap.projects.is_empty() && snap.models.is_empty());
+        }
     }
 
     #[test]

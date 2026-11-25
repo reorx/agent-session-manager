@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use agent_session_core::agy::AgyDir;
 use agent_session_core::claude::conversation::{conversation_from_history, read_conversation};
 use agent_session_core::claude::history::history_prompts;
 use agent_session_core::claude::paths::ClaudeDir;
@@ -170,7 +171,7 @@ impl ReadRequest {
 }
 
 impl Store {
-    pub fn spawn(claude: ClaudeDir, codex: CodexDir, db_path: PathBuf, favorites: FavoritesDir) -> (Store, Receiver<StoreEvent>) {
+    pub fn spawn(claude: ClaudeDir, codex: CodexDir, agy: AgyDir, db_path: PathBuf, favorites: FavoritesDir) -> (Store, Receiver<StoreEvent>) {
         let (requests, request_rx) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
         let (reads, read_rx) = mpsc::channel();
@@ -179,7 +180,7 @@ impl Store {
         let reader_db = db_path.clone();
         std::thread::Builder::new()
             .name("asm-store".into())
-            .spawn(move || run(claude, codex, db_path, favorites, request_rx, event_tx))
+            .spawn(move || run(claude, codex, agy, db_path, favorites, request_rx, event_tx))
             .expect("failed to spawn the store thread");
         std::thread::Builder::new()
             .name("asm-reader".into())
@@ -370,8 +371,8 @@ fn export(session_id: &SessionId, src: ExportSource, dest: PathBuf, codex: &Code
 }
 
 /// Thread body: every failure becomes a `Failed` event instead of taking the thread down.
-fn run(claude: ClaudeDir, codex: CodexDir, db_path: PathBuf, favorites: FavoritesDir, requests: mpsc::Receiver<StoreRequest>, events: Sender<StoreEvent>) {
-    let mut worker = match Worker::open(claude, codex, &db_path, favorites, events.clone()) {
+fn run(claude: ClaudeDir, codex: CodexDir, agy: AgyDir, db_path: PathBuf, favorites: FavoritesDir, requests: mpsc::Receiver<StoreRequest>, events: Sender<StoreEvent>) {
+    let mut worker = match Worker::open(claude, codex, agy, &db_path, favorites, events.clone()) {
         Ok(worker) => worker,
         Err(e) => {
             // refuse requests before saying so: one sent after the app heard of the failure must
@@ -398,16 +399,19 @@ fn run(claude: ClaudeDir, codex: CodexDir, db_path: PathBuf, favorites: Favorite
     }
 }
 
-/// The indexer of both sources: Claude's records (and the favorites' copies) and the Codex home.
-/// A Codex home that is not there only says so in the scan report (`CodexState::NoRoot`).
-fn indexer(claude: &ClaudeDir, codex: &CodexDir, favorites: &FavoritesDir) -> Indexer {
+/// The indexer of every source: Claude's records (and the favorites' copies), the Codex home and
+/// the Antigravity CLI root. A Codex home or agy root that is not there only says so in the scan
+/// report (`CodexState::NoRoot`, `AgyState::NoRoot`); agy's ledger is then not even opened.
+fn indexer(claude: &ClaudeDir, codex: &CodexDir, agy: &AgyDir, favorites: &FavoritesDir) -> Indexer {
     Indexer::new(claude.clone(), Some(favorites.claude())).with_codex(codex.clone())
         .with_codex_favorites(favorites.root.clone())
+        .with_agy(agy.clone())
 }
 
 struct Worker {
     claude: ClaudeDir,
     codex: CodexDir,
+    agy: AgyDir,
     catalog: Arc<ModelCatalog>,
     favorites: FavoritesDir,
     db: Db,
@@ -416,12 +420,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn open(claude: ClaudeDir, codex: CodexDir, db_path: &std::path::Path, favorites: FavoritesDir, events: Sender<StoreEvent>) -> Result<Worker> {
+    fn open(claude: ClaudeDir, codex: CodexDir, agy: AgyDir, db_path: &std::path::Path, favorites: FavoritesDir, events: Sender<StoreEvent>) -> Result<Worker> {
         let started = Instant::now();
         let catalog = Arc::new(ModelCatalog::load(&claude));
         log_catalog(&catalog, started.elapsed());
-        let indexer = indexer(&claude, &codex, &favorites);
-        Ok(Worker { db: Db::open(db_path)?, indexer, claude, codex, catalog, favorites, events })
+        let indexer = indexer(&claude, &codex, &agy, &favorites);
+        Ok(Worker { db: Db::open(db_path)?, indexer, claude, codex, agy, catalog, favorites, events })
     }
 
     /// One request; a failure becomes `Failed`, or `ScanSkipped` for a quiet scan that found the
@@ -452,6 +456,9 @@ impl Worker {
     }
 
     fn favorite(&mut self, id: SessionId, remove: bool, confirmed: Option<&str>) -> Result<()> {
+        // nothing reads an agy conversation yet, so there is nothing to keep a copy of (the UI
+        // greys Favorite out with the reason; this guards any other way in)
+        ensure!(id.provider() != Provider::Agy, "{}", crate::model::AGY_UNREADABLE);
         let s = self.db.session(&id)?.ok_or_else(|| anyhow!("session not found"))?;
         if id.provider() == Provider::Codex {
             if remove && !self.unfavorite_codex(&s, confirmed)? {
@@ -500,7 +507,7 @@ impl Worker {
             db.set_meta("favorites_root", &config::canonical_root(&new.join("claude"))?.to_string_lossy())?;
             config::set_favorites_dir(&db_path, dir.as_ref().map(|_| new.as_path()))
         }))?;
-        self.favorites.root = new.clone(); self.indexer = indexer(&self.claude, &self.codex, &self.favorites);
+        self.favorites.root = new.clone(); self.indexer = indexer(&self.claude, &self.codex, &self.agy, &self.favorites);
         self.scan(false, false)?;
         self.events.send_blocking(StoreEvent::FavoritesDirChanged { dir: new, moved: report.moved, skipped: report.skipped })?; Ok(())
     }
@@ -575,11 +582,12 @@ impl Worker {
         if !sessions.is_empty() || codex.is_some() {
             self.events.send_blocking(StoreEvent::Usage { sessions, full: false, codex })?;
         }
-        // a Codex thread deleted, or turned into a history row, has no event of its own: the
-        // reload takes it off the table; what Codex added to a conversation changes no row, but
-        // the reload runs the search on screen again (`refresh_search`)
+        // a Codex thread or agy conversation deleted, or turned into a history row, has no event
+        // of its own: the reload takes it off the table; what Codex added to a conversation
+        // changes no row, but the reload runs the search on screen again (`refresh_search`)
         let codex_changed = report.codex.as_ref().is_some_and(|c| c.changed());
-        let changed = report.files_seen != report.files_unchanged || report.files_missing > 0 || report.history_sessions > 0 || codex_changed;
+        let agy_changed = report.agy.as_ref().is_some_and(|a| a.changed());
+        let changed = report.files_seen != report.files_unchanged || report.files_missing > 0 || report.history_sessions > 0 || codex_changed || agy_changed;
         // The status bar counts the indexed messages of both sources.
         self.events.send_blocking(StoreEvent::ScanDone { report, stats: self.db.stats_for(None)?, quiet })?;
         let started = Instant::now();
@@ -634,7 +642,7 @@ mod tests {
         write_catalog(&claude, 1_000_000, 1);
         let (tx, events) = async_channel::unbounded();
         let favorites = FavoritesDir { root: dir.path().join("favorites"), trash: favorites::Trash::Dir(dir.path().join("trash")) };
-        let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.path().join("codex")), &dir.path().join("index.sqlite"), favorites, tx).unwrap();
+        let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.path().join("codex")), AgyDir::new(dir.path().join("agy")), &dir.path().join("index.sqlite"), favorites, tx).unwrap();
         worker.scan(false, false).unwrap();
         let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
         assert!(!drain().iter().any(|e| matches!(e, StoreEvent::Loaded { .. })));
@@ -656,7 +664,7 @@ mod tests {
 
     fn spawn(claude: ClaudeDir, db: PathBuf) -> (Store, Receiver<StoreEvent>) {
         let root = db.with_file_name("favorites"); let trash = favorites::Trash::Dir(db.with_file_name("trash"));
-        Store::spawn(claude, CodexDir::new(db.with_file_name("codex")), db, FavoritesDir { root, trash })
+        Store::spawn(claude, CodexDir::new(db.with_file_name("codex")), AgyDir::new(db.with_file_name("agy")), db, FavoritesDir { root, trash })
     }
 
     #[test]
@@ -1302,7 +1310,7 @@ mod tests {
         let (tx, events) = async_channel::unbounded();
         let favorites = FavoritesDir { root: dir.join("favorites"), trash: favorites::Trash::Dir(dir.join("trash")) };
         let claude = fixture_copy(dir);
-        let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.join("codex")), &dir.join("index.sqlite"), favorites, tx).unwrap();
+        let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.join("codex")), AgyDir::new(dir.join("agy")), &dir.join("index.sqlite"), favorites, tx).unwrap();
         worker.serve(StoreRequest::Scan { quiet: false });
         let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(seen.iter().any(|e| matches!(e, StoreEvent::ScanDone { .. })), "{seen:?}");

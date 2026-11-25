@@ -47,6 +47,24 @@ fn start_on(
     more: impl FnOnce(&std::path::Path),
     db: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
 ) -> Harness {
+    start_at(cx, prepare, more, db, default_agy)
+}
+
+/// The harness's agy root: agy's default one (`.gemini/antigravity-cli`) under a home of its
+/// own in the throw-away directory, never the real one. Missing unless `prepare` put a copy of
+/// the fixture there (`copy_agy`).
+fn default_agy(dir: &std::path::Path) -> agent_session_core::agy::AgyDir {
+    agent_session_core::agy::AgyDir::new(dir.join("home/.gemini/antigravity-cli")).with_home(&dir.join("home"))
+}
+
+/// `start_on`, with the agy root `agy` gives.
+fn start_at(
+    cx: &mut TestAppContext,
+    prepare: impl FnOnce(&std::path::Path),
+    more: impl FnOnce(&std::path::Path),
+    db: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+    agy: impl FnOnce(&std::path::Path) -> agent_session_core::agy::AgyDir,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     prepare(dir.path());
     let claude = dir.path().join("claude");
@@ -56,6 +74,7 @@ fn start_on(
         claude: ClaudeDir::new(claude),
         // missing unless `prepare` put a Codex home there (`copy_codex`)
         codex: agent_session_core::codex::CodexDir::new(dir.path().join("codex")),
+        agy: agy(dir.path()),
         db: db(dir.path()),
         state: dir.path().join("state.json"),
         favorites: agent_session_core::favorites::FavoritesDir { root: dir.path().join("favorites"), trash: agent_session_core::favorites::Trash::Dir(dir.path().join("trash")) },
@@ -3297,7 +3316,7 @@ fn the_source_filter_counts_both_sources_and_shows_one_when_picked(cx: &mut Test
     let (counts, all) = h.app.read_with(cx, |app, cx| (app.source_counts, listed_sources(app, cx)));
     let codex = all.iter().filter(|(_, codex)| *codex).count();
     assert!(codex > 0 && all.len() > codex, "both sources listed: {all:?}");
-    assert_eq!(counts, [all.len(), all.len() - codex, codex], "All, Claude, Codex");
+    assert_eq!(counts, [all.len(), all.len() - codex, codex, 0], "All, Claude, Codex, no Antigravity");
     // the same project for both: alpha by its path
     h.app.read_with(cx, |app, cx| {
         let rows = &app.table.read(cx).delegate().rows;
@@ -4501,4 +4520,376 @@ fn the_model_filter_finds_codex_threads_by_the_model_codex_recorded(cx: &mut Tes
     assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.empty.clone()), Empty::NoCalls);
     set_source(cx, &h, Source::Codex);
     assert_eq!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.empty.clone()), Empty::NoUsage);
+}
+
+// ---- Antigravity CLI (agy) P1 (agy-p1-app) ------------------------------------------------
+
+/// The conversation ids of core's agy fixture (`gen_fixtures.py::aid`).
+fn aid(n: u32) -> String {
+    format!("a100{n:04x}-a999-4000-8000-{n:012x}")
+}
+/// In alpha (`/Users/me/Code/alpha`, not a folder here), its log and database there.
+fn a_plain() -> String { aid(1) }
+/// A subagent of `a_plain`.
+fn a_sub() -> String { aid(4) }
+/// No title, no prompt, no step: an empty conversation.
+fn a_empty() -> String { aid(5) }
+/// Its first prompt, no transcript log.
+fn a_nolog() -> String { aid(6) }
+/// Its log, no `conversations/<id>.db`.
+fn a_noconv() -> String { aid(7) }
+/// Working in `My Code/O'Brien`, a real folder here (`copy_agy`).
+fn a_quoted() -> String { aid(8) }
+/// No workspace recorded.
+fn a_nocwd() -> String { aid(10) }
+/// Gone from agy: only its prompts in `history.jsonl`.
+fn a_gone() -> String { aid(0x20) }
+fn agy_key(native: &str) -> String {
+    format!("agy:{native}")
+}
+
+/// A copy of core's agy fixture at `root` (WAL on, as agy keeps it); `a_quoted` works in a real
+/// folder `My Code/O'Brien` under `dir`, returned.
+fn copy_agy_to(dir: &std::path::Path, root: &std::path::Path) -> std::path::PathBuf {
+    copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy")), root);
+    let quoted = dir.join("My Code").join("O'Brien");
+    std::fs::create_dir_all(&quoted).unwrap();
+    let uri = format!("file://{}", quoted.to_string_lossy().replace(' ', "%20").replace('\'', "%27"));
+    let conn = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    conn.execute("UPDATE conversation_summaries SET workspace_uris = ?1 WHERE conversation_id = ?2", [serde_json::json!([uri]).to_string(), a_quoted()]).unwrap();
+    let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+    quoted
+}
+
+/// The fixture at the harness's default agy root (`default_agy`), Codex's too.
+fn copy_agy(dir: &std::path::Path) -> std::path::PathBuf {
+    copy_codex(dir);
+    copy_agy_to(dir, default_agy(dir).root())
+}
+
+/// The app on the fixture's Claude sessions, Codex threads and agy conversations, once all
+/// three are listed (or, with a saved pick, read).
+fn launch_agy_with(cx: &mut TestAppContext, prepare: impl FnOnce(&std::path::Path)) -> Harness {
+    let h = start(
+        cx,
+        |dir| {
+            copy_agy(dir);
+            prepare(dir);
+        },
+        |dir| dir.join("index.sqlite"),
+    );
+    wait_until(cx, &h, "the agy conversations", |app, cx| {
+        let rows = &app.table.read(cx).delegate().rows;
+        matches!(app.index_status, IndexStatus::Idle(_)) && rows.iter().any(|r| r.is_agy()) && rows.iter().any(|r| r.is_codex())
+    });
+    h
+}
+
+fn launch_agy(cx: &mut TestAppContext) -> Harness {
+    launch_agy_with(cx, |_| {})
+}
+
+/// The listed rows: (row key, its source).
+fn listed_providers(app: &AppRoot, cx: &App) -> Vec<(String, agent_session_core::model::Provider)> {
+    let delegate = app.table.read(cx).delegate();
+    (0..delegate.ix.len()).map(|i| (delegate.row(i).id.to_string(), delegate.row(i).provider())).collect()
+}
+
+/// Source = Antigravity lists agy's conversations alone; the pick is saved in `state.json` and
+/// comes back after a restart. The Source dropdown offers Antigravity, counted.
+#[gpui_kit::test]
+fn the_source_filter_shows_antigravity_alone_and_a_restart_keeps_the_pick(cx: &mut TestAppContext) {
+    use crate::model::{Source, offered_sources};
+    use agent_session_core::model::Provider;
+    let h = launch_agy(cx);
+    let all = h.app.read_with(cx, listed_providers);
+    let count = |p: Provider| all.iter().filter(|(_, of)| *of == p).count();
+    assert!(count(Provider::Claude) > 0 && count(Provider::Codex) > 0 && count(Provider::Agy) > 0, "{all:?}");
+    let counts = h.app.read_with(cx, |app, _| app.source_counts);
+    assert_eq!(counts, [all.len(), count(Provider::Claude), count(Provider::Codex), count(Provider::Agy)], "All, Claude, Codex, Antigravity");
+    let offered: Vec<&str> = offered_sources(Source::All, &counts).into_iter().map(|(_, s)| s.label()).collect();
+    assert_eq!(offered, ["All", "Claude", "Codex", "Antigravity"]);
+
+    set_source(cx, &h, Source::Agy);
+    let only = h.app.read_with(cx, listed_providers);
+    assert_eq!(only.len(), count(Provider::Agy));
+    assert!(only.iter().all(|(_, of)| *of == Provider::Agy), "{only:?}");
+    let saved = std::fs::read_to_string(h._dir.path().join("state.json")).unwrap();
+    assert!(saved.contains(r#""source": "Agy""#), "{saved}");
+
+    let state = saved_state(&h);
+    let again = launch_agy_with(cx, |dir| state.save(&dir.join("state.json")).unwrap());
+    again.app.read_with(cx, |app, cx| {
+        assert_eq!(app.current_filter(cx).source, Source::Agy);
+        let shown = listed_providers(app, cx);
+        assert_eq!(shown.len(), only.len());
+        assert!(shown.iter().all(|(_, of)| *of == Provider::Agy), "{shown:?}");
+    });
+}
+
+/// A state file written before Antigravity (1.0's, and one with a source this version does not
+/// know) loads: all three sources listed, its other picks kept.
+#[gpui_kit::test]
+fn a_state_file_from_before_antigravity_loads_with_all_three_sources(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    use agent_session_core::model::Provider;
+    for state in [STATE_1_0.replace("{HIDDEN}", ""), STATE_1_0.replace("{HIDDEN}", "").replace(r#""source": "All""#, r#""source": "Gemini""#)] {
+        let h = launch_agy_with(cx, move |dir| std::fs::write(dir.join("state.json"), state).unwrap());
+        h.app.read_with(cx, |app, cx| {
+            let filter = app.current_filter(cx);
+            assert_eq!(filter.source, Source::All);
+            assert!(filter.kinds.contains(crate::model::Kind::Cli) && !filter.kinds.contains(crate::model::Kind::Background), "the file's kinds");
+            let shown = listed_providers(app, cx);
+            for p in [Provider::Claude, Provider::Codex, Provider::Agy] {
+                assert!(shown.iter().any(|(_, of)| *of == p), "{p:?} in {shown:?}");
+            }
+        });
+    }
+}
+
+/// One project (alpha, by its path) lists its Claude sessions, Codex threads and agy
+/// conversations; a conversation in another folder named alpha (`/Users/me/Work/alpha`) is not
+/// in it. Kind stays apart from the source: an agy subagent is a Subagent, a conversation agy
+/// deleted is History.
+#[gpui_kit::test]
+fn one_project_lists_all_three_sources_and_agy_rows_keep_their_own_kind(cx: &mut TestAppContext) {
+    use crate::model::{Kind, Source, offered_kinds};
+    use agent_session_core::model::Provider;
+    let h = launch_agy(cx);
+    h.app.update(cx, |app, cx| app.set_project(Some(ALPHA_PATH.into()), cx));
+    cx.run_until_parked();
+    let shown = h.app.read_with(cx, listed_providers);
+    for p in [Provider::Claude, Provider::Codex, Provider::Agy] {
+        assert!(shown.iter().any(|(_, of)| *of == p), "{p:?} in {shown:?}");
+    }
+    let ids: Vec<&str> = shown.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(ids.contains(&agy_key(&a_plain()).as_str()) && !ids.contains(&agy_key(&a_nolog()).as_str()), "{ids:?}");
+
+    h.app.update(cx, |app, cx| app.set_project(None, cx));
+    set_source(cx, &h, Source::Agy);
+    h.app.read_with(cx, |app, cx| {
+        let rows = &app.table.read(cx).delegate().rows;
+        let kind = |native: &str| rows.iter().find(|r| r.id.as_ref() == agy_key(native)).map(|r| r.kind);
+        assert_eq!((kind(&a_plain()), kind(&a_sub()), kind(&a_gone())), (Some(Kind::Cli), Some(Kind::Subagent), Some(Kind::History)));
+        let offered = offered_kinds(&app.current_filter(cx).kinds, &app.kind_counts);
+        assert!(offered.contains(&Kind::Subagent), "{offered:?}");
+        assert_eq!(app.kind_counts[Kind::Sdk as usize], 0, "agy has no SDK sessions");
+    });
+}
+
+/// The empty, favorites and time filters treat agy's rows as the others: an empty conversation
+/// shows only with Show empty; one with only its first prompt (no log) is not empty (C4); no agy
+/// row is a favorite; a range before every conversation lists none.
+#[gpui_kit::test]
+fn the_empty_favorites_and_time_filters_hold_for_agy_rows(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let h = launch_agy(cx);
+    set_source(cx, &h, Source::Agy);
+    let ids = |cx: &mut TestAppContext| h.app.read_with(cx, |app, cx| listed(app, cx));
+    let shown = ids(cx);
+    assert!(!shown.contains(&agy_key(&a_empty())) && shown.contains(&agy_key(&a_nolog())), "{shown:?}");
+    shows_empty(cx, &h);
+    assert!(ids(cx).contains(&agy_key(&a_empty())));
+
+    h.app.update(cx, |app, cx| app.toggle_favorites_only(cx));
+    cx.run_until_parked();
+    assert!(ids(cx).is_empty(), "no agy favorite");
+    h.app.update(cx, |app, cx| app.toggle_favorites_only(cx));
+    cx.run_until_parked();
+
+    let mut filter = h.app.read_with(cx, |app, cx| app.current_filter(cx));
+    filter.since_ms = Some(0);
+    filter.until_ms = Some(1_000);
+    h.app.update(cx, |app, cx| app.apply_filter(filter, cx));
+    cx.run_until_parked();
+    assert!(ids(cx).is_empty(), "{:?}", ids(cx));
+}
+
+/// A project hidden by directory name (as `state.json` saves alpha) hides its agy conversations
+/// too, after a restart and under Source = Antigravity, as it hides the Claude and Codex ones.
+#[gpui_kit::test]
+fn a_hidden_project_hides_its_agy_conversations_after_a_restart(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let first = launch_agy(cx);
+    first.app.update(cx, |app, cx| app.hide_project(ALPHA_PATH.into(), cx));
+    cx.run_until_parked();
+    let state = saved_state(&first);
+    assert_eq!(state.hidden_projects, [ALPHA], "by directory name");
+
+    let second = launch_agy_with(cx, |dir| state.save(&dir.join("state.json")).unwrap());
+    for source in [Source::All, Source::Agy] {
+        set_source(cx, &second, source);
+        let shown = second.app.read_with(cx, listed_projects);
+        assert!(!shown.is_empty(), "{source:?}");
+        assert!(shown.iter().all(|(p, _)| p != ALPHA_PATH), "{source:?}: {shown:?}");
+    }
+    second.app.read_with(cx, |app, cx| {
+        assert!(app.hidden_projects.iter().any(|e| e.key.as_ref() == ALPHA_PATH));
+        let agy_alpha = app.table.read(cx).delegate().rows.iter().filter(|r| r.is_agy() && r.project_key.as_ref() == ALPHA_PATH).count();
+        assert!(agy_alpha > 0, "there were agy rows to hide");
+    });
+}
+
+/// What each agy conversation allows, in Antigravity's words, the same in the header, the
+/// context menu and the Usage drawer: resumable at agy's default root; no conversation database;
+/// gone from agy; no workspace; no log. Nothing can be read, exported or kept as a favorite yet.
+#[gpui_kit::test]
+fn each_agy_conversation_offers_what_its_facts_allow(cx: &mut TestAppContext) {
+    use crate::actions::{AGY_NO_CWD, NO_FOLDER};
+    use agent_session_core::model::{Provider, ResumeBlocker, Unreadable};
+    let h = launch_agy(cx);
+    shows_empty(cx, &h);
+    let actions = |cx: &mut TestAppContext, native: &str| {
+        select(cx, &h, &agy_key(native));
+        h.app.read_with(cx, |app, _| app.detail.actions.clone())
+    };
+    let no = |text: String| Err::<(), gpui_kit::SharedString>(text.into());
+    let agy = Provider::Agy;
+
+    let plain = actions(cx, &a_plain());
+    assert_eq!(plain.resume.as_deref(), Some(format!("agy --resume {}", a_plain()).as_str()), "no cd: alpha is not a folder here");
+    assert_eq!((plain.copy_resume.clone(), plain.copy_id.clone(), plain.reveal.clone()), (Ok(()), Ok(()), Ok(())));
+    assert_eq!(plain.open_folder, no(NO_FOLDER.into()));
+    assert_eq!(plain.export, no(crate::model::AGY_UNREADABLE.into()));
+    assert_eq!(plain.favorite, no(crate::model::AGY_UNREADABLE.into()));
+
+    let noconv = actions(cx, &a_noconv());
+    assert_eq!(noconv.copy_resume, no(ResumeBlocker::NoRecord.reason_for(agy)));
+    assert_eq!(noconv.reveal, Ok(()), "its log is there");
+    let gone = actions(cx, &a_gone());
+    assert_eq!((gone.copy_resume, gone.reveal), (no(ResumeBlocker::Deleted.reason_for(agy)), no(Unreadable::Deleted.reason_for(agy))));
+    assert_eq!(gone.copy_id, Ok(()));
+    let nocwd = actions(cx, &a_nocwd());
+    assert_eq!(nocwd.open_folder, no(AGY_NO_CWD.into()));
+    assert_eq!(nocwd.resume.as_deref(), Some(format!("agy --resume {}", a_nocwd()).as_str()));
+    let nolog = actions(cx, &a_nolog());
+    assert_eq!((nolog.reveal, nolog.export), (no(Unreadable::NoTranscript.reason_for(agy)), no(Unreadable::NoTranscript.reason_for(agy))));
+
+    let ids: Vec<String> = h.app.read_with(cx, listed_providers).into_iter().filter(|(_, p)| *p == agy).map(|(id, _)| id).collect();
+    for id in &ids {
+        select(cx, &h, id);
+        let (header, menu) = h.app.read_with(cx, |app, cx| {
+            let delegate = app.table.read(cx).delegate();
+            (app.detail.actions.clone(), delegate.menu_actions(delegate.position_of(id).unwrap()))
+        });
+        assert_eq!(header, menu, "{id}");
+        open_in_drawer(cx, &h, id);
+        assert_eq!(h.app.read_with(cx, |app, _| app.usage_drawer.detail.actions.clone()), header, "{id} in the drawer");
+    }
+}
+
+/// agy keeps its conversations under one root and `agy --resume` has no way to name another:
+/// at any other root, no conversation can be resumed, and each says so.
+#[gpui_kit::test]
+fn agy_conversations_outside_the_default_root_cannot_be_resumed(cx: &mut TestAppContext) {
+    use agent_session_core::model::{Provider, ResumeBlocker};
+    let h = start_at(
+        cx,
+        |dir| {
+            copy_agy_to(dir, &dir.join("agy"));
+        },
+        |_| {},
+        |dir| dir.join("index.sqlite"),
+        |dir| agent_session_core::agy::AgyDir::new(dir.join("agy")).with_home(&dir.join("home")),
+    );
+    wait_until(cx, &h, "the agy conversations", |app, cx| matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().rows.iter().any(|r| r.is_agy()));
+    for native in [a_plain(), a_quoted()] {
+        select(cx, &h, &agy_key(&native));
+        let a = h.app.read_with(cx, |app, _| app.detail.actions.clone());
+        assert_eq!(a.copy_resume, Err(ResumeBlocker::NotDefaultRoot.reason_for(Provider::Agy).into()), "{native}");
+        assert_eq!((a.copy_id, a.reveal), (Ok(()), Ok(())));
+    }
+    press(cx, &h, "cmd-shift-c");
+    assert_eq!(clipboard(cx), None, "nothing copied");
+    assert_eq!(notices(cx, &h).last().cloned(), Some(ResumeBlocker::NotDefaultRoot.reason_for(Provider::Agy)));
+}
+
+/// `⌘C` copies an agy conversation's own id (no `agy:`), `⇧⌘C` its resume command in its
+/// workspace, quoted; on one that cannot be resumed `⇧⌘C` copies nothing and says why. Finder
+/// shows its transcript log, never agy's shared conversation database; the project folder is its
+/// workspace. `⌘D` says why it cannot be kept as a favorite yet.
+#[gpui_kit::test]
+fn command_c_shift_command_c_finder_and_command_d_on_an_agy_conversation(cx: &mut TestAppContext) {
+    use agent_session_core::model::{Provider, ResumeBlocker};
+    let h = launch_agy(cx);
+    let dir = h._dir.path().to_path_buf();
+    let root = default_agy(&dir).root().to_path_buf();
+    let quoted = dir.join("My Code").join("O'Brien");
+    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+
+    select(cx, &h, &agy_key(&a_quoted()));
+    assert_eq!(focus(cx, &h), (false, true));
+    press(cx, &h, "cmd-c");
+    assert_eq!(clipboard(cx), Some(a_quoted()), "the conversation's own id");
+    press(cx, &h, "cmd-shift-c");
+    let command = format!("cd {} && agy --resume {}", quote(&quoted), a_quoted());
+    assert_eq!(clipboard(cx), Some(command.clone()));
+    assert!(command.contains(r"/My Code/O'\''Brien'"), "{command}");
+
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.reveal_transcript(None, window, cx)));
+    let (path, reveal) = h.app.read_with(cx, |app, _| app.handed_to_finder.last().cloned().unwrap());
+    assert!(reveal, "shown in Finder, not opened");
+    assert_eq!(path, root.join("brain").join(a_quoted()).join(".system_generated/logs/transcript_full.jsonl"));
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.open_project_folder(None, window, cx)));
+    assert_eq!(h.app.read_with(cx, |app, _| app.handed_to_finder.last().cloned()), Some((quoted, false)), "its workspace");
+
+    press(cx, &h, "cmd-d");
+    assert_eq!(notices(cx, &h).last().map(String::as_str), Some(crate::model::AGY_UNREADABLE));
+    assert!(!h.app.read_with(cx, |app, _| app.selected.as_ref().unwrap().favorite));
+
+    select(cx, &h, &agy_key(&a_noconv()));
+    press(cx, &h, "cmd-shift-c");
+    assert_eq!(clipboard(cx), Some(command), "nothing copied");
+    assert_eq!(notices(cx, &h).last().cloned(), Some(ResumeBlocker::NoRecord.reason_for(Provider::Agy)));
+    press(cx, &h, "cmd-c");
+    assert_eq!(clipboard(cx), Some(a_noconv()));
+    // the transcript log as it is now: none here, none to show
+    for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+        let _ = std::fs::remove_file(root.join("brain").join(a_noconv()).join(".system_generated/logs").join(name));
+    }
+    select(cx, &h, &agy_key(&a_plain()));
+    select(cx, &h, &agy_key(&a_noconv()));
+    let reveal = h.app.read_with(cx, |app, _| app.detail.actions.reveal.clone());
+    assert!(reveal.is_err(), "{reveal:?}");
+    let finder = h.app.read_with(cx, |app, _| app.handed_to_finder.clone());
+    assert!(finder.iter().all(|(p, _)| p.file_name().is_none_or(|n| n != "conversation_summaries.db")), "{finder:?}");
+}
+
+/// agy's database cannot be read: the rows come from the transcript logs, and the status bar
+/// says Antigravity's records are not fully read, until a scan reads the database again.
+#[gpui_kit::test]
+fn the_status_bar_says_while_agy_records_cannot_all_be_read(cx: &mut TestAppContext) {
+    let h = start(
+        cx,
+        |dir| {
+            copy_agy(dir);
+            std::fs::write(default_agy(dir).summary_db(), b"not a database").unwrap();
+        },
+        |dir| dir.join("index.sqlite"),
+    );
+    wait_until(cx, &h, "the agy rows from the logs", |app, cx| matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().rows.iter().any(|r| r.is_agy()));
+    let notice = h.app.read_with(cx, |app, _| app.agy_notice.clone());
+    assert!(notice.as_ref().is_some_and(|n| n.starts_with("Antigravity records not fully read") && n.contains("transcript logs only")), "{notice:?}");
+    assert_eq!(h.app.read_with(cx, |app, _| app.codex_notice.clone()), None, "Codex is read");
+
+    let dir = h._dir.path().to_path_buf();
+    copy_agy_to(&dir, default_agy(&dir).root());
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "a scan that reads agy's database", |app, _| app.agy_notice.is_none() && !app.scan_in_flight);
+}
+
+/// Without an agy root (as on a Mac with Claude and Codex only), nothing of Antigravity shows:
+/// no row, no Source entry, no notice.
+#[gpui_kit::test]
+fn without_agy_the_source_filter_offers_claude_and_codex_only(cx: &mut TestAppContext) {
+    use crate::model::offered_sources;
+    let h = launch_codex(cx);
+    h.app.read_with(cx, |app, cx| {
+        assert!(app.table.read(cx).delegate().rows.iter().all(|r| !r.is_agy() && r.agy_meta.is_empty()));
+        assert_eq!(app.source_counts[3], 0);
+        let offered: Vec<&str> = offered_sources(app.current_filter(cx).source, &app.source_counts).into_iter().map(|(_, s)| s.label()).collect();
+        assert_eq!(offered, ["All", "Claude", "Codex"]);
+        assert_eq!(app.agy_notice, None);
+    });
 }
