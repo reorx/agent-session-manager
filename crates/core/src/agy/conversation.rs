@@ -168,8 +168,10 @@ pub fn tool_input(call: &ToolCallRecord) -> Vec<(ToolLineKind, String)> {
     out
 }
 
-/// The log's bytes, or why it cannot be read.
-fn read_log(path: &Path) -> Result<Vec<u8>, Unreadable> {
+/// The log's bytes, or why it cannot be read. Read into memory, not mapped: nothing checked that
+/// agy only appends to a log, and a mapped file cut short under a reader kills the process
+/// (SIGBUS). The regex scan (`search::agy`) reads with it too.
+pub(crate) fn read_log(path: &Path) -> Result<Vec<u8>, Unreadable> {
     std::fs::read(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Unreadable::Gone,
         _ => Unreadable::Unavailable(e.to_string()),

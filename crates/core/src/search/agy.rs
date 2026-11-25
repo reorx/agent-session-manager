@@ -11,7 +11,9 @@
 //! every matching one marked.
 //!
 //! The cards' rules need every line (a result is paired with the call it answers, an error
-//! ends its card or not by what follows), so a log is read whole, from a memory map. A log
+//! ends its card or not by what follows), so a log is read whole, into memory as the cards read
+//! it (`agy::conversation::read_log`; not mapped: a log agy cut short while it was mapped would
+//! kill the app with SIGBUS, and nothing checked that agy only appends). A log
 //! without the query in its bytes is skipped before any line is parsed (`Prefilter::for_agy`,
 //! the whole-file check of the session search): agy writes its text as raw UTF-8 and escapes
 //! only `"`, `\` and control characters, like Claude Code. A log with an escape the needles do not
@@ -21,7 +23,6 @@
 //! A log that is not there (any more) or cannot be read has no match in a scan, as a Claude
 //! transcript; `search_log` says why.
 
-use std::fs::File;
 use std::path::Path;
 
 use regex::Regex;
@@ -31,8 +32,7 @@ use super::codex::labelled;
 use super::prefilter::Prefilter;
 use super::query::Query;
 use super::regex::{MAX_FIELD_CHARS, Match, RegexOptions, Snippet, ToolLine, ToolLineKind, compile_query, highlight_all, make_snippet};
-use crate::agy::conversation::{PieceText, search_pieces};
-use crate::claude::parse::{Mapped, map_file};
+use crate::agy::conversation::{PieceText, read_log, search_pieces};
 use crate::model::Unreadable;
 
 /// A log's matches: all of them counted, the first `keep` built, in reading order.
@@ -46,7 +46,7 @@ pub struct LogMatches {
 /// the reader says it). Read whole, without the byte prefilter.
 pub fn search_log(path: &Path, query: &str, opts: &RegexOptions) -> Result<LogMatches, Unreadable> {
     let re = compile_query(query, opts.case_sensitive).expect("escaped query always compiles");
-    let bytes = map(path)?;
+    let bytes = read_log(path)?;
     Ok(matches_in(&bytes, &re, opts, usize::MAX))
 }
 
@@ -67,7 +67,7 @@ impl LogScan {
 
     /// The first `keep` matches of the log at `path` and their count.
     pub(crate) fn scan(&self, path: &Path, re: &Regex, opts: &RegexOptions, keep: usize) -> LogMatches {
-        let Ok(bytes) = map(path) else { return LogMatches::default() };
+        let Ok(bytes) = read_log(path) else { return LogMatches::default() };
         if let Some(prefilter) = &self.prefilter
             && !prefilter.file_may_match(&bytes)
             && !unusual_escape(&bytes)
@@ -107,17 +107,6 @@ fn joining_wrapper(bytes: &[u8]) -> bool {
 /// `bytes[i]` ends an escape sequence (`\n`, `\"`, …): an odd run of backslashes before it.
 fn ends_escape(bytes: &[u8], i: usize) -> bool {
     bytes[..i].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1
-}
-
-/// The log's bytes, mapped (agy only appends to it).
-fn map(path: &Path) -> Result<Mapped, Unreadable> {
-    let unreadable = |e: std::io::Error| match e.kind() {
-        std::io::ErrorKind::NotFound => Unreadable::Gone,
-        _ => Unreadable::Unavailable(e.to_string()),
-    };
-    let file = File::open(path).map_err(unreadable)?;
-    let len = file.metadata().map_err(unreadable)?.len();
-    map_file(&file, len).map_err(|e| Unreadable::Unavailable(format!("{e:#}")))
 }
 
 /// The bytes have an escape the prefilter's needles do not allow for: `\uXXXX` of anything but a

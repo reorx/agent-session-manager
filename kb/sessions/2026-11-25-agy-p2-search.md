@@ -188,3 +188,8 @@ Claude-only（agy 根和 Codex 根都不存在）：
   - `agy::conversation::search_pieces(bytes, &mut |SearchPiece| …)`：段的枚举，扫描与回合卡共用。
   - `search::regex::ScanTarget::Agy { session_id, path, updated_at }`。
 - **不会有命中的地方**：卡片以 API 错误结尾的那段文字；包装标签；文本模式下的 thinking、调用输入和结果（与 Claude、Codex 相同）。
+
+## 返工 r1（S3）
+
+- **改了什么**：`search/agy.rs` 不再用 mmap 读 agy 日志。`search_log` 和扫描（`LogScan::scan`）都改用 reader 的 `agy::conversation::read_log`（`std::fs::read`，改为 `pub(crate)`），删掉了 `map`。原因：没核实过 agy 只追加写，日志被原地截短时，映射读会让 app 因 SIGBUS 退出。日志最大 1.28 MB，本来就要整份解析，读进内存几乎没有代价。Claude、Codex 的扫描路径没动（Claude 仍走 `regex.rs` 的 `map_file`）。模块注释、`read_log` 的注释和 `kb/docs/agy-session-data-format.md` §6.4 同步改了。S1、S2、S4 按决定 20 不改。
+- **测试**：`cargo test -p agent-session-core` 780 过、19 ignored、0 败（`$S/r1-core-tests.txt`）；`cargo test -p agent-session-manager search` 47 过、1 ignored、0 败（`$S/r1-app-search-tests.txt`）。只改了读取方式，按返工卡没有重跑 `compare.sh`、parity 和 `make test`。

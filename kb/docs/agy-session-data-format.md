@@ -141,7 +141,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 ### 6.4 搜索（界面，agy-p2-search）
 
 - 文本模式：FTS5 查索引里 agy 行的 `messages`（`user / prompt`、`user / other`、`assistant / reply`；thinking 不进文本搜索，与 Claude、Codex 相同），一两个字的词走 LIKE。命中的是提示、系统消息、进度文字和回复，命中数等于回合卡在文本模式下标出的位置数（`tests/agy_search.rs`）。agy 的包装（`<USER_REQUEST>`、`<ADDITIONAL_METADATA>`、系统消息的前言和标签）不进索引，搜不到。
-- 正则模式：整份读日志，按回合卡的组装逐段匹配（`agy::conversation::search_pieces`）：每张卡片的提示，各步骤（进度文字、thinking、调用的输入、调用或步骤的结果），回复。每段最多一个命中，按卡片的阅读顺序排（并行调用是输入 1、结果 1、输入 2、结果 2，不是文件里的顺序）。所以命中数、第一个命中、它的角色和标签都和回合卡标出的一致（R2）。空文字不算一段。
+- 正则模式：整份读日志（读进内存，与回合卡用同一个 `read_log`；不用 mmap：没核实过 agy 只追加写，被原地截短的映射文件会让 app 因 SIGBUS 退出），按回合卡的组装逐段匹配（`agy::conversation::search_pieces`）：每张卡片的提示，各步骤（进度文字、thinking、调用的输入、调用或步骤的结果），回复。每段最多一个命中，按卡片的阅读顺序排（并行调用是输入 1、结果 1、输入 2、结果 2，不是文件里的顺序）。所以命中数、第一个命中、它的角色和标签都和回合卡标出的一致（R2）。空文字不算一段。
 - 调用的输入按 `toolSummary`、`CommandLine`、其余参数逐字段匹配，任一字段命中就算一个命中，片段是这次调用的各行，命中处都标出（命令照 agy 写的原样，不经 `shfmt`）。同一工具的多次调用各算一个命中。
 - 角色与标签：提示、系统消息是 user，标签为空；进度文字、回复是 assistant，thinking 是 assistant + `thinking`；调用的输入是 `tool_use:<工具名>`，各种结果是 `tool_result`（调用的结果、孤立结果、`API error` 步骤、未知类型的步骤），这两种要 Tools 范围。卡片以 API 错误结尾时（`TurnEnd::ApiError`），那段错误文字不搜：回合卡在那里不标命中。
 - Labels 不分大小写、按子串匹配：Claude 的 `tool_use:Read` / `Edit` / `Write` 也会选中 agy 的 `read_file` / `edit_file` / `write_file`。界面另列 agy 的 `run_command`、`read_file`、`edit_file`、`write_file`。
