@@ -11,7 +11,7 @@ tags:
 
 本文记录 Antigravity CLI（`agy`，cli-1.5.16）在本机保存会话的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 和 Codex 的对应文档分别是 [Claude 数据格式](claude-session-data-format.md) 和 [Codex 数据格式](codex-session-data-format.md)。依据：`agy-p1-probe` 的隔离实测（`../sessions/2026-11-25-agy-p1-probe.md`）、`agy-p1-core` 在冻结副本上的对账（`../sessions/2026-11-25-agy-p1-core.md`）；方案见 `../plans/2026-11-24-agy-integration/sessions.md`。代码在 core `agy/`（读取与持久库；对话日志的逐行规则在 `agy/transcript.rs`，回合卡与导出在 `agy/conversation.rs`）、`index/agy.rs`（建行、增量与降级）、`index/agy_transcript.rs`（对话日志进 `messages` 与行的事实），行为测试是 `crates/core/tests/agy_sessions.rs`（P1）和 `crates/core/tests/agy_conversation.rs`（P2 读取器，fixture `fixtures/agy_conv/`）。
 
-P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；搜索、界面与收藏另做）；P3 接入用量入账与缓存观察；P4 接入 CLI 参数与 skill。
+P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面与收藏另做）；P3 接入用量入账与缓存观察；P4 接入 CLI 参数与 skill。
 
 ## 1. 数据源
 
@@ -101,7 +101,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 ## 6. 对话日志（`transcript_full.jsonl`，P2）
 
-一行一条 JSON 记录（agy 1.x 实测字段：`step_index`、`source`、`type`、`status`、`created_at`（RFC 3339）、`content`，以及各类型自己的字段）。三个读者用同一套逐行规则（`agy/transcript.rs`）：回合卡（`agy::conversation::read_conversation`）、导出（`agy::conversation::read_transcript`）、索引（`index/agy_transcript.rs`）。所以索引的 `prompt` 行就是编号回合，首末 prompt 与回合卡一致（R1，`tests/agy_conversation.rs`；冻结副本 31/31 一致，见 `../sessions/2026-11-25-agy-p2-reader.md`）。
+一行一条 JSON 记录（agy 1.x 实测字段：`step_index`、`source`、`type`、`status`、`created_at`（RFC 3339）、`content`，以及各类型自己的字段）。四个读者用同一套逐行规则（`agy/transcript.rs`）：回合卡（`agy::conversation::read_conversation`）、导出（`agy::conversation::read_transcript`）、索引（`index/agy_transcript.rs`）、正则扫描（`search::agy`，用回合卡的组装，见 §6.4）。所以索引的 `prompt` 行就是编号回合，首末 prompt 与回合卡一致（R1，`tests/agy_conversation.rs`；冻结副本 31/31 一致，见 `../sessions/2026-11-25-agy-p2-reader.md`）。
 
 ### 6.1 逐行读取
 
@@ -134,6 +134,19 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - 大小和修改时间都没变的日志不打开。变了：同一个文件（inode 相同）、不短于读取位置、读取位置前 4 KB 也没变，就从读取位置接着读、追加行；否则（被截短、改写、换成另一个文件）从头读、整份替换。没有新的完整行时只更新读取位置。
 - 行的事实在指纹之前写入，日志变了的行才重写；`messages` 行在同一写事务里、会话行之后写。行没有日志了（被删除）就清掉它的 `messages` 行和读取位置。
 - 日志这次读不了（如权限）：索引已有的事实和行不动；从没读过的按无日志的规则。
-- `asm` 的输出在 P1–P3 期间不含 agy（决定 8）：`asm stats` 的 Claude 消息数是 `offset` 地址的行减去 agy 的行。界面的全文搜索在 agy-p2-search 之前不搜 agy 行。
+- `asm` 的输出在 P1–P3 期间不含 agy（决定 8）：`asm stats` 的 Claude 消息数是 `offset` 地址的行减去 agy 的行。
 
 实测（冻结副本，release）：只有 agy 数据的整次冷扫描（含状态库与侧文件、31 份日志全量读和写库）约 0.14 s，写出 615 行；最大一份（1.28 MB）读成回合卡中位 3.6 ms、读成导出 2.2 ms（文件已在页缓存）。
+
+### 6.4 搜索（界面，agy-p2-search）
+
+- 文本模式：FTS5 查索引里 agy 行的 `messages`（`user / prompt`、`user / other`、`assistant / reply`；thinking 不进文本搜索，与 Claude、Codex 相同），一两个字的词走 LIKE。命中的是提示、系统消息、进度文字和回复，命中数等于回合卡在文本模式下标出的位置数（`tests/agy_search.rs`）。agy 的包装（`<USER_REQUEST>`、`<ADDITIONAL_METADATA>`、系统消息的前言和标签）不进索引，搜不到。
+- 正则模式：整份读日志，按回合卡的组装逐段匹配（`agy::conversation::search_pieces`）：每张卡片的提示，各步骤（进度文字、thinking、调用的输入、调用或步骤的结果），回复。每段最多一个命中，按卡片的阅读顺序排（并行调用是输入 1、结果 1、输入 2、结果 2，不是文件里的顺序）。所以命中数、第一个命中、它的角色和标签都和回合卡标出的一致（R2）。空文字不算一段。
+- 调用的输入按 `toolSummary`、`CommandLine`、其余参数逐字段匹配，任一字段命中就算一个命中，片段是这次调用的各行，命中处都标出（命令照 agy 写的原样，不经 `shfmt`）。同一工具的多次调用各算一个命中。
+- 角色与标签：提示、系统消息是 user，标签为空；进度文字、回复是 assistant，thinking 是 assistant + `thinking`；调用的输入是 `tool_use:<工具名>`，各种结果是 `tool_result`（调用的结果、孤立结果、`API error` 步骤、未知类型的步骤），这两种要 Tools 范围。卡片以 API 错误结尾时（`TurnEnd::ApiError`），那段错误文字不搜：回合卡在那里不标命中。
+- Labels 不分大小写、按子串匹配：Claude 的 `tool_use:Read` / `Edit` / `Write` 也会选中 agy 的 `read_file` / `edit_file` / `write_file`。界面另列 agy 的 `run_command`、`read_file`、`edit_file`、`write_file`。
+- 字节预过滤：先在整个文件的原始字节里找查询必有的片段，找不到就不解析（与 `asm search` 的扫描用同一个 `Prefilter`）。agy 和 Claude Code 一样写原始 UTF-8，只转义 `"`、`\` 和控制字符（冻结副本 1704 行核实）。带 Tools 时片段另在 `:`、`,`、`[`、`]` 处切开：参数的值单独成行，嵌套值写成带 `: ` / `, ` 的 JSON，媒体行是 `[<mime>: <文件名>]`。以下两种情况，这份日志不做预过滤、整份读：日志里出现片段没考虑到的转义（可打印字符的 `\uXXXX`、`\/`）；提示的包装块（`<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>`）两边都是普通字符，去掉它会把原始行里分开的文字接在一起（`foo<…>…</…>bar` 在卡片上是 `foobar`）。冻结副本的 81 个包装块都至少有一边是引号或转义，所以这两条都不影响实际速度。
+- 没有日志的行（只有 `history.jsonl`、没有日志、已被 agy 删除）不是正则扫描的目标，在索引里也没有消息行，所以两种模式都搜不到，也不报错、不计入「读不了」。扫描时日志不见了，算没有命中。
+- 命中没有逻辑地址（`RowHit::at` 为空，与 Claude 相同）：第一个命中就是回合卡里的第一个命中位置。
+- 三种来源的结果按各自的 ID 分开；原始 ID 相同的 Claude 会话和 agy 会话各算各的。
+- `asm search` 仍不输出 agy（决定 8，P4 改 `cli.md` 后再跨来源），两种模式、带工具文本都有测试（`tests/agy_sessions.rs::cli_output_is_identical_with_or_without_agy_data`）。

@@ -2570,7 +2570,11 @@ def agy_conv_rich_lines(media_uri: str) -> list:
                 # an edit still running in the background: no file touched yet
                 {
                     'name': 'edit_file',
-                    'args': {'Path': f'{ALPHA}/Cargo.toml', 'Target': '[features]', 'Replacement': '[features]\nfast = []'},
+                    'args': {
+                        'Path': f'{ALPHA}/Cargo.toml',
+                        'Target': '[features]',
+                        'Replacement': '[features]\nfast = []',
+                    },
                 },
             ],
         },
@@ -2715,7 +2719,7 @@ def agy_conv_main():
         shutil.rmtree(AGY_CONV_OUT)
     for sub in ('annotations', 'brain', 'conversations'):
         (AGY_CONV_OUT / sub).mkdir(parents=True)
-    c_rich, c_sub, c_partial, c_empty, c_gone, c_hist, c_nolog = (aid(n) for n in range(0x31, 0x38))
+    c_rich, c_sub, c_partial, c_empty, c_gone, c_hist, c_nolog, c_cjk = (aid(n) for n in range(0x31, 0x39))
 
     def row(id_, preview, created, **kw):
         sec = int(datetime.fromisoformat(created.replace('Z', '+00:00')).timestamp())
@@ -2748,6 +2752,7 @@ def agy_conv_main():
         row(c_empty, 'Typed before the log', '2026-11-21T09:30:00Z', step_count=0),
         row(c_gone, 'Will be deleted', '2026-11-19T08:00:00Z'),
         row(c_nolog, 'Early prompt', '2026-11-18T08:00:00Z'),
+        row(c_cjk, '解析器重构', '2026-11-22T08:00:00Z', step_count=5),
     ]
     conn = open_agy_summaries(AGY_CONV_OUT / 'conversation_summaries.db')
     for r in rows:
@@ -2822,6 +2827,61 @@ def agy_conv_main():
         tail='{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\\nhalf',
     )
     log(c_empty, [])
+    # what the user said in Claude's S3 too (`history_main`), and the word Codex's main thread has
+    # (`history_threads`): a search finds each source's own (agy-p2-search); CJK for the trigram and
+    # the two-character `LIKE` paths; two calls of one tool
+    log(
+        c_cjk,
+        [
+            {
+                'step_index': 0,
+                'source': 'USER_EXPLICIT',
+                'type': 'USER_INPUT',
+                'status': 'DONE',
+                'created_at': '2026-11-22T08:00:00Z',
+                'content': agy_request('帮我重构一下解析器，处理嵌套数组。谢谢'),
+            },
+            {
+                'step_index': 1,
+                'source': 'MODEL',
+                'type': 'PLANNER_RESPONSE',
+                'status': 'DONE',
+                'created_at': '2026-11-22T08:00:01Z',
+                'model': 'gemini-3-pro',
+                'thinking': '先看解析器的入口',
+                'content': '好的，我先看看现有的解析器实现。',
+                'tool_calls': [
+                    {'name': 'run_command', 'args': {'CommandLine': 'rg 解析器 src', 'toolSummary': '查找解析器'}},
+                    {'name': 'run_command', 'args': {'CommandLine': 'rg 嵌套数组 src'}},
+                ],
+            },
+            {
+                'step_index': 2,
+                'source': 'SYSTEM',
+                'type': 'GENERIC',
+                'status': 'DONE',
+                'created_at': '2026-11-22T08:00:02Z',
+                'content': 'src/parse.rs:1: // 解析器入口',
+            },
+            {
+                'step_index': 3,
+                'source': 'SYSTEM',
+                'type': 'GENERIC',
+                'status': 'DONE',
+                'created_at': '2026-11-22T08:00:03Z',
+                'content': 'no matches',
+            },
+            {
+                'step_index': 4,
+                'source': 'MODEL',
+                'type': 'PLANNER_RESPONSE',
+                'status': 'DONE',
+                'created_at': '2026-11-22T08:00:04Z',
+                'model': 'gemini-3-pro',
+                'content': '解析器已经重构完成，嵌套数组现在可以正确处理。',
+            },
+        ],
+    )
     log(
         c_gone,
         [

@@ -272,7 +272,7 @@ fn the_index_counts_the_turns_the_cards_number_and_previews_their_prompts() {
     let c = Conv::new();
     let mut db = c.open();
     let report = c.scan(&mut db);
-    assert_eq!((report.transcripts_full, report.transcripts_appended), (5, 0), "every log is read once, in full");
+    assert_eq!((report.transcripts_full, report.transcripts_appended), (6, 0), "every log is read once, in full");
 
     let id = c_rich();
     let s = row(&db, &id);

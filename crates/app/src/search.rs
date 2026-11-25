@@ -2,14 +2,16 @@
 //! so a search never queues behind a scan or a `Messages` request of the store thread.
 //!
 //! The UI sends the query together with the sessions that pass the current filters (newest
-//! first); text mode asks FTS5 (Claude's and Codex's rows alike), regex mode scans those sessions'
-//! transcripts, and a Codex thread's rows in this index (without the Tools scope; what Codex added
-//! since and threads the index may be behind on are read from Codex's thread history database) or
-//! its items in the history database page by page (`search::codex`). Every request supersedes the
+//! first); text mode asks FTS5 (Claude's, Codex's and agy's rows alike), regex mode scans those
+//! sessions' transcripts, a Codex thread's rows in this index (without the Tools scope; what Codex
+//! added since and threads the index may be behind on are read from Codex's thread history
+//! database) or its items in the history database page by page (`search::codex`), and an agy
+//! conversation's log as its cards read it (`search::agy`). Every request supersedes the
 //! previous one: `latest` is bumped on send, a
 //! running regex scan sees it and stops (between transcripts, and between a thread's pages), and
 //! events of an old `seq` are dropped by the receiver. A Codex hit carries its first match's
-//! logical address (`RowHit::at`).
+//! logical address (`RowHit::at`); a Claude or agy hit has none: its first match is the first one
+//! the conversation shows.
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -51,10 +53,13 @@ pub enum SearchMode {
 }
 
 /// Label filters offered in regex mode: (label, hint). A piece is kept when its label contains
-/// one of the picked ones, so `tool_use` covers every tool. Claude's tools by name, then Codex's
-/// by item type (`Item::search_texts`: an MCP call is labelled by its own tool, as Claude's are).
-/// A Codex reasoning summary is `thinking`, a tool's output `tool_result`, as Claude's.
-pub const LABELS: [(&str, &str); 11] = [
+/// one of the picked ones (ignoring case), so `tool_use` covers every tool. Claude's tools by
+/// name, then Codex's by item type (`Item::search_texts`: an MCP call is labelled by its own tool,
+/// as Claude's are), then agy's most used tools by name (an MCP call by its own `mcp_…` name).
+/// Claude's `Read` / `Edit` / `Write` labels are part of agy's `read_file` / `edit_file` /
+/// `write_file`, so they pick agy's calls too; agy's labels pick only agy's. A Codex reasoning
+/// summary and agy's thinking are `thinking`, a tool's output `tool_result`, as Claude's.
+pub const LABELS: [(&str, &str); 15] = [
     ("thinking", "reasoning"),
     ("tool_use", "any tool call"),
     ("tool_use:Bash", ""),
@@ -65,6 +70,10 @@ pub const LABELS: [(&str, &str); 11] = [
     ("tool_use:commandExecution", "Codex command"),
     ("tool_use:fileChange", "Codex file change"),
     ("tool_use:webSearch", "Codex web search"),
+    ("tool_use:run_command", "Antigravity command"),
+    ("tool_use:read_file", "Antigravity read"),
+    ("tool_use:edit_file", "Antigravity edit"),
+    ("tool_use:write_file", "Antigravity write"),
     ("tool_result", "tool output"),
 ];
 
@@ -173,7 +182,9 @@ pub struct SearchTarget {
     pub session_id: SessionId,
     /// Claude's encoded project directory of the transcript (empty for other providers).
     pub encoded_dir: String,
-    /// A Claude session's transcript; `None` for history-only sessions and Codex threads.
+    /// What a regex scan reads: a Claude session's transcript, an agy conversation's log
+    /// (`Locator::agy_log`); `None` for history-only sessions, Codex threads, and agy
+    /// conversations without a log.
     pub path: Option<PathBuf>,
     /// A Codex thread whose conversation is in Codex's thread history database
     /// (`SessionSummary::history_view`); `None` for Claude's and for Codex rows read elsewhere
@@ -191,7 +202,8 @@ pub struct RowHit {
     pub snippet: SharedString,
     pub ranges: Vec<Range<usize>>,
     /// A Codex thread's first match: its item and which of its texts (`ItemAddress::part`). The
-    /// reading's anchors (`CodexReading::anchors`) take it to a card and part. `None` for Claude's.
+    /// reading's anchors (`CodexReading::anchors`) take it to a card and part. `None` for Claude's
+    /// and agy's: their first match is the first one their conversation shows.
     pub at: Option<ItemAddress>,
 }
 
@@ -332,9 +344,7 @@ impl Worker {
             roles: request.options.fts_roles(),
             project: None,
             since_ms: None,
-            // the rows the filters let through, but not agy's yet: the index has their rows (P2
-            // reader) while the detail panel cannot show them (agy-p2-search takes them up)
-            sessions: Some(request.targets.iter().filter(|t| t.session_id.provider() != Provider::Agy).map(|t| t.session_id.clone()).collect()),
+            sessions: Some(request.targets.iter().map(|t| t.session_id.clone()).collect()),
             provider: None,
             limit: MAX_RESULT_SESSIONS,
         };
@@ -390,13 +400,14 @@ impl Worker {
 }
 
 /// What a regex scan reads of a target: a Claude transcript (only its path is read; the file's
-/// stat fields are the indexer's business), a Codex thread's items in the history database;
-/// nothing of a history-only session or a Codex row read elsewhere.
+/// stat fields are the indexer's business), a Codex thread's items in the history database, an
+/// agy conversation's log; nothing of a history-only session, a Codex row read elsewhere, or an
+/// agy conversation without a log.
 fn scan_target(target: &SearchTarget) -> Option<ScanTarget> {
     match target.session_id.provider() {
         Provider::Claude => transcript_of(target).map(ScanTarget::Transcript),
         Provider::Codex => Some(ScanTarget::Codex { session_id: target.session_id.clone(), view: target.history.clone()?, updated_at: target.updated_at }),
-        Provider::Agy => None,
+        Provider::Agy => Some(ScanTarget::Agy { session_id: target.session_id.clone(), path: target.path.clone()?, updated_at: target.updated_at }),
     }
 }
 
@@ -568,7 +579,7 @@ mod tests {
         SearchTarget {
             session_id: s.id.clone(),
             encoded_dir: s.encoded_dir.clone().unwrap_or_default(),
-            path: s.locator().record_file().map(std::path::Path::to_path_buf),
+            path: s.locator().record_file().or(s.locator().agy_log()).map(std::path::Path::to_path_buf),
             history: s.history_view(),
             updated_at: s.updated_at,
         }
@@ -741,26 +752,119 @@ mod tests {
         assert_eq!((main.1.label.as_ref(), main.1.at.as_ref().map(|a| a.part)), ("tool_result", Some(2)));
     }
 
-    /// The index has an agy conversation's rows (P2 reader) while the detail panel does not read
-    /// it yet: a text search leaves agy's rows out, so no hit points at a conversation it cannot
-    /// show (agy-p2-search takes them up).
-    #[test]
-    fn a_text_search_leaves_agy_conversations_out_until_the_detail_reads_them() {
+    /// The core fixture tree with the core's Codex fixture `codex_history` (`codex`) and agy
+    /// fixture `agy_conv` (`agy`) copied into the temporary directory, indexed together.
+    fn fixture_with(codex: bool, agy: bool) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("index.sqlite");
         let claude = ClaudeDir::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/claude"));
-        let agy = agent_session_core::agy::AgyDir::new(dir.path().join("agy"));
-        copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy_conv")), agy.root());
+        let mut indexer = Indexer::new(claude, None);
+        let codex_dir = if codex { copy_codex(&dir.path().join("codex")) } else { CodexDir::new(dir.path().join("no-codex")) };
+        if codex {
+            indexer = indexer.with_codex(codex_dir.clone());
+        }
+        if agy {
+            let root = agent_session_core::agy::AgyDir::new(dir.path().join("agy"));
+            copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy_conv")), root.root());
+            indexer = indexer.with_agy(root);
+        }
         let mut db = Db::open(&db_path).unwrap();
-        Indexer::new(claude, None).with_agy(agy).scan(&mut db, &mut |_| {}).unwrap();
-        let agy_id = SessionId::agy("a1000031-a999-4000-8000-000000000031");
-        assert!(db.messages(&agy_id).unwrap().iter().any(|m| m.text.contains("Fix the parser")), "the index has its rows");
+        indexer.scan(&mut db, &mut |_| {}).unwrap();
         let targets = targets_of(&db);
-        assert!(targets.iter().any(|t| t.session_id == agy_id));
-        let (searcher, events) = Searcher::spawn(db_path, CodexDir::new(dir.path().join("no-codex")));
-        let f = Fixture { _dir: dir, searcher, events, targets };
+        let (searcher, events) = Searcher::spawn(db_path, codex_dir);
+        Fixture { _dir: dir, searcher, events, targets }
+    }
+
+    /// gen_fixtures.py, agy_conv_main: `aid(n)`.
+    fn agy_conv(n: u32) -> String {
+        format!("agy:a100{n:04x}-a999-4000-8000-{n:012x}")
+    }
+
+    fn hit<'a>(hits: &'a [(SharedString, Arc<RowHit>)], id: &str) -> Option<&'a RowHit> {
+        hits.iter().find(|(key, _)| key.as_ref() == id).map(|(_, h)| h.as_ref())
+    }
+
+    /// agy conversations are searched in both modes (P2): text mode in the index's rows of their
+    /// logs, regex mode in their logs, where the Tools scope reaches calls and results. A hit has
+    /// no address: its first match is the first one the conversation shows.
+    #[test]
+    fn agy_conversations_are_searched_in_both_modes() {
+        let f = fixture_with(false, true);
+        let rich = agy_conv(0x31);
         let (hits, _) = run(&f, "Fix the parser", SearchOptions::default(), f.targets.clone());
-        assert!(hits.iter().all(|(id, _)| !id.starts_with("agy:")), "{:?}", hits.iter().map(|(id, _)| id).collect::<Vec<_>>());
+        let h = hit(&hits, &rich).expect("the rich conversation");
+        // the prompt and the closing reply have all three words
+        assert_eq!((h.count, h.label.as_ref(), h.at.as_ref()), (2, "user", None));
+        assert_eq!(marked(h), ["Fix", "the", "parser"]);
+
+        let (hits, summary) = run(&f, "cargo", regex(ScopeSet::default()), f.targets.clone());
+        let h = hit(&hits, &rich).unwrap();
+        assert_eq!((h.count, h.label.as_ref()), (1, "user"), "a system message: the background build's end");
+        assert_eq!(summary.unread, 0);
+        let (hits, _) = run(&f, "cargo", regex(everything()), f.targets.clone());
+        let h = hit(&hits, &rich).unwrap();
+        assert_eq!((h.count, h.label.as_ref(), h.snippet.as_ref()), (4, "tool_use:run_command", "$ cargo test parse"));
+        assert_eq!(marked(h), ["cargo"]);
+
+        let (hits, _) = run(&f, "解析器", SearchOptions::default(), f.targets.clone());
+        assert_eq!(hit(&hits, &agy_conv(0x38)).map(|h| h.count), Some(3), "prompt, progress text and reply");
+        let (hits, _) = run(&f, "谢谢", SearchOptions::default(), f.targets.clone());
+        assert_eq!(hit(&hits, &agy_conv(0x38)).map(|h| h.count), Some(1), "two characters go the LIKE way");
+    }
+
+    /// An agy conversation without a log is no scan target and fails nothing; one only
+    /// `history.jsonl` knows of is not searched in either mode.
+    #[test]
+    fn agy_conversations_without_a_log_are_left_out_of_a_search() {
+        let f = fixture_with(false, true);
+        let (nolog, hist) = (agy_conv(0x37), agy_conv(0x36));
+        for id in [&nolog, &hist] {
+            let t = f.targets.iter().find(|t| t.session_id.row_key() == id.as_str()).unwrap_or_else(|| panic!("{id} is a target"));
+            assert_eq!(t.path, None, "{id}");
+        }
+        for query in ["Only history knows", "Follow-up of the early one"] {
+            let (text, _) = run(&f, query, SearchOptions::default(), f.targets.clone());
+            let (scan, summary) = run(&f, query, regex(everything()), f.targets.clone());
+            assert!(text.is_empty() && scan.is_empty() && summary.unread == 0, "{query}: {text:?} {scan:?}");
+        }
+    }
+
+    /// The agy tool labels pick agy's calls by their tool's name. Claude's `tool_use:Read` is part
+    /// of agy's `tool_use:read_file`, so it picks those calls too.
+    #[test]
+    fn the_agy_tool_labels_pick_agy_calls() {
+        let f = fixture_with(false, true);
+        for label in ["tool_use:run_command", "tool_use:read_file", "tool_use:edit_file", "tool_use:write_file"] {
+            assert!(LABELS.iter().any(|(l, _)| *l == label), "{label} is offered");
+            let only = SearchOptions { labels: vec![label.into()], ..regex(ScopeSet::default()) };
+            let (hits, _) = run(&f, ".", only, f.targets.clone());
+            assert!(!hits.is_empty() && hits.iter().all(|(id, h)| id.starts_with("agy:") && h.label == label), "{label}: {hits:?}");
+        }
+        let claude_read = SearchOptions { labels: vec!["tool_use:Read".into()], ..regex(ScopeSet::default()) };
+        let (hits, _) = run(&f, "parse", claude_read, f.targets.clone());
+        assert_eq!(hit(&hits, &agy_conv(0x31)).map(|h| h.label.as_ref()), Some("tool_use:read_file"));
+    }
+
+    /// The same words in Claude's, Codex's and agy's sessions: each is found by its own rows or
+    /// records under its own id, with what a search of its source alone finds.
+    #[test]
+    fn three_sources_with_the_same_words_are_found_apart() {
+        let f = fixture_with(true, true);
+        for options in [SearchOptions::default(), regex(ScopeSet::default()), regex(everything())] {
+            let (all, _) = run(&f, "解析器", options.clone(), f.targets.clone());
+            let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_ref()).collect();
+            assert!(ids.contains(&S3) && ids.contains(&main_thread().as_str()) && ids.contains(&agy_conv(0x38).as_str()), "{options:?}: {ids:?}");
+            let mut apart = Vec::new();
+            for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
+                let own: Vec<SearchTarget> = f.targets.iter().filter(|t| t.session_id.provider() == provider).cloned().collect();
+                apart.extend(run(&f, "解析器", options.clone(), own).0);
+            }
+            let sorted = |mut hits: Vec<(SharedString, Arc<RowHit>)>| {
+                hits.sort_by(|a, b| a.0.cmp(&b.0));
+                hits
+            };
+            assert_eq!(sorted(all), sorted(apart), "{options:?}");
+        }
     }
 
     /// The Codex tool labels pick Codex's calls by their item type; an MCP call goes by its own
@@ -820,10 +924,11 @@ mod tests {
         let queries = std::env::var("ASM_BENCH_QUERIES").unwrap_or_else(|_| "session table,搜索,ab,罕见,的".into());
         let db = Db::open_read_only(&db_path).unwrap();
         let mut targets = targets_of(&db);
-        // `ASM_BENCH_SOURCE=claude|codex`: only that source's sessions (both by default)
+        // `ASM_BENCH_SOURCE=claude|codex|agy`: only that source's sessions (all by default)
         match std::env::var("ASM_BENCH_SOURCE").as_deref() {
             Ok("claude") => targets.retain(|t| t.session_id.provider() == Provider::Claude),
             Ok("codex") => targets.retain(|t| t.session_id.provider() == Provider::Codex),
+            Ok("agy") => targets.retain(|t| t.session_id.provider() == Provider::Agy),
             _ => {}
         }
         let codex = std::env::var_os("ASM_BENCH_CODEX").map_or_else(|| CodexDir::new(NO_CODEX), CodexDir::new);

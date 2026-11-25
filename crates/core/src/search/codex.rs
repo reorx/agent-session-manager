@@ -474,7 +474,7 @@ fn offer_item<K: Ord>(item: &HistoryItem, re: &Regex, opts: &RegexOptions, ranke
 }
 
 /// The labels filter as `search_line` applies it: a label containing one of them, ignoring case.
-fn labelled(label: &str, labels: &[String]) -> bool {
+pub(super) fn labelled(label: &str, labels: &[String]) -> bool {
     if labels.is_empty() {
         return true;
     }

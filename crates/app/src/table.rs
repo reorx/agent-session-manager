@@ -311,7 +311,8 @@ impl SessionTableDelegate {
         self.recompute();
     }
 
-    /// The sessions a search should look into: whatever passes the filters, newest first.
+    /// The sessions a search should look into: whatever passes the filters, newest first. A regex
+    /// scan reads a Claude session's transcript, an agy conversation's log.
     pub fn search_targets(&self) -> Vec<SearchTarget> {
         let mut rows: Vec<&Arc<SessionRow>> = self.rows.iter().filter(|r| self.passes_filters(r)).collect();
         rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -319,7 +320,7 @@ impl SessionTableDelegate {
             .map(|r| SearchTarget {
                 session_id: r.session_id.clone(),
                 encoded_dir: r.encoded_dir.as_deref().unwrap_or_default().to_string(),
-                path: r.transcript_path.clone(),
+                path: r.transcript_path.clone().or_else(|| r.agy.as_ref().and_then(|s| s.locator().agy_log().map(std::path::Path::to_path_buf))),
                 history: r.codex.as_ref().and_then(|s| s.history_view()),
                 updated_at: r.updated_at,
             })
@@ -817,6 +818,21 @@ mod tests {
         let targets = d.search_targets();
         let got: Vec<(&str, bool)> = targets.iter().map(|t| (t.session_id.row_key(), t.path.is_some())).collect();
         assert_eq!(got, [("h", false), ("c", true), ("a", true)], "hits do not narrow the targets; history has no transcript");
+    }
+
+    /// A regex scan reads an agy conversation's log (P2), not as a Claude transcript: its target
+    /// carries the log; one agy deleted along with its log has nothing to scan.
+    #[test]
+    fn an_agy_conversation_s_target_is_its_log() {
+        use crate::model::tests::{agy_deleted_summary, agy_row};
+        let mut d = delegate();
+        let deleted = Arc::new(builtin_row(&agy_deleted_summary("d", Some("/p/x"), 300)));
+        d.set_rows(vec![row("a", "/p/x", 100), agy_row("g", Some("/p/x"), 200), deleted]);
+        let targets = d.search_targets();
+        let got: Vec<(&str, Option<&std::path::Path>)> = targets.iter().map(|t| (t.session_id.row_key(), t.path.as_deref())).collect();
+        let log = std::path::Path::new("/agy/brain/g/.system_generated/logs/transcript_full.jsonl");
+        assert_eq!(got[..2], [("agy:d", None), ("agy:g", Some(log))]);
+        assert_eq!((got[2].0, got[2].1.is_some()), ("a", true), "Claude's transcript as before");
     }
 
     #[test]

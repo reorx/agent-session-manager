@@ -265,11 +265,11 @@ Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存�
 
 文本模式一次返回全部结果；正则模式每扫完一批（32 个）session 就返回一批，结果边扫边出。
 
-### 两种来源
+### 三种来源
 
-搜索对象里 Claude 和 Codex 的行混在一起，按更新时间从新到旧（`SearchTarget` 带 `history`：Codex 行在历史库里的视图，`SessionSummary::history_view`）。
+搜索对象里 Claude、Codex 和 agy 的行混在一起，按更新时间从新到旧（`SearchTarget` 带 `history`：Codex 行在历史库里的视图，`SessionSummary::history_view`；`path`：Claude 的 transcript，或 agy 的日志 `Locator::agy_log`）。
 
-- **文本模式**：两种来源都查全文索引，不再按来源过滤。Codex 的命中带第一个命中的逻辑地址（`SessionHit::first_at` → `RowHit::at`）
+- **文本模式**：三种来源都查全文索引，不按来源过滤。Codex 的命中带第一个命中的逻辑地址（`SessionHit::first_at` → `RowHit::at`）
 - **正则模式**：Claude 读 transcript（字节预过滤 + 解析）。Codex 线程在 core `search::codex` 里分两条路（决定 19），不用 Claude 的字节预过滤：
   - 不带 Tools：读本索引里这条线程的 `messages` 行（`Searcher::spawn` 把索引路径交给 `CodexSearch::with_index`），再从历史库补读索引之后 Codex 新加的条目。索引行跟历史库对不上时（索引落后、旧条目或回合变了、索引里没有这条线程），或查索引出错（重建前后缺表），这条线程改读历史库，结果不变，不计入读不了。规则见 [Codex 数据格式](codex-session-data-format.md) §8.2
   - 带 Tools：从历史库按页读条目（每页 512 条，各自一条短查询），SQL 取全部类型
@@ -277,7 +277,8 @@ Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存�
   命中按阅读顺序排（先祖先段、再回合在段内的位置 `HistoryTurn::order`、再条目和段），所以表格里的第一个命中就是对话里第一个能看到的、也是索引给的第一个命中。`RowHit::at` 是它的逻辑地址
 - 没有历史库视图的 Codex 行（被删的线程只剩 `history.jsonl` 的 prompt、读 rollout 的行）不做正则扫描；History 行照旧不参与搜索
 - 历史库打不开（不存在、被锁、表结构不认得）时这些线程跳过并计数（`SearchSummary::unread`），状态栏写 `N Codex threads not readable now`，Claude 照常出结果；这次扫描里打开失败一次就不再重试（每次重试可能要等 500ms 的锁）。某条线程读到一半失败只跳过它；请求发出后 Codex 删掉的线程（历史库里没了）也算读不了，不算没命中
-- 标签：Claude 的工具按名字（`tool_use:Bash` 等），Codex 的按条目类型（`tool_use:commandExecution` / `fileChange` / `webSearch`）；MCP 调用按它自己的工具名（`tool_use:<tool>`），所以只有 `tool_use` 能一起选中。Codex 的推理摘要是 `thinking`，工具输出是 `tool_result`，和 Claude 一样
+- **agy（P2）**：正则模式整份读日志，按回合卡的组装逐段匹配（core `search::agy`，`ScanTarget::Agy`），每段最多一个命中，按卡片的阅读顺序，所以命中数和第一个命中与回合卡一致；用 `asm search` 的整文件字节预过滤，带 Tools 时另在 `:`、`,`、`[`、`]` 处切片段。命中没有逻辑地址（同 Claude）。没有日志的 agy 行（只剩 `history.jsonl`、删掉的）不扫描、不计入读不了，扫描时日志不见了算没命中。规则见 [agy 数据格式](agy-session-data-format.md) §6.4
+- 标签：Claude 的工具按名字（`tool_use:Bash` 等），Codex 的按条目类型（`tool_use:commandExecution` / `fileChange` / `webSearch`），agy 的按工具名（`tool_use:run_command` / `read_file` / `edit_file` / `write_file`）；MCP 调用按它自己的工具名（`tool_use:<tool>`），所以只有 `tool_use` 能一起选中。标签按子串匹配，Claude 的 `tool_use:Read` / `Edit` / `Write` 也选中 agy 的 `read_file` / `edit_file` / `write_file`。Codex 的推理摘要和 agy 的 thinking 是 `thinking`，工具输出是 `tool_result`，和 Claude 一样
 
 ### 新搜索取代旧搜索
 

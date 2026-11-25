@@ -2,8 +2,10 @@
 //! (regex mode, the only way to search tool inputs / outputs). `sessions` (with `query`, `scan`
 //! and `prefilter`) is the session-level search of `asm search`, built on both. `codex` is the
 //! regex scan of Codex threads, their items read page by page from Codex's thread history
-//! database (`regex::scan_targets` scans them with Claude's transcripts).
+//! database, `agy` the one of agy conversation logs, read as their cards are
+//! (`regex::scan_targets` scans both with Claude's transcripts).
 
+pub mod agy;
 pub mod codex;
 mod codex_sessions;
 pub mod fts;

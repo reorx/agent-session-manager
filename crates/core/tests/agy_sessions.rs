@@ -1261,6 +1261,10 @@ fn cli_output_is_identical_with_or_without_agy_data() {
         &["projects", "-d", "0", "--json", "--no-scan"],
         &["search", "parser", "-d", "0", "--no-scan"],
         &["search", "parser", "-d", "0", "--json", "--no-scan"],
+        // the scan path too, and agy's tool texts, which the app searches since P2
+        // (agy-p2-search): still none of them in `asm` (P4)
+        &["search", "pars.r", "--regex", "-d", "0", "--no-scan"],
+        &["search", "parser", "--in", "all", "-d", "0", "--json", "--no-scan"],
         &["session", S1, "--provider", "claude", "--no-scan"],
         &["session", &a_plain(), "--no-scan"],
         &["cost", "--no-scan"],

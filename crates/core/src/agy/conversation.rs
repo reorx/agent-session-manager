@@ -16,7 +16,12 @@
 //!   does not know is a step named by its type.
 //! - The last card is still running when the agent was left working: its calls had no answer
 //!   after them.
+//!
+//! A regex scan of the log (`search::agy`) searches the texts of the same assembly
+//! (`search_pieces`), whose role and label (`input_label`, `output_label`) are the ones the cards'
+//! marks are scoped by (`read_conversation_scoped`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -81,6 +86,71 @@ pub fn conversation_from_history(dir: &AgyDir, id: &str, matcher: Option<&Matche
         }
     }
     Ok(conv)
+}
+
+/// A text of a log's cards that a search looks at: whose it is and its label as the cards' marks
+/// are scoped by them (`read_conversation_scoped`), and when it was written.
+pub struct SearchPiece<'a> {
+    pub role: MatchRole,
+    /// Empty (a prompt, a system message, a progress text or a reply), `thinking`,
+    /// `tool_use:<name>` (a call's input) or `tool_result` (the output of a call or of a record
+    /// shown as a step).
+    pub label: Cow<'a, str>,
+    pub ts: Option<i64>,
+    pub text: PieceText<'a>,
+}
+
+/// A piece's text: one text, or a call's input, whose fields the card marks one by one.
+pub enum PieceText<'a> {
+    Text(&'a str),
+    Input(&'a [(ToolLineKind, String)]),
+}
+
+/// Every piece of the log `bytes` its cards could mark, in reading order, from the assembly the
+/// cards are built of: card by card, its prompt, its steps (a call's input, then its output), its
+/// reply. An empty text is no piece. An error the card ends on is left out: the card's end
+/// (`TurnEnd::ApiError`) keeps no marks, so the cards show no hit there.
+pub fn search_pieces(bytes: &[u8], each: &mut dyn FnMut(SearchPiece<'_>)) {
+    fn text(each: &mut dyn FnMut(SearchPiece<'_>), role: MatchRole, label: &'static str, ts: Option<i64>, text: &str) {
+        if !text.is_empty() {
+            each(SearchPiece { role, label: Cow::Borrowed(label), ts, text: PieceText::Text(text) });
+        }
+    }
+    let assembled = assemble(bytes);
+    for card in &assembled.cards {
+        text(each, MatchRole::User, "", card.ts, &card.prompt);
+        for step in &card.steps {
+            match &step.kind {
+                CardStepKind::Text(t) => text(each, MatchRole::Assistant, "", step.ts, t),
+                CardStepKind::Thinking(t) => text(each, MatchRole::Assistant, THINKING_LABEL, step.ts, t),
+                CardStepKind::Tool(tool) => {
+                    if !tool.input.is_empty() {
+                        each(SearchPiece { role: MatchRole::Tool, label: Cow::Owned(input_label(&tool.name)), ts: step.ts, text: PieceText::Input(&tool.input) });
+                    }
+                    if let Some(output) = &tool.output {
+                        text(each, tool.role, output_label(tool.role), step.ts, output);
+                    }
+                }
+            }
+        }
+        if let Some((ts, reply)) = &card.reply {
+            text(each, MatchRole::Assistant, "", *ts, reply);
+        }
+    }
+}
+
+/// The label of thinking, for the marks and a search's label filter.
+const THINKING_LABEL: &str = "thinking";
+
+/// The label of a call's input.
+fn input_label(name: &str) -> String {
+    format!("tool_use:{name}")
+}
+
+/// The label of a step's output: a tool's (`tool_result`), none for a system message's (the
+/// user's text, as a prompt).
+fn output_label(role: MatchRole) -> &'static str {
+    if role == MatchRole::Tool { "tool_result" } else { "" }
 }
 
 /// A call's input as the card shows it (and a scan of the log searches it): its summary, its
@@ -391,7 +461,7 @@ fn card_item(card: &Card, marks: Marks<'_>) -> ConvItem {
             ts: s.ts,
             kind: match &s.kind {
                 CardStepKind::Text(t) => StepKind::Text(marks.text(t, ENTRY_CHARS, MatchRole::Assistant, "")),
-                CardStepKind::Thinking(t) => StepKind::Thinking(marks.text(t, ENTRY_CHARS, MatchRole::Assistant, "thinking")),
+                CardStepKind::Thinking(t) => StepKind::Thinking(marks.text(t, ENTRY_CHARS, MatchRole::Assistant, THINKING_LABEL)),
                 CardStepKind::Tool(tool) => StepKind::Tool(tool_call(tool, marks)),
             },
         })
@@ -419,7 +489,7 @@ fn card_item(card: &Card, marks: Marks<'_>) -> ConvItem {
 }
 
 fn tool_call(tool: &ToolStep, marks: Marks<'_>) -> ToolCall {
-    let label = format!("tool_use:{}", tool.name);
+    let label = input_label(&tool.name);
     let input = tool
         .input
         .iter()
@@ -429,8 +499,7 @@ fn tool_call(tool: &ToolStep, marks: Marks<'_>) -> ToolCall {
         })
         .collect();
     let result = tool.output.as_ref().map(|output| {
-        let label = if tool.role == MatchRole::Tool { "tool_result" } else { "" };
-        let shown = marks.text(output, RESULT_CHARS, tool.role, label);
+        let shown = marks.text(output, RESULT_CHARS, tool.role, output_label(tool.role));
         ToolResult { bytes: output.len(), lines: shown.lines, output: shown, is_error: tool.failed }
     });
     ToolCall { name: tool.name.clone(), arg: tool.arg.clone(), input, result }

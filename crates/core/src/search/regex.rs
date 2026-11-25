@@ -1,6 +1,8 @@
 //! Regex search over raw transcripts: the reference script's search mode. Every user /
 //! assistant record is split into "pieces" (prompt text, reply text, thinking, tool_use input,
 //! tool_result output); a piece with a match yields one `Match` with a context snippet.
+//! `scan_targets` also scans Codex threads (`search::codex`) and agy logs (`search::agy`, whose
+//! pieces are those of the log's cards).
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -15,6 +17,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
 use super::Highlighted;
+use super::agy::LogScan;
 use super::codex::{CodexSearch, ThreadScan, Threads};
 pub(crate) use super::pyjson::stringify;
 use crate::claude::discover::{TranscriptFile, discover_all};
@@ -120,15 +123,17 @@ pub struct Match {
     pub at: Option<ItemAddress>,
 }
 
-/// The matches of one transcript, or of one Codex thread (`ScanTarget::Codex`).
+/// The matches of one transcript, of one Codex thread (`ScanTarget::Codex`), or of one agy
+/// conversation's log (`ScanTarget::Agy`).
 #[derive(Clone, Debug)]
 pub struct FileMatches {
-    /// The Claude project directory the transcript is in (empty for a Codex thread).
+    /// The Claude project directory the transcript is in (empty for another source's).
     pub encoded_dir: String,
     pub session_id: SessionId,
-    /// The transcript; for a Codex thread, the history database it was read from.
+    /// The transcript; for a Codex thread, the history database it was read from; for an agy
+    /// conversation, its log.
     pub path: PathBuf,
-    /// The transcript's mtime; a Codex thread's last update.
+    /// The transcript's mtime; a Codex thread's or an agy conversation's last update.
     pub mtime_ms: i64,
     /// Matches found in the file (`matches` may hold fewer once the limit is reached).
     pub match_count: usize,
@@ -231,6 +236,9 @@ pub enum ScanTarget {
     /// (`SessionSummary::history_view`): searched in the index's rows or the database's items
     /// (`search::codex`).
     Codex { session_id: SessionId, view: HistoryView, updated_at: i64 },
+    /// An agy conversation's log (`Locator::agy_log`): searched in its cards' texts
+    /// (`search::agy`).
+    Agy { session_id: SessionId, path: PathBuf, updated_at: i64 },
 }
 
 /// The interactive variant of `search`: every transcript with a match is reported with its
@@ -248,13 +256,14 @@ pub fn scan_sessions(
     scan_targets(query, &targets, None, opts, max_sessions, cancelled, emit)
 }
 
-/// `scan_sessions` over Claude's transcripts and Codex's threads, in the order given (batches in
-/// parallel). A Codex thread is searched as `search::codex` says: without the Tools scope in the
-/// rows of `codex`'s index, else (and when those may be behind) in its history database, its items
-/// page by page; `cancelled` is also looked at between its pages, so a long thread stops part-way.
-/// A thread that cannot be read (no `codex`, the database not there, not readable, or without the
-/// thread now) is skipped and counted (`SessionScan::unread`); Claude's byte prefilter is for
-/// transcripts only.
+/// `scan_sessions` over Claude's transcripts, Codex's threads and agy's logs, in the order given
+/// (batches in parallel). A Codex thread is searched as `search::codex` says: without the Tools
+/// scope in the rows of `codex`'s index, else (and when those may be behind) in its history
+/// database, its items page by page; `cancelled` is also looked at between its pages, so a long
+/// thread stops part-way. A thread that cannot be read (no `codex`, the database not there, not
+/// readable, or without the thread now) is skipped and counted (`SessionScan::unread`); Claude's
+/// byte prefilter is for transcripts only. An agy log is searched as `search::agy` says, skipped
+/// when its bytes lack the query; one not there has no match, as a transcript.
 pub fn scan_targets(
     query: &str,
     targets: &[ScanTarget],
@@ -266,6 +275,7 @@ pub fn scan_targets(
 ) -> SessionScan {
     let re = compile_query(query, opts.case_sensitive).expect("escaped query always compiles");
     let threads = codex.map(Threads::new);
+    let logs = targets.iter().any(|t| matches!(t, ScanTarget::Agy { .. })).then(|| LogScan::new(query, opts));
     let scan_one = |target: &ScanTarget| -> Option<Scanned> {
         if cancelled() {
             return None;
@@ -282,6 +292,10 @@ pub fn scan_targets(
                     ThreadScan::Unread => Scanned::Unread,
                 },
             },
+            ScanTarget::Agy { path, .. } => {
+                let found = logs.as_ref().expect("made for agy's targets").scan(path, &re, opts, 1);
+                Scanned::Hits { count: found.count, matches: found.matches }
+            }
         })
     };
     let mut out = SessionScan::default();
@@ -334,6 +348,14 @@ fn target_matches(target: &ScanTarget, threads: Option<&Threads>, count: usize, 
             session_id: session_id.clone(),
             path: view.snapshot.as_ref().map(|snapshot| snapshot.path.clone())
                 .or_else(|| threads.and_then(Threads::path)).unwrap_or_default(),
+            mtime_ms: *updated_at,
+            match_count: count,
+            matches,
+        },
+        ScanTarget::Agy { session_id, path, updated_at } => FileMatches {
+            encoded_dir: String::new(),
+            session_id: session_id.clone(),
+            path: path.clone(),
             mtime_ms: *updated_at,
             match_count: count,
             matches,
