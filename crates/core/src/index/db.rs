@@ -40,7 +40,9 @@ use crate::model::{
 // 23: Antigravity CLI conversations (agy_sessions).
 // 24: Antigravity CLI transcript prompt-count cache (size + mtime_ns) in agy_sessions.
 // 25: an agy conversation without a transcript log counts its known first prompt (C11).
-pub const SCHEMA_VERSION: i32 = 25;
+// 26: agy conversation logs read into messages (agy_transcripts); the log's turns, prompts and
+//     tools make the row's facts.
+pub const SCHEMA_VERSION: i32 = 26;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -64,21 +66,11 @@ pub struct CodexStored {
     pub meta_path: Option<PathBuf>,
 }
 
-/// Cached `USER_INPUT` prompt count for an agy transcript file, keyed by path + size + mtime_ns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgyTranscriptCache {
-    pub path: PathBuf,
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub prompts: u32,
-}
-
 /// What the index has of an Antigravity CLI row besides its session columns (`agy_sessions`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgyStored {
     pub fingerprint: String,
     pub session: AgySession,
-    pub transcript: Option<AgyTranscriptCache>,
 }
 
 /// rusqlite's own default, kept for `Db::open`.
@@ -466,6 +458,9 @@ impl Db {
     /// them. The next scan that reads Codex settles them (`index::codex`): it reads every
     /// rollout's first line again, and the scan of another Codex home starts from none. It counts
     /// as a write of the Codex rows (`CODEX_VERSION`): a scan that read Codex before it writes none.
+    /// The agy rows stay the same way (`AGY_ROOT_BEFORE_REBUILD`, `AGY_VERSION`); their messages
+    /// and log marks go with the rest and their fingerprints are emptied, so the next scan that
+    /// reads agy reads every log from its start and writes every agy row again.
     /// Preserve the Codex calls in the ledger before clearing them, while holding the write lock.
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -479,6 +474,7 @@ impl Db {
         self.salvage_codex_usage(&self.conn)?;
         self.conn.execute_batch(&format!(
             "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
+             DELETE FROM agy_transcripts; UPDATE agy_sessions SET fingerprint = '';
              DELETE FROM sessions WHERE provider NOT IN ('codex', 'agy'); UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
              DELETE FROM index_state; DELETE FROM api_usage; DELETE FROM codex_calls;
@@ -1277,11 +1273,31 @@ impl Db {
         Ok(IndexStats {
             sessions: count("SELECT count(*) FROM sessions WHERE ?1 IS NULL OR provider = ?1")?,
             history_only: count("SELECT count(*) FROM sessions WHERE carrier = 'history' AND (?1 IS NULL OR provider = ?1)")?,
-            messages: self.conn.query_row(COUNT_MESSAGES, [provider.map(address_of)], |r| r.get::<_, i64>(0))? as usize,
+            messages: self.message_count(provider)?,
             projects: count(projects)?,
             files: self.conn.query_row("SELECT count(*) FROM index_state", [], |r| r.get::<_, i64>(0))? as usize,
             db_bytes,
         })
+    }
+
+    /// The rows `stats_for` counts as messages, of one source or all. Claude's and agy's rows
+    /// share the `offset` address: Claude's are those less agy's, which are counted through the
+    /// agy rows (few) instead of every message.
+    fn message_count(&self, provider: Option<Provider>) -> Result<usize> {
+        let by_address = |address: Option<&str>| -> Result<usize> {
+            Ok(self.conn.query_row(COUNT_MESSAGES, [address], |r| r.get::<_, i64>(0))? as usize)
+        };
+        let agy = || -> Result<usize> {
+            let sql = "SELECT count(*) FROM sessions s JOIN messages m ON m.session_id = s.id
+                 WHERE s.provider = 'agy' AND (m.kind <> 'thinking' AND NOT (m.role = 'user' AND m.text = '')) = 1";
+            Ok(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
+        };
+        match provider {
+            None => by_address(None),
+            Some(Provider::Codex) => by_address(Some(address_of(Provider::Codex))),
+            Some(Provider::Claude) => Ok(by_address(Some(address_of(Provider::Claude)))? - agy()?),
+            Some(Provider::Agy) => agy(),
+        }
     }
 
     /// `stats_for` across a subset of providers (e.g. Claude + Codex while agy is hidden from CLI).
@@ -1304,16 +1320,10 @@ impl Db {
         } else {
             format!("SELECT count(DISTINCT project_id) FROM sessions WHERE provider IN ({in_list})")
         };
-        let messages = if !providers.contains(&Provider::Agy)
-            && self.conn.query_row("SELECT EXISTS (SELECT 1 FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.provider = 'agy')", [], |r| r.get::<_, bool>(0))?
-        {
-            count_sql(&format!(
-                "SELECT count(*) FROM messages m JOIN sessions s ON s.id = m.session_id
-                 WHERE (m.kind <> 'thinking' AND NOT (m.role = 'user' AND m.text = '')) = 1 AND s.provider IN ({in_list})"
-            ))?
-        } else {
-            self.conn.query_row(COUNT_MESSAGES, [Option::<&str>::None], |r| r.get::<_, i64>(0))? as usize
-        };
+        let mut messages = 0;
+        for provider in providers {
+            messages += self.message_count(Some(*provider))?;
+        }
         Ok(IndexStats {
             sessions: count_sql(&format!("SELECT count(*) FROM sessions WHERE provider IN ({in_list})"))?,
             history_only: count_sql(&format!("SELECT count(*) FROM sessions WHERE carrier = 'history' AND provider IN ({in_list})"))?,
@@ -1502,79 +1512,28 @@ impl Db {
 
     /// What the index has of every agy row besides its session columns, by native id.
     pub fn agy_rows(&self) -> Result<HashMap<String, AgyStored>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT session_id, fingerprint, data, transcript_path, transcript_size, transcript_mtime_ns, transcript_prompts FROM agy_sessions",
-        )?;
+        let mut stmt = self.conn.prepare_cached("SELECT session_id, fingerprint, data FROM agy_sessions")?;
         let mut out = HashMap::new();
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<u32>>(6)?,
-            ))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
         for row in rows {
-            let (key, fingerprint, data, t_path, t_size, t_mtime_ns, t_prompts) = row?;
+            let (key, fingerprint, data) = row?;
             let id = SessionId::from_row_key(&key);
             let session = serde_json::from_str(&data).unwrap_or_default();
-            let transcript = match (t_path, t_size, t_mtime_ns, t_prompts) {
-                (Some(path), Some(size), Some(mtime_ns), Some(prompts)) if size >= 0 => {
-                    Some(AgyTranscriptCache { path: PathBuf::from(path), size: size as u64, mtime_ns, prompts })
-                }
-                _ => None,
-            };
-            out.insert(id.native().to_string(), AgyStored { fingerprint, session, transcript });
+            out.insert(id.native().to_string(), AgyStored { fingerprint, session });
         }
         Ok(out)
     }
 
-    /// Write an agy row in project `project_id`, with its facts, fingerprint, and transcript prompt cache.
-    pub fn upsert_agy_session(
-        &self,
-        s: &SessionSummary,
-        project_id: i64,
-        fingerprint: &str,
-        transcript: Option<&AgyTranscriptCache>,
-    ) -> Result<()> {
+    /// Write an agy row in project `project_id`, with its facts and the fingerprint it was built with.
+    pub fn upsert_agy_session(&self, s: &SessionSummary, project_id: i64, fingerprint: &str) -> Result<()> {
         self.upsert_session(s, project_id)?;
         let data = serde_json::to_string(&s.agy.clone().unwrap_or_default())?;
-        let t_path = transcript.map(|t| t.path.to_string_lossy().into_owned());
-        let t_size = transcript.map(|t| t.size as i64);
-        let t_mtime_ns = transcript.map(|t| t.mtime_ns);
-        let t_prompts = transcript.map(|t| t.prompts);
         self.conn
             .prepare_cached(
-                "INSERT INTO agy_sessions (session_id, fingerprint, data, transcript_path, transcript_size, transcript_mtime_ns, transcript_prompts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                    fingerprint = excluded.fingerprint,
-                    data = excluded.data,
-                    transcript_path = excluded.transcript_path,
-                    transcript_size = excluded.transcript_size,
-                    transcript_mtime_ns = excluded.transcript_mtime_ns,
-                    transcript_prompts = excluded.transcript_prompts",
+                "INSERT INTO agy_sessions (session_id, fingerprint, data) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET fingerprint = excluded.fingerprint, data = excluded.data",
             )?
-            .execute(params![s.id.row_key(), fingerprint, data, t_path, t_size, t_mtime_ns, t_prompts])?;
-        Ok(())
-    }
-
-    /// Refresh only the transcript prompt-count cache metadata (e.g. mtime changed without changing count).
-    pub fn update_agy_transcript_cache(&self, id: &SessionId, transcript: Option<&AgyTranscriptCache>) -> Result<()> {
-        let t_path = transcript.map(|t| t.path.to_string_lossy().into_owned());
-        let t_size = transcript.map(|t| t.size as i64);
-        let t_mtime_ns = transcript.map(|t| t.mtime_ns);
-        let t_prompts = transcript.map(|t| t.prompts);
-        self.conn
-            .prepare_cached(
-                "UPDATE agy_sessions
-                 SET transcript_path = ?2, transcript_size = ?3, transcript_mtime_ns = ?4, transcript_prompts = ?5
-                 WHERE session_id = ?1",
-            )?
-            .execute(params![id.row_key(), t_path, t_size, t_mtime_ns, t_prompts])?;
+            .execute(params![s.id.row_key(), fingerprint, data])?;
         Ok(())
     }
 

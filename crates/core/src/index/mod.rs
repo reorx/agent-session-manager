@@ -10,6 +10,8 @@ pub use indexer::*;
 
 mod agy;
 
+mod agy_transcript;
+
 mod cache;
 
 mod cache_query;

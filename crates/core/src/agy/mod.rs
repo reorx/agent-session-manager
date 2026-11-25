@@ -7,13 +7,20 @@
 //! - `side`: `history.jsonl` (follow-up prompts by conversation) and `annotations/*.pbtxt` (titles)
 //! - `ledger`: ASM's durable record of agy conversations it saw (`usage-ledger-agy.sqlite` v1), kept
 //!   after conversations disappear from `conversation_summaries.db`
+//! - `transcript`: one line of a conversation's log (`transcript_full.jsonl`) and the rules every
+//!   reader of it shares (wrappers, pairing calls with results)
+//! - `conversation`: a log's cards and its TXT export, and the cards of a conversation of which
+//!   only `history.jsonl` is left
 //!
-//! What a scan makes of them is in `index::agy`. Nothing here writes to the agy data directory.
+//! What a scan makes of them is in `index::agy` (the log's rows: `index::agy_transcript`). Nothing
+//! here writes to the agy data directory.
 
+pub mod conversation;
 pub mod ledger;
 pub mod paths;
 pub mod side;
 pub mod store;
+pub mod transcript;
 
 pub use paths::AgyDir;
 

@@ -9,9 +9,9 @@ tags:
 
 # Antigravity CLI（agy）会话数据格式与 ASM 的读取规则
 
-本文记录 Antigravity CLI（`agy`，cli-1.5.16）在本机保存会话的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 和 Codex 的对应文档分别是 [Claude 数据格式](claude-session-data-format.md) 和 [Codex 数据格式](codex-session-data-format.md)。依据：`agy-p1-probe` 的隔离实测（`../sessions/2026-11-25-agy-p1-probe.md`）、`agy-p1-core` 在冻结副本上的对账（`../sessions/2026-11-25-agy-p1-core.md`）；方案见 `../plans/2026-11-24-agy-integration/sessions.md`。代码在 core `agy/`（读取与持久库）、`index/agy.rs`（建行、增量与降级），行为测试是 `crates/core/tests/agy_sessions.rs`。
+本文记录 Antigravity CLI（`agy`，cli-1.5.16）在本机保存会话的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 和 Codex 的对应文档分别是 [Claude 数据格式](claude-session-data-format.md) 和 [Codex 数据格式](codex-session-data-format.md)。依据：`agy-p1-probe` 的隔离实测（`../sessions/2026-11-25-agy-p1-probe.md`）、`agy-p1-core` 在冻结副本上的对账（`../sessions/2026-11-25-agy-p1-core.md`）；方案见 `../plans/2026-11-24-agy-integration/sessions.md`。代码在 core `agy/`（读取与持久库；对话日志的逐行规则在 `agy/transcript.rs`，回合卡与导出在 `agy/conversation.rs`）、`index/agy.rs`（建行、增量与降级）、`index/agy_transcript.rs`（对话日志进 `messages` 与行的事实），行为测试是 `crates/core/tests/agy_sessions.rs`（P1）和 `crates/core/tests/agy_conversation.rs`（P2 读取器，fixture `fixtures/agy_conv/`）。
 
-P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照；P3 接入用量入账与缓存观察；P4 接入 CLI 参数与 skill。
+P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；搜索、界面与收藏另做）；P3 接入用量入账与缓存观察；P4 接入 CLI 参数与 skill。
 
 ## 1. 数据源
 
@@ -21,13 +21,13 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 |---|---|---|
 | `<根>/conversation_summaries.db` | WAL 模式 SQLite：`conversation_summaries`（一会话一行）、`conversation_parents`（当前实测为空）、`conversations_fts`（虚表，不碰） | 会话清单与元数据的主来源 |
 | `<根>/annotations/<id>.pbtxt` | 单行 protobuf text format：`title:"<标题>"` | `conversation_summaries.title` 为空时的标题兜底 |
-| `<根>/brain/<id>/.system_generated/logs/transcript_full.jsonl`（备选 `transcript.jsonl`） | 完整对话 JSONL（P2 解析正文、P3 解析用量） | P1 探测存在性、文件大小、mtime、Finder 定位，并流式计数 `type == "USER_INPUT"` 行作为 Prompts 数（按大小 + mtime 缓存，文件未变不重读）；状态库读不了时降级扫描此路径建行 |
+| `<根>/brain/<id>/.system_generated/logs/transcript_full.jsonl`（备选 `transcript.jsonl`） | 完整对话 JSONL（P2 解析正文、P3 解析用量） | 回合卡、导出、`messages` 行与行的回合数、首末 prompt、末条回复、工具与改动文件、模型（§6，按读取位置增量）；Finder 定位；状态库读不了时降级扫描此路径建行 |
 | `<根>/conversations/<id>.db` | 单会话内部 protobuf 状态库 | 仅探测文件存在性（`agy --resume` 的必要条件），不解析内部 protobuf |
 | `<根>/history.jsonl` | `{display, timestamp（毫秒）, workspace（普通路径）, conversationId?, type?}` | 过滤 `type == "slash_command"` 和无 `conversationId` 的行，补后续提示与输入历史行 |
 | `<根>/presence/<id>.lock` | 运行时进程持有的 flock 文件（退出后残留 0 字节） | **不探测**（决定 13：取 flock 可能干扰正在启动的 `agy`） |
 | `<根>/cache/conversation_metadata.json` | 滞后的元数据缓存（缺最新会话、无创建时间与分支） | 不读 |
 
-规模（冻结副本 `agy-base/fz/agy/`，2026-11-25 15:14）：`conversation_summaries` 38 行（0 步空会话 6 行、无日志 7 行、有 `transcript_full.jsonl` 31 行、有 `annotations/*.pbtxt` 17 个）；`conversations/*.db` 38 个；`history.jsonl` 31 行（其中带 `conversationId` 且非斜杠命令的 16 行，覆盖 9 个会话，全部都在状态库里）。
+规模（冻结副本 `agy-base/fz/agy/`，2026-11-25 15:14）：`conversation_summaries` 38 行（0 步空会话 6 行、无日志 7 行、有 `transcript_full.jsonl` 31 行、有 `annotations/*.pbtxt` 17 个）；`conversations/*.db` 38 个；`history.jsonl` 31 行（其中带 `conversationId` 且非斜杠命令的 16 行，覆盖 9 个会话，全部都在状态库里）。31 份日志共 1704 条记录：`USER_INPUT` 47、`PLANNER_RESPONSE` 453、`GENERIC` 1058、`SYSTEM_MESSAGE` 141、`ERROR_MESSAGE` 5，没有坏行和写了一半的末行；最大的一份 1.28 MB。
 
 ### 1.1 `conversation_summaries` 用到的列
 
@@ -69,11 +69,11 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 - **身份与行键**：`Provider::Agy`，行键 `agy:<conversation_id>`，对外展示和恢复命令只用原始 UUID。`SessionId::is_claude_native` 排除 `agy:` 前缀。扩展事实存为 `model::AgySession`（JSON 存于 `agy_sessions.data`）。
 - **项目**：取 `workspace_uris` 首项解码路径，通过 `ProjectResolver` 解析符号链接后与同路径的 Claude / Codex 归并到同一项目；同名不同路径不合并；路径为空归入 `model::UNKNOWN_PROJECT`（`(unknown project)`）。`encoded_dir` 恒为 `None`。
-- **标题与输入**：标题优先 `conversation_summaries.title` > `annotations/<id>.pbtxt`；两者皆空时 `title = None`，界面由 `display_title()` 回退到 `first_prompt` 首行。`first_prompt` 取 `preview`，为空时回退 `history.jsonl` 首条。`last_prompt` 来自 `history.jsonl` 末条。P1 的 `user_msg_count`（决定 15）优先取 `transcript_full.jsonl`（备选 `transcript.jsonl`）中 `type == "USER_INPUT"` 的行数（经 `memchr` 预过滤、只解 `type` 字段，按 `agy_sessions` 中的路径 + 大小 + `mtime_ns` 增量缓存，文件未变不重读）；无 transcript 时退回 `history.jsonl` 关联行计数（只是后续提示：`preview` 不空、即知道首条提示时再加一，schema 25，复核 C11），并在持久库保留上次记下的数（`step_count` 单存于 `AgySession::step_count`；P2 改为与正文回合规则同一套解析得出）。
+- **标题与输入**：标题优先 `conversation_summaries.title` > `annotations/<id>.pbtxt`；两者皆空时 `title = None`，界面由 `display_title()` 回退到 `first_prompt` 首行。有对话日志时（§6）：`user_msg_count`（决定 15）是日志里 `USER_INPUT` 的条数，和回合卡的编号数、导出的回合数、`messages` 的 `prompt` 行数出自同一次解析；`first_prompt` / `last_prompt` 是日志里第一条 / 最后一条有文字的输入（`preview` 常是 agy 起的标题，如 `Paris Weather Using MCP Tool`，冻结副本 31 个有日志的会话里 9 个如此，不再当首条 prompt）；`last_message`、`assistant_msg_count`、`tool_use_count`、工具计数、`files_touched`、`models` 也来自日志。日志里还没有输入（空文件、只有系统消息的子会话）时回合数为 0，`first_prompt` / `last_prompt` 按下面无日志的规则取。没有日志时：`first_prompt` 取 `preview`，为空时回退 `history.jsonl` 首条；`last_prompt` 来自 `history.jsonl` 末条；`user_msg_count` 是 `history.jsonl` 关联行数（只是后续提示：`preview` 不空、即知道首条提示时再加一，schema 25，复核 C11）与持久库上次记下的数取大（`step_count` 单存于 `AgySession::step_count`）。
 - **时间**：`started_at` 依次取 `raw_summary.7`、`last_user_input_time`、`last_modified_time`、`history.jsonl` 首条有效时间；`updated_at` 依次取 `last_modified_time`、`last_user_input_time`、`raw_summary.7`、transcript mtime、`brain/<id>` mtime，皆无为 `0`。
 - **Kind**（`session::SessionKind::of`）：已删除/仅历史行 → `History`；`parent_id` 非空或 `nesting_depth > 0` → `Subagent`（不依赖空的 `conversation_parents`）；其余 → `Cli`。`agent_name` 与 `agent_role` 留在 `AgySession` 供 Metadata 展示。父会话的 `subagent_count` 为指向它的子会话数。
 - **运行状态**：照 `conversation_summaries.status`（`CASCADE_RUN_STATUS_IDLE` / `CASCADE_RUN_STATUS_RUNNING`）与 `not_fully_idle` 原样保存，不探测 `presence/*.lock`（`agy` 被强杀后可能残留 `RUNNING`）。
-- **定位与阅读**：P1 中 `Locator::reader()` 返回 `Reader::Unsupported`；`Locator::unreadable()` 对历史行返回 `Unreadable::Deleted`，对无 transcript 日志的行返回 `Unreadable::NoTranscript`，调用方统一走 `Locator::unreadable_reason()` 或 `Unreadable::reason_for(Provider::Agy)`（`.reason()` / `Display` 保持 Codex 默认文案）。`Locator::reveal_path()` 指向 `transcript_full.jsonl`（备选 `transcript.jsonl`），绝不指向全局的 `conversation_summaries.db`。
+- **定位与阅读**：`Locator::reader()` 对扫描时找到日志的行（含 agy 已删掉摘要行、日志还在的已删除行，复核 C8）和收藏快照返回 `Reader::AgyTranscript`（`Locator::agy_log()` 是要读的日志，`export_source()` 是 `ExportSource::Agy(日志)`）；没有日志、但 `history.jsonl` 里有它的后续提示时返回 `Reader::AgyHistory`（`agy::conversation::conversation_from_history`，只有后续提示：agy 写首条时不带会话 ID）；其余 `Reader::Unsupported`。`Locator::unreadable()` 对 `AgyTranscript` 为 `None`；其余对已删除行返回 `Unreadable::Deleted`、对其他行返回 `Unreadable::NoTranscript`（`AgyHistory` 也有：说明为什么只剩提示）。调用方统一走 `Locator::unreadable_reason()` 或 `Unreadable::reason_for(Provider::Agy)`（`.reason()` / `Display` 保持 Codex 默认文案）。`Locator::record_file()` 只给 Claude 的记录文件，agy 行为 `None`。`Locator::reveal_path()` 指向 `transcript_full.jsonl`（备选 `transcript.jsonl`），绝不指向全局的 `conversation_summaries.db`。
 - **恢复命令**（`session::agy_resume_command` 与 `Locator::resumable` 共用同一套判定）：
   - 必要条件：非 `History` 行、`conversations/<id>.db` 存在、原始 ID 是标准 8-4-4-4-12 UUID、且当前 `AgyDir::is_default()` 为真（规范化比较等于 `~/.gemini/antigravity-cli`）。扫描时已把 `resume_blocker` 写入行，`Locator::resumable()` 与 `agy_resume_command` 始终一致；缺少任一条件都会被拦截，因为 `agy --resume` 找不到会话时不报错而是静默新开一个会话。
   - 格式：单工作区（`workspaces.len() <= 1`）且 `cwd` 存在时给 `cd '<cwd>' && agy --resume <id>`（经 `shell_quote` 转义空格与单引号）；工作目录缺失或多工作区时省略 `cd`，直接给 `agy --resume <id>`。
@@ -89,8 +89,8 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
   - 状态库或 agy 持久库被锁：读阶段被锁记 `AgyState::Locked`、既有 agy 行不动；写阶段记持久库被锁时索引照写并记 `ledger_locked = true`；两种情况 Claude 和 Codex 均照常提交。
 - **状态库降级**：`conversation_summaries.db` 缺失或损坏时记 `AgyState::Degraded(原因)`，扫描 `brain/<id>/.system_generated/logs/transcript[_full].jsonl` 补充索引里尚不存在的行（`AgySource::Transcript`），不修改也不删除既有行。
 - **侧文件暂缺**：索引或持久库已有来自 `annotations/` 的标题或来自 `history.jsonl` 的输入时，对应文件/目录暂时消失或不可读会保留既有标题/输入，不覆盖持久库标题，也不删除任何行。
-- **重建与换根**：`Db::clear_all` 保留 agy 行及所在项目，将 `agy_root` 转存为 `agy_root_before_rebuild` 并把 `agy_version` 加一；下次扫描收尾时同根复用、换根清旧行。非重建扫描遇到不同 `agy_root` 报 `RootsChanged`。
-- **被清理的会话（决定 14）**：因为 `agy` 首条提示不带 `conversationId`，绝大多数会话在 `history.jsonl` 里没有可关联行。因此凡 ASM 见过（`usage-ledger-agy.sqlite` 里有、且 `source_root` 属于当前根）的会话从 `conversation_summaries.db` 消失后，都转为已删除的 `History` 行（`AgySource::Ledger`、`ResumeBlocker::Deleted`），保留持久库记下的项目、标题、首条提示与时间；`history.jsonl` 里有其后续提示时补上输入；从未见过且 `history.jsonl` 里也没有的不建行。
+- **重建与换根**：`Db::clear_all` 保留 agy 行及所在项目，将 `agy_root` 转存为 `agy_root_before_rebuild` 并把 `agy_version` 加一；它清掉 `messages`、`session_files`、工具计数和 `agy_transcripts`，并清空 agy 行的指纹，下次读到 agy 的扫描从头读每份日志、重写每一行。下次扫描收尾时同根复用、换根清旧行。非重建扫描遇到不同 `agy_root` 报 `RootsChanged`。
+- **被清理的会话（决定 14）**：因为 `agy` 首条提示不带 `conversationId`，绝大多数会话在 `history.jsonl` 里没有可关联行。因此凡 ASM 见过（`usage-ledger-agy.sqlite` 里有、且 `source_root` 属于当前根）的会话从 `conversation_summaries.db` 消失后，都转为已删除的 `History` 行（`AgySource::Ledger`、`ResumeBlocker::Deleted`），保留持久库记下的项目、标题、首条提示与时间；`history.jsonl` 里有其后续提示时补上输入；从未见过且 `history.jsonl` 里也没有的不建行。日志还在的已删除行仍指向日志、照常读出对话和事实（复核 C8）；日志也没了才只剩持久库的事实，它的 `messages` 行随之清掉。
 
 ## 5. ASM 的 agy 持久库
 
@@ -98,3 +98,40 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 - `conversations` 表主键为 `(source_root, id)`（规范化 agy 根 + 原始 ID，防止多根共用持久库时互相覆盖），存：`project_path`、`cwd`、`title`、`first_prompt`、`started_at`、`updated_at`、`model`、`git_branch`、`user_msg_count`（上次记下的 Prompts 数）、`facts`（`AgySession` JSON）、`facts_from`（`summary_db` / `transcript`）、`seen_at`。
 - 写入规则：`summary_db` 覆盖已有行，`transcript` 仅在缺失时插入，只增改不删。遇到比本版本更高的 `user_version` 时不打开也不修改（`NewerAgyLedger`）；文件损坏时隔离改名为 `usage-ledger-agy.corrupt-<时间>.sqlite` 并重建。
+
+## 6. 对话日志（`transcript_full.jsonl`，P2）
+
+一行一条 JSON 记录（agy 1.x 实测字段：`step_index`、`source`、`type`、`status`、`created_at`（RFC 3339）、`content`，以及各类型自己的字段）。三个读者用同一套逐行规则（`agy/transcript.rs`）：回合卡（`agy::conversation::read_conversation`）、导出（`agy::conversation::read_transcript`）、索引（`index/agy_transcript.rs`）。所以索引的 `prompt` 行就是编号回合，首末 prompt 与回合卡一致（R1，`tests/agy_conversation.rs`；冻结副本 31/31 一致，见 `../sessions/2026-11-25-agy-p2-reader.md`）。
+
+### 6.1 逐行读取
+
+- 只读以 `\n` 结尾的完整行；agy 可能正在写最后一行，写了一半的末行不算坏行、不推进读取位置，写完后下次扫描再读。空白行跳过。
+- 不是 JSON 对象的行跳过并计数（`Conversation::skipped_lines`；索引记在读取位置里）。
+- 每个字段单独读：类型不符只让该字段未知（例如 `created_at` 是数字时时间未知），整条记录照读。`type` 未知或缺失的记录按「未知类型」处理（不丢）。
+
+### 6.2 各类记录
+
+| `type` | 回合卡 | 索引（`messages`，`address = 'offset'`） |
+|---|---|---|
+| `USER_INPUT` | 开一个编号回合（文字为空也开）。文字取 `<USER_REQUEST>…</USER_REQUEST>` 里的内容，去掉其后的 `<ADDITIONAL_METADATA>`（含其中的 `<SKILL>`）与 `<USER_SETTINGS_CHANGE>` 块；不认识的其余内容保留在后面；没有 `<USER_REQUEST>` 时去掉这两种块后整段 | 一行 `user / prompt`（空文字也写） |
+| `PLANNER_RESPONSE` | 先 `thinking` 步骤，再 `content`：带 `tool_calls` 时是进度文字步骤，不带且之后本卡没有别的步骤时是回合的回复；每个 `tool_calls` 一个工具步骤 | `thinking` 一行 `assistant / thinking`，`content` 一行 `assistant / reply`（带 `model`、`input_tokens`、`output_tokens`） |
+| `GENERIC` | 最近一次 `PLANNER_RESPONSE` 里最早还没有结果的调用的结果（`SYSTEM_MESSAGE` / `ERROR_MESSAGE` 夹在中间不打断配对；新的 `PLANNER_RESPONSE` 换掉还在等的调用，没等到结果的保持无结果）。`status = ERROR` 或有 `error` 为失败；`RUNNING` 是后台任务（结束通知随后作为系统消息到达）；`media[]` 在结果后各加一行 `[<mime>: <文件名>]`。没有调用在等时是一个 `tool result` 步骤 | 不写 |
+| `SYSTEM_MESSAGE` | 去掉 agy 的前言（`The following is a <SYSTEM_MESSAGE> …` 到第一个空行）和外层 `<SYSTEM_MESSAGE>` 标签。agent 正在干活时（本卡刚开或最近一次回复带调用）是 `system message` 步骤；否则（第一条输入之前、回合回复之后，如后台任务完成通知）开一张来源为 `system message` 的自动卡片，文字是卡片的提示 | 有文字时一行 `user / other` |
+| `ERROR_MESSAGE` | `API error` 步骤（失败）；是卡片最后一步时变成卡片的结尾（API 错误框，`TurnEnd::ApiError`）。agy 一般随后重试，错误留作步骤。agent 没在干活时开一张自动卡片放它 | 不写 |
+| 其他（未知类型） | 以类型名为名的步骤，内容是 `content`（无则 `error`） | 不写 |
+
+- 卡片结尾：有回复为完成；最后一张卡片在日志结束时 agent 还在干活（调用之后没有回复）为进行中（`TurnEnd::InProgress`）；其余为无回复。
+- 工具步骤：名字是日志里的工具名原样；一行预览按工具取：`read_file` 为 `Path` + `L<起>-<止>`，`edit_file` / `write_file` 为 `Path`，`run_command` 为 `toolSummary`（无则 `CommandLine`），`search_web` 为 `query`，其余为 `toolSummary` 或第一个文字参数（单行、最多 300 字符）；输入依次是 `toolSummary`、`CommandLine`、其余参数（agy 写的顺序）。
+- 导出：每个编号回合写 `<user>`（空的也写），每张卡片写它调用的工具（只数真实调用，不数系统消息、错误、未知记录和孤立结果）和回复；自动卡片不写提示，agent 在里面什么都没做的（只有系统消息）不写。格式与 Claude、Codex 相同。
+- 只剩 `history.jsonl` 的会话：每条后续提示一张编号卡片（`history_only`），时间无效的卡片没有时间。
+
+### 6.3 行的事实与增量
+
+- 回合数 = `USER_INPUT` 条数；首末 prompt = 第一条 / 最后一条有文字的输入；`last_message` = 最后一条有文字的回复；`assistant_msg_count` = 有文字的回复条数；工具计数 = 调用按名字计；`files_touched` = 成功的 `edit_file` / `write_file` 的 `args.Path`（失败、还在后台跑、没等到结果的不算，不从命令文本猜路径）；`models` = 回复的 `model`。
+- 读取位置存在 `agy_transcripts`（`session_id`、`path`、`size`、`mtime_ns`、`inode`、`indexed_offset`、`carry`）。`carry` 是读取位置前 4 KB 的 FNV-1a 和到此为止的事实（含还在等结果的调用及其要写的文件），所以分几次读完与一次读完得到同样的行和事实（测试在每个行尾与每行中间切开比较）。
+- 大小和修改时间都没变的日志不打开。变了：同一个文件（inode 相同）、不短于读取位置、读取位置前 4 KB 也没变，就从读取位置接着读、追加行；否则（被截短、改写、换成另一个文件）从头读、整份替换。没有新的完整行时只更新读取位置。
+- 行的事实在指纹之前写入，日志变了的行才重写；`messages` 行在同一写事务里、会话行之后写。行没有日志了（被删除）就清掉它的 `messages` 行和读取位置。
+- 日志这次读不了（如权限）：索引已有的事实和行不动；从没读过的按无日志的规则。
+- `asm` 的输出在 P1–P3 期间不含 agy（决定 8）：`asm stats` 的 Claude 消息数是 `offset` 地址的行减去 agy 的行。界面的全文搜索在 agy-p2-search 之前不搜 agy 行。
+
+实测（冻结副本，release）：只有 agy 数据的整次冷扫描（含状态库与侧文件、31 份日志全量读和写库）约 0.14 s，写出 615 行；最大一份（1.28 MB）读成回合卡中位 3.6 ms、读成导出 2.2 ms（文件已在页缓存）。

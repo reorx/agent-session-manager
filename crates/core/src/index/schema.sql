@@ -89,17 +89,27 @@ CREATE TABLE codex_threads (
 ) WITHOUT ROWID;
 
 -- An Antigravity CLI row's facts beyond the shared session columns (model::AgySession as JSON),
--- with its row fingerprint and incremental transcript prompt-count cache (size + mtime_ns): a scan
--- rewrites only changed rows and skips re-reading unchanged transcripts (index::agy). Db::clear_all
--- keeps these rows (like codex_threads) until the next scan that reads agy settles them.
+-- with the fingerprint of the row as the scan built it: a scan rewrites only changed rows
+-- (index::agy). Db::clear_all keeps these rows (like codex_threads) until the next scan that reads
+-- agy settles them, their fingerprints emptied so that scan writes every row again.
 CREATE TABLE agy_sessions (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   fingerprint TEXT NOT NULL,
-  data TEXT NOT NULL,
-  transcript_path TEXT,
-  transcript_size INTEGER,
-  transcript_mtime_ns INTEGER,
-  transcript_prompts INTEGER
+  data TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- How far the index has read an agy conversation's log (index::agy_transcript::LogMark): the
+-- file as it was then (size, mtime_ns, inode), where its unread rest begins (after the last
+-- complete line), and what reading on needs (carry: a hash of the bytes before indexed_offset
+-- and the facts so far, JSON). Its message rows are the complete lines before indexed_offset.
+CREATE TABLE agy_transcripts (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  inode INTEGER NOT NULL,
+  indexed_offset INTEGER NOT NULL,
+  carry TEXT NOT NULL DEFAULT '{}'
 ) WITHOUT ROWID;
 
 -- A Codex thread's calls as its rollout's token_usage_record lines told them (model::CodexCall),

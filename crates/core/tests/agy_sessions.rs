@@ -249,7 +249,8 @@ fn all_agy_session_shapes_and_metadata_are_indexed() {
     assert!(pf.has_conv_db);
     assert!(pf.transcript_path.as_ref().unwrap().ends_with("transcript_full.jsonl"));
     assert_eq!(pf.facts_from, AgySource::SummaryDb);
-    assert_eq!(plain.locator().reader(), Reader::Unsupported);
+    // P2: its log is read (tests/agy_conversation.rs)
+    assert_eq!(plain.locator().reader(), Reader::AgyTranscript);
     assert_eq!(plain.locator().unreadable(), None);
     assert_eq!(plain.locator().reveal_path(), pf.transcript_path.as_deref());
     // Three::new() scans a non-default root (tmp/agy), so Locator::resumable agrees with agy_resume_command

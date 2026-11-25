@@ -11,7 +11,11 @@
 //! - Decision 14: conversations seen by ASM (in `usage-ledger-agy.sqlite`) that disappear from
 //!   `conversation_summaries.db` remain as deleted History rows with their original project, title,
 //!   and timestamps, supplemented by `history.jsonl` if present; never-seen conversations absent
-//!   from `history.jsonl` do not get rows.
+//!   from `history.jsonl` do not get rows. A deleted conversation whose log is still there keeps
+//!   pointing at it (C8).
+//! - P2: a row with a log gets its turns, prompts, last reply, tools, files and models from it
+//!   (`index::agy_transcript`, read before the row's fingerprint), and its message rows; without
+//!   one, the counts and prompts come from agy's summary, `history.jsonl` and the ledger (C11).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,11 +23,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 
-use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, AgyTranscriptCache, Db, ListFilter, is_busy};
+use super::agy_transcript::{self, LogMark, LogUpdate};
+use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, emit_session, root_key};
 use crate::agy::AgyDir;
 use crate::agy::ledger::LedgerConversation;
-use crate::agy::side::{Prompt, count_user_inputs, read_annotations, read_history};
+use crate::agy::side::{Prompt, read_annotations, read_history};
 use crate::agy::store::{self, SummaryRead, SummaryRow};
 use crate::model::{
     AgySession, AgySource, Origin, Provider, ResumeBlocker, SessionId, SessionSummary, UNKNOWN_PROJECT,
@@ -63,8 +68,15 @@ pub struct AgyScanReport {
     pub removed: usize,
     /// Individual fields in `conversation_summaries.db` degraded due to invalid UTF-8 or type mismatch.
     pub degraded_fields: usize,
-    /// Transcript files actually opened and scanned for `USER_INPUT` prompt counts (unchanged files are skipped).
+    /// Conversation logs opened and read (`transcripts_full + transcripts_appended`); a log whose
+    /// size and modification time did not change is not opened.
     pub transcripts_counted: usize,
+    /// Logs read from the start: new, cut short, rewritten or replaced since the last scan.
+    pub transcripts_full: usize,
+    /// Logs read on from where the last scan stopped.
+    pub transcripts_appended: usize,
+    /// Message rows written from the logs read.
+    pub transcript_rows: usize,
     /// Another scan wrote this index's agy rows (or a rebuild emptied it) after `prepare` began.
     pub superseded: bool,
     /// Another scan recorded in `usage-ledger-agy.sqlite` after `prepare` began.
@@ -94,7 +106,8 @@ pub(super) struct Prepared {
     counts: Option<Counts>,
     root: Option<String>,
     rows: Vec<SessionSummary>,
-    transcript_caches: HashMap<String, AgyTranscriptCache>,
+    /// What to write of each row's log, by native id.
+    logs: HashMap<String, LogUpdate>,
     /// Rows whose title was preserved because `annotations/` could not be read: ledger keeps its own.
     titles_unread: HashSet<String>,
     authoritative: bool,
@@ -110,7 +123,7 @@ impl Prepared {
             counts: None,
             root,
             rows: Vec::new(),
-            transcript_caches: HashMap::new(),
+            logs: HashMap::new(),
             titles_unread: HashSet::new(),
             authoritative: false,
             only_new: false,
@@ -197,9 +210,9 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         result => result?,
     };
     let counts = Counts { index: index_version, ledger: ledger_count };
-    let stored = match other_home {
-        true => HashMap::new(),
-        false => db.agy_rows()?,
+    let (stored, marks) = match other_home {
+        true => (HashMap::new(), HashMap::new()),
+        false => (db.agy_rows()?, agy_transcript::marks(db)?),
     };
     let state = match read_summary_db(&dir.summary_db()) {
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), AgyState::Locked, started)),
@@ -230,13 +243,14 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         false => HashMap::new(),
     };
     let inputs = Inputs { dir, prompts, annotations, known, stored: &stored, ledger: &ledger };
-    let (built, state, degraded_fields) = match state {
+    let (mut built, state, degraded_fields) = match state {
         Ok(read) => {
             let degraded = read.degraded_fields;
             (rows_from_summaries(read, &inputs), AgyState::Read, degraded)
         }
         Err(e) => (rows_from_transcripts(&inputs), AgyState::Degraded(format!("{e:#}")), 0),
     };
+    let logs = read_logs(&mut built.rows, &marks);
     let authoritative = state == AgyState::Read && inputs.prompts.is_some();
     let only_new = state != AgyState::Read;
     drop(inputs);
@@ -246,14 +260,17 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
             conversations: built.conversations,
             history_only: built.history_only,
             degraded_fields,
-            transcripts_counted: built.transcripts_counted,
+            transcripts_counted: logs.full + logs.appended,
+            transcripts_full: logs.full,
+            transcripts_appended: logs.appended,
+            transcript_rows: logs.rows,
             ..Default::default()
         },
         read: started.elapsed(),
         counts: Some(counts),
         root: Some(root),
         rows: built.rows,
-        transcript_caches: built.transcript_caches,
+        logs: logs.updates,
         titles_unread: built.titles_unread,
         authoritative,
         only_new,
@@ -275,23 +292,15 @@ fn read_summary_db(path: &Path) -> Result<SummaryRead> {
 
 struct Built {
     rows: Vec<SessionSummary>,
-    transcript_caches: HashMap<String, AgyTranscriptCache>,
     titles_unread: HashSet<String>,
     conversations: usize,
     history_only: usize,
-    transcripts_counted: usize,
 }
 
 fn rows_from_summaries(read: SummaryRead, inputs: &Inputs) -> Built {
     let mut rows = Vec::with_capacity(read.conversations.len());
-    let mut transcript_caches = HashMap::new();
-    let mut transcripts_counted = 0usize;
     for c in &read.conversations {
-        let (row, cache) = summary_row(c, &read.parents, inputs, &mut transcripts_counted);
-        if let Some(cache) = cache {
-            transcript_caches.insert(c.id.clone(), cache);
-        }
-        rows.push(row);
+        rows.push(summary_row(c, &read.parents, inputs));
     }
     let titles_unread = match inputs.annotations {
         Some(_) => HashSet::new(),
@@ -300,59 +309,12 @@ fn rows_from_summaries(read: SummaryRead, inputs: &Inputs) -> Built {
     let in_db: HashSet<&str> = read.conversations.iter().map(|c| c.id.as_str()).collect();
     let history_only = add_deleted_rows(&mut rows, inputs, |id| !in_db.contains(id));
     relate(&mut rows, inputs.dir);
-    Built {
-        rows,
-        transcript_caches,
-        titles_unread,
-        conversations: read.conversations.len(),
-        history_only,
-        transcripts_counted,
-    }
+    Built { rows, titles_unread, conversations: read.conversations.len(), history_only }
 }
 
-fn resolve_transcript_prompts(
-    id: &str,
-    path: &Path,
-    stored: &HashMap<String, AgyStored>,
-    counted: &mut usize,
-) -> (Option<u32>, Option<AgyTranscriptCache>, Option<u64>) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (None, None, None);
-    };
-    let size = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_nanos()).ok());
-    if let Some(mtime_ns) = mtime_ns {
-        if let Some(cached) = stored.get(id).and_then(|s| s.transcript.as_ref()) {
-            if cached.path == path && cached.size == size && cached.mtime_ns == mtime_ns {
-                return (Some(cached.prompts), Some(cached.clone()), Some(size));
-            }
-        }
-    }
-    match count_user_inputs(path) {
-        Ok(prompts) => {
-            *counted += 1;
-            let cache = mtime_ns.map(|mtime_ns| AgyTranscriptCache {
-                path: path.to_path_buf(),
-                size,
-                mtime_ns,
-                prompts,
-            });
-            (Some(prompts), cache, Some(size))
-        }
-        Err(_) => (None, None, Some(size)),
-    }
-}
-
-fn summary_row(
-    c: &SummaryRow,
-    parents: &HashMap<String, String>,
-    inputs: &Inputs,
-    transcripts_counted: &mut usize,
-) -> (SessionSummary, Option<AgyTranscriptCache>) {
+/// A conversation of the summary database as far as it and the side files tell (its log is read
+/// after, `read_logs`).
+fn summary_row(c: &SummaryRow, parents: &HashMap<String, String>, inputs: &Inputs) -> SessionSummary {
     let prompts = inputs.prompt_facts(&c.id);
     let transcript_path = inputs.dir.locate_transcript(&c.id);
     let has_conv_db = inputs.dir.has_conv_db(&c.id);
@@ -368,21 +330,10 @@ fn summary_row(
     let annotated_title = ann_title.is_some();
     let title = db_title.or(ann_title);
 
-    let (transcript_prompts, transcript_cache, file_size) = match transcript_path.as_deref() {
-        Some(path) => resolve_transcript_prompts(&c.id, path, inputs.stored, transcripts_counted),
-        None => (None, None, None),
-    };
     // without a log: history.jsonl's lines with this id are the follow-ups only (agy writes the
     // first prompt without one), so a known first prompt (`preview`) is counted on top (C11)
     let first_known = u32::from(non_empty(&c.preview).is_some());
-    let user_msg_count = transcript_prompts.unwrap_or_else(|| {
-        inputs
-            .ledger
-            .get(&c.id)
-            .map(|l| l.user_msg_count)
-            .unwrap_or(0)
-            .max(prompts.count + first_known)
-    });
+    let user_msg_count = inputs.ledger.get(&c.id).map(|l| l.user_msg_count).unwrap_or(0).max(prompts.count + first_known);
 
     let first_prompt = non_empty(&c.preview).or(prompts.first).unwrap_or_default();
     let started_at = c.raw.created_ms.or(c.last_user_input_ms).or(c.last_modified_ms).or(prompts.first_at);
@@ -424,9 +375,8 @@ fn summary_row(
     s.updated_at = updated_at;
     s.cwd = primary_ws;
     s.git_branch = c.raw.git_branch.clone();
-    s.file_size = file_size;
     s.file_path = transcript_path;
-    (s, transcript_cache)
+    s
 }
 
 /// Add deleted / history-only rows for every ID in `ledger` (already scoped to the current root)
@@ -449,12 +399,14 @@ fn add_deleted_rows(rows: &mut Vec<SessionSummary>, inputs: &Inputs, wanted: imp
     }
     let count = ids.len();
     for id in ids {
-        rows.push(deleted_row(id, inputs.prompt_facts(id), inputs.ledger.get(id)));
+        rows.push(deleted_row(id, inputs.prompt_facts(id), inputs.ledger.get(id), inputs.dir.locate_transcript(id)));
     }
     count
 }
 
-fn deleted_row(id: &str, prompts: PromptFacts, ledger: Option<&LedgerConversation>) -> SessionSummary {
+/// A conversation agy no longer lists: what ASM's ledger and `history.jsonl` keep of it, and its
+/// log when agy left that behind (C8).
+fn deleted_row(id: &str, prompts: PromptFacts, ledger: Option<&LedgerConversation>, transcript: Option<PathBuf>) -> SessionSummary {
     let mut session = ledger.map(|l| l.facts.clone()).unwrap_or_default();
     session.facts_from = match ledger {
         Some(_) => AgySource::Ledger,
@@ -463,7 +415,7 @@ fn deleted_row(id: &str, prompts: PromptFacts, ledger: Option<&LedgerConversatio
     session.status = None;
     session.not_fully_idle = false;
     session.has_conv_db = false;
-    session.transcript_path = None;
+    session.transcript_path = transcript.clone();
     session.input_history = prompts.any;
     session.resume_blocker = Some(ResumeBlocker::Deleted);
 
@@ -490,6 +442,7 @@ fn deleted_row(id: &str, prompts: PromptFacts, ledger: Option<&LedgerConversatio
         s.git_branch = l.git_branch.clone();
         s.models = l.model.iter().cloned().collect();
     }
+    s.file_path = transcript;
     s
 }
 
@@ -500,19 +453,13 @@ fn rows_from_transcripts(inputs: &Inputs) -> Built {
     let found = inputs.dir.brain_transcripts();
     let total = found.len();
     let mut rows = Vec::new();
-    let mut transcript_caches = HashMap::new();
-    let mut transcripts_counted = 0usize;
     let mut on_disk: HashSet<String> = HashSet::new();
     for (id, path) in found {
         on_disk.insert(id.clone());
         if inputs.stored.contains_key(&id) {
             continue;
         }
-        let (row, cache) = transcript_row(&id, path, inputs, &mut transcripts_counted);
-        if let Some(cache) = cache {
-            transcript_caches.insert(id.clone(), cache);
-        }
-        rows.push(row);
+        rows.push(transcript_row(&id, path, inputs));
     }
     let titles_unread = match inputs.annotations {
         Some(_) => HashSet::new(),
@@ -520,22 +467,10 @@ fn rows_from_transcripts(inputs: &Inputs) -> Built {
     };
     let history_only = add_deleted_rows(&mut rows, inputs, |id| !on_disk.contains(id) && !inputs.stored.contains_key(id));
     relate(&mut rows, inputs.dir);
-    Built {
-        rows,
-        transcript_caches,
-        titles_unread,
-        conversations: total,
-        history_only,
-        transcripts_counted,
-    }
+    Built { rows, titles_unread, conversations: total, history_only }
 }
 
-fn transcript_row(
-    id: &str,
-    path: PathBuf,
-    inputs: &Inputs,
-    transcripts_counted: &mut usize,
-) -> (SessionSummary, Option<AgyTranscriptCache>) {
+fn transcript_row(id: &str, path: PathBuf, inputs: &Inputs) -> SessionSummary {
     let prompts = inputs.prompt_facts(id);
     let ledger = inputs.ledger.get(id);
     let ann = inputs.annotation_title(id);
@@ -544,9 +479,7 @@ fn transcript_row(
     let project_path = ledger.and_then(|l| l.project_path.clone()).or_else(|| prompts.workspace.clone());
     let cwd = ledger.and_then(|l| l.cwd.clone()).or(prompts.workspace);
     let workspaces = ledger.map(|l| l.facts.workspaces.clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| cwd.iter().cloned().collect());
-    let (transcript_prompts, transcript_cache, file_size) =
-        resolve_transcript_prompts(id, &path, inputs.stored, transcripts_counted);
-    let user_msg_count = transcript_prompts.unwrap_or_else(|| ledger.map(|l| l.user_msg_count).unwrap_or(0).max(prompts.count));
+    let user_msg_count = ledger.map(|l| l.user_msg_count).unwrap_or(0).max(prompts.count);
     let session = AgySession {
         snapshot: None,
         status: None,
@@ -586,9 +519,54 @@ fn transcript_row(
         .unwrap_or(0);
     s.cwd = cwd;
     s.git_branch = ledger.and_then(|l| l.git_branch.clone());
-    s.file_size = file_size;
     s.file_path = Some(path);
-    (s, transcript_cache)
+    s
+}
+
+/// What `read_logs` read.
+#[derive(Default)]
+struct LogPass {
+    updates: HashMap<String, LogUpdate>,
+    full: usize,
+    appended: usize,
+    rows: usize,
+}
+
+/// Read each row's log as far as it changed since the index's mark, and set the row's facts that
+/// come from it (before its fingerprint is taken). A row without a log any more loses its rows.
+/// A log that cannot be read now keeps the facts and rows the index has of it.
+fn read_logs(rows: &mut [SessionSummary], marks: &HashMap<String, LogMark>) -> LogPass {
+    let mut pass = LogPass::default();
+    for s in rows.iter_mut() {
+        let id = s.id.native().to_string();
+        let stored = marks.get(&id);
+        let Some(path) = s.agy.as_ref().and_then(|a| a.transcript_path.clone()) else {
+            if stored.is_some() {
+                pass.updates.insert(id, LogUpdate::Clear);
+            }
+            continue;
+        };
+        match agy_transcript::read(&path, stored) {
+            Ok(read) => {
+                read.facts.apply_to(s);
+                s.file_size = Some(read.size);
+                pass.full += usize::from(read.full());
+                pass.appended += usize::from(read.appended());
+                pass.rows += read.rows();
+                if let Some(update) = read.update {
+                    pass.updates.insert(id, update);
+                }
+            }
+            Err(_) => match stored {
+                Some(mark) => {
+                    mark.carry.facts.apply_to(s);
+                    s.file_size = Some(mark.size);
+                }
+                None => s.file_size = std::fs::metadata(&path).ok().map(|m| m.len()),
+            },
+        }
+    }
+    pass
 }
 
 /// Compute subagent counts and scan-time `resume_blocker` across rows using the same check as
@@ -653,14 +631,14 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
         s.project_key = project.clone().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         s.project_path = project;
         let fp = fingerprint(&s)?;
-        let cache = p.transcript_caches.get(&id);
         if now.is_none_or(|c| c.fingerprint != fp) {
             let project_id = db.codex_project(s.project_path.as_deref())?;
-            db.upsert_agy_session(&s, project_id, &fp, cache)?;
+            db.upsert_agy_session(&s, project_id, &fp)?;
             emit_session(db, &s.id, emit)?;
             report.written += 1;
-        } else if now.is_some_and(|c| c.transcript.as_ref() != cache) {
-            db.update_agy_transcript_cache(&s.id, cache)?;
+        }
+        if let Some(update) = p.logs.get(&id) {
+            agy_transcript::apply(db, &s.id, update)?;
         }
         if s.agy.as_ref().is_some_and(|a| matches!(a.facts_from, AgySource::SummaryDb | AgySource::Transcript)) {
             let mut kept = ledger_row(&s, source_root.clone());

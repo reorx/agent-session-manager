@@ -2315,6 +2315,563 @@ def aid(n: int) -> str:
     return f'a100{n:04x}-a999-4000-8000-{n:012x}'
 
 
+AGY_SUMMARY_SCHEMA = """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            preview TEXT NOT NULL DEFAULT "",
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT "",
+            source TEXT NOT NULL DEFAULT "",
+            project_id TEXT NOT NULL DEFAULT "",
+            agent_name TEXT NOT NULL DEFAULT "",
+            parent_conversation_id TEXT NOT NULL DEFAULT "",
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            battle_id TEXT NOT NULL DEFAULT "",
+            winning_conversation_id TEXT NOT NULL DEFAULT "",
+            not_fully_idle numeric NOT NULL DEFAULT false,
+            killed numeric NOT NULL DEFAULT false,
+            last_user_input_time datetime NOT NULL,
+            last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+            app_data_dir TEXT NOT NULL DEFAULT "",
+            raw_summary BLOB,
+            group_id TEXT NOT NULL DEFAULT ""
+        );
+        CREATE TABLE conversation_parents (
+            conversation_id TEXT NOT NULL PRIMARY KEY,
+            parent_id TEXT NOT NULL
+        );
+        PRAGMA user_version = 3;
+        """
+
+
+def open_agy_summaries(path: Path) -> sqlite3.Connection:
+    """agy's `conversation_summaries.db` as agy 1.x lays it out, empty."""
+    conn = sqlite3.connect(path)
+    conn.executescript(AGY_SUMMARY_SCHEMA)
+    return conn
+
+
+def insert_agy_summary(conn: sqlite3.Connection, r: dict):
+    conn.execute(
+        """INSERT INTO conversation_summaries
+           (conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+            status, source, project_id, agent_name, parent_conversation_id, nesting_depth,
+            not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
+            app_data_dir, raw_summary, group_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 0, 'antigravity-cli', ?, ?)""",
+        (
+            r['id'],
+            r['title'],
+            r['preview'],
+            r['step_count'],
+            r['last_modified_time'],
+            r['workspace_uris'],
+            r['status'],
+            r['project_id'],
+            r['agent_name'],
+            r['parent_conversation_id'],
+            r['nesting_depth'],
+            r['not_fully_idle'],
+            r['killed'],
+            r['last_user_input_time'],
+            r['raw_summary'],
+            r['group_id'],
+        ),
+    )
+
+
+AGY_CONV_OUT = Path(__file__).parent / 'agy_conv'
+
+AGY_SYSTEM_PREFACE = (
+    'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the '
+    'system as important information to pay attention to.\n\n'
+)
+
+
+def agy_system(text: str) -> str:
+    return f'{AGY_SYSTEM_PREFACE}<SYSTEM_MESSAGE>\n{text}\n</SYSTEM_MESSAGE>'
+
+
+def agy_request(
+    text: str,
+    metadata: str | None = 'The current local time is: 2026-11-20T10:00:00+00:00.',
+    settings: str | None = None,
+) -> str:
+    out = f'<USER_REQUEST>\n{text}\n</USER_REQUEST>'
+    if metadata is not None:
+        out += f'\n<ADDITIONAL_METADATA>\n{metadata}\n</ADDITIONAL_METADATA>'
+    if settings is not None:
+        out += f'\n<USER_SETTINGS_CHANGE>\n{settings}\n</USER_SETTINGS_CHANGE>'
+    return out
+
+
+def agy_conv_rich_lines(media_uri: str) -> list:
+    """Every record form of a `transcript_full.jsonl` (agy 1.x, `conversation-search.md` §1):
+    four turns (one only wrappers), system messages before the first input, mid-turn and between
+    turns, parallel calls, failed / background / media results, an API error the turn goes on
+    after and one it ends on, a record of an unknown type, a result no call waits for, a field
+    of another type, a broken line, a call left without its result at the end."""
+    at = lambda s: f'2026-11-20T10:{s // 60:02d}:{s % 60:02d}Z'
+    pro, flash = 'gemini-3-pro', 'gemini-3-flash'
+    parse_rs = f'{ALPHA}/src/parse.rs'
+    return [
+        {
+            'step_index': 0,
+            'source': 'SYSTEM',
+            'type': 'SYSTEM_MESSAGE',
+            'status': 'DONE',
+            'created_at': at(0),
+            'content': agy_system('Session started in /Users/me/Code/alpha'),
+        },
+        {
+            'step_index': 1,
+            'source': 'USER_EXPLICIT',
+            'type': 'USER_INPUT',
+            'status': 'DONE',
+            'created_at': at(1),
+            'content': agy_request('Fix the parser\nplease', settings='The user changed the model to gemini-3-pro.'),
+        },
+        {
+            'step_index': 2,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(2),
+            'model': pro,
+            'thinking': 'Need to look at the parser first',
+            'content': 'Let me read the parser.',
+            'input_tokens': 1200,
+            'cache_read_tokens': 300,
+            'output_tokens': 80,
+            'tool_calls': [
+                {'name': 'read_file', 'args': {'Path': parse_rs, 'StartLine': 1, 'EndLine': 40}},
+                {
+                    'name': 'run_command',
+                    'args': {
+                        'CommandLine': 'cargo test parse',
+                        'toolSummary': 'Run parser tests',
+                        'WaitMsBeforeAsync': 500,
+                    },
+                },
+            ],
+        },
+        {
+            'step_index': 3,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'DONE',
+            'created_at': at(3),
+            'content': f'Created At: {at(3)}\nCompleted At: {at(3)}\nfn parse() {{}}',
+        },
+        {
+            'step_index': 4,
+            'source': 'SYSTEM',
+            'type': 'SYSTEM_MESSAGE',
+            'status': 'DONE',
+            'created_at': at(4),
+            'content': agy_system('Reminder: keep edits small.'),
+        },
+        {
+            'step_index': 5,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'ERROR',
+            'created_at': at(5),
+            'content': '',
+            'error': 'exit status 101',
+        },
+        {
+            'step_index': 6,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(6),
+            'model': pro,
+            'tool_calls': [
+                {
+                    'name': 'edit_file',
+                    'args': {'Path': parse_rs, 'Target': 'fn parse()', 'Replacement': 'fn parse(input: &str)'},
+                }
+            ],
+        },
+        {
+            'step_index': 7,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'ERROR',
+            'created_at': at(7),
+            'content': 'target not found',
+            'error': 'edit failed: target not found',
+        },
+        {
+            'step_index': 8,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(8),
+            'model': pro,
+            'tool_calls': [
+                {
+                    'name': 'write_file',
+                    'args': {'Path': f'{ALPHA}/src/parse_new.rs', 'Content': 'fn parse() {}', 'Overwrite': True},
+                }
+            ],
+        },
+        # created_at of another type: that field unknown, the record kept
+        {
+            'step_index': 9,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'DONE',
+            'created_at': 12345,
+            'content': 'Wrote file',
+        },
+        {
+            'step_index': 10,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(10),
+            'model': pro,
+            'content': 'Fixed: the parser now handles empty input.',
+        },
+        {
+            'step_index': 11,
+            'source': 'SYSTEM',
+            'type': 'SYSTEM_MESSAGE',
+            'status': 'DONE',
+            'created_at': at(11),
+            'content': agy_system('Background task finished: cargo build'),
+        },
+        {
+            'step_index': 12,
+            'source': 'USER_EXPLICIT',
+            'type': 'USER_INPUT',
+            'status': 'DONE',
+            'created_at': at(20),
+            'content': agy_request('Now add tests for <b>empty</b> input', metadata='<SKILL>\nname: testing\n</SKILL>'),
+        },
+        {
+            'step_index': 13,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(21),
+            'model': pro,
+            'content': 'Building first.',
+            'tool_calls': [
+                {
+                    'name': 'run_command',
+                    'args': {'CommandLine': 'cargo build --release', 'toolSummary': 'Build in background'},
+                }
+            ],
+        },
+        {
+            'step_index': 14,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'RUNNING',
+            'created_at': at(22),
+            'content': 'Tool is running as a background task',
+        },
+        {
+            'step_index': 15,
+            'source': 'SYSTEM',
+            'type': 'ERROR_MESSAGE',
+            'status': 'DONE',
+            'created_at': at(23),
+            'error': 'API error (attempt 1): 503 overloaded',
+        },
+        {
+            'step_index': 16,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(24),
+            'model': pro,
+            'tool_calls': [
+                {
+                    'name': 'edit_file',
+                    'args': {
+                        'Path': f'{ALPHA}/tests/parse.rs',
+                        'Target': '// tests',
+                        'Replacement': '#[test] fn empty() {}',
+                    },
+                }
+            ],
+        },
+        {
+            'step_index': 17,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'DONE',
+            'created_at': at(25),
+            'content': 'Edited',
+            'media': [{'mime_type': 'image/png', 'uri': media_uri}],
+        },
+        {
+            'step_index': 18,
+            'source': 'SYSTEM',
+            'type': 'CHECKPOINT',
+            'status': 'DONE',
+            'created_at': at(26),
+            'content': 'Checkpoint saved',
+        },
+        {
+            'step_index': 19,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'DONE',
+            'created_at': at(27),
+            'content': 'orphan output',
+        },
+        {
+            'step_index': 20,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(28),
+            'model': pro,
+            'thinking': 'Tests pass now',
+            'content': 'Tests added.',
+        },
+        'not json {',
+        {
+            'step_index': 21,
+            'source': 'USER_EXPLICIT',
+            'type': 'USER_INPUT',
+            'status': 'DONE',
+            'created_at': at(40),
+            'content': 'Ship it',
+        },
+        {
+            'step_index': 22,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(41),
+            'model': flash,
+            'tool_calls': [
+                {'name': 'mcp_weather_get_weather', 'args': {'city': 'Paris', 'toolSummary': 'Check weather'}},
+                {'name': 'search_web', 'args': {'query': 'agy release notes'}},
+            ],
+        },
+        {
+            'step_index': 23,
+            'source': 'SYSTEM',
+            'type': 'GENERIC',
+            'status': 'DONE',
+            'created_at': at(42),
+            'content': 'Sunny',
+        },
+        {
+            'step_index': 24,
+            'source': 'SYSTEM',
+            'type': 'ERROR_MESSAGE',
+            'status': 'DONE',
+            'created_at': at(43),
+            'error': 'API error (attempt 3): quota exceeded',
+        },
+        {
+            'step_index': 25,
+            'source': 'USER_EXPLICIT',
+            'type': 'USER_INPUT',
+            'status': 'DONE',
+            'created_at': at(50),
+            'content': agy_request('', metadata='The current local time is: 2026-11-20T10:00:50+00:00.'),
+        },
+        {
+            'step_index': 26,
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'status': 'DONE',
+            'created_at': at(51),
+            'model': flash,
+            'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'git status'}}],
+        },
+    ]
+
+
+def agy_conv_main():
+    """`agy_conv/`: an agy root whose conversations' logs carry every record form P2 reads
+    (`tests/agy_conversation.rs`)."""
+    if AGY_CONV_OUT.exists():
+        shutil.rmtree(AGY_CONV_OUT)
+    for sub in ('annotations', 'brain', 'conversations'):
+        (AGY_CONV_OUT / sub).mkdir(parents=True)
+    c_rich, c_sub, c_partial, c_empty, c_gone, c_hist, c_nolog = (aid(n) for n in range(0x31, 0x38))
+
+    def row(id_, preview, created, **kw):
+        sec = int(datetime.fromisoformat(created.replace('Z', '+00:00')).timestamp())
+        r = {
+            'id': id_,
+            'title': '',
+            'preview': preview,
+            'step_count': 2,
+            'last_modified_time': created.replace('T', ' ').replace('Z', '.000000+00:00'),
+            'last_user_input_time': created.replace('T', ' ').replace('Z', '.000000+00:00'),
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(created_sec=sec, workspaces=[(f'file://{ALPHA}', 'master')]),
+        }
+        r.update(kw)
+        return r
+
+    rows = [
+        # agy's summary of it, not what the user typed: the log's input is the first prompt
+        row(c_rich, 'Parser work (auto title)', '2026-11-20T10:00:00Z', step_count=27),
+        row(c_sub, '', '2026-11-20T10:00:05Z', agent_name='self', parent_conversation_id=c_rich, nesting_depth=1),
+        row(c_partial, 'Partial log', '2026-11-21T09:00:00Z', status='CASCADE_RUN_STATUS_RUNNING', not_fully_idle=1),
+        row(c_empty, 'Typed before the log', '2026-11-21T09:30:00Z', step_count=0),
+        row(c_gone, 'Will be deleted', '2026-11-19T08:00:00Z'),
+        row(c_nolog, 'Early prompt', '2026-11-18T08:00:00Z'),
+    ]
+    conn = open_agy_summaries(AGY_CONV_OUT / 'conversation_summaries.db')
+    for r in rows:
+        insert_agy_summary(conn, r)
+        (AGY_CONV_OUT / 'conversations' / f'{r["id"]}.db').write_bytes(b'placeholder')
+    conn.execute('INSERT INTO conversation_parents VALUES (?, ?)', (c_sub, c_rich))
+    conn.commit()
+    conn.close()
+
+    def log(id_, lines, tail: str | None = None):
+        path = AGY_CONV_OUT / 'brain' / id_ / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        write_jsonl(path, lines)
+        if tail is not None:
+            with path.open('a', encoding='utf-8') as fp:
+                fp.write(tail)
+        return path
+
+    # a path of the agy root it was written in, as agy writes it (the file is not needed)
+    media = f'file:///Users/me/.gemini/antigravity-cli/brain/{c_rich}/.system_generated/logs/media/step_17_media_0.png'
+    log(c_rich, agy_conv_rich_lines(media))
+    log(
+        c_sub,
+        [
+            {
+                'step_index': 0,
+                'source': 'SYSTEM',
+                'type': 'SYSTEM_MESSAGE',
+                'status': 'DONE',
+                'created_at': '2026-11-20T10:00:05Z',
+                'content': agy_system('You are a subagent. Run the shell command for your parent.'),
+            },
+            {
+                'step_index': 1,
+                'source': 'SYSTEM',
+                'type': 'SYSTEM_MESSAGE',
+                'status': 'DONE',
+                'created_at': '2026-11-20T10:00:06Z',
+                'content': agy_system('Reminder: report back when done.'),
+            },
+        ],
+    )
+    log(
+        c_partial,
+        [
+            {
+                'step_index': 0,
+                'source': 'USER_EXPLICIT',
+                'type': 'USER_INPUT',
+                'status': 'DONE',
+                'created_at': '2026-11-21T09:00:00Z',
+                'content': agy_request('Start the job'),
+            },
+            {
+                'step_index': 1,
+                'source': 'MODEL',
+                'type': 'PLANNER_RESPONSE',
+                'status': 'DONE',
+                'created_at': '2026-11-21T09:00:01Z',
+                'model': 'gemini-3-pro',
+                'content': 'Working on it',
+                'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'make job'}}],
+            },
+            {
+                'step_index': 2,
+                'source': 'SYSTEM',
+                'type': 'GENERIC',
+                'status': 'DONE',
+                'created_at': '2026-11-21T09:00:02Z',
+                'content': 'job done',
+            },
+        ],
+        tail='{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\\nhalf',
+    )
+    log(c_empty, [])
+    log(
+        c_gone,
+        [
+            {
+                'step_index': 0,
+                'source': 'USER_EXPLICIT',
+                'type': 'USER_INPUT',
+                'status': 'DONE',
+                'created_at': '2026-11-19T08:00:00Z',
+                'content': agy_request('Remember this'),
+            },
+            {
+                'step_index': 1,
+                'source': 'MODEL',
+                'type': 'PLANNER_RESPONSE',
+                'status': 'DONE',
+                'created_at': '2026-11-19T08:00:01Z',
+                'model': 'gemini-3-pro',
+                'content': 'Noted',
+            },
+        ],
+    )
+
+    write_jsonl(
+        AGY_CONV_OUT / 'history.jsonl',
+        [
+            # agy writes a conversation's first prompt without its id
+            {'display': 'Fix the parser\nplease', 'timestamp': ms('2026-11-20T10:00:01Z'), 'workspace': ALPHA},
+            {
+                'display': 'Now add tests for <b>empty</b> input',
+                'timestamp': ms('2026-11-20T10:00:20Z'),
+                'workspace': ALPHA,
+                'conversationId': c_rich,
+            },
+            {
+                'display': 'Ship it',
+                'timestamp': ms('2026-11-20T10:00:40Z'),
+                'workspace': ALPHA,
+                'conversationId': c_rich,
+            },
+            {
+                'display': 'Follow-up of the early one',
+                'timestamp': ms('2026-11-18T08:05:00Z'),
+                'workspace': ALPHA,
+                'conversationId': c_nolog,
+            },
+            {
+                'display': 'Only history knows 1',
+                'timestamp': ms('2026-11-10T09:00:00Z'),
+                'workspace': ALPHA,
+                'conversationId': c_hist,
+            },
+            {
+                'display': 'Only history knows 2',
+                'timestamp': 'not-a-timestamp',
+                'workspace': ALPHA,
+                'conversationId': c_hist,
+            },
+        ],
+    )
+    print(f'wrote {AGY_CONV_OUT}')
+
+
 def agy_main():
     if AGY_OUT.exists():
         shutil.rmtree(AGY_OUT)
@@ -2518,7 +3075,7 @@ def agy_main():
             'step_count': 2,
             'last_modified_time': '2026-11-16 15:00:00.000000+00:00',
             'last_user_input_time': '2026-11-16 14:59:00.000000+00:00',
-            'workspace_uris': json.dumps(["file:///Users/me/My%20Code/O%27Brien"]),
+            'workspace_uris': json.dumps(['file:///Users/me/My%20Code/O%27Brien']),
             'status': 'CASCADE_RUN_STATUS_IDLE',
             'agent_name': '',
             'project_id': 'default-cli-project',
@@ -2529,7 +3086,7 @@ def agy_main():
             'group_id': '',
             'raw_summary': pb_raw_summary(
                 created_sec=ts_sec('2026-11-16T14:55:00Z'),
-                workspaces=[("file:///Users/me/My%20Code/O%27Brien", 'fix/quote')],
+                workspaces=[('file:///Users/me/My%20Code/O%27Brien', 'fix/quote')],
             ),
             'conv_db': True,
             'transcript': 'full',
@@ -2606,56 +3163,11 @@ def agy_main():
         },
     ]
 
-    conn = sqlite3.connect(AGY_OUT / 'conversation_summaries.db')
-    conn.executescript(
-        '''
-        CREATE TABLE conversation_summaries (
-            conversation_id TEXT PRIMARY KEY,
-            title TEXT NOT NULL DEFAULT "",
-            preview TEXT NOT NULL DEFAULT "",
-            step_count INTEGER NOT NULL DEFAULT 0,
-            last_modified_time datetime NOT NULL,
-            workspace_uris TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT "",
-            source TEXT NOT NULL DEFAULT "",
-            project_id TEXT NOT NULL DEFAULT "",
-            agent_name TEXT NOT NULL DEFAULT "",
-            parent_conversation_id TEXT NOT NULL DEFAULT "",
-            nesting_depth INTEGER NOT NULL DEFAULT 0,
-            battle_id TEXT NOT NULL DEFAULT "",
-            winning_conversation_id TEXT NOT NULL DEFAULT "",
-            not_fully_idle numeric NOT NULL DEFAULT false,
-            killed numeric NOT NULL DEFAULT false,
-            last_user_input_time datetime NOT NULL,
-            last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
-            app_data_dir TEXT NOT NULL DEFAULT "",
-            raw_summary BLOB,
-            group_id TEXT NOT NULL DEFAULT ""
-        );
-        CREATE TABLE conversation_parents (
-            conversation_id TEXT NOT NULL PRIMARY KEY,
-            parent_id TEXT NOT NULL
-        );
-        PRAGMA user_version = 3;
-        '''
-    )
+    conn = open_agy_summaries(AGY_OUT / 'conversation_summaries.db')
     for r in rows:
-        conn.execute(
-            '''INSERT INTO conversation_summaries
-               (conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
-                status, source, project_id, agent_name, parent_conversation_id, nesting_depth,
-                not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
-                app_data_dir, raw_summary, group_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 0, 'antigravity-cli', ?, ?)''',
-            (
-                r['id'], r['title'], r['preview'], r['step_count'], r['last_modified_time'],
-                r['workspace_uris'], r['status'], r['project_id'], r['agent_name'],
-                r['parent_conversation_id'], r['nesting_depth'], r['not_fully_idle'], r['killed'],
-                r['last_user_input_time'], r['raw_summary'], r['group_id'],
-            ),
-        )
+        insert_agy_summary(conn, r)
         if r['conv_db']:
-            (AGY_OUT / 'conversations' / f"{r['id']}.db").write_bytes(b'placeholder')
+            (AGY_OUT / 'conversations' / f'{r["id"]}.db').write_bytes(b'placeholder')
         brain_dir = AGY_OUT / 'brain' / r['id']
         brain_dir.mkdir(parents=True, exist_ok=True)
         if r['transcript']:
@@ -2665,7 +3177,11 @@ def agy_main():
             if r['id'] == a_plain:
                 lines = [
                     {'type': 'USER_INPUT', 'step_index': 0, 'content': r['preview']},
-                    {'type': 'PLANNER_RESPONSE', 'step_index': 1, 'content': 'Mentioning USER_INPUT inside assistant text must not count'},
+                    {
+                        'type': 'PLANNER_RESPONSE',
+                        'step_index': 1,
+                        'content': 'Mentioning USER_INPUT inside assistant text must not count',
+                    },
                     {'type': 'USER_INPUT', 'step_index': 2, 'content': 'Now add tests'},
                     {'type': 'GENERIC', 'step_index': 3, 'content': 'tool call'},
                     {'type': 'USER_INPUT', 'step_index': 4, 'content': 'Ship it'},
@@ -2678,7 +3194,7 @@ def agy_main():
                 ]
             write_jsonl(logs_dir / name, lines)
         if r['annotation']:
-            (AGY_OUT / 'annotations' / f"{r['id']}.pbtxt").write_text(r['annotation'], encoding='utf-8')
+            (AGY_OUT / 'annotations' / f'{r["id"]}.pbtxt').write_text(r['annotation'], encoding='utf-8')
     conn.commit()
     conn.close()
 
@@ -2688,14 +3204,34 @@ def agy_main():
             # slash command: must be ignored
             {'display': '/usage', 'timestamp': ms('2026-11-20T10:01:00Z'), 'workspace': ALPHA, 'type': 'slash_command'},
             # slash command WITH conversationId: must also be ignored
-            {'display': '/model', 'timestamp': ms('2026-11-20T10:01:30Z'), 'workspace': ALPHA, 'conversationId': a_plain, 'type': 'slash_command'},
+            {
+                'display': '/model',
+                'timestamp': ms('2026-11-20T10:01:30Z'),
+                'workspace': ALPHA,
+                'conversationId': a_plain,
+                'type': 'slash_command',
+            },
             # first prompt (no conversationId): must not create a row
             {'display': 'Fix the parser bug', 'timestamp': ms('2026-11-20T10:00:00Z'), 'workspace': ALPHA},
             # follow-up prompts for a_plain
-            {'display': 'Now add tests', 'timestamp': ms('2026-11-20T10:03:00Z'), 'workspace': ALPHA, 'conversationId': a_plain},
-            {'display': 'Ship it', 'timestamp': ms('2026-11-20T10:04:00Z'), 'workspace': ALPHA, 'conversationId': a_plain},
+            {
+                'display': 'Now add tests',
+                'timestamp': ms('2026-11-20T10:03:00Z'),
+                'workspace': ALPHA,
+                'conversationId': a_plain,
+            },
+            {
+                'display': 'Ship it',
+                'timestamp': ms('2026-11-20T10:04:00Z'),
+                'workspace': ALPHA,
+                'conversationId': a_plain,
+            },
             # history-only conversation (no workspace -> unknown project)
-            {'display': 'Lost conversation prompt 1', 'timestamp': ms('2026-11-10T09:00:00Z'), 'conversationId': a_hist_only},
+            {
+                'display': 'Lost conversation prompt 1',
+                'timestamp': ms('2026-11-10T09:00:00Z'),
+                'conversationId': a_hist_only,
+            },
             {'display': 'Lost conversation prompt 2', 'timestamp': 'not-a-timestamp', 'conversationId': a_hist_only},
         ],
     )
@@ -2707,13 +3243,13 @@ def agy_main():
     AGY_MINIMAL_OUT.mkdir(parents=True)
     mconn = sqlite3.connect(AGY_MINIMAL_OUT / 'conversation_summaries.db')
     mconn.executescript(
-        '''
+        """
         CREATE TABLE conversation_summaries (
             conversation_id TEXT PRIMARY KEY,
             preview TEXT NOT NULL DEFAULT "",
             last_modified_time datetime NOT NULL
         );
-        '''
+        """
     )
     mconn.execute(
         'INSERT INTO conversation_summaries VALUES (?, ?, ?)',
@@ -2731,6 +3267,7 @@ if __name__ == '__main__':
     codex_usage_main()
     codex_cache_fixture()
     agy_main()
+    agy_conv_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

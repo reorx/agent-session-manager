@@ -494,7 +494,8 @@ fn agy_meta(s: &SessionSummary) -> Vec<(&'static str, SharedString)> {
 }
 
 /// What an Antigravity row's Conversation tab, export and favorite say while it has a
-/// transcript log this version cannot read yet (P1: `Reader::Unsupported`).
+/// transcript log the interface does not read yet (core's `Reader::AgyTranscript`, shown as
+/// `Reader::Unsupported` until agy-p2-app).
 pub const AGY_UNREADABLE: &str = "Antigravity conversations cannot be read or exported here yet";
 
 impl SessionRow {
@@ -606,6 +607,9 @@ impl SessionRow {
             transcript_path: s.locator().record_file().map(Path::to_path_buf),
             reader: match (s.locator().reader(), s.locator().carrier, s.locator().codex_holdings()) {
                 (Reader::Unsupported, Carrier::History, Some(facts)) if facts.input_history => Reader::History,
+                // core reads agy's logs and history (P2 reader); the detail panel, export and
+                // favorite take them up in agy-p2-app
+                (Reader::AgyTranscript | Reader::AgyHistory, _, _) => Reader::Unsupported,
                 (reader, _, _) => reader,
             },
             title: single_line(s.display_title()),
@@ -1851,6 +1855,11 @@ pub mod tests {
         assert_eq!(builtin_row(&no_log).unreadable_reason(), Unreadable::NoTranscript.reason_for(Provider::Agy));
         let gone = builtin_row(&agy_deleted_summary("g", None, 10_000));
         assert_eq!(gone.unreadable_reason(), Unreadable::Deleted.reason_for(Provider::Agy));
+        // P1 verify ②: agy deleted the conversation but its log is there (C8): core reads it, so
+        // the row says the interface does not yet, not that the log is gone
+        let mut deleted_logged = agy_deleted_summary("d", None, 10_000);
+        deleted_logged.agy.as_mut().unwrap().transcript_path = Some("/x/brain/d/.system_generated/logs/transcript_full.jsonl".into());
+        assert_eq!(builtin_row(&deleted_logged).unreadable_reason(), AGY_UNREADABLE);
         for r in [&logged, &builtin_row(&no_log), &gone] {
             assert!(r.unreadable_reason().contains("Antigravity") && !r.unreadable_reason().contains("Codex"), "{}", r.unreadable_reason());
         }

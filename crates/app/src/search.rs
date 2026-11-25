@@ -332,8 +332,9 @@ impl Worker {
             roles: request.options.fts_roles(),
             project: None,
             since_ms: None,
-            sessions: Some(request.targets.iter().map(|t| t.session_id.clone()).collect()),
-            // both sources: the targets are the rows the filters let through
+            // the rows the filters let through, but not agy's yet: the index has their rows (P2
+            // reader) while the detail panel cannot show them (agy-p2-search takes them up)
+            sessions: Some(request.targets.iter().filter(|t| t.session_id.provider() != Provider::Agy).map(|t| t.session_id.clone()).collect()),
             provider: None,
             limit: MAX_RESULT_SESSIONS,
         };
@@ -552,6 +553,17 @@ mod tests {
         CodexDir::new(to)
     }
 
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            match entry.file_type().unwrap().is_dir() {
+                true => copy_tree(&entry.path(), &to.join(entry.file_name())),
+                false => drop(std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap()),
+            }
+        }
+    }
+
     fn target_of(s: &SessionSummary) -> SearchTarget {
         SearchTarget {
             session_id: s.id.clone(),
@@ -727,6 +739,28 @@ mod tests {
         let (hits, _) = run(&f, "contents of", regex(everything()), f.targets.clone());
         let main = codex_hits(&hits).into_iter().find(|(id, _)| *id == main_thread()).unwrap();
         assert_eq!((main.1.label.as_ref(), main.1.at.as_ref().map(|a| a.part)), ("tool_result", Some(2)));
+    }
+
+    /// The index has an agy conversation's rows (P2 reader) while the detail panel does not read
+    /// it yet: a text search leaves agy's rows out, so no hit points at a conversation it cannot
+    /// show (agy-p2-search takes them up).
+    #[test]
+    fn a_text_search_leaves_agy_conversations_out_until_the_detail_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.sqlite");
+        let claude = ClaudeDir::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/claude"));
+        let agy = agent_session_core::agy::AgyDir::new(dir.path().join("agy"));
+        copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy_conv")), agy.root());
+        let mut db = Db::open(&db_path).unwrap();
+        Indexer::new(claude, None).with_agy(agy).scan(&mut db, &mut |_| {}).unwrap();
+        let agy_id = SessionId::agy("a1000031-a999-4000-8000-000000000031");
+        assert!(db.messages(&agy_id).unwrap().iter().any(|m| m.text.contains("Fix the parser")), "the index has its rows");
+        let targets = targets_of(&db);
+        assert!(targets.iter().any(|t| t.session_id == agy_id));
+        let (searcher, events) = Searcher::spawn(db_path, CodexDir::new(dir.path().join("no-codex")));
+        let f = Fixture { _dir: dir, searcher, events, targets };
+        let (hits, _) = run(&f, "Fix the parser", SearchOptions::default(), f.targets.clone());
+        assert!(hits.iter().all(|(id, _)| !id.starts_with("agy:")), "{:?}", hits.iter().map(|(id, _)| id).collect::<Vec<_>>());
     }
 
     /// The Codex tool labels pick Codex's calls by their item type; an MCP call goes by its own

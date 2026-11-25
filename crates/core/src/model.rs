@@ -191,7 +191,13 @@ pub enum Reader {
     History,
     /// Codex's history items, from its history database or a favorite snapshot.
     CodexHistory,
-    /// Nothing here can read it (`Locator::unreadable` says why, for a Codex thread).
+    /// An agy conversation's log (`Locator::agy_log`, read by `agy::conversation`).
+    AgyTranscript,
+    /// Only the follow-up prompts agy's `history.jsonl` has of an agy conversation
+    /// (`agy::conversation::conversation_from_history`); `Locator::unreadable` says why no more.
+    AgyHistory,
+    /// Nothing here can read it (`Locator::unreadable` says why, for a Codex thread or an agy
+    /// conversation).
     Unsupported,
 }
 
@@ -294,6 +300,8 @@ pub struct HistoryView {
 pub enum ExportSource {
     Transcript(PathBuf),
     Codex(HistoryView),
+    /// An agy conversation's log (`agy::conversation::read_transcript`).
+    Agy(PathBuf),
 }
 
 /// What a session's content can be reached through, apart from which session it is. Readers,
@@ -336,25 +344,33 @@ impl CodexHoldings {
 impl<'a> Locator<'a> {
     /// What reads the conversation, from the source and the carrier together: Claude's record
     /// file, else Claude's input history; a Codex thread's turns in Codex's thread history
-    /// database, whatever file its row names (a Claude reader would misread it).
+    /// database, whatever file its row names (a Claude reader would misread it); an agy
+    /// conversation's log whenever the scan found one (also when agy deleted the conversation
+    /// but not its log, C8) or its favorite snapshot, else its prompts in agy's `history.jsonl`.
     pub fn reader(&self) -> Reader {
         match (self.provider, self.carrier, self.file) {
             (Provider::Claude, Carrier::Transcript | Carrier::Favorite, Some(_)) => Reader::Transcript,
             (Provider::Claude, _, _) => Reader::History,
             (Provider::Codex, Carrier::Favorite, _) if self.snapshot().is_some() => Reader::CodexHistory,
             (Provider::Codex, Carrier::Transcript, _) if self.codex.is_some_and(|t| t.in_history_db) => Reader::CodexHistory,
+            (Provider::Agy, carrier, _) => match self.agy {
+                Some(a) if a.transcript_path.is_some() => Reader::AgyTranscript,
+                Some(a) if carrier == Carrier::Favorite && a.snapshot.is_some() => Reader::AgyTranscript,
+                Some(a) if a.input_history => Reader::AgyHistory,
+                _ => Reader::Unsupported,
+            },
             _ => Reader::Unsupported,
         }
     }
 
-    /// Why a conversation cannot be read, as far as its row tells; `None` when it can (or in P1
-    /// for an agy row whose transcript log exists, which reports `Reader::Unsupported` until P2).
+    /// Why a conversation cannot be read, as far as its row tells; `None` when it can. An agy
+    /// conversation read from `history.jsonl` has one too: why only its prompts are shown.
     pub fn unreadable(&self) -> Option<Unreadable> {
-        if let Some(agy) = self.agy {
-            return match self.carrier {
-                Carrier::History => Some(Unreadable::Deleted),
-                _ if agy.transcript_path.is_none() && agy.snapshot.is_none() => Some(Unreadable::NoTranscript),
-                _ => None,
+        if self.agy.is_some() {
+            return match (self.reader(), self.carrier) {
+                (Reader::AgyTranscript, _) => None,
+                (_, Carrier::History) => Some(Unreadable::Deleted),
+                _ => Some(Unreadable::NoTranscript),
             };
         }
         self.codex?;
@@ -365,8 +381,7 @@ impl<'a> Locator<'a> {
         }
     }
 
-    /// Source-aware explanation of why this conversation cannot be read; `None` when it can
-    /// (or in P1 for an agy row whose transcript log exists).
+    /// Source-aware explanation of why this conversation cannot be read; `None` when it can.
     pub fn unreadable_reason(&self) -> Option<String> {
         self.unreadable().map(|why| why.reason_for(self.provider))
     }
@@ -376,7 +391,17 @@ impl<'a> Locator<'a> {
     pub fn record_file(&self) -> Option<&'a Path> {
         match self.reader() {
             Reader::Transcript => self.file,
-            Reader::History | Reader::CodexHistory | Reader::Unsupported => None,
+            Reader::History | Reader::CodexHistory | Reader::AgyTranscript | Reader::AgyHistory | Reader::Unsupported => None,
+        }
+    }
+
+    /// The agy conversation's log its conversation and export are read from (the scan found it
+    /// there: look again with `AgyDir::locate_transcript` before showing it in Finder); `None` for
+    /// another reader, and for a conversation of which only a favorite's snapshot is left.
+    pub fn agy_log(&self) -> Option<&'a Path> {
+        match self.reader() {
+            Reader::AgyTranscript => self.agy?.transcript_path.as_deref(),
+            _ => None,
         }
     }
 
@@ -392,6 +417,7 @@ impl<'a> Locator<'a> {
     pub fn export_source(&self) -> Option<ExportSource> {
         self.record_file().map(|path| ExportSource::Transcript(path.to_path_buf()))
             .or_else(|| self.history_view().map(ExportSource::Codex))
+            .or_else(|| self.agy_log().map(|path| ExportSource::Agy(path.to_path_buf())))
     }
 
     pub fn snapshot(&self) -> Option<&'a SnapshotRef> {
