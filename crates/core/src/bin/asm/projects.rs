@@ -79,7 +79,7 @@ impl App {
         };
         let mut by_key: BTreeMap<String, Project> = BTreeMap::new();
         let mut real_paths = BTreeMap::new();
-        for s in select_sessions(&db, &filter)? {
+        for s in select_sessions(&db, &filter)?.into_iter().filter(|s| s.id.provider() != Provider::Agy) {
             let mut path = s.project_path;
             let key = match (&path, scope.show_provider) {
                 (Some(project), true) if !project.is_empty() => {

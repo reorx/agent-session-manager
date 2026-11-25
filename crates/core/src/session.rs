@@ -1,6 +1,8 @@
 //! Facts about a session that the app and the `asm` CLI both show: how to resume it, what kind
 //! of session it is, which files it wrote. One copy, so the two never disagree.
 
+use crate::agy::AgyDir;
+use crate::agy::paths::is_uuid;
 use crate::codex::CodexDir;
 use crate::model::{Carrier, Provider, ResumeBlocker, SessionId, SessionSummary};
 
@@ -69,6 +71,37 @@ pub fn codex_resume_command(s: &SessionSummary, dir_exists: bool, dir: &CodexDir
     Ok(format!("{env}codex resume -C {} {id}", shell_quote(cwd)))
 }
 
+/// `[cd '<cwd>' && ]agy --resume <id>`: Antigravity CLI has no environment variable to select
+/// another data directory (`ANTIGRAVITY_APP_DATA_DIR` is output-only), and silently starts a new
+/// session when `--resume` cannot find `conversations/<id>.db`. So resuming requires: non-history
+/// row, `conversations/<id>.db` present, a valid UUID id, and `dir.is_default()`. A missing
+/// working directory does not block resume; `cd '<cwd>' && ` is prepended only when `dir_exists`
+/// is true and the conversation has at most one workspace.
+pub fn agy_resume_command(s: &SessionSummary, dir_exists: bool, dir: &AgyDir) -> Result<String, ResumeBlocker> {
+    let Some(agy) = s.agy.as_ref() else { return Err(ResumeBlocker::NotAThreadId) };
+    if s.locator().carrier == Carrier::History {
+        return Err(ResumeBlocker::Deleted);
+    }
+    if let Some(blocker) = &agy.resume_blocker {
+        return Err(blocker.clone());
+    }
+    if !agy.has_conv_db {
+        return Err(ResumeBlocker::NoRecord);
+    }
+    let id = s.id.native();
+    if !is_uuid(id) {
+        return Err(ResumeBlocker::NotAThreadId);
+    }
+    if !dir.is_default() {
+        return Err(ResumeBlocker::NotDefaultRoot);
+    }
+    let single_ws = agy.workspaces.len() <= 1;
+    match (single_ws, dir_exists, s.cwd.as_deref().filter(|c| !c.is_empty())) {
+        (true, true, Some(cwd)) => Ok(format!("cd {} && agy --resume {id}", shell_quote(cwd))),
+        _ => Ok(format!("agy --resume {id}")),
+    }
+}
+
 /// The app's Kind column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
@@ -94,6 +127,12 @@ impl SessionKind {
             SessionKind::History
         } else if let Some(thread) = &s.codex {
             codex_kind(thread.source.as_deref(), thread.originator.as_deref(), thread.thread_source.as_deref())
+        } else if let Some(agy) = &s.agy {
+            if agy.parent_id.as_deref().is_some_and(|p| !p.is_empty()) || agy.nesting_depth > 0 {
+                SessionKind::Subagent
+            } else {
+                SessionKind::Cli
+            }
         } else {
             Self::from_metadata(s.is_background, s.entrypoint.as_deref())
         }

@@ -345,7 +345,7 @@ pub fn select_sessions(db: &Db, filter: &SessionFilter) -> Result<Vec<SessionSum
     sessions.retain(|s| {
         let model = match s.id.provider() {
             crate::model::Provider::Claude => claude_model.as_deref(),
-            crate::model::Provider::Codex => filter.model.as_deref().map(normalize),
+            crate::model::Provider::Codex | crate::model::Provider::Agy => filter.model.as_deref().map(normalize),
         };
         filter.in_range(s)
             && !filter.exclude.contains(&s.id)
@@ -469,7 +469,7 @@ pub fn last_prompt(db: &Db, session_id: &SessionId) -> Result<Option<String>> {
         let raw: String = row.get(0)?;
         let text = match session_id.provider() {
             crate::model::Provider::Claude => clean_prompt(&raw),
-            crate::model::Provider::Codex => raw,
+            crate::model::Provider::Codex | crate::model::Provider::Agy => raw,
         };
         if !text.is_empty() {
             return Ok(Some(text));

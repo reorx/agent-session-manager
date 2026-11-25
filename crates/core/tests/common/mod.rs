@@ -71,6 +71,28 @@ pub fn sandbox() -> Sandbox {
 /// `~/.codex`, finding no Codex threads.
 pub const NO_CODEX: &str = "/nonexistent/asm-tests/codex";
 
+/// An agy home no machine has: what `asm` in a test reads (`ASM_AGY_DIR`) instead of the real
+/// `~/.gemini/antigravity-cli`, finding no agy conversations.
+pub const NO_AGY: &str = "/nonexistent/asm-tests/agy";
+
+/// The fake `~/.gemini/antigravity-cli` trees (`gen_fixtures.py`): `agy` and `agy_minimal`.
+pub fn agy_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+/// A copy of the fixture agy tree `name` at `to`, with `conversation_summaries.db` in WAL mode
+/// and no `-wal` / `-shm` file, as agy leaves it when idle.
+pub fn agy_copy(name: &str, to: &Path) -> agent_session_core::agy::AgyDir {
+    copy_tree(&agy_fixture(name), to);
+    let path = to.join("conversation_summaries.db");
+    if path.exists() {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+    }
+    agent_session_core::agy::AgyDir::new(to)
+}
+
 /// The fake `~/.codex` trees (`gen_fixtures.py`): `codex` and the older layout `codex_minimal`.
 pub fn codex_fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)

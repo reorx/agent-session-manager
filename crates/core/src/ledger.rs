@@ -45,12 +45,14 @@ impl LedgerBatch {
 pub struct ProviderBatches {
     pub claude: LedgerBatch,
     pub codex: LedgerBatch,
+    pub agy: LedgerBatch,
 }
 impl ProviderBatches {
     pub fn of(&mut self, provider: Provider) -> &mut LedgerBatch {
         match provider {
             Provider::Claude => &mut self.claude,
             Provider::Codex => &mut self.codex,
+            Provider::Agy => &mut self.agy,
         }
     }
 }

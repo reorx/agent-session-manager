@@ -272,6 +272,7 @@ impl App {
                 let exists = s.cwd.as_deref().is_some_and(|p| Path::new(p).is_dir());
                 codex_resume_command(s, exists, &self.codex).map_err(|why| why.reason())
             }
+            Provider::Agy => Err("not supported for this source yet".into()),
         }
     }
 
@@ -284,7 +285,7 @@ pub fn transcript_path(s: &SessionSummary) -> Option<&Path> {
     let locator = s.locator();
     match s.id.provider() {
         Provider::Claude => locator.record_file(),
-        Provider::Codex => locator.reveal_path(),
+        Provider::Codex | Provider::Agy => locator.reveal_path(),
     }
 }
 

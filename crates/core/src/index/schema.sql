@@ -19,8 +19,8 @@ CREATE TABLE project_aliases (
 ) WITHOUT ROWID;
 
 CREATE TABLE sessions (
-  id TEXT PRIMARY KEY,                  -- row key: Claude's native id, 'codex:<thread id>' for Codex
-  provider TEXT NOT NULL DEFAULT 'claude' CHECK (provider IN ('claude', 'codex')),
+  id TEXT PRIMARY KEY,                  -- row key: Claude's native id, 'codex:<thread id>', 'agy:<conversation id>'
+  provider TEXT NOT NULL DEFAULT 'claude' CHECK (provider IN ('claude', 'codex', 'agy')),
   native_id TEXT NOT NULL,              -- session uuid, or 'history:<project>:<ts>' when id_known = 0
   id_known INTEGER NOT NULL DEFAULT 1,
   project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -86,6 +86,15 @@ CREATE TABLE codex_threads (
   fingerprint TEXT NOT NULL,
   data TEXT NOT NULL,
   meta_path TEXT                        -- the rollout whose first line gave the facts; NULL until one was read
+) WITHOUT ROWID;
+
+-- An Antigravity CLI row's facts beyond the shared session columns (model::AgySession as JSON),
+-- with its row fingerprint: a scan rewrites only changed rows (index::agy). Db::clear_all keeps
+-- these rows (like codex_threads) until the next scan that reads agy settles them.
+CREATE TABLE agy_sessions (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL,
+  data TEXT NOT NULL
 ) WITHOUT ROWID;
 
 -- A Codex thread's calls as its rollout's token_usage_record lines told them (model::CodexCall),

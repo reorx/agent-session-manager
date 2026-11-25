@@ -9,6 +9,7 @@ fn asm(sb: &Sandbox) -> Command {
     let mut cmd = Command::cargo_bin("asm").unwrap();
     cmd.env("ASM_CLAUDE_DIR", sb.root())
         .env("ASM_CODEX_DIR", NO_CODEX)
+        .env("ASM_AGY_DIR", NO_AGY)
         .env_remove("CODEX_SQLITE_HOME")
         .env("ASM_DB", sb.db_path())
         .env("TZ", "UTC")
@@ -1143,6 +1144,7 @@ const MTIME_DELTA: i64 = 1789_862_400_000; // 2026-09-20T00:00:00Z
 fn with_asm_env(mut cmd: std::process::Command, sb: &Sandbox) -> std::process::Command {
     cmd.env("ASM_CLAUDE_DIR", sb.root())
         .env("ASM_CODEX_DIR", NO_CODEX)
+        .env("ASM_AGY_DIR", NO_AGY)
         .env_remove("CODEX_SQLITE_HOME")
         .env("ASM_DB", sb.db_path())
         .env("TZ", "UTC")

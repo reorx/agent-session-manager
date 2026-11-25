@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use agent_session_core::agy::AgyDir;
 use agent_session_core::claude::paths::{ClaudeDir, default_cli_db_path};
 use agent_session_core::codex::CodexDir;
 use agent_session_core::index::{Db, Indexer, Progress, ScanReport, is_busy};
@@ -152,6 +153,7 @@ impl Palette {
 struct App {
     claude: ClaudeDir,
     codex: CodexDir,
+    agy: AgyDir,
     db_path: PathBuf,
     pal: Palette,
     out: std::io::BufWriter<std::io::Stdout>,
@@ -169,7 +171,8 @@ fn main() -> ExitCode {
     if let Some(dir) = cli.codex_dir {
         codex = codex.with_root(dir);
     }
-    let mut app = App { claude, codex, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()) };
+    let agy = AgyDir::from_env();
+    let mut app = App { claude, codex, agy, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()) };
     let result = match cli.cmd {
         Cmd::Search(args) => app.find_sessions(args),
         Cmd::Session(args) => app.session_card(args),
@@ -241,6 +244,7 @@ impl App {
         Indexer::new(self.claude.clone(), Some(ClaudeDir::new(favorites.join("claude"))))
             .with_codex(self.codex.clone())
             .with_codex_favorites(favorites)
+            .with_agy(self.agy.clone())
     }
 
     /// The index. Opening fails when the index needs building while another process writes it:

@@ -333,6 +333,7 @@ fn every_query_entry_keeps_a_codex_row_apart_from_the_claude_session_of_the_same
         match s.id.provider() {
             Provider::Claude => assert_eq!(*s, before),
             Provider::Codex => assert_eq!(s.title.as_deref(), Some("codex thread")),
+            Provider::Agy => unreachable!("no agy row in this test"),
         }
     }
     let sources = db.session_sources().unwrap();
@@ -507,6 +508,7 @@ fn asm_on(sb: &Sandbox) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
     cmd.env("ASM_CLAUDE_DIR", sb.root())
         .env("ASM_CODEX_DIR", NO_CODEX)
+        .env("ASM_AGY_DIR", NO_AGY)
         .env_remove("CODEX_SQLITE_HOME")
         .env("ASM_DB", sb.db_path())
         .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
@@ -613,7 +615,7 @@ fn a_session_in_the_root_directory_is_named_by_its_directory_name() {
 
     let asm = || {
         let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
-        cmd.env("ASM_CLAUDE_DIR", tree.claude().root()).env("ASM_CODEX_DIR", NO_CODEX).env_remove("CODEX_SQLITE_HOME")
+        cmd.env("ASM_CLAUDE_DIR", tree.claude().root()).env("ASM_CODEX_DIR", NO_CODEX).env("ASM_AGY_DIR", NO_AGY).env_remove("CODEX_SQLITE_HOME")
             .env("ASM_DB", tree.tmp.path().join("cli.sqlite")).env("TZ", "UTC").env("NO_COLOR", "1")
             .env_remove("CLAUDE_CONFIG_DIR").env_remove("CLAUDE_CODE_SESSION_ID");
         cmd

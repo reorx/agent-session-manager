@@ -1199,14 +1199,14 @@ pub fn project_entries<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> V
 pub fn model_key(source: Provider, model: &str) -> &str {
     match source {
         Provider::Claude => normalize(model),
-        Provider::Codex => model,
+        Provider::Codex | Provider::Agy => model,
     }
 }
 
 pub fn model_name(source: Provider, model: &str) -> SharedString {
     match source {
         Provider::Claude => display_name(model).into(),
-        Provider::Codex => model.to_owned().into(),
+        Provider::Codex | Provider::Agy => model.to_owned().into(),
     }
 }
 

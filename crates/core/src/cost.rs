@@ -204,5 +204,6 @@ pub fn session_model(s: &SessionSummary) -> Option<&str> {
         Provider::Codex => s.codex_usage.as_deref().and_then(CodexSessionCost::display_model)
             .and_then(|model| model.model.as_deref())
             .or_else(|| s.models.iter().next().map(String::as_str)),
+        Provider::Agy => s.models.iter().next().map(String::as_str),
     }
 }

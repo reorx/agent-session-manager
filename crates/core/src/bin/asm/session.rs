@@ -70,7 +70,8 @@ impl App {
         }
         let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
         let scope = args.source.scope(&db)?;
-        let s = resolve_id(&args.id, db.find_by_prefix_in(scope.provider, &args.id)?, scope.show_provider)?;
+        let candidates: Vec<_> = db.find_by_prefix_in(scope.provider, &args.id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
+        let s = resolve_id(&args.id, candidates, scope.show_provider)?;
         let codex = s.id.provider() == Provider::Codex;
         let card = Card {
             turns: turn_count(&db, &s.id)?,
@@ -261,6 +262,7 @@ fn tools_by_use<'a>(s: &'a SessionSummary, card: &'a Card) -> Option<Vec<(&'a st
     let counts = match s.id.provider() {
         Provider::Claude => &s.tool_counts,
         Provider::Codex => card.codex_tools.as_ref()?,
+        Provider::Agy => return None,
     };
     let mut tools: Vec<_> = counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));

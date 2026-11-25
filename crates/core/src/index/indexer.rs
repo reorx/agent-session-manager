@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rayon::prelude::*;
 
+use super::agy::AgyScanReport;
 use super::codex::CodexScanReport;
 use super::db::{Db, IndexState};
+use crate::agy::AgyDir;
 use crate::codex::CodexDir;
 use crate::claude::discover::{TranscriptFile, discover_all, subagent_count};
 use crate::claude::history::{history_sessions, load_history};
@@ -27,6 +29,8 @@ pub struct Indexer {
     /// Codex's home, when this indexer reads Codex threads too (`index::codex`).
     codex: Option<CodexDir>,
     codex_favorites: Option<PathBuf>,
+    /// Antigravity CLI's data directory, when this indexer reads agy conversations too (`index::agy`).
+    agy: Option<AgyDir>,
 }
 
 /// Scan progress, reported after every file.
@@ -70,6 +74,8 @@ pub struct ScanReport {
     pub elapsed_history: Duration,
     /// The Codex part; `None` for an indexer without Codex.
     pub codex: Option<CodexScanReport>,
+    /// The Antigravity CLI part; `None` for an indexer without agy.
+    pub agy: Option<AgyScanReport>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +107,7 @@ struct Parsed {
 
 impl Indexer {
     pub fn new(claude: ClaudeDir, favorites: Option<ClaudeDir>) -> Self {
-        Indexer { claude, favorites, codex: None, codex_favorites: None }
+        Indexer { claude, favorites, codex: None, codex_favorites: None, agy: None }
     }
 
     /// The same indexer, reading the Codex threads of `codex` too. The index records the Codex
@@ -114,6 +120,13 @@ impl Indexer {
     /// Read `root/codex` alongside the Codex home, including when that home is absent.
     pub fn with_codex_favorites(mut self, root: PathBuf) -> Self {
         self.codex_favorites = Some(root);
+        self
+    }
+
+    /// The same indexer, reading Antigravity CLI conversations of `agy` too. The index records
+    /// the agy root like Claude's and Codex's; a scan without agy leaves the agy rows alone.
+    pub fn with_agy(mut self, agy: AgyDir) -> Self {
+        self.agy = Some(agy);
         self
     }
 
@@ -146,7 +159,8 @@ impl Indexer {
                     match check_roots(db, &roots.entries) {
                         Ok(()) => {} // A concurrent scan already rebuilt this index.
                         Err(e) if e.downcast_ref::<RootsChanged>().is_some_and(|roots| roots.favorites_only)
-                            && !matches!(roots.codex, Some(Err(_))) => db.clear_index()?,
+                            && !matches!(roots.codex, Some(Err(_)))
+                            && !matches!(roots.agy, Some(Err(_))) => db.clear_index()?,
                         Err(e) => return Err(e),
                     }
                     self.scan_inner(db, &mut emit, roots, true)
@@ -159,7 +173,7 @@ impl Indexer {
     fn scan_inner(&self, db: &Db, emit: &mut dyn FnMut(ScanEvent), roots: ScanRoots, in_write_transaction: bool) -> Result<ScanReport> {
         let started = Instant::now();
         let mut report = ScanReport::default();
-        let ScanRoots { entries: roots, codex: codex_root } = roots;
+        let ScanRoots { entries: roots, codex: codex_root, agy: agy_root } = roots;
         check_roots(db, &roots)?;
         let discovered = discover_all(&self.claude, self.favorites.as_ref())?;
         let files = discovered.sessions; let subagents = discovered.subagents;
@@ -203,6 +217,10 @@ impl Indexer {
         let (sessions, subagents): (Vec<&Parsed>, Vec<&Parsed>) = parsed.iter().partition(|p| p.file.agent.is_empty());
         let codex = match (&self.codex, codex_root) {
             (Some(dir), Some(root)) => Some(super::codex::prepare(dir, db, root, self.codex_favorites.as_deref())?),
+            _ => None,
+        };
+        let agy = match (&self.agy, agy_root) {
+            (Some(dir), Some(root)) => Some(super::agy::prepare(dir, db, root)?),
             _ => None,
         };
 
@@ -263,6 +281,7 @@ impl Indexer {
             report.history_sessions = self.import_history(db, emit)?;
             report.elapsed_history = t.elapsed();
             report.codex = codex.map(|prepared| super::codex::write(db, prepared, emit)).transpose()?;
+            report.agy = agy.map(|prepared| super::agy::write(db, prepared, emit)).transpose()?;
             Ok(())
         };
         if in_write_transaction {
@@ -302,7 +321,11 @@ impl Indexer {
         if let Some(Ok(root)) = &codex {
             roots.push((root_key(Provider::Codex), root.clone()));
         }
-        Ok(ScanRoots { entries: roots, codex })
+        let agy = self.agy.as_ref().map(|agy| canonical(agy.root()).map_err(|e| format!("{}: {e:#}", agy.root().display())));
+        if let Some(Ok(root)) = &agy {
+            roots.push((root_key(Provider::Agy), root.clone()));
+        }
+        Ok(ScanRoots { entries: roots, codex, agy })
     }
 
     /// Sessions that exist only in history.jsonl (transcript gone or never indexed). Rows that
@@ -339,6 +362,7 @@ impl Indexer {
 struct ScanRoots {
     entries: Vec<(String, String)>,
     codex: Option<std::result::Result<String, String>>,
+    agy: Option<std::result::Result<String, String>>,
 }
 
 /// The `meta` key of a provider's data directory: `claude_root`.

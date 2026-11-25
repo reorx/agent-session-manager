@@ -1,0 +1,27 @@
+//! Antigravity CLI (`agy`) local data, read-only (plan `2026-11-24-agy-integration`, `sessions.md`;
+//! format documented in `kb/docs/agy-session-data-format.md`).
+//!
+//! - `paths`: the agy data directory (`~/.gemini/antigravity-cli`), transcript and conversation DB paths
+//! - `store`: `conversation_summaries.db` (`conversation_summaries`, `conversation_parents`, `raw_summary`
+//!   protobuf fields) through read-only connections
+//! - `side`: `history.jsonl` (follow-up prompts by conversation) and `annotations/*.pbtxt` (titles)
+//! - `ledger`: ASM's durable record of agy conversations it saw (`usage-ledger-agy.sqlite` v1), kept
+//!   after conversations disappear from `conversation_summaries.db`
+//!
+//! What a scan makes of them is in `index::agy`. Nothing here writes to the agy data directory.
+
+pub mod ledger;
+pub mod paths;
+pub mod side;
+pub mod store;
+
+pub use paths::AgyDir;
+
+/// The last millisecond a time in agy's files can stand for (9999-12-31): past it, or at/before
+/// the Unix epoch (including Go's `0001-01-01` zero time), a value is no date.
+const LAST_MS: i64 = 253_402_300_799_999;
+
+/// Unix ms `ms`, when it is a valid date.
+pub(crate) fn date_ms(ms: i64) -> Option<i64> {
+    (1..=LAST_MS).contains(&ms).then_some(ms)
+}

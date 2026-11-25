@@ -19,7 +19,7 @@ impl App {
         let mut db = self.open_db(true)?;
         let scope = source.scope(&db)?;
         if scope.show_provider && id.trim().is_empty() { return Err(usage("ID is empty")); }
-        let found = db.find_by_prefix_in(scope.provider, id)?;
+        let found: Vec<_> = db.find_by_prefix_in(scope.provider, id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
         if !scope.show_provider && found.len() != 1 {
             bail!("session ID must match exactly one session");
         }
@@ -28,6 +28,7 @@ impl App {
         match s.id.provider() {
             Provider::Claude => self.favorite_claude(&root, &s, remove, yes)?,
             Provider::Codex => self.favorite_codex(&db, &root, &s, remove, yes)?,
+            Provider::Agy => bail!("favorites of agy sessions are not supported yet"),
         }
         self.refresh_with(&self.indexer_with_favorites(root), &mut db)?;
         writeln!(self.out, "{} {}", if remove { "Unfavorited" } else { "Favorited" }, scope.id_line(&s.id))?;
@@ -99,7 +100,11 @@ impl App {
         };
         let _snapshot = db.conn().unchecked_transaction()?;
         let mixed = db.has_sessions_for(Provider::Codex)?;
-        let stats = db.stats_for(if mixed { None } else { crate::CLI_PROVIDER })?;
+        let stats = if mixed {
+            db.stats_for_providers(&[Provider::Claude, Provider::Codex])?
+        } else {
+            db.stats_for(crate::CLI_PROVIDER)?
+        };
         let stale = match report.files_stale {
             0 => String::new(),
             n => format!(", {n} indexed meanwhile by another process"),
@@ -133,7 +138,11 @@ impl App {
         let db = self.open_index()?;
         let _snapshot = db.conn().unchecked_transaction()?;
         let scope = source.scope(&db)?;
-        let s = db.stats_for(if scope.show_provider { scope.provider } else { crate::CLI_PROVIDER })?;
+        let s = match (scope.show_provider, scope.provider) {
+            (true, None) => db.stats_for_providers(&[Provider::Claude, Provider::Codex])?,
+            (true, Some(p)) => db.stats_for(Some(p))?,
+            (false, _) => db.stats_for(crate::CLI_PROVIDER)?,
+        };
         writeln!(self.out, "db: {}", self.db_path.display())?;
         writeln!(self.out, "sessions: {}", s.sessions)?;
         writeln!(self.out, "history only: {}", s.history_only)?;
@@ -142,6 +151,7 @@ impl App {
         let files = match scope.provider {
             Some(Provider::Claude) => s.files,
             Some(Provider::Codex) => db.codex_rollout_count()?,
+            Some(Provider::Agy) => 0,
             None if scope.show_provider => s.files + db.codex_rollout_count()?,
             None => s.files,
         };
@@ -163,6 +173,7 @@ impl App {
         let files = match provider {
             Provider::Claude => s.files,
             Provider::Codex => db.codex_rollout_count()?,
+            Provider::Agy => 0,
         };
         writeln!(self.out, "{}: {} sessions, {} history only, {} missing records, {} messages, {} projects, {} files",
             provider.as_str(), s.sessions, s.history_only, missing, s.messages, s.projects, files)?;

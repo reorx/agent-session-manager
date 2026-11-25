@@ -670,6 +670,7 @@ fn asm_stats_in(cwd: &std::path::Path, sb: &Sandbox, db: &std::path::Path) -> st
         .arg("stats")
         .env("ASM_CLAUDE_DIR", sb.root())
         .env("ASM_CODEX_DIR", NO_CODEX)
+        .env("ASM_AGY_DIR", NO_AGY)
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
         .env_remove("ASM_DB")

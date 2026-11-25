@@ -27,10 +27,10 @@ tags:
 用户在表格中可直接辨认每条 `agy` 会话的项目、标题（优先取用户或客户端已命名标题，否则回退首条用户输入）、Preview、开始与最近活动时间、Prompts 数、大小、来源徽章、运行状态与 Kind。未到 P3 前，费用与 token 等用量列显示 `—`。
 
 - **详情 Metadata**：呈现可得的项目、工作目录、分支（若可读）、原始会话 ID、起止时间、步数/Prompts、大小、模型、Kind、自定义 agent 名称、父子会话关系、运行状态、恢复命令（不可恢复时灰字写原因），以及首末输入与末条回复预览。
-- **被清理后的会话**：当某条 `agy` 会话从客户端会话列表中被删掉、但输入历史仍有记录时，保留为仅历史行；若 ASM 在它被删前曾扫描过它，继续显示当时的项目与标题，从没见过的归入未知项目。
+- **被清理后的会话**：ASM 扫描过的 `agy` 会话从客户端状态库中消失后，保留为已删除的仅历史行，继续显示持久库记下的项目、标题与时间，`history.jsonl` 里有其后续提示时补上输入；ASM 从没见过且 `history.jsonl` 里有可关联记录的同样建为仅历史行（无工作区路径时归入未知项目），两处都没有的不建行。
 - **操作入口**：表格右键菜单、详情标题栏按钮与快捷键（`⌘C` / `⇧⌘C`）提供与 Claude / Codex 一致的一组动作：
   - 复制原始 ID；
-  - 复制恢复命令：格式为 `cd '<工作目录>' && agy --resume <原始 ID>`（路径含空格或单引号时正确转义；自定义数据目录时附带对应环境变量；工作目录缺失或仅剩输入历史等无法恢复的情况置灰并给出原因）；
+  - 复制恢复命令：单个工作区且目录存在时格式为 `cd '<工作目录>' && agy --resume <原始 ID>`（路径含空格或单引号时正确转义），工作目录缺失或多工作区时省略 `cd` 直接给 `agy --resume <原始 ID>`；`agy` 没有换数据目录的环境变量（`ANTIGRAVITY_APP_DATA_DIR` 仅是注入给子进程的输出），数据目录不是默认 `~/.gemini/antigravity-cli`、缺少 `conversations/<id>.db`、ID 非 UUID 或仅历史/已删除时置灰并给出原因（否则 `agy --resume` 会静默新开一个会话）；
   - 在 Finder 中定位该会话的本地记录文件（仅在存在可读的独立会话记录文件或收藏副本时可用，不把全局共用数据库冒充单条会话文件）；
   - 打开项目目录（目录不存在时置灰并说明原因）。
 - **增量刷新**：启动、手动刷新、后台定时自动扫描与重建索引均产出一致的行；正在进行的 `agy` 会话追加新消息时，更新时间与摘要自动更新，且不抢走用户当前选中行。
@@ -39,9 +39,9 @@ tags:
 
 - **S1** 同一项目下的 Claude、Codex、`agy` 会话混排展示，可在 Source 下拉中单选 `Antigravity` 且重启后保持；隐藏项目对三种来源一致生效。
 - **S2** 普通会话、正在运行的会话、带自定义 agent 的会话、空会话（0 步）、无正文日志的会话、仅历史会话、工作目录已删除的会话，以及仅安装部分客户端的场景均可正常展示且互不影响。
-- **S3** 对可恢复的 `agy` 行复制出的恢复命令（含带空格和单引号的路径）在终端执行能正确回到对应会话；不可恢复行按钮置灰并明确说明原因；Finder 与打开项目按实际文件/目录存在性准确启用或置灰。
+- **S3** 对可恢复的 `agy` 行复制出的恢复命令（含带空格和单引号的路径）在终端执行能正确回到对应会话；不可恢复行（非默认数据目录、缺 `conversations/<id>.db`、仅历史/已删除、非 UUID）按钮置灰并明确说明原因；缺工作目录或多工作区时不带 `cd`；Finder 与打开项目按实际文件/目录存在性准确启用或置灰。
 - **S4** 冷启动、热启动、手动扫描、后台增量扫描和重建索引产出一致的 `agy` 会话列表；新增或更新记录不打断当前选中与滚动位置。
-- **S5** 一条已被 ASM 扫描过的 `agy` 会话在客户端被清理后，只剩输入历史时转为仅历史行，仍保留原先的项目与标题，重建索引后依然保留。
+- **S5** 已被 ASM 扫描过的 `agy` 会话在客户端被清理后（无论在 `history.jsonl` 里有无后续提示，含只发过首条提示的会话），均转为已删除的仅历史行并保留原先的项目与标题，重建索引后依然保留；从没见过且 `history.jsonl` 里也没有的不出现。
 
 ## Tech Design
 
@@ -60,25 +60,25 @@ tags:
 
 | 本机载体 | 采用的事实 | 不可读/缺失时 |
 |---|---|---|
-| `conversation_summaries.db`（表 `conversation_summaries`、`conversation_parents`） | 会话列表的主来源：`conversation_id`、`title`、`preview`、`step_count`、`last_modified_time`、`last_user_input_time`、`workspace_uris`（JSON 数组，首项 `file://` URI 解码为 `cwd` / `project_path`）、`status`（`CASCADE_RUN_STATUS_IDLE` / `CASCADE_RUN_STATUS_RUNNING` 等）、`project_id`、`agent_name`、`parent_conversation_id`、`nesting_depth`、`killed`、`not_fully_idle`、`group_id`、`raw_summary`（可选提取 `git_branch`） | 降级为扫描 `brain/<id>/.system_generated/logs/transcript_full.jsonl`（存在则建行，无工作目录时从 `cache/conversation_metadata.json` 或 `history.jsonl` 补齐） |
+| `conversation_summaries.db`（表 `conversation_summaries`、`conversation_parents`） | 会话列表的主来源：`conversation_id`、`title`、`preview`、`step_count`、`last_modified_time`、`last_user_input_time`、`last_user_input_step_index`、`workspace_uris`（JSON 数组，百分号编码的 `file://` URI，解码后首项为 `cwd` / `project_path`，多项时按字母序）、`status`（照记录显示 `CASCADE_RUN_STATUS_IDLE` / `CASCADE_RUN_STATUS_RUNNING` 等，不探测 `presence/*.lock`；被强杀后可能残留 `RUNNING`）、`source`、`project_id`、`agent_name`、`parent_conversation_id`、`nesting_depth`、`killed`、`not_fully_idle`、`group_id`、`app_data_dir`、`battle_id`、`winning_conversation_id`、`raw_summary`（提取创建时间 `7`、分支 `9.4`、子 agent 角色 `17.8.2`） | 降级为扫描 `brain/<id>/.system_generated/logs/transcript_full.jsonl`（存在则建行，从持久库或 `history.jsonl` 补齐；`cache/conversation_metadata.json` 字段更少且滞后，不读） |
 | `annotations/<id>.pbtxt` | 标题补充（解析 `title:"..."`），当 `conversation_summaries.title` 为空时兜底 | 忽略，回退 `preview` 或首条用户输入 |
-| `brain/<id>/.system_generated/logs/transcript_full.jsonl`（备选 `transcript.jsonl`） | 确认正文文件存在性、文件大小（`file_size`）与 mtime，供定位器回答可读/可定位/可导出；正文解析在 P2 | 标记 `has_transcript = false`，行照常展示，说明正文不可读 |
-| `conversations/<id>.db` | 仅探测文件存在性（确认 `agy --resume` 本地会话状态仍在），不把内部 protobuf 库当成正文主来源 | 标记 `has_conv_db = false`，影响可恢复性判定 |
-| `history.jsonl`（`display`、`timestamp`、`workspace`、`conversationId`、`type`） | 过滤掉 `type == "slash_command"` 和无 `conversationId` 的行；对已不在 `conversation_summaries.db` 里的 `conversationId` 聚合成仅历史行，并用 `usage-ledger-agy.sqlite` 补回曾见过的项目与标题 | 不生成仅历史行 |
+| `brain/<id>/.system_generated/logs/transcript_full.jsonl`（备选 `transcript.jsonl`） | 确认正文文件存在性、文件大小（`file_size`）与 mtime，供定位器回答可读/可定位/可导出；正文解析在 P2 | 标记 `transcript_path = None`，行照常展示，说明正文不可读 |
+| `conversations/<id>.db` | 仅探测文件存在性（确认 `agy --resume` 本地会话状态仍在），不把内部 protobuf 库当成正文主来源 | 标记 `has_conv_db = false`，置灰恢复并说明原因 |
+| `history.jsonl`（`display`、`timestamp`（毫秒）、`workspace`（普通路径）、可选 `conversationId`、可选 `type`） | 会话的首条提示没有 `conversationId`，带 ID 的行是后续提示；过滤掉 `type == "slash_command"` 和无 `conversationId` 的行。从状态库消失的会话：凡在 `usage-ledger-agy.sqlite` 或 `history.jsonl` 中出现的均建为已删除的仅历史行，项目/标题/时间优先取持久库、`history.jsonl` 补输入 | 不补输入；持久库里见过的已删会话仍保留 |
 
 关键决定：
 
 - **行键前缀 `agy:<conversation_id>`**：与 `codex:<thread_id>` 一致，扩充 `SessionId::is_claude_native` 排除 `agy:` 前缀；对外 ID 始终用原始 UUID。
-- **根目录解析顺序**：显式参数（`--agy-dir`）> `ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini/antigravity-cli`（封装为 `agy::paths::AgyDir`，`is_default()` 用于判断恢复命令是否需要附加 `ANTIGRAVITY_APP_DATA_DIR=...`）。
-- **只读连接 `conversation_summaries.db`**：复用与 Codex 相同的只读连接策略（先普通只读模式，目录不可写且无 `-wal` 时回退 `immutable=1`，有 `-wal` 且不可读则报 `AgyState::Unreachable` / `Locked`，绝不修改客户端数据，也不阻塞 Claude / Codex 扫描）。
-- **`git_branch` 采用轻量无依赖 protobuf wire 读取**：从 `raw_summary` 按字段号读取已知的分支字符串（实测 `raw_summary` 包含 `workspace_uri`、repo 与 branch 文本），解析失败或结构变化时静默返回 `None`，不引入额外重依赖，也不让整行失败。
-- **Kind 映射**：仅历史行 → `SessionKind::History`；`parent_conversation_id` 非空或 `nesting_depth > 0` 或在 `conversation_parents` 中有父节点 → `SessionKind::Subagent`；其余 `agy` CLI 会话 → `SessionKind::Cli`（`agent_name` 作为 Metadata 字段展示，不强造新 Kind 污染过滤器）。
+- **根目录解析顺序**：显式参数（`--agy-dir`）> `ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini/antigravity-cli`（封装为 `agy::paths::AgyDir`）。`ANTIGRAVITY_APP_DATA_DIR` 仅是 `agy` 注入给子进程的输出变量，不能作为 `agy` 的输入；`is_default()` 规范化比较当前根与 `~/.gemini/antigravity-cli`，用于判断恢复命令是否可用。
+- **只读连接 `conversation_summaries.db`**：复用与 Codex 相同的只读连接策略（先普通只读模式，失败且不是锁、目录不可写、无 `-wal` 且无待回滚 `-journal` 时才回退 `immutable=1`，有 `-wal` 时绝不用 `immutable=1`；不可读则报 `AgyState::Degraded` / `Locked`，绝不修改客户端数据，也不阻塞 Claude / Codex 扫描）。目录可写时只读打开会新建 `-shm` / `-wal`，是 SQLite 的已知且接受的副作用。
+- **`raw_summary` 采用轻量无依赖 protobuf wire 读取**：字段 `7`（秒 + 纳秒）作为 `started_at`，字段 `9.4`（`17.1.4` 是副本）作为 `git_branch`（字段 `9` 重复即多工作区时返回 `None`），字段 `17.8.2` 作为可选的 `agent_role`（供 Metadata 展示）。解析失败或结构变化时静默返回 `None`，不引入额外重依赖，也不让整行失败。
+- **Kind 映射**：仅历史/已删除行 → `SessionKind::History`；`parent_conversation_id` 非空或 `nesting_depth > 0` → `SessionKind::Subagent`（不依赖实测为空的 `conversation_parents`）；其余 `agy` CLI 会话 → `SessionKind::Cli`（`agent_name` 与 `agent_role` 作为 Metadata 字段展示，不强造新 Kind 污染过滤器）。
 - **可恢复性判定（`session::agy_resume_command`）**：
-  - 条件：非仅历史、本机存在 `conversations/<id>.db`（实测 `agy` 恢复依赖该会话状态库，待实施时在隔离目录验证）、原始 ID 合法（ASCII 字母数字和 `-`）、存在且有效的 `cwd`。
-  - 命令：`[ANTIGRAVITY_APP_DATA_DIR='<root>' ]cd '<cwd>' && agy --resume <id>`（复用 `shell_quote`；默认目录 `~/.gemini/antigravity-cli` 时省略环境变量）。
-  - 无法恢复时返回 `ResumeBlocker`（复用现有 `Deleted`、`NoRecord`、`NoDirectory`、`DirectoryGone`、`NotAThreadId`，文案按来源显示 `Antigravity` 而非写死 `Codex`）。
+  - 条件：非仅历史/已删除、本机存在 `conversations/<id>.db`、原始 ID 是合法 UUID、且数据根目录是默认的 `~/.gemini/antigravity-cli`（规范化后相等）。必须拦截缺失 `conversations/<id>.db` 与非默认目录，因为 `agy --resume` 对找不到的 ID 不报错而是静默新开一个会话。
+  - 命令：单工作区且 `cwd` 存在时给 `cd '<cwd>' && agy --resume <id>`（复用 `shell_quote`），`cwd` 缺失或多工作区（`workspace_uris` ≥ 2，按字母序排列无法确定启动目录）时省略 `cd` 直接给 `agy --resume <id>`。
+  - 无法恢复时返回 `ResumeBlocker`：`Deleted`、`NoRecord`（说明 `conversations/<id>.db` 缺失且 `agy` 会静默新开会话）、`NotAThreadId`、`NotDefaultRoot`（说明不在默认数据目录，原因按 `Provider` 生成，不用 `NoDirectory` / `DirectoryGone`）。
 - **Finder 定位文件**：收藏行指向快照目录（P2），普通行优先指向 `brain/<id>/.system_generated/logs/transcript_full.jsonl`，其次 `transcript.jsonl`，绝不指向全局共享的 `conversation_summaries.db`。
-- **标题与活动时间**：标题优先级 `conversation_summaries.title` > `annotations/<id>.pbtxt` > `preview` 首行 > 首条真实用户输入（P2 更新）；`updated_at` 优先取 `last_modified_time`（`0001-01-01` 零值视为无效，回退 `last_user_input_time` 或 transcript mtime），空会话（`step_count == 0` 且 `user_msg_count == 0`）受 `show_empty` 控制。
+- **标题、时间与计数**：标题优先级 `conversation_summaries.title` > `annotations/<id>.pbtxt` > `preview` 首行 > 首条真实用户输入（P2 更新）。`last_modified_time` / `last_user_input_time` 格式为 `YYYY-MM-DD HH:MM:SS.ffffff+00:00`（UTC），`0001-01-01` 零值视为无，`updated_at` 依次回退 `last_user_input_time`、`raw_summary` 字段 `7`、`brain/<id>` 的 mtime。`step_count` 不当 Prompts 数（实测与 transcript 行数不一致，单存 `AgySession::step_count`，P1 的 `user_msg_count` 来自 `history.jsonl` 可关联行计数，P2 改由正文统计）；空会话（无输入且 `step_count == 0`）受 `show_empty` 控制。
 
 ### 数据变动
 
@@ -93,7 +93,7 @@ tags:
   - `meta` 新增 `AGY_VERSION = "agy_version"` 与 `AGY_ROOT_BEFORE_REBUILD = "agy_root_before_rebuild"`；提升 `SCHEMA_VERSION`（在 Codex P3/P4 之后的版本号上 +1）。
   - `Db` 新增 `agy_ledger: RefCell<AgyLedgerSlot>`（同 `codex_ledger` 延迟打开模式）。
 - 新增 `crates/core/src/agy/ledger.sql`（独立持久库 `usage-ledger-agy.sqlite`，位于索引同目录，`PRAGMA user_version = 1`）：
-  - `conversations (id TEXT PRIMARY KEY, project_path TEXT, cwd TEXT, title TEXT, first_prompt TEXT NOT NULL DEFAULT '', started_at INTEGER, updated_at INTEGER NOT NULL DEFAULT 0, model TEXT, git_branch TEXT, facts TEXT NOT NULL, facts_from TEXT NOT NULL, seen_at INTEGER NOT NULL) WITHOUT ROWID`
+  - `conversations (id TEXT PRIMARY KEY, project_path TEXT, cwd TEXT, title TEXT, first_prompt TEXT NOT NULL DEFAULT '', started_at INTEGER, updated_at INTEGER NOT NULL DEFAULT 0, model TEXT, git_branch TEXT, facts TEXT NOT NULL, facts_from TEXT NOT NULL, seen_at INTEGER NOT NULL, source_root TEXT) WITHOUT ROWID`
   - `meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`（含 `observed` 单调计数）。
 - `crates/app/src/model.rs` 与 `settings.rs`：
   - `Source` 新增 `Agy`（`label() => "Antigravity"`，serde 序列化 `"Agy"`，旧 `state.json` 不受影响）。

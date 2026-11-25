@@ -2249,12 +2249,477 @@ def codex_cache_fixture():
     write_jsonl(CODEX_USAGE_OUT.parent / 'codex_cache.jsonl', rollout.records)
 
 
+AGY_OUT = Path(__file__).parent / 'agy'
+AGY_MINIMAL_OUT = Path(__file__).parent / 'agy_minimal'
+
+
+def pb_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def pb_field_varint(field: int, val: int) -> bytes:
+    return pb_varint((field << 3) | 0) + pb_varint(val)
+
+
+def pb_field_bytes(field: int, payload: bytes) -> bytes:
+    return pb_varint((field << 3) | 2) + pb_varint(len(payload)) + payload
+
+
+def pb_field_str(field: int, text: str) -> bytes:
+    return pb_field_bytes(field, text.encode('utf-8'))
+
+
+def pb_raw_summary(
+    *,
+    created_sec: int | None = None,
+    created_nano: int = 0,
+    workspaces: list[tuple[str, str | None]] = (),
+    parent_id: str | None = None,
+    agent_name: str | None = None,
+    agent_role: str | None = None,
+) -> bytes:
+    parts = [pb_field_varint(5, 1)]
+    if created_sec is not None:
+        ts = pb_field_varint(1, created_sec)
+        if created_nano:
+            ts += pb_field_varint(2, created_nano)
+        parts.append(pb_field_bytes(7, ts))
+    for uri, branch in workspaces:
+        ws = pb_field_str(1, uri)
+        if branch:
+            ws += pb_field_str(4, branch)
+        parts.append(pb_field_bytes(9, ws))
+    inner = bytearray()
+    if parent_id:
+        inner += pb_field_str(5, parent_id)
+    if agent_role:
+        sub = b''
+        if agent_name:
+            sub += pb_field_str(1, agent_name)
+        sub += pb_field_str(2, agent_role)
+        inner += pb_field_bytes(8, sub)
+    if inner:
+        parts.append(pb_field_bytes(17, bytes(inner)))
+    return b''.join(parts)
+
+
+def aid(n: int) -> str:
+    return f'a100{n:04x}-a999-4000-8000-{n:012x}'
+
+
+def agy_main():
+    if AGY_OUT.exists():
+        shutil.rmtree(AGY_OUT)
+    AGY_OUT.mkdir(parents=True)
+    (AGY_OUT / 'annotations').mkdir()
+    (AGY_OUT / 'brain').mkdir()
+    (AGY_OUT / 'conversations').mkdir()
+
+    a_plain = aid(1)
+    a_running = aid(2)
+    a_agent = aid(3)
+    a_sub = aid(4)
+    a_empty = aid(5)
+    a_nolog = aid(6)
+    a_noconv = aid(7)
+    a_quoted = aid(8)
+    a_multiws = aid(9)
+    a_nocwd = aid(10)
+    a_twin = S1
+    a_hist_only = aid(0x20)
+
+    ts_sec = lambda iso: int(datetime.fromisoformat(iso.replace('Z', '+00:00')).timestamp())
+
+    rows = [
+        {
+            'id': a_plain,
+            'title': 'Fix the agy parser',
+            'preview': 'Fix the parser bug\nwith details',
+            'step_count': 6,
+            'last_modified_time': '2026-11-20 10:05:30.123456+00:00',
+            'last_user_input_time': '2026-11-20 10:04:00.000000+00:00',
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-20T10:00:00Z'),
+                created_nano=250_000_000,
+                workspaces=[(f'file://{ALPHA}', 'feat/agy-p1')],
+            ),
+            'conv_db': True,
+            'transcript': 'full',
+            'annotation': 'title:"Fix the agy parser"',
+        },
+        {
+            'id': a_running,
+            'title': '',
+            'preview': 'Run the build',
+            'step_count': 3,
+            'last_modified_time': '2026-11-21 08:02:10.50000+00:00',
+            'last_user_input_time': '2026-11-21 08:01:00.000000+00:00',
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_RUNNING',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 1,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-21T08:00:00Z'),
+                workspaces=[(f'file://{ALPHA}', 'master')],
+            ),
+            'conv_db': True,
+            'transcript': 'full',
+            'annotation': r'title:"Running \"quoted\" task"',
+        },
+        {
+            'id': a_agent,
+            'title': '',
+            'preview': 'Check MCP tools\nsecond line',
+            'step_count': 4,
+            'last_modified_time': '2026-11-19 09:10:00.000000+00:00',
+            'last_user_input_time': '2026-11-19 09:05:00.000000+00:00',
+            'workspace_uris': json.dumps([f'file://{BETA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': 'mcponly',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': 'grp-1',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-19T09:00:00Z'),
+                workspaces=[(f'file://{BETA}', 'main')],
+            ),
+            'conv_db': True,
+            'transcript': 'short',
+            'annotation': None,
+        },
+        {
+            'id': a_sub,
+            'title': '',
+            'preview': '',
+            'step_count': 5,
+            'last_modified_time': '2026-11-20 10:03:00.000000+00:00',
+            'last_user_input_time': '2026-11-20 10:02:00.000000+00:00',
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': 'self',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': a_plain,
+            'nesting_depth': 1,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-20T10:02:00Z'),
+                workspaces=[(f'file://{ALPHA}', 'feat/agy-p1')],
+                parent_id=a_plain,
+                agent_name='self',
+                agent_role='Shell Command Runner',
+            ),
+            'conv_db': True,
+            'transcript': 'full',
+            'annotation': None,
+        },
+        {
+            'id': a_empty,
+            'title': '',
+            'preview': '',
+            'step_count': 0,
+            'last_modified_time': '0001-01-01 00:00:00+00:00',
+            'last_user_input_time': '0001-01-01 00:00:00+00:00',
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-18T05:00:00Z'),
+                workspaces=[(f'file://{ALPHA}', 'master')],
+            ),
+            'conv_db': True,
+            'transcript': None,
+            'annotation': None,
+        },
+        {
+            'id': a_nolog,
+            'title': 'Early greeting',
+            'preview': 'Early greeting',
+            'step_count': 2,
+            'last_modified_time': '2026-11-04 01:31:27.640109+00:00',
+            'last_user_input_time': '2026-11-04 01:31:23.434545+00:00',
+            'workspace_uris': json.dumps(['file:///Users/me/Work/alpha']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-04T01:31:20Z'),
+                workspaces=[('file:///Users/me/Work/alpha', 'main')],
+            ),
+            'conv_db': True,
+            'transcript': None,
+            'annotation': 'title:"Early greeting"',
+        },
+        {
+            'id': a_noconv,
+            'title': 'Ghost conversation',
+            'preview': 'Missing conv db',
+            'step_count': 2,
+            'last_modified_time': '2026-11-17 12:00:00.000000+00:00',
+            'last_user_input_time': '2026-11-17 11:59:00.000000+00:00',
+            'workspace_uris': json.dumps(['file:///Users/me/Code/agy-only']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-17T11:58:00Z'),
+                workspaces=[('file:///Users/me/Code/agy-only', None)],
+            ),
+            'conv_db': False,
+            'transcript': 'full',
+            'annotation': None,
+        },
+        {
+            'id': a_quoted,
+            'title': 'Quoted path session',
+            'preview': 'Work in quoted path',
+            'step_count': 2,
+            'last_modified_time': '2026-11-16 15:00:00.000000+00:00',
+            'last_user_input_time': '2026-11-16 14:59:00.000000+00:00',
+            'workspace_uris': json.dumps(["file:///Users/me/My%20Code/O%27Brien"]),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-16T14:55:00Z'),
+                workspaces=[("file:///Users/me/My%20Code/O%27Brien", 'fix/quote')],
+            ),
+            'conv_db': True,
+            'transcript': 'full',
+            'annotation': None,
+        },
+        {
+            'id': a_multiws,
+            'title': 'Multi workspace session',
+            'preview': 'Compare two repos',
+            'step_count': 2,
+            'last_modified_time': '2026-11-22 12:05:00.000000+00:00',
+            'last_user_input_time': '2026-11-22 12:04:00.000000+00:00',
+            'workspace_uris': json.dumps([f'file://{ALPHA}', f'file://{BETA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-22T12:00:00Z'),
+                workspaces=[(f'file://{ALPHA}', 'master'), (f'file://{BETA}', 'dev')],
+            ),
+            'conv_db': True,
+            'transcript': 'full',
+            'annotation': None,
+        },
+        {
+            'id': a_nocwd,
+            'title': 'No workspace session',
+            'preview': 'Prompt without workspace',
+            'step_count': 2,
+            'last_modified_time': '2026-11-15 08:00:00.000000+00:00',
+            'last_user_input_time': '2026-11-15 07:59:00.000000+00:00',
+            'workspace_uris': '[]',
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': b'\xff\xff\xff\x07',  # malformed protobuf: degrades cleanly
+            'conv_db': True,
+            'transcript': 'full',
+            'annotation': None,
+        },
+        {
+            'id': a_twin,
+            'title': 'agy twin of a claude session',
+            'preview': 'Hello from agy twin',
+            'step_count': 2,
+            'last_modified_time': '2026-11-20 11:00:00.000000+00:00',
+            'last_user_input_time': '2026-11-20 10:59:00.000000+00:00',
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=ts_sec('2026-11-20T10:58:00Z'),
+                workspaces=[(f'file://{ALPHA}', 'master')],
+            ),
+            'conv_db': True,
+            'transcript': 'full',
+            'annotation': None,
+        },
+    ]
+
+    conn = sqlite3.connect(AGY_OUT / 'conversation_summaries.db')
+    conn.executescript(
+        '''
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            preview TEXT NOT NULL DEFAULT "",
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT "",
+            source TEXT NOT NULL DEFAULT "",
+            project_id TEXT NOT NULL DEFAULT "",
+            agent_name TEXT NOT NULL DEFAULT "",
+            parent_conversation_id TEXT NOT NULL DEFAULT "",
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            battle_id TEXT NOT NULL DEFAULT "",
+            winning_conversation_id TEXT NOT NULL DEFAULT "",
+            not_fully_idle numeric NOT NULL DEFAULT false,
+            killed numeric NOT NULL DEFAULT false,
+            last_user_input_time datetime NOT NULL,
+            last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+            app_data_dir TEXT NOT NULL DEFAULT "",
+            raw_summary BLOB,
+            group_id TEXT NOT NULL DEFAULT ""
+        );
+        CREATE TABLE conversation_parents (
+            conversation_id TEXT NOT NULL PRIMARY KEY,
+            parent_id TEXT NOT NULL
+        );
+        PRAGMA user_version = 3;
+        '''
+    )
+    for r in rows:
+        conn.execute(
+            '''INSERT INTO conversation_summaries
+               (conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+                status, source, project_id, agent_name, parent_conversation_id, nesting_depth,
+                not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
+                app_data_dir, raw_summary, group_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 0, 'antigravity-cli', ?, ?)''',
+            (
+                r['id'], r['title'], r['preview'], r['step_count'], r['last_modified_time'],
+                r['workspace_uris'], r['status'], r['project_id'], r['agent_name'],
+                r['parent_conversation_id'], r['nesting_depth'], r['not_fully_idle'], r['killed'],
+                r['last_user_input_time'], r['raw_summary'], r['group_id'],
+            ),
+        )
+        if r['conv_db']:
+            (AGY_OUT / 'conversations' / f"{r['id']}.db").write_bytes(b'placeholder')
+        brain_dir = AGY_OUT / 'brain' / r['id']
+        brain_dir.mkdir(parents=True, exist_ok=True)
+        if r['transcript']:
+            logs_dir = brain_dir / '.system_generated' / 'logs'
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            name = 'transcript_full.jsonl' if r['transcript'] == 'full' else 'transcript.jsonl'
+            write_jsonl(
+                logs_dir / name,
+                [{'type': 'USER_INPUT', 'step_index': 0, 'text': r['preview'] or 'hello'}],
+            )
+        if r['annotation']:
+            (AGY_OUT / 'annotations' / f"{r['id']}.pbtxt").write_text(r['annotation'], encoding='utf-8')
+    conn.commit()
+    conn.close()
+
+    write_jsonl(
+        AGY_OUT / 'history.jsonl',
+        [
+            # slash command: must be ignored
+            {'display': '/usage', 'timestamp': ms('2026-11-20T10:01:00Z'), 'workspace': ALPHA, 'type': 'slash_command'},
+            # slash command WITH conversationId: must also be ignored
+            {'display': '/model', 'timestamp': ms('2026-11-20T10:01:30Z'), 'workspace': ALPHA, 'conversationId': a_plain, 'type': 'slash_command'},
+            # first prompt (no conversationId): must not create a row
+            {'display': 'Fix the parser bug', 'timestamp': ms('2026-11-20T10:00:00Z'), 'workspace': ALPHA},
+            # follow-up prompts for a_plain
+            {'display': 'Now add tests', 'timestamp': ms('2026-11-20T10:03:00Z'), 'workspace': ALPHA, 'conversationId': a_plain},
+            {'display': 'Ship it', 'timestamp': ms('2026-11-20T10:04:00Z'), 'workspace': ALPHA, 'conversationId': a_plain},
+            # history-only conversation (no workspace -> unknown project)
+            {'display': 'Lost conversation prompt 1', 'timestamp': ms('2026-11-10T09:00:00Z'), 'conversationId': a_hist_only},
+            {'display': 'Lost conversation prompt 2', 'timestamp': 'not-a-timestamp', 'conversationId': a_hist_only},
+        ],
+    )
+    print(f'wrote {AGY_OUT}')
+
+    # Minimal layout: fewer columns, no conversation_parents table
+    if AGY_MINIMAL_OUT.exists():
+        shutil.rmtree(AGY_MINIMAL_OUT)
+    AGY_MINIMAL_OUT.mkdir(parents=True)
+    mconn = sqlite3.connect(AGY_MINIMAL_OUT / 'conversation_summaries.db')
+    mconn.executescript(
+        '''
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            preview TEXT NOT NULL DEFAULT "",
+            last_modified_time datetime NOT NULL
+        );
+        '''
+    )
+    mconn.execute(
+        'INSERT INTO conversation_summaries VALUES (?, ?, ?)',
+        (a_plain, 'Minimal table row', '2026-11-20 10:05:30.000000+00:00'),
+    )
+    mconn.commit()
+    mconn.close()
+    print(f'wrote {AGY_MINIMAL_OUT}')
+
+
 if __name__ == '__main__':
     main()
     codex_main()
     codex_history_main()
     codex_usage_main()
     codex_cache_fixture()
+    agy_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

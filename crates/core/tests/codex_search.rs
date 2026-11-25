@@ -1102,6 +1102,7 @@ fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::cargo_bin("asm").unwrap();
     cmd.env("ASM_CLAUDE_DIR", sb.root())
         .env("ASM_CODEX_DIR", codex)
+        .env("ASM_AGY_DIR", NO_AGY)
         .env("ASM_DB", db)
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")

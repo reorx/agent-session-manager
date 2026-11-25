@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::agy::ledger::{AgyLedger, LedgerConversation, NewerAgyLedger};
 use crate::ledger::{self, Ledger, LedgerBatch, LedgerFailure, NewerVersion, ProviderBatches};
-use crate::claude::paths::{codex_ledger_path, ledger_path, legacy_index};
+use crate::claude::paths::{agy_ledger_path, codex_ledger_path, ledger_path, legacy_index};
 use crate::codex::ledger::{CodexLedger, LedgerThread, NewerCodexLedger, UsageBatch};
 use crate::model::{
-    CodexThread, ItemAddress, MessageAt, MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary, SessionUsage,
-    TextKind, Tokens, UNKNOWN_PROJECT, UsageRow,
+    AgySession, CodexThread, ItemAddress, MessageAt, MessageRow, ModelUsage, Origin, Provider, Role, SessionId, SessionSummary,
+    SessionUsage, TextKind, Tokens, UNKNOWN_PROJECT, UsageRow,
 };
 
 /// Also bump this when a price in `pricing.rs` changes: stored costs are computed at index time.
@@ -36,7 +37,8 @@ use crate::model::{
 // 20: Retained Codex subagent calls for visible owners.
 // 21: Codex cache context boundaries in the rollout carry.
 // 22: Codex thread rollbacks also reset the cache comparison baseline.
-pub const SCHEMA_VERSION: i32 = 22;
+// 23: Antigravity CLI conversations (agy_sessions).
+pub const SCHEMA_VERSION: i32 = 23;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -44,6 +46,12 @@ pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
 /// it reads Codex's files and writes no Codex row if it changed by then (`index::codex`). Only
 /// grows: `Db::clear_all` keeps it, and counts the rebuild.
 pub const CODEX_VERSION: &str = "codex_version";
+/// The `meta` key under which `Db::clear_all` keeps the agy root the agy rows it kept came from,
+/// until the next scan that reads agy settles them.
+pub const AGY_ROOT_BEFORE_REBUILD: &str = "agy_root_before_rebuild";
+/// The `meta` key of how many times the index's agy rows were written (`index::agy`). Only grows:
+/// `Db::clear_all` keeps it, and counts the rebuild.
+pub const AGY_VERSION: &str = "agy_version";
 
 /// What the index has of a Codex row besides its session columns (`codex_threads`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -52,6 +60,13 @@ pub struct CodexStored {
     pub thread: CodexThread,
     /// The rollout whose first line gave the facts; `None` until one was read.
     pub meta_path: Option<PathBuf>,
+}
+
+/// What the index has of an Antigravity CLI row besides its session columns (`agy_sessions`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgyStored {
+    pub fingerprint: String,
+    pub session: AgySession,
 }
 
 /// rusqlite's own default, kept for `Db::open`.
@@ -66,11 +81,13 @@ pub struct Db {
     pending: RefCell<ProviderBatches>,
     /// ASM's Codex ledger, opened the first time a scan of Codex needs it.
     codex_ledger: RefCell<CodexLedgerSlot>,
+    /// ASM's Antigravity CLI ledger, opened the first time a scan of agy needs it.
+    agy_ledger: RefCell<AgyLedgerSlot>,
     /// Codex usage this transaction recorded, for the Codex ledger (`index::codex_usage`).
     pub(super) codex_usage: RefCell<UsageBatch>,
     /// The Codex ledger was given what it lacked of the index's Codex calls since it was opened.
     pub(super) codex_reconciled: Cell<bool>,
-    /// How long the Codex ledger's connection waits for a lock: the index's.
+    /// How long the Codex/agy ledgers' connections wait for a lock: the index's.
     busy_timeout: Cell<std::time::Duration>,
 }
 
@@ -79,6 +96,13 @@ enum CodexLedgerSlot {
     /// A read-only connection, or a ledger of a newer version: not used.
     Off,
     Open(CodexLedger),
+}
+
+enum AgyLedgerSlot {
+    Unopened,
+    /// A read-only connection, or a ledger of a newer version: not used.
+    Off,
+    Open(AgyLedger),
 }
 
 /// True when `error` comes from SQLite finding the database locked by another connection
@@ -186,7 +210,7 @@ pub(crate) fn message_at(r: &Row, first: usize) -> rusqlite::Result<MessageAt> {
 /// items of its thread history database.
 fn address_of(provider: Provider) -> &'static str {
     match provider {
-        Provider::Claude => "offset",
+        Provider::Claude | Provider::Agy => "offset",
         Provider::Codex => "item",
     }
 }
@@ -200,9 +224,10 @@ const SESSION_COLUMNS: &str = "s.provider, s.native_id, s.id_known, p.key, s.enc
      s.cost_usd, s.tokens_in, s.tokens_out, s.tokens_cache_read, s.tokens_cache_write, s.unpriced_models, \
      s.context_tokens, s.context_peak, s.context_model, s.favorite, ct.data, s.usage_owner, s.codex_usage, s.codex_context_window, \
      CASE WHEN s.provider = 'codex' AND s.codex_usage IS NOT NULL THEN \
-         EXISTS (SELECT 1 FROM codex_calls c WHERE c.session_id = s.id) ELSE 0 END";
+         EXISTS (SELECT 1 FROM codex_calls c WHERE c.session_id = s.id) ELSE 0 END, \
+     agy.data";
 /// The tables `SESSION_COLUMNS` are read from.
-const SESSION_FROM: &str = "sessions s JOIN projects p ON p.id = s.project_id LEFT JOIN codex_threads ct ON ct.session_id = s.id";
+const SESSION_FROM: &str = "sessions s JOIN projects p ON p.id = s.project_id LEFT JOIN codex_threads ct ON ct.session_id = s.id LEFT JOIN agy_sessions agy ON agy.session_id = s.id";
 
 impl Db {
     /// Open (or create) the index at `path`. A file that is not an SQLite database, or a damaged
@@ -252,6 +277,7 @@ impl Db {
             ledger_required: false,
             pending: RefCell::default(),
             codex_ledger: RefCell::new(CodexLedgerSlot::Off),
+            agy_ledger: RefCell::new(AgyLedgerSlot::Off),
             codex_usage: RefCell::default(),
             codex_reconciled: Cell::new(false),
             busy_timeout: Cell::new(std::time::Duration::from_secs(2)),
@@ -267,6 +293,7 @@ impl Db {
             ledger_required: true,
             pending: RefCell::default(),
             codex_ledger: RefCell::new(CodexLedgerSlot::Unopened),
+            agy_ledger: RefCell::new(AgyLedgerSlot::Unopened),
             codex_usage: RefCell::default(),
             codex_reconciled: Cell::new(false),
             busy_timeout: Cell::new(DEFAULT_BUSY_TIMEOUT),
@@ -286,6 +313,7 @@ impl Db {
             ledger_required: false,
             pending: RefCell::default(),
             codex_ledger: RefCell::new(CodexLedgerSlot::Unopened),
+            agy_ledger: RefCell::new(AgyLedgerSlot::Unopened),
             codex_usage: RefCell::default(),
             codex_reconciled: Cell::new(false),
             busy_timeout: Cell::new(busy_timeout),
@@ -439,14 +467,17 @@ impl Db {
         self.salvage_codex_usage(&self.conn)?;
         self.conn.execute_batch(&format!(
             "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
-             DELETE FROM sessions WHERE provider <> 'codex'; UPDATE codex_threads SET meta_path = NULL;
+             DELETE FROM sessions WHERE provider NOT IN ('codex', 'agy'); UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
              DELETE FROM index_state; DELETE FROM api_usage; DELETE FROM codex_calls;
              DELETE FROM codex_retained_children; DELETE FROM codex_rollouts;
              INSERT OR REPLACE INTO meta (key, value) SELECT '{CODEX_ROOT_BEFORE_REBUILD}', value FROM meta WHERE key = 'codex_root';
              INSERT INTO meta (key, value) VALUES ('{CODEX_VERSION}', '1')
                  ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
-             DELETE FROM meta WHERE key NOT IN ('legacy_salvage', '{CODEX_ROOT_BEFORE_REBUILD}', '{CODEX_VERSION}');
+             INSERT OR REPLACE INTO meta (key, value) SELECT '{AGY_ROOT_BEFORE_REBUILD}', value FROM meta WHERE key = 'agy_root';
+             INSERT INTO meta (key, value) VALUES ('{AGY_VERSION}', '1')
+                 ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
+             DELETE FROM meta WHERE key NOT IN ('legacy_salvage', '{CODEX_ROOT_BEFORE_REBUILD}', '{CODEX_VERSION}', '{AGY_ROOT_BEFORE_REBUILD}', '{AGY_VERSION}');
              DELETE FROM session_model_usage;
              INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');"
         ))?;
@@ -479,6 +510,9 @@ impl Db {
         self.conn.busy_timeout(timeout)?;
         self.busy_timeout.set(timeout);
         if let CodexLedgerSlot::Open(ledger) = &*self.codex_ledger.borrow() {
+            ledger.set_busy_timeout(timeout)?;
+        }
+        if let AgyLedgerSlot::Open(ledger) = &*self.agy_ledger.borrow() {
             ledger.set_busy_timeout(timeout)?;
         }
         Ok(())
@@ -575,7 +609,7 @@ impl Db {
     /// Codex ledger (`index::codex_usage`). `ProviderBatches::codex` (Claude's format) stays
     /// unused: nothing records Codex usage in it.
     fn flush_ledger(&self) -> Result<()> {
-        let ProviderBatches { claude, codex: _ } = self.pending.take();
+        let ProviderBatches { claude, codex: _, agy: _ } = self.pending.take();
         if !claude.is_empty() {
             self.write_ledger(&claude, &self.conn)?;
         }
@@ -1238,6 +1272,46 @@ impl Db {
         })
     }
 
+    /// `stats_for` across a subset of providers (e.g. Claude + Codex while agy is hidden from CLI).
+    pub fn stats_for_providers(&self, providers: &[Provider]) -> Result<IndexStats> {
+        if providers.len() == 1 {
+            return self.stats_for(Some(providers[0]));
+        }
+        let names: Vec<String> = providers.iter().map(|p| format!("'{}'", p.as_str())).collect();
+        let in_list = names.join(", ");
+        let count_sql = |sql: &str| -> Result<usize> {
+            Ok(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
+        };
+        let db_bytes = self.path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+        let has_claude = providers.contains(&Provider::Claude);
+        let projects_sql = if has_claude {
+            format!(
+                "SELECT count(*) FROM projects WHERE id IN (SELECT project_id FROM sessions WHERE provider IN ({in_list}))
+                 OR id IN (SELECT project_id FROM project_aliases)"
+            )
+        } else {
+            format!("SELECT count(DISTINCT project_id) FROM sessions WHERE provider IN ({in_list})")
+        };
+        let messages = if !providers.contains(&Provider::Agy)
+            && self.conn.query_row("SELECT EXISTS (SELECT 1 FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.provider = 'agy')", [], |r| r.get::<_, bool>(0))?
+        {
+            count_sql(&format!(
+                "SELECT count(*) FROM messages m JOIN sessions s ON s.id = m.session_id
+                 WHERE (m.kind <> 'thinking' AND NOT (m.role = 'user' AND m.text = '')) = 1 AND s.provider IN ({in_list})"
+            ))?
+        } else {
+            self.conn.query_row(COUNT_MESSAGES, [Option::<&str>::None], |r| r.get::<_, i64>(0))? as usize
+        };
+        Ok(IndexStats {
+            sessions: count_sql(&format!("SELECT count(*) FROM sessions WHERE provider IN ({in_list})"))?,
+            history_only: count_sql(&format!("SELECT count(*) FROM sessions WHERE carrier = 'history' AND provider IN ({in_list})"))?,
+            messages,
+            projects: count_sql(&projects_sql)?,
+            files: self.conn.query_row("SELECT count(*) FROM index_state", [], |r| r.get::<_, i64>(0))? as usize,
+            db_bytes,
+        })
+    }
+
     /// Missing full records in the index, including rows known only by their input history.
     pub fn missing_records(&self, provider: Provider) -> Result<usize> {
         let sql = match provider {
@@ -1247,6 +1321,10 @@ impl Db {
                 WHERE s.provider = 'codex' AND
                 ((s.carrier != 'favorite' OR json_extract(t.data, '$.snapshot') IS NULL)
                  AND (s.carrier = 'history' OR coalesce(json_extract(t.data, '$.in_history_db'), 0) = 0))",
+            Provider::Agy => "SELECT count(*) FROM sessions s LEFT JOIN agy_sessions a ON a.session_id = s.id
+                WHERE s.provider = 'agy' AND
+                ((s.carrier != 'favorite' OR json_extract(a.data, '$.snapshot') IS NULL)
+                 AND (s.carrier = 'history' OR json_extract(a.data, '$.transcript_path') IS NULL))",
         };
         Ok(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
     }
@@ -1405,6 +1483,98 @@ impl Db {
             Err(e) => return Err(e.context(LedgerFailure).context("open Codex ledger")),
         };
         self.codex_ledger.replace(slot);
+        Ok(())
+    }
+
+    // ---- Antigravity CLI (agy) --------------------------------------------------------------
+
+    /// What the index has of every agy row besides its session columns, by native id.
+    pub fn agy_rows(&self) -> Result<HashMap<String, AgyStored>> {
+        let mut stmt = self.conn.prepare_cached("SELECT session_id, fingerprint, data FROM agy_sessions")?;
+        let mut out = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            let (key, fingerprint, data) = row?;
+            let id = SessionId::from_row_key(&key);
+            let session = serde_json::from_str(&data).unwrap_or_default();
+            out.insert(id.native().to_string(), AgyStored { fingerprint, session });
+        }
+        Ok(out)
+    }
+
+    /// Write an agy row in project `project_id`, with its facts and fingerprint.
+    pub fn upsert_agy_session(&self, s: &SessionSummary, project_id: i64, fingerprint: &str) -> Result<()> {
+        self.upsert_session(s, project_id)?;
+        let data = serde_json::to_string(&s.agy.clone().unwrap_or_default())?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO agy_sessions (session_id, fingerprint, data) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET fingerprint = excluded.fingerprint, data = excluded.data",
+            )?
+            .execute(params![s.id.row_key(), fingerprint, data])?;
+        Ok(())
+    }
+
+    /// Remove every agy row (a rebuild from another agy home).
+    pub fn delete_agy_rows(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM sessions WHERE provider = 'agy'", [])?)
+    }
+
+    /// Every conversation ASM's agy ledger has; none without one.
+    pub fn agy_ledger_conversations(&self) -> Result<HashMap<String, LedgerConversation>> {
+        Ok(self.with_agy_ledger(AgyLedger::conversations)?.unwrap_or_default())
+    }
+
+    /// How many scans have recorded in ASM's agy ledger (`AgyLedger::observed`); `None` without one.
+    pub fn agy_ledger_observed(&self) -> Result<Option<i64>> {
+        self.with_agy_ledger(AgyLedger::observed)
+    }
+
+    /// Record what a scan read of agy in ASM's agy ledger (`AgyLedger::write`).
+    pub fn record_agy_conversations(&self, rows: &[LedgerConversation], read_before: i64) -> Result<bool> {
+        Ok(self.with_agy_ledger(|ledger| ledger.write(rows, read_before))?.unwrap_or(false))
+    }
+
+    fn with_agy_ledger<T>(&self, f: impl Fn(&AgyLedger) -> Result<T>) -> Result<Option<T>> {
+        self.open_agy_ledger()?;
+        let result = match &*self.agy_ledger.borrow() {
+            AgyLedgerSlot::Open(ledger) => f(ledger),
+            _ => return Ok(None),
+        };
+        match result {
+            Err(e) if ledger::corrupt(&e) && self.path.is_some() => {
+                let path = agy_ledger_path(self.path.as_deref().unwrap());
+                self.agy_ledger.replace(AgyLedgerSlot::Unopened);
+                AgyLedger::quarantine(&path).map_err(|e| e.context(LedgerFailure).context("preserve corrupt agy ledger"))?;
+                self.open_agy_ledger()?;
+                match &*self.agy_ledger.borrow() {
+                    AgyLedgerSlot::Open(ledger) => f(ledger).map(Some).map_err(|e| e.context(LedgerFailure).context("agy ledger")),
+                    _ => Ok(None),
+                }
+            }
+            result => result.map(Some).map_err(|e| e.context(LedgerFailure).context("agy ledger")),
+        }
+    }
+
+    fn open_agy_ledger(&self) -> Result<()> {
+        if !matches!(*self.agy_ledger.borrow(), AgyLedgerSlot::Unopened) {
+            return Ok(());
+        }
+        let opened = match self.path.as_deref() {
+            Some(index) => AgyLedger::open_with(&agy_ledger_path(index), self.busy_timeout.get()),
+            None => AgyLedger::open_in_memory(),
+        };
+        let slot = match opened {
+            Ok(ledger) => AgyLedgerSlot::Open(ledger),
+            Err(e) if e.downcast_ref::<NewerAgyLedger>().is_some() => {
+                eprintln!("{e}");
+                AgyLedgerSlot::Off
+            }
+            Err(e) => return Err(e.context(LedgerFailure).context("open agy ledger")),
+        };
+        self.agy_ledger.replace(slot);
         Ok(())
     }
 }
@@ -1594,6 +1764,7 @@ fn row_to_session(r: &Row) -> rusqlite::Result<SessionSummary> {
         favorite: r.get(42)?,
         model_usage: Vec::new(),
         codex: r.get::<_, Option<String>>(43)?.map(|data| serde_json::from_str(&data).unwrap_or_default()),
+        agy: r.get::<_, Option<String>>(48)?.map(|data| serde_json::from_str(&data).unwrap_or_default()),
         usage_owner: r.get::<_, Option<String>>(44)?.map(|key| SessionId::from_row_key(&key)),
         codex_usage: r.get::<_, Option<String>>(45)?.and_then(|data| serde_json::from_str(&data).ok()),
         codex_context_window: tokens(46)?,

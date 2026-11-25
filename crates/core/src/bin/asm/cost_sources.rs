@@ -81,9 +81,13 @@ impl App {
         let until = args.until.and_then(|d| d.succ_opt()).and_then(local_midnight);
         let project = args.project.as_deref();
         let mut sessions = if let Some(id) = &args.id {
-            vec![resolve_id(id, db.find_by_prefix_in(scope.provider, id)?, scope.show_provider)?]
+            let candidates: Vec<_> = db.find_by_prefix_in(scope.provider, id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
+            vec![resolve_id(id, candidates, scope.show_provider)?]
         } else {
             db.list_sessions(&ListFilter { provider: scope.provider, since_ms: since, until_ms: until, ..Default::default() })?
+                .into_iter()
+                .filter(|s| s.id.provider() != Provider::Agy)
+                .collect()
         };
         if let Some(project) = project {
             let codex_ids = if scope.provider != Some(Provider::Claude) {
@@ -109,13 +113,14 @@ impl App {
             sessions.retain(|s| match s.id.provider() {
                 Provider::Claude => s.encoded_dir.as_ref().is_some_and(|key| claude_keys.contains(key)),
                 Provider::Codex => codex_ids.contains(&s.id),
+                Provider::Agy => false,
             });
         }
         let claude_model = args.model.as_deref().map(claude_id);
         sessions.retain(|s| {
             let model = match s.id.provider() {
                 Provider::Claude => claude_model.as_deref(),
-                Provider::Codex => args.model.as_deref(),
+                Provider::Codex | Provider::Agy => args.model.as_deref(),
             };
             let model_matches = model.is_none_or(|want| session_model(s).is_some_and(|m| normalize(m) == normalize(want)));
             let has_date = s.id.provider() == Provider::Claude || s.updated_at > 0 || (since.is_none() && until.is_none());
@@ -219,6 +224,7 @@ impl Estimate {
                     unknown: usage.cost.complete + usage.cost.partial + usage.cost.unknown, ..Default::default()
                 })))
             }
+            Provider::Agy => Ok(Self::default()),
         }
     }
 

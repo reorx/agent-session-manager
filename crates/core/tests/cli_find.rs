@@ -30,6 +30,7 @@ impl Fixture {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_asm"));
         cmd.env("ASM_CLAUDE_DIR", self.sb.root())
             .env("ASM_CODEX_DIR", self.codex.root())
+            .env("ASM_AGY_DIR", NO_AGY)
             .env("ASM_DB", self.sb.db_path())
             .env("ASM_FAVORITES_DIR", self.sb.fav_root())
             .env_remove("CODEX_SQLITE_HOME")

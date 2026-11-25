@@ -75,7 +75,8 @@ impl App {
         let excluded = scope.excluded(a.include_self || a.id.is_some());
         let excluded_claude = excluded.iter().find(|id| id.provider() == Provider::Claude);
         let sessions = if let Some(id) = &a.id {
-            vec![resolve_id(id, db.find_by_prefix_in(scope.provider, id)?, scope.show_provider)?]
+            let candidates: Vec<_> = db.find_by_prefix_in(scope.provider, id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
+            vec![resolve_id(id, candidates, scope.show_provider)?]
         } else {
             let cwd = crate::agent::current_dir_for(&a.projects)?;
             select_sessions(&db, &SessionFilter {
@@ -83,6 +84,9 @@ impl App {
                 projects: a.projects.iter().map(|p| ProjectMatcher::parse(p, &cwd, &home_dir())).collect(),
                 exclude: excluded.clone(), ..Default::default()
             })?
+            .into_iter()
+            .filter(|s| s.id.provider() != Provider::Agy)
+            .collect()
         };
         let provider = a.id.as_ref().map(|_| sessions[0].id.provider()).or(scope.provider);
         let show_claude = provider != Some(Provider::Codex);
@@ -216,6 +220,7 @@ fn cache_ranking(sessions: &[SessionSummary], claude: &CacheReport, codex: &code
         let stats = match s.id.provider() {
             Provider::Claude => RankStats::Claude(claude.sessions.get(s.id.row_key())?),
             Provider::Codex => RankStats::Codex(codex.sessions.get(&s.id)?),
+            Provider::Agy => return None,
         };
         Some((s, stats))
     }).collect();

@@ -147,7 +147,7 @@ impl UsageModel {
     pub fn label(&self) -> String {
         match self.0 {
             _ if self.1.is_empty() => "Unknown model".into(),
-            Provider::Codex => self.1.clone(),
+            Provider::Codex | Provider::Agy => self.1.clone(),
             Provider::Claude => pricing::display_name(&self.1),
         }
     }
@@ -292,6 +292,7 @@ impl UsageScope<'_> {
                 let id = match source {
                     Provider::Claude => SessionId::claude(owner.id),
                     Provider::Codex => SessionId::codex(owner.id),
+                    Provider::Agy => SessionId::agy(owner.id),
                 };
                 SessionTotal { id, title: owner.title.into(), project_name: owner.project_name.clone(), totals: UsageTotals::default() }
             }).totals.add(t);

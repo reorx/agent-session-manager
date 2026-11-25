@@ -134,7 +134,8 @@ impl App {
             favorites: args.favorites,
             exclude: excluded.clone(),
         };
-        let selected = select_sessions(&db, &filter)?;
+        let mut selected = select_sessions(&db, &filter)?;
+        selected.retain(|s| s.id.provider() != Provider::Agy);
         let sort = match args.sort {
             SortArg::Recent => SortBy::Recent,
             SortArg::Hits => SortBy::Hits,
@@ -143,8 +144,9 @@ impl App {
         let outcome = search(&db, &selected, &query, &kinds, &opts)?;
         let no_such_project = outcome.total == 0
             && !filter.projects.is_empty()
-            && select_sessions(&db, &SessionFilter { provider: scope.provider, projects: filter.projects.clone(), ..SessionFilter::default() })?
-                .is_empty();
+            && !select_sessions(&db, &SessionFilter { provider: scope.provider, projects: filter.projects.clone(), ..SessionFilter::default() })?
+                .into_iter()
+                .any(|s| s.id.provider() != Provider::Agy);
         let sessions = selected.iter().map(|s| (s.id.row_key(), s)).collect();
         let found = Found {
             args,

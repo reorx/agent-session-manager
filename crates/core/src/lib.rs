@@ -3,6 +3,7 @@
 //! This crate must never depend on GPUI. The UI crate (`crates/app`) stays thin on top of it.
 //! Behaviour follows `~/Code/scripts/claude_session_search.py`; see `kb/docs/data-layer-design.md`.
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod format;

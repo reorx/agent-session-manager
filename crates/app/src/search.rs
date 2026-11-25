@@ -395,6 +395,7 @@ fn scan_target(target: &SearchTarget) -> Option<ScanTarget> {
     match target.session_id.provider() {
         Provider::Claude => transcript_of(target).map(ScanTarget::Transcript),
         Provider::Codex => Some(ScanTarget::Codex { session_id: target.session_id.clone(), view: target.history.clone()?, updated_at: target.updated_at }),
+        Provider::Agy => None,
     }
 }
 

@@ -187,6 +187,7 @@ fn move_favorite(provider: Provider, from: &Path, to: &Path) -> Result<()> {
     match provider {
         Provider::Claude => move_session(from, to),
         Provider::Codex => crate::codex::snapshot::move_package(from, to),
+        Provider::Agy => anyhow::bail!("favorites of agy sessions are not supported yet"),
     }
 }
 fn move_session(from: &Path, to: &Path) -> Result<()> {

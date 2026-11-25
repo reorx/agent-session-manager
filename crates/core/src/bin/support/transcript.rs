@@ -134,6 +134,7 @@ impl App {
                 claude_export(path, opts)
             }
             Provider::Codex => self.codex_export(&row, opts),
+            Provider::Agy => bail!("Antigravity transcript export is not supported yet"),
         }
     }
 

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub enum Provider {
     Claude,
     Codex,
+    Agy,
 }
 
 impl Provider {
@@ -19,6 +20,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Agy => "agy",
         }
     }
 
@@ -26,6 +28,7 @@ impl Provider {
         match s {
             "claude" => Some(Provider::Claude),
             "codex" => Some(Provider::Codex),
+            "agy" => Some(Provider::Agy),
             _ => None,
         }
     }
@@ -48,12 +51,15 @@ pub struct SessionId {
 impl SessionId {
     /// Row keys of Codex threads start with this; no Claude session id does.
     pub const CODEX_PREFIX: &'static str = "codex:";
+    /// Row keys of Antigravity CLI conversations start with this; no Claude session id does.
+    pub const AGY_PREFIX: &'static str = "agy:";
 
     pub fn new(provider: Provider, native: impl Into<String>) -> SessionId {
         let native = native.into();
         let key = match provider {
             Provider::Claude => native,
             Provider::Codex => format!("{}{native}", Self::CODEX_PREFIX),
+            Provider::Agy => format!("{}{native}", Self::AGY_PREFIX),
         };
         SessionId { provider, key }
     }
@@ -66,9 +72,19 @@ impl SessionId {
         Self::new(Provider::Codex, native)
     }
 
+    pub fn agy(native: impl Into<String>) -> SessionId {
+        Self::new(Provider::Agy, native)
+    }
+
     /// The identity a row key stands for.
     pub fn from_row_key(key: &str) -> SessionId {
-        let provider = if key.starts_with(Self::CODEX_PREFIX) { Provider::Codex } else { Provider::Claude };
+        let provider = if key.starts_with(Self::CODEX_PREFIX) {
+            Provider::Codex
+        } else if key.starts_with(Self::AGY_PREFIX) {
+            Provider::Agy
+        } else {
+            Provider::Claude
+        };
         SessionId { provider, key: key.to_string() }
     }
 
@@ -81,6 +97,7 @@ impl SessionId {
         match self.provider {
             Provider::Claude => &self.key,
             Provider::Codex => &self.key[Self::CODEX_PREFIX.len()..],
+            Provider::Agy => &self.key[Self::AGY_PREFIX.len()..],
         }
     }
 
@@ -91,7 +108,7 @@ impl SessionId {
 
     /// True for a native id Claude may use: one that does not read as another provider's row key.
     pub fn is_claude_native(native: &str) -> bool {
-        !native.starts_with(Self::CODEX_PREFIX)
+        !native.starts_with(Self::CODEX_PREFIX) && !native.starts_with(Self::AGY_PREFIX)
     }
 }
 
@@ -196,19 +213,32 @@ pub enum Unreadable {
     Unrecognized(String),
     /// A favorite's published snapshot can no longer be read.
     Snapshot(String),
+    /// The conversation has no transcript log file on disk (e.g. a 0-step or early agy session).
+    NoTranscript,
 }
 
 impl Unreadable {
-    /// What the UI says instead of the conversation.
+    /// What the UI says instead of the conversation (defaults to Codex wording for compatibility).
     pub fn reason(&self) -> String {
-        match self {
-            Unreadable::Deleted => "Codex deleted this thread; only its prompts are left".into(),
-            Unreadable::NotInHistory => "Codex's thread history database has no turns of this thread".into(),
-            Unreadable::NoDatabase => "this Codex home has no thread history database".into(),
-            Unreadable::Gone => "Codex's thread history database no longer has this thread".into(),
-            Unreadable::Unavailable(why) => format!("Codex's thread history database cannot be read now: {why}"),
-            Unreadable::Unrecognized(what) => format!("Codex's thread history database is of a layout this version does not read: {what}"),
-            Unreadable::Snapshot(why) => format!("The Codex favorite snapshot cannot be read: {why}"),
+        self.reason_for(Provider::Codex)
+    }
+
+    /// Source-aware explanation of why a conversation cannot be read.
+    pub fn reason_for(&self, provider: Provider) -> String {
+        match (provider, self) {
+            (Provider::Agy, Unreadable::Deleted) => "Antigravity deleted this conversation; its log is gone".into(),
+            (Provider::Agy, Unreadable::NoTranscript) => "Antigravity has no transcript log for this conversation".into(),
+            (Provider::Agy, Unreadable::Gone) => "Antigravity's transcript log for this conversation is no longer on disk".into(),
+            (Provider::Agy, Unreadable::Unavailable(why)) => format!("Antigravity's transcript log cannot be read now: {why}"),
+            (Provider::Agy, Unreadable::Snapshot(why)) => format!("The Antigravity favorite snapshot cannot be read: {why}"),
+            (_, Unreadable::Deleted) => "Codex deleted this thread; only its prompts are left".into(),
+            (_, Unreadable::NotInHistory) => "Codex's thread history database has no turns of this thread".into(),
+            (_, Unreadable::NoDatabase) => "this Codex home has no thread history database".into(),
+            (_, Unreadable::Gone) => "Codex's thread history database no longer has this thread".into(),
+            (_, Unreadable::Unavailable(why)) => format!("Codex's thread history database cannot be read now: {why}"),
+            (_, Unreadable::Unrecognized(what)) => format!("Codex's thread history database is of a layout this version does not read: {what}"),
+            (_, Unreadable::Snapshot(why)) => format!("The Codex favorite snapshot cannot be read: {why}"),
+            (_, Unreadable::NoTranscript) => "no transcript log is available for this session".into(),
         }
     }
 }
@@ -275,6 +305,7 @@ pub struct Locator<'a> {
     id: &'a SessionId,
     file: Option<&'a Path>,
     codex: Option<&'a CodexThread>,
+    agy: Option<&'a AgySession>,
 }
 
 /// What a Codex thread's content is kept in, as the last scan found it: the flags the UI shows
@@ -316,9 +347,16 @@ impl<'a> Locator<'a> {
         }
     }
 
-    /// Why a Codex thread's conversation cannot be read, as far as its row tells; `None` when it
-    /// can (reading may still find a reason, `codex::conversation`) and for Claude's sessions.
+    /// Why a conversation cannot be read, as far as its row tells; `None` when it can (or in P1
+    /// for an agy row whose transcript log exists, which reports `Reader::Unsupported` until P2).
     pub fn unreadable(&self) -> Option<Unreadable> {
+        if let Some(agy) = self.agy {
+            return match self.carrier {
+                Carrier::History => Some(Unreadable::Deleted),
+                _ if agy.transcript_path.is_none() && agy.snapshot.is_none() => Some(Unreadable::NoTranscript),
+                _ => None,
+            };
+        }
         self.codex?;
         match (self.reader(), self.carrier) {
             (Reader::CodexHistory, _) => None,
@@ -351,7 +389,9 @@ impl<'a> Locator<'a> {
     }
 
     pub fn snapshot(&self) -> Option<&'a SnapshotRef> {
-        self.codex?.snapshot.as_ref()
+        self.codex
+            .and_then(|t| t.snapshot.as_ref())
+            .or_else(|| self.agy.and_then(|a| a.snapshot.as_ref()))
     }
 
     pub fn history_view(&self) -> Option<HistoryView> {
@@ -385,6 +425,12 @@ impl<'a> Locator<'a> {
                 false => Resumable::No,
             };
         }
+        if let Some(agy) = self.agy {
+            return match self.carrier != Carrier::History && agy.resume_blocker.is_none() && agy.has_conv_db {
+                true => Resumable::Yes,
+                false => Resumable::No,
+            };
+        }
         match (self.reader(), self.carrier) {
             (Reader::Transcript, Carrier::Transcript) => Resumable::Yes,
             (Reader::Transcript, Carrier::Favorite) => Resumable::IfOriginalExists,
@@ -405,13 +451,16 @@ impl<'a> Locator<'a> {
     }
 
     /// The one file the Finder action shows: Claude's record file, a Codex thread's rollout as
-    /// the scan found it (look for it again before showing it). Never a database several
-    /// sessions share.
+    /// the scan found it (look for it again before showing it), or an agy conversation's
+    /// transcript log. Never a database several sessions share.
     pub fn original_file(&self) -> Option<&'a Path> {
-        match self.codex {
-            Some(thread) => thread.rollout.as_deref(),
-            None => self.record_file(),
+        if let Some(thread) = self.codex {
+            return thread.rollout.as_deref();
         }
+        if let Some(agy) = self.agy {
+            return agy.transcript_path.as_deref();
+        }
+        self.record_file()
     }
 }
 
@@ -444,22 +493,97 @@ pub enum ResumeBlocker {
     DirectoryGone,
     /// The id is not a plain thread id, so it is never put on a command line.
     NotAThreadId,
+    /// The session lives outside the client's default data directory, and the client has no
+    /// option or environment variable to target another root (`agy --resume` would silently
+    /// start a new session).
+    NotDefaultRoot,
 }
 
 impl ResumeBlocker {
-    /// What the UI says instead of a resume command.
+    /// What the UI says instead of a resume command (defaults to Codex wording for compatibility).
     pub fn reason(&self) -> String {
-        match self {
-            ResumeBlocker::Deleted => "Codex deleted this thread; only its prompts are left".into(),
-            ResumeBlocker::NoRecord => "Codex's record file of this thread is gone".into(),
-            ResumeBlocker::ForkAncestorMissing { ancestor } => {
+        self.reason_for(Provider::Codex)
+    }
+
+    /// Source-aware explanation of why a session cannot be resumed.
+    pub fn reason_for(&self, provider: Provider) -> String {
+        match (provider, self) {
+            (Provider::Agy, ResumeBlocker::Deleted) => {
+                "Antigravity deleted this conversation; it can no longer be resumed".into()
+            }
+            (Provider::Agy, ResumeBlocker::NoRecord) => {
+                "Antigravity's conversation database (conversations/<id>.db) is missing; agy --resume would silently start a new session".into()
+            }
+            (Provider::Agy, ResumeBlocker::NotDefaultRoot) => {
+                "This session is not in Antigravity's default data directory (~/.gemini/antigravity-cli); agy --resume cannot find it and would silently start a new session".into()
+            }
+            (Provider::Agy, ResumeBlocker::NotAThreadId) => "not a valid UUID conversation id".into(),
+            (_, ResumeBlocker::Deleted) => "Codex deleted this thread; only its prompts are left".into(),
+            (_, ResumeBlocker::NoRecord) => "Codex's record file of this thread is gone".into(),
+            (_, ResumeBlocker::ForkAncestorMissing { ancestor }) => {
                 format!("the record of the thread it was forked from ({ancestor}) is gone")
             }
-            ResumeBlocker::NoDirectory => "no working directory is recorded".into(),
-            ResumeBlocker::DirectoryGone => "its working directory no longer exists".into(),
-            ResumeBlocker::NotAThreadId => "not a plain thread id".into(),
+            (_, ResumeBlocker::NoDirectory) => "no working directory is recorded".into(),
+            (_, ResumeBlocker::DirectoryGone) => "its working directory no longer exists".into(),
+            (_, ResumeBlocker::NotAThreadId) => "not a plain thread id".into(),
+            (_, ResumeBlocker::NotDefaultRoot) => "this session is not in the client's default data directory".into(),
         }
     }
+}
+
+/// Where an Antigravity CLI row's facts came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgySource {
+    /// `conversation_summaries.db` (table `conversation_summaries`).
+    #[default]
+    SummaryDb,
+    /// Degraded scan of `brain/<id>/.system_generated/logs/transcript[_full].jsonl`.
+    Transcript,
+    /// What ASM kept in `usage-ledger-agy.sqlite` before the conversation left `conversation_summaries.db`.
+    Ledger,
+    /// Nothing but follow-up prompts in `history.jsonl`: ASM never saw the conversation in the DB.
+    History,
+}
+
+/// Facts of an Antigravity CLI (`agy`) conversation beyond the shared session columns.
+/// Stored as JSON in `agy_sessions.data`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgySession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotRef>,
+    /// `conversation_summaries.status` (`CASCADE_RUN_STATUS_IDLE`, `CASCADE_RUN_STATUS_RUNNING`, …).
+    pub status: Option<String>,
+    /// Custom agent name (`chat`, `chatonly`, `mcponly`, `self`, …).
+    pub agent_name: Option<String>,
+    /// Subagent role name from `raw_summary` field 17.8.2, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role: Option<String>,
+    pub project_id: Option<String>,
+    /// Parent conversation ID (`parent_conversation_id`, else `conversation_parents` / `raw_summary` 17.5).
+    pub parent_id: Option<String>,
+    pub nesting_depth: u32,
+    pub group_id: Option<String>,
+    pub killed: bool,
+    pub not_fully_idle: bool,
+    /// `conversation_summaries.step_count` (not Prompts count; stored separately).
+    pub step_count: u32,
+    /// Whether `conversations/<id>.db` exists on disk (required for `agy --resume`).
+    pub has_conv_db: bool,
+    /// `brain/<id>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`).
+    pub transcript_path: Option<PathBuf>,
+    /// Decoded workspace paths from `workspace_uris` (sorted alphabetically by agy when > 1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
+    /// Follow-up prompts exist in `history.jsonl`.
+    pub input_history: bool,
+    /// Title came from `annotations/<id>.pbtxt` (so an unreadable annotations dir keeps it).
+    #[serde(default)]
+    pub annotated_title: bool,
+    pub facts_from: AgySource,
+    /// Why it cannot be resumed, as far as the scan knows (`Deleted` / `NoRecord`); root and UUID
+    /// checks happen in `session::agy_resume_command`.
+    pub resume_blocker: Option<ResumeBlocker>,
 }
 
 /// Where a Codex row's facts came from.
@@ -675,6 +799,9 @@ pub struct SessionSummary {
     /// What a Codex thread has beyond these columns; `None` for Claude's sessions.
     #[serde(default)]
     pub codex: Option<CodexThread>,
+    /// What an Antigravity CLI conversation has beyond these columns; `None` for other providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy: Option<AgySession>,
     /// The session this one's usage is counted under, when another one's: a Codex subagent's
     /// calls count under its parent, whose token columns hold them; this row's columns are its
     /// own, so a sum over the table leaves it out. `None`: counted under itself.
@@ -743,6 +870,7 @@ impl SessionSummary {
             unpriced_models: BTreeSet::new(),
             model_usage: Vec::new(),
             codex: None,
+            agy: None,
             usage_owner: None,
             codex_usage: None,
             codex_context_window: None,
@@ -760,6 +888,19 @@ impl SessionSummary {
         s.project_key = path.unwrap_or(UNKNOWN_PROJECT).to_string();
         s.project_path = path.map(str::to_string);
         s.codex = Some(thread);
+        s
+    }
+
+    /// A fresh row for Antigravity CLI conversation `native` in the project at `project_path`
+    /// (`None`: not known), before anything else is set.
+    pub fn agy(native: &str, project_path: Option<&str>, session: AgySession) -> Self {
+        let mut s = Self::empty(native, "");
+        s.id = SessionId::agy(native);
+        s.encoded_dir = None;
+        let path = project_path.filter(|p| !p.is_empty());
+        s.project_key = path.unwrap_or(UNKNOWN_PROJECT).to_string();
+        s.project_path = path.map(str::to_string);
+        s.agy = Some(session);
         s
     }
 
@@ -793,7 +934,14 @@ impl SessionSummary {
         } else {
             Carrier::Transcript
         };
-        Locator { provider: self.id.provider(), carrier, id: &self.id, file: self.file_path.as_deref(), codex: self.codex.as_ref() }
+        Locator {
+            provider: self.id.provider(),
+            carrier,
+            id: &self.id,
+            file: self.file_path.as_deref(),
+            codex: self.codex.as_ref(),
+            agy: self.agy.as_ref(),
+        }
     }
 
     /// What `codex::conversation` reads this thread's conversation from; `None` unless its
@@ -820,6 +968,7 @@ impl SessionSummary {
         let window = match self.id.provider() {
             Provider::Claude => crate::pricing::context_window(catalog, self.context_model.as_deref()?)?,
             Provider::Codex => self.codex_context_window?,
+            Provider::Agy => return None,
         };
         Some(self.context_tokens? as f64 / window as f64)
     }

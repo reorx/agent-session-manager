@@ -118,3 +118,8 @@ pub fn ledger_path(index: &Path) -> PathBuf {
 pub fn codex_ledger_path(index: &Path) -> PathBuf {
     index.with_file_name("usage-ledger-codex.sqlite")
 }
+
+/// ASM's Antigravity CLI ledger beside the index (`agy::ledger`), shared like `ledger_path`'s.
+pub fn agy_ledger_path(index: &Path) -> PathBuf {
+    index.with_file_name("usage-ledger-agy.sqlite")
+}
