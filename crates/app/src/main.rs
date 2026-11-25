@@ -328,6 +328,7 @@ impl AppPaths {
             favorites: agent_session_core::favorites::FavoritesDir {
                 root: agent_session_core::config::favorites_dir(&default_db_path()).expect("read favorites config"),
                 trash: agent_session_core::favorites::Trash::from_env(),
+                from_env: agent_session_core::config::environment_override(),
             }
         }
     }
@@ -715,7 +716,7 @@ impl AppRoot {
                 StoreEvent::Exported { dest, result } => self.exported(&dest, result, window, cx),
                 StoreEvent::ConfirmUnfavorite { id, generation } => {
                     let message = match id.provider() {
-                        agent_session_core::model::Provider::Agy =>"Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。",
+                        agent_session_core::model::Provider::Agy => "Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。",
                         _ => "无法从 Codex 读到完整的原对话。取消收藏会把快照移到废纸篓。",
                     };
                     let request = StoreRequest::UnfavoriteConfirmed { id, generation };

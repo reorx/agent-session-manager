@@ -73,6 +73,9 @@ screenshot-resident: build ## Menu bar acceptance on a copy (needs ASM_DB and AS
 test-screenshot-resident: ## Behaviour tests for screenshot-resident.sh's verdicts (a stand-in app; no GUI, screen capture or clicks)
 	scripts/test-screenshot-resident.sh
 
+test-screenshot-agy: ## Behaviour tests for what AGY_TOUR=fav changes: only a clone of agy's root it made itself (no GUI)
+	scripts/test-screenshot-agy.sh
+
 screenshot-cost: build ## Tour the Cost tab (Opus 5.5 by context as Fable 5.2 and Sonnet 5.5, a session with other models as Haiku 5.5, sorted by In, then by Hit% from the lowest, a lost cache in ASM_AUTOPLAY_CACHE_SESSION, columns hidden) and capture up to 9 screenshots; types and clicks nothing
 	scripts/screenshot-cost.sh "$(BIN)" "$(SHOT_DIR)"
 
@@ -140,5 +143,5 @@ release-local: build-release ## The whole release chain locally into dist/releas
 clean: ## Remove this project's build artifacts only (the target dir is shared across projects)
 	cargo clean -p $(APP) -p $(CORE)
 
-.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident bin asm install-cli parity icon clean \
+.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident test-screenshot-agy bin asm install-cli parity icon clean \
 	build-release notarize-app dmg notarize appcast test-release release-local

@@ -12,7 +12,7 @@ use agent_session_core::{
     claude::paths::ClaudeDir,
     codex::CodexDir,
     favorites::{self, Trash},
-    index::{Db, Indexer, ScanReport},
+    index::{AgyState, Db, Indexer, ScanReport},
     model::{Carrier, ExportSource, Provider, Reader, ResumeBlocker, Resumable, SessionId, SessionSummary},
     search::{Matcher, fts::{self, FtsQuery, FtsRoles}, regex::{MatchRole, RegexOptions, RoleSet, ScanTarget, scan_targets}},
     session::SessionKind,
@@ -43,6 +43,72 @@ impl Home {
         Home { sb, agy, codex: None }
     }
 
+    /// agy's root inside a folder (`gate`) a test can close, so that the root cannot be reached.
+    fn gated() -> Home {
+        let sb = sandbox();
+        let agy = agy_copy("agy_conv", &sb.tmp.path().join("gate").join("agy"));
+        Home { sb, agy, codex: None }
+    }
+
+    /// What agy's ledger keeps of conversation `native`: its title, prompts and last update.
+    fn ledger(&self, db: &Db, native: &str) -> Option<(Option<String>, u32, i64)> {
+        let canonical = agent_session_core::config::canonical_root(self.agy.root()).unwrap();
+        [canonical.to_string_lossy().into_owned(), self.agy.root().to_string_lossy().into_owned()].iter()
+            .find_map(|root| db.agy_ledger_conversations(root).unwrap().get(native).map(|c| (c.title.clone(), c.user_msg_count, c.updated_at)))
+    }
+
+    /// Put agy in a state the scan cannot read it in ("degraded": its summary database is not a
+    /// database; "locked": another process holds it; "unreachable": its root cannot be reached);
+    /// what `Unreadable::undo` takes back.
+    fn unreadable(&self, case: &str) -> Unreadable {
+        match case {
+            "degraded" => {
+                let bytes = fs::read(self.agy.summary_db()).unwrap();
+                fs::write(self.agy.summary_db(), b"not a database at all, just bytes long enough to be read as a header").unwrap();
+                Unreadable::Degraded(self.agy.summary_db(), bytes)
+            }
+            "locked" => {
+                let locker = rusqlite::Connection::open(self.agy.summary_db()).unwrap();
+                let mode: String = locker.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0)).unwrap();
+                assert_eq!(mode, "delete");
+                locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                Unreadable::Locked(locker)
+            }
+            "unreachable" => {
+                let gate = self.agy.root().parent().unwrap().to_path_buf();
+                mode(&gate, 0o000);
+                Unreadable::Unreachable(gate)
+            }
+            _ => unreachable!("{case}"),
+        }
+    }
+}
+
+enum Unreadable {
+    Degraded(PathBuf, Vec<u8>),
+    Locked(rusqlite::Connection),
+    Unreachable(PathBuf),
+}
+
+impl Unreadable {
+    fn state_is(&self, state: &AgyState) -> bool {
+        match self {
+            Unreadable::Degraded(..) => matches!(state, AgyState::Degraded(_)),
+            Unreadable::Locked(_) => *state == AgyState::Locked,
+            Unreadable::Unreachable(_) => matches!(state, AgyState::Unreachable(_)),
+        }
+    }
+
+    fn undo(self) {
+        match self {
+            Unreadable::Degraded(path, bytes) => fs::write(path, bytes).unwrap(),
+            Unreadable::Locked(locker) => locker.execute_batch("COMMIT").unwrap(),
+            Unreadable::Unreachable(gate) => mode(&gate, 0o755),
+        }
+    }
+}
+
+impl Home {
     fn root(&self) -> PathBuf { self.sb.fav_root() }
 
     fn package(&self, native: &str) -> PathBuf { self.root().join("agy").join(native) }
@@ -323,6 +389,7 @@ fn a_favorite_keeps_its_copy_while_agy_writes_on() {
     assert_eq!(db.messages(&now.id).unwrap(), messages);
     assert_eq!(now.locator().resumable(), Resumable::No, "its conversation database is gone");
     assert_eq!(now.agy.as_ref().unwrap().resume_blocker, Some(ResumeBlocker::NoRecord));
+    assert!(!now.agy.as_ref().unwrap().has_conv_db, "as agy has the original now, not as it was saved");
 
     snapshot::remove(&h.root(), &now.id, &Trash::Dir(h.sb.tmp.path().join("trash"))).unwrap();
     h.scan(&mut db, &h.root());
@@ -425,6 +492,18 @@ fn a_whole_duplicate_is_kept_and_a_broken_one_stops_the_move() {
     assert!(broken.is_err());
     assert!(new.join("agy").join(rich()).join("manifest.json").is_file(), "nothing moved");
     assert!(!other.join("agy").join(rich()).exists());
+
+    // the same copy without a media file its source keeps is broken too
+    let log = h.log(&rich());
+    fs::create_dir_all(log.with_file_name("media")).unwrap();
+    fs::write(log.with_file_name("media").join("step_18_media_0.png"), PNG).unwrap();
+    let with_media = h.sb.tmp.path().join("with-media");
+    snapshot::save(&with_media, &h.agy, &row(&db, &rich())).unwrap();
+    let copy = h.sb.tmp.path().join("copy");
+    copy_tree(&with_media.join("agy").join(rich()), &copy.join("agy").join(rich()));
+    fs::remove_file(copy.join("agy").join(rich()).join("media/step_18_media_0.png")).unwrap();
+    assert!(favorites::migrate(&with_media, &copy, &h.sb.claude).is_err(), "a copy without its media");
+    assert!(with_media.join("agy").join(rich()).join("media/step_18_media_0.png").is_file());
 }
 
 /// Agy's favorites folder cannot be listed: the favorite rows and their text stay as they were
@@ -522,4 +601,190 @@ fn only_agy_conversations_are_saved_as_agy_packages() {
     assert!(snapshot::save(&h.root(), &h.agy, &claude).is_err());
     assert!(!h.root().join("agy").join(S1).exists());
     assert_eq!(claude.id.provider(), Provider::Claude);
+}
+
+// ---- agy-p2-fav r1 -----------------------------------------------------------------------------
+
+/// F1: a favorite taken out of the favorites while agy cannot be read (its summary database is no
+/// database, another process holds it, or its root cannot be reached) does not take the
+/// conversation out of the index in that scan: its row is the original's again, with the
+/// original's log when the scan can find it; once agy can be read, the row is as agy has it.
+#[test]
+fn a_favorite_taken_out_while_agy_cannot_be_read_leaves_its_original_in_the_index() {
+    for case in ["degraded", "locked", "unreachable"] {
+        let h = if case == "unreachable" { Home::gated() } else { Home::new() };
+        let native = rich();
+        let id = SessionId::agy(&native);
+        let mut db = h.index("index.sqlite", &h.root());
+        let live = row(&db, &native);
+        let messages = db.messages(&id).unwrap();
+        h.save(&db, &native).unwrap();
+        h.scan(&mut db, &h.root());
+        assert!(row(&db, &native).favorite, "{case}");
+
+        let unreadable = h.unreadable(case);
+        snapshot::remove(&h.root(), &id, &Trash::Dir(h.sb.tmp.path().join("trash"))).unwrap();
+        let report = h.scan(&mut db, &h.root()).agy.unwrap();
+        let kept = db.session(&id).unwrap();
+        let kept_messages = db.messages(&id).unwrap();
+        let state_matches = unreadable.state_is(&report.state);
+        unreadable.undo();
+        assert!(state_matches, "{case}: {:?}", report.state);
+        let kept = kept.unwrap_or_else(|| panic!("{case}: the conversation is still in the index"));
+        assert!(!kept.favorite, "{case}");
+        match case {
+            // agy's root cannot be listed: where its log is cannot be told yet
+            "unreachable" => assert_eq!(kept.locator().agy_log(), None, "{case}"),
+            _ => {
+                assert_eq!(kept.locator().agy_log(), Some(h.log(&native).as_path()), "{case}: the original's log");
+                assert_eq!(kept_messages, messages, "{case}: the original's text");
+            }
+        }
+
+        h.scan(&mut db, &h.root());
+        let back = row(&db, &native);
+        assert_eq!((back.favorite, back.locator().agy_log()), (false, Some(h.log(&native).as_path())), "{case}");
+        assert_eq!((back.title.as_deref(), back.user_msg_count), (live.title.as_deref(), live.user_msg_count), "{case}");
+        assert_eq!(db.messages(&id).unwrap(), messages, "{case}");
+        assert_eq!(text_count(&db, "parser", &id), text_count(&h.index(&format!("fresh-{case}.sqlite"), &h.root()), "parser", &id), "{case}");
+    }
+}
+
+/// Without agy's root at all, the last copy taken out leaves no row: agy has no original.
+#[test]
+fn the_last_favorite_taken_out_without_agy_leaves_no_row() {
+    let h = Home::new();
+    let native = rich();
+    let id = SessionId::agy(&native);
+    let mut db = h.index("index.sqlite", &h.root());
+    h.save(&db, &native).unwrap();
+    fs::rename(h.agy.root(), h.sb.tmp.path().join("agy-away")).unwrap();
+    let report = h.scan(&mut db, &h.root());
+    assert_eq!(report.agy.unwrap().state, AgyState::NoRoot);
+    assert!(row(&db, &native).favorite);
+    snapshot::remove(&h.root(), &id, &Trash::Dir(h.sb.tmp.path().join("trash"))).unwrap();
+    h.scan(&mut db, &h.root());
+    assert!(db.session(&id).unwrap().is_none());
+    assert!(db.messages(&id).unwrap().is_empty());
+}
+
+/// While agy cannot be read, what only the original can tell of a favorite (whether agy can resume
+/// it, its conversation database, its status) is what the index last knew, not "agy deleted it";
+/// a favorite made then is shown as one at once.
+#[test]
+fn favorites_while_agy_cannot_be_read_keep_what_agy_last_said() {
+    let facts = |s: &SessionSummary| {
+        let a = s.agy.as_ref().unwrap();
+        (s.favorite, a.resume_blocker.clone(), a.has_conv_db, a.status.clone(), a.input_history)
+    };
+    for case in ["degraded", "locked", "unreachable"] {
+        let h = if case == "unreachable" { Home::gated() } else { Home::new() };
+        let mut db = h.index("index.sqlite", &h.root());
+        h.save(&db, &plain()).unwrap();
+        h.scan(&mut db, &h.root());
+        let saved = facts(&row(&db, &plain()));
+        assert!(saved.0 && saved.1 != Some(ResumeBlocker::Deleted) && saved.2, "{case}: {saved:?}");
+        let new = (case != "unreachable").then(|| (facts(&row(&db, &rich())), h.save(&db, &rich())));
+
+        let unreadable = h.unreadable(case);
+        let report = h.scan(&mut db, &h.root()).agy.unwrap();
+        let kept = facts(&row(&db, &plain()));
+        let made = new.as_ref().map(|_| facts(&row(&db, &rich())));
+        let state_matches = unreadable.state_is(&report.state);
+        unreadable.undo();
+        assert!(state_matches, "{case}: {:?}", report.state);
+        assert_eq!(kept, saved, "{case}");
+        if let (Some((live, saving)), Some(made)) = (new, made) {
+            saving.unwrap();
+            assert_eq!(made, (true, live.1, live.2, live.3, live.4), "{case}: made a favorite while agy could not be read");
+        }
+    }
+}
+
+/// F2: agy's ledger keeps recording a favorite's original as agy has it (as Codex's does): a title
+/// agy gives it and a prompt its log gets after it was saved are in the ledger, while the favorite's
+/// row stays the saved copy; once agy cleans it up and the last copy is taken out, the row agy's
+/// ledger keeps has them. Each scan reads the original's log for it (`originals_read`).
+#[test]
+fn the_ledger_keeps_recording_a_favorites_original() {
+    let h = Home::new();
+    let native = plain();
+    let id = SessionId::agy(&native);
+    let mut db = h.index("index.sqlite", &h.root());
+    let before = h.ledger(&db, &native).unwrap();
+    h.save(&db, &native).unwrap();
+    let report = h.scan(&mut db, &h.root());
+    assert_eq!(h.ledger(&db, &native), Some(before.clone()), "saving a favorite is no new observation");
+    assert_eq!(report.agy.unwrap().originals_read, 1);
+    let saved = row(&db, &native);
+    let messages = db.messages(&id).unwrap();
+
+    append(&h.log(&native), "{\"step_index\":90,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-21T10:00:00Z\",\"content\":\"<USER_REQUEST>later words</USER_REQUEST>\"}\n");
+    let conn = rusqlite::Connection::open(h.agy.summary_db()).unwrap();
+    conn.execute("UPDATE conversation_summaries SET title = 'Renamed later', last_modified_time = '2026-11-21 10:00:00.000000+00:00' WHERE conversation_id = ?1", [&native]).unwrap();
+    drop(conn);
+    h.scan(&mut db, &h.root());
+    let (title, prompts, updated) = h.ledger(&db, &native).unwrap();
+    assert_eq!((title.as_deref(), prompts), (Some("Renamed later"), before.1 + 1));
+    assert!(updated > before.2, "{updated} > {}", before.2);
+    let favorite = row(&db, &native);
+    assert_eq!((favorite.title.clone(), favorite.user_msg_count, favorite.last_prompt.clone()), (saved.title.clone(), saved.user_msg_count, saved.last_prompt.clone()), "the favorite is its copy");
+    assert_eq!(db.messages(&id).unwrap(), messages);
+
+    h.clean_up(&native);
+    h.scan(&mut db, &h.root());
+    snapshot::remove(&h.root(), &id, &Trash::Dir(h.sb.tmp.path().join("trash"))).unwrap();
+    h.scan(&mut db, &h.root());
+    let kept = row(&db, &native);
+    assert_eq!((kept.favorite, kept.locator().carrier), (false, Carrier::History));
+    assert_eq!((kept.title.as_deref(), kept.user_msg_count), (Some("Renamed later"), before.1 + 1), "what the ledger kept of the original");
+}
+
+/// A favorites folder that cannot be listed keeps the favorites found there, by whatever name it
+/// is given; another such folder (a new favorites folder, which rebuilds the index) keeps none of
+/// them: each row is its original again.
+#[test]
+fn an_unlisted_folder_keeps_only_its_own_favorites() {
+    let h = Home::new();
+    let native = rich();
+    let mut db = h.index("index.sqlite", &h.root());
+    h.save(&db, &native).unwrap();
+    h.scan(&mut db, &h.root());
+    let alias = h.sb.tmp.path().join("alias-to-favorites");
+    std::os::unix::fs::symlink(h.root(), &alias).unwrap();
+    mode(&h.root().join("agy"), 0o000);
+    let by_alias = h.scan(&mut db, &alias);
+    mode(&h.root().join("agy"), 0o755);
+    assert!(by_alias.agy.unwrap().favorites_unread.is_some());
+    assert!(row(&db, &native).favorite, "the same folder by another name");
+
+    let other = h.sb.tmp.path().join("other-favorites");
+    fs::create_dir_all(other.join("agy")).unwrap();
+    mode(&other.join("agy"), 0o000);
+    let elsewhere = h.indexer(&other).rebuild(&mut db, &mut |_| {});
+    mode(&other.join("agy"), 0o755);
+    assert!(elsewhere.unwrap().agy.unwrap().favorites_unread.is_some());
+    let back = row(&db, &native);
+    assert!(!back.favorite, "another folder's favorite");
+    assert_eq!(back.locator().agy_log(), Some(h.log(&native).as_path()));
+}
+
+/// A rebuild that reads another agy root while the favorites folder cannot be listed keeps the
+/// favorites (their packages may well be there) and drops the previous root's other rows.
+#[test]
+fn a_rebuild_of_another_agy_root_keeps_the_favorites_it_cannot_list() {
+    let h = Home::new();
+    let mut db = h.index("index.sqlite", &h.root());
+    h.save(&db, &rich()).unwrap();
+    h.scan(&mut db, &h.root());
+    let other = Indexer::new(h.sb.claude.clone(), Some(ClaudeDir::new(h.root().join("claude"))))
+        .with_agy(AgyDir::new(h.sb.tmp.path().join("other-agy"))).with_favorite_packages(h.root());
+    mode(&h.root().join("agy"), 0o000);
+    let rebuilt = other.rebuild(&mut db, &mut |_| {});
+    mode(&h.root().join("agy"), 0o755);
+    rebuilt.unwrap();
+    assert!(row(&db, &rich()).favorite, "kept");
+    assert!(db.session(&SessionId::agy(plain())).unwrap().is_none(), "the previous root's");
+    other.scan(&mut db, &mut |_| {}).unwrap();
+    assert!(row(&db, &rich()).favorite, "listed again");
 }

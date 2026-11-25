@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AgyDir, transcript::{Line, complete_lines}};
 use crate::{
-    favorites::{Trash, copy_file, copy_verbatim, generation, path_exists, publish, trash_paths, validate_component},
+    favorites::{Trash, copy_file, copy_verbatim, generation, package_owner, path_exists, publish, trash_paths, validate_component},
     model::{Origin, Provider, SessionId, SessionSummary, SnapshotRef},
 };
 
@@ -84,7 +84,7 @@ pub fn save(root: &Path, dir: &AgyDir, row: &SessionSummary) -> Result<()> {
     let staging = root.join("agy/.staging").join(&generation);
     fs::create_dir_all(staging.parent().unwrap())?;
     fs::create_dir(&staging)?;
-    let result = stage(&staging, &log, row, generation).and_then(|()| publish(&staging, &target));
+    let result = stage(&staging, &log, row, generation).and_then(|()| publish(&staging, &target, package_owner(Provider::Agy)));
     if result.is_err() {
         fs::remove_dir_all(&staging).context("clean up failed Antigravity favorite staging")?;
     }

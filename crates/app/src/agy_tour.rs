@@ -246,8 +246,9 @@ impl AppRoot {
     /// `ASM_AGY_FAV_GATE`, a scan: the favorite's row and its Metadata, which agy can no longer
     /// resume), `fav-hit` (a regex search of `ASM_AUTOPLAY_QUERY` in every scope, the favorite
     /// opened on its first hit, then `n` to the next), `fav-confirm` (once the script has made
-    /// `<gate>-confirm`, Favorite again: the confirmation before its last copy goes to the trash,
-    /// left open; the script quits the app, so nothing is trashed). Prints
+    /// `<gate>-confirm` and the user has still been idle 25 s right before, Favorite again: the
+    /// confirmation before its last copy goes to the trash, left open; the script quits the app,
+    /// so nothing is trashed). Prints
     /// `agy-fav: <native id>` once the favorite is saved: the conversation to clean up.
     pub(crate) fn agy_favorite_autoplay(&mut self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
         let wanted = std::env::var("ASM_AUTOPLAY_SESSION").ok().filter(|v| !v.is_empty());
@@ -372,6 +373,20 @@ impl AppRoot {
             if !confirm_gate.exists() {
                 return fail("waiting for the confirmation's gate");
             }
+            // ...and checks it again right before: the user may have come back since
+            let mut idle = None;
+            for _ in 0..1800 {
+                idle = cx.background_executor().spawn(async { user_idle_seconds() }).await;
+                if idle.is_none_or(|seconds| seconds >= 25) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+            match idle {
+                None => return fail("reading the user's idle time"),
+                Some(seconds) if seconds < 25 => return fail("waiting for the user to be idle"),
+                Some(seconds) => println!("agy-fav: the user idle for {seconds} s right before the confirmation"),
+            }
             this.update_in(cx, |this, window, cx| this.favorite_session(&id, window, cx)).ok();
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             this.update(cx, |this, _| shown("fav-confirm", this)).ok();
@@ -427,4 +442,39 @@ pub(crate) fn click(window: &mut Window, position: Point<Pixels>, button: MouseB
     window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
     window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }), cx);
     window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+}
+
+/// Whole seconds since the user last touched the keyboard or mouse (`ioreg`); None when it cannot
+/// be told.
+fn user_idle_seconds() -> Option<u64> {
+    let out = std::process::Command::new("ioreg").args(["-c", "IOHIDSystem"]).output().ok()?;
+    hid_idle_seconds(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Whole seconds of the first `HIDIdleTime` (nanoseconds) in `ioreg -c IOHIDSystem`'s output.
+fn hid_idle_seconds(ioreg: &str) -> Option<u64> {
+    let value = ioreg.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim_matches(|c: char| c == '|' || c.is_whitespace()) == "\"HIDIdleTime\"").then_some(value)
+    })?;
+    value.trim().parse::<u64>().ok().map(|ns| ns / 1_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    /// `ioreg -c IOHIDSystem` gives the time since the last keyboard or mouse input in
+    /// nanoseconds: whole seconds of it, from its first `HIDIdleTime`; none without one.
+    #[test]
+    fn idle_seconds_come_from_ioregs_hid_idle_time() {
+        let out = "+-o IOHIDSystem  <class IOHIDSystem>\n    | | |   \"HIDIdleTime\" = 25999999999\n    | |   \"HIDIdleTime\" = 1\n";
+        assert_eq!(hid_idle_seconds(out), Some(25));
+        assert_eq!(hid_idle_seconds("    \"HIDIdleTime\" = 0\n"), Some(0));
+        assert_eq!(hid_idle_seconds("    \"HIDIdleTimeDelta\" = 7\n"), None);
+        assert_eq!(hid_idle_seconds("    \"HIDIdleTime\" = soon\n"), None);
+        assert_eq!(hid_idle_seconds(""), None);
+    }
 }

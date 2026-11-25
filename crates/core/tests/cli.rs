@@ -5,6 +5,8 @@ mod common;
 use assert_cmd::Command;
 use common::*;
 
+/// `asm` on the sandbox, whatever the shell's environment says: the favorites folder is the
+/// index's own (or what a test sets), and anything taken out goes to the sandbox's trash.
 fn asm(sb: &Sandbox) -> Command {
     let mut cmd = Command::cargo_bin("asm").unwrap();
     cmd.env("ASM_CLAUDE_DIR", sb.root())
@@ -14,6 +16,8 @@ fn asm(sb: &Sandbox) -> Command {
         .env("ASM_DB", sb.db_path())
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
+        .env_remove("ASM_FAVORITES_DIR")
+        .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_SESSION_ID");
     cmd
@@ -241,7 +245,8 @@ fn while_another_process_builds(sb: &Sandbox, rebuild: bool, args: &[&str]) -> s
     let (db_path, claude) = (sb.db_path(), sb.claude.clone());
     let (holding, held) = std::sync::mpsc::channel();
     let builder = std::thread::spawn(move || {
-        let favorites = agent_session_core::config::favorites_dir(&db_path).unwrap().join("claude");
+        // the folder `asm()` sees (it is run without the shell's ASM_FAVORITES_DIR)
+        let favorites = agent_session_core::config::default_favorites_dir(&db_path).join("claude");
         let indexer = Indexer::new(claude, Some(ClaudeDir::new(favorites)));
         let mut db = Db::open(&db_path).unwrap();
         let mut hold = |p: &agent_session_core::index::Progress| {
@@ -1149,6 +1154,8 @@ fn with_asm_env(mut cmd: std::process::Command, sb: &Sandbox) -> std::process::C
         .env("ASM_DB", sb.db_path())
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
+        .env_remove("ASM_FAVORITES_DIR")
+        .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_SESSION_ID");
     cmd

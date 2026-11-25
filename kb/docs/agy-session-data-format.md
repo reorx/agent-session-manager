@@ -87,7 +87,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
   - agy 根不存在：`AgyState::NoRoot`，安静跳过，不打开也不创建 `usage-ledger-agy.sqlite`。
   - agy 根无法解析（上层目录无权限）：`AgyState::Unreachable(原因)`，保留既有 agy 行与 `agy_root`，Claude 和 Codex 照常扫描。
   - 状态库或 agy 持久库被锁：读阶段被锁记 `AgyState::Locked`、既有 agy 行不动；写阶段记持久库被锁时索引照写并记 `ledger_locked = true`；两种情况 Claude 和 Codex 均照常提交。
-- **状态库降级**：`conversation_summaries.db` 缺失或损坏时记 `AgyState::Degraded(原因)`，扫描 `brain/<id>/.system_generated/logs/transcript[_full].jsonl` 补充索引里尚不存在的行（`AgySource::Transcript`），不修改也不删除既有行。
+- **状态库降级**：`conversation_summaries.db` 缺失或损坏时记 `AgyState::Degraded(原因)`，扫描 `brain/<id>/.system_generated/logs/transcript[_full].jsonl` 补充索引里尚不存在的行（`AgySource::Transcript`），不修改也不删除既有行；收藏行的原件例外，也从日志读回，这样此刻取消收藏不会把它删掉（§6.6）。
 - **侧文件暂缺**：索引或持久库已有来自 `annotations/` 的标题或来自 `history.jsonl` 的输入时，对应文件/目录暂时消失或不可读会保留既有标题/输入，不覆盖持久库标题，也不删除任何行。
 - **重建与换根**：`Db::clear_all` 保留 agy 行及所在项目，将 `agy_root` 转存为 `agy_root_before_rebuild` 并把 `agy_version` 加一；它清掉 `messages`、`session_files`、工具计数和 `agy_transcripts`，并清空 agy 行的指纹，下次读到 agy 的扫描从头读每份日志、重写每一行。下次扫描收尾时同根复用、换根清旧行。非重建扫描遇到不同 `agy_root` 报 `RootsChanged`。
 - **被清理的会话（决定 14）**：因为 `agy` 首条提示不带 `conversationId`，绝大多数会话在 `history.jsonl` 里没有可关联行。因此凡 ASM 见过（`usage-ledger-agy.sqlite` 里有、且 `source_root` 属于当前根）的会话从 `conversation_summaries.db` 消失后，都转为已删除的 `History` 行（`AgySource::Ledger`、`ResumeBlocker::Deleted`），保留持久库记下的项目、标题、首条提示与时间；`history.jsonl` 里有其后续提示时补上输入；从未见过且 `history.jsonl` 里也没有的不建行。日志还在的已删除行仍指向日志、照常读出对话和事实（复核 C8）；日志也没了才只剩持久库的事实，它的 `messages` 行随之清掉。
@@ -97,7 +97,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 `usage-ledger-agy.sqlite` 位于索引同目录（`claude::paths::agy_ledger_path`），app 与 `asm` 的索引共用，结构在 `crates/core/src/agy/ledger.sql`（`PRAGMA user_version = 1`，`AGY_LEDGER_VERSION = 1`）。
 
 - `conversations` 表主键为 `(source_root, id)`（规范化 agy 根 + 原始 ID，防止多根共用持久库时互相覆盖），存：`project_path`、`cwd`、`title`、`first_prompt`、`started_at`、`updated_at`、`model`、`git_branch`、`user_msg_count`（上次记下的 Prompts 数）、`facts`（`AgySession` JSON）、`facts_from`（`summary_db` / `transcript`）、`seen_at`。
-- 写入规则：`summary_db` 覆盖已有行，`transcript` 仅在缺失时插入，只增改不删。收藏行不写进来（它的日志事实是副本的，§6.6），库里留着收藏前最后一次读到的原件。遇到比本版本更高的 `user_version` 时不打开也不修改（`NewerAgyLedger`）；文件损坏时隔离改名为 `usage-ledger-agy.corrupt-<时间>.sqlite` 并重建。
+- 写入规则：`summary_db` 覆盖已有行，`transcript` 仅在缺失时插入，只增改不删。被收藏的会话照样记原件（这次扫描读到的原件，不是收藏包里的副本，§6.6）。遇到比本版本更高的 `user_version` 时不打开也不修改（`NewerAgyLedger`）；文件损坏时隔离改名为 `usage-ledger-agy.corrupt-<时间>.sqlite` 并重建。
 
 ## 6. 对话日志（`transcript_full.jsonl`，P2）
 
@@ -177,8 +177,10 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
   - `index::agy::prepare` 先列 `favorites/agy/`。这一步不依赖 agy 根，根不在也会列。
   - 收藏包替换同 ID 的原件行。行数据来自 manifest；日志读收藏包里的副本（`transcript_path` / `file_path` 指向它），消息行和 FTS 跟着副本增量。从原件换到副本时整份重写一次，内容相同。
   - 能不能恢复、状态、有没有会话库，取原件这次扫描时的样子；agy 读不了时取索引里的旧值。没有原件就当作 agy 删掉了（`ResumeBlocker::Deleted`）。
-  - 收藏行不写 agy 持久库，库里留着收藏前最后一次读到的原件。
+  - agy 持久库照常记原件（与 Codex 相同）：被收藏的会话，持久库记的是这次扫描读到的原件（`favorite_originals`），不是副本；行显示的仍是副本。原件的日志每次扫描整份读一遍（索引只给副本记读取位置），扫描报告 `originals_read`。降级扫描和别的行一样，只记索引里还没有的会话。agy 清理原件后，持久库留着原件最后的标题、提示数和时间。
+  - P3 读收藏的用量时从 `favorite_originals` 取：agy 还有原件时读原件的日志（同 Codex 收藏行沿用原件 rollout），没有原件时读收藏包里的副本。
   - 收藏目录列不出来时，收藏行和消息原样保留，扫描报告 `favorites_unread`。能列出来时，包没了的行回到原件，原件也没了就回到持久库里的已删除行；两样都没有就从索引删掉。
+  - agy 读不了时取消收藏，原件还在的行不会在这次扫描里被删（与 Codex 降级扫描的规则相同）：降级（状态库坏了）时从日志读回原件；被锁或根不可达时，行用索引里的那一行改回原件（不再是收藏、没有包，日志是这次找得到的 agy 日志，根不可达时为空），等 agy 读得了再按 agy 的样子更新。没有 agy 根时（`NoRoot`）没有原件，行照删。Codex 被锁和不可达时仍会删掉这样的行，已交给协调者。
 - **取消收藏**：只动选中那一行的来源，原始 ID 相同的 Claude 会话和 Codex 线程不受影响。agy 还有收藏时那份日志时直接移到废纸篓（`original_exists`：要同名文件，`transcript.jsonl` 不能顶替 `transcript_full.jsonl`）。没有那份日志时，store 发 `ConfirmUnfavorite`，确认框写 `Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。`，确认绑定 `generation`。
 - **迁移**：换收藏目录时，`favorites::migrate_with_commit` 一并移动 `agy/` 下的包；跨卷时先复制、整包发布，再撤下旧包。目标已有同 ID 的完整包就跳过；包不完整时整个迁移失败，什么都不动。旧根里名为 `agy` 的普通文件原样留下。`asm favorites-dir` 也移动 agy 的包，但输出的计数不含 agy（决定 8）。
 - **测试**：core 在 `tests/agy_favorites.rs`，跨卷实测是其中 ignored 的 `migrating_to_another_volume_moves_the_packages_whole`（设 `ASM_XVOL_DIR`），注入 EXDEV 的单元测试在 `favorites.rs`；app 在 `store.rs`、`actions.rs` 和 `keyboard_tests.rs::command_d_keeps_an_agy_favorite_readable_after_agy_cleans_it_up_and_confirms_trashing_it`。

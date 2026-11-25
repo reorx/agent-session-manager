@@ -1649,6 +1649,8 @@ fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
         .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("ASM_FAVORITES_DIR")
+        .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_SESSION_ID");
     cmd

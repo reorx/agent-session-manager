@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{CodexDir, conversation::open_history, history::{HistoryDb, ItemFilter, ThreadRead}, items::related_threads, paths::RolloutFiles};
 use crate::{
-    favorites::{Trash, copy_verbatim, generation, path_exists, publish, trash_paths, validate_component},
+    favorites::{Trash, copy_verbatim, generation, package_owner, path_exists, publish, trash_paths, validate_component},
     model::{HistoryView, Provider, RolloutForm, SessionId, SessionSummary, SnapshotRef, Unreadable},
 };
 
@@ -64,7 +64,7 @@ pub fn save(root: &Path, dir: &CodexDir, row: &SessionSummary, sessions: &[Sessi
     fs::create_dir_all(staging.parent().unwrap())?;
     fs::create_dir(&staging)?;
     let result = stage(&staging, dir, &history, row, view, sessions, generation)
-        .and_then(|()| publish(&staging, &target));
+        .and_then(|()| publish(&staging, &target, package_owner(Provider::Codex)));
     if result.is_err() {
         fs::remove_dir_all(&staging).context("clean up failed Codex favorite staging")?;
     }

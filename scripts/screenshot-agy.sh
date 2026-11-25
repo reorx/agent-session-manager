@@ -24,16 +24,18 @@
 # tall, too short to show it whole), a conversation whose log is empty, one without a log, one with only follow-up prompts in
 # agy's history.jsonl, and the status bar at the default width. Steps with nothing to show (no such
 # conversation in the copy) are skipped.
-# AGY_TOUR=fav runs the favorites tour (ASM_AGY_AUTOPLAY=fav, agy-p2-fav): an agy conversation
-# (ASM_AUTOPLAY_SESSION, else the first with a log) made a favorite, its star; then this script
-# takes the original out of ASM_AGY_DIR as agy's cleanup does (its summary row, brain folder and
-# conversation database, moved to the output directory), so ASM_AGY_DIR must be a clone made for
-# this run; after a scan, the favorite's row; a regex search of ASM_AUTOPLAY_QUERY opened on its
-# hits; the confirmation before its last copy goes to the trash (a sheet, so captured as the
-# window's region; it is left open and nothing is trashed). Needs ASM_FAVORITES_DIR and
-# ASM_TRASH_DIR outside the real ones. macOS brings the app to the front when that sheet opens:
-# the script lets the app open it only after 25 s without keyboard or mouse input, and quits the
-# app right after the capture.
+# AGY_TOUR=fav runs the favorites tour (ASM_AGY_AUTOPLAY=fav, agy-p2-fav): the app runs on a
+# clone this script makes of ASM_AGY_DIR in the output directory (which is only read, so it may be
+# a frozen copy); an agy conversation (ASM_AUTOPLAY_SESSION, else the first with a log) made a
+# favorite, its star; then the script takes the original out of its clone as agy's cleanup does
+# (its summary row, brain folder and conversation database, moved aside; agy-tour-lib.sh changes
+# no folder but the clone, test-screenshot-agy.sh); after a scan, the favorite's row and its
+# Metadata; a regex search of ASM_AUTOPLAY_QUERY opened on its hits; the confirmation before its
+# last copy goes to the trash (a sheet, so captured as the window's region; it is left open and
+# nothing is trashed). Needs ASM_FAVORITES_DIR and ASM_TRASH_DIR outside the real ones. macOS
+# brings the app to the front when that sheet opens: the script lets the app open it only after
+# 25 s without keyboard or mouse input, the app checks that again right before, and the script
+# quits the app right after the capture and says whether any input came in between.
 set -euo pipefail
 
 BIN=$1
@@ -77,7 +79,12 @@ if [ "$MODE" = fav ]; then
     echo "ASM_FAVORITES_DIR is in the real data directory: $ASM_FAVORITES_DIR" >&2; exit 2 ;;
   esac
   case "$ASM_TRASH_DIR" in "$REAL_HOME/.Trash"*) echo "ASM_TRASH_DIR is the real trash: $ASM_TRASH_DIR" >&2; exit 2 ;; esac
-  [ -f "$ASM_AGY_DIR/conversation_summaries.db" ] || { echo "ASM_AGY_DIR has no conversation_summaries.db: $ASM_AGY_DIR" >&2; exit 2; }
+  # shellcheck source=agy-tour-lib.sh
+  . "$HERE/agy-tour-lib.sh"
+  # the tour changes agy's data: only in a clone of its own, ASM_AGY_DIR is only read
+  make_agy_clone "$ASM_AGY_DIR" "$OUT" || exit 2
+  echo "agy's root for this run: $AGY_CLONE (a clone of $ASM_AGY_DIR)"
+  export ASM_AGY_DIR="$AGY_CLONE"
   export ASM_AGY_FAV_GATE="$OUT/fav-gate-$$"
 fi
 mkdir -p "$OUT"
@@ -100,23 +107,13 @@ done
 # the window's place, before any sheet: a sheet is a window of its own, which a capture by id leaves out
 read -r _ WX WY WW WH < <("$WINID" - --pid "$PID" --bounds)
 
-# AGY_TOUR=fav: take the favorite's original out of the clone as agy's cleanup does
+# AGY_TOUR=fav: take the favorite's original out of this run's clone as agy's cleanup does
 clean_up_favorite() {
   local native
   native=$(sed -n 's/^agy-fav: //p' "$OUT/app.log" | tail -1)
-  [[ "$native" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "no favorite's id in $OUT/app.log" >&2; return 1; }
-  local aside="$OUT/agy-cleaned-$$"
-  mkdir -p "$aside"
-  sqlite3 "$ASM_AGY_DIR/conversation_summaries.db" "DELETE FROM conversation_summaries WHERE conversation_id = '$native';"
-  mv "${ASM_AGY_DIR:?}/brain/${native:?}" "$aside/brain-$native"
-  if [ -f "$ASM_AGY_DIR/conversations/$native.db" ]; then mv "${ASM_AGY_DIR:?}/conversations/${native:?}.db" "$aside/"; fi
-  echo "took $native out of $ASM_AGY_DIR (kept in $aside)"
+  [ -n "$native" ] || { echo "no favorite's id in $OUT/app.log" >&2; return 1; }
+  take_out_original "$ASM_AGY_DIR" "$native" "$OUT/agy-cleaned-$$" || return 1
   : > "$ASM_AGY_FAV_GATE"
-}
-
-# seconds since the user last touched the keyboard or mouse
-idle_seconds() {
-  ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF / 1000000000); exit}'
 }
 
 # AGY_TOUR=fav: macOS brings the app to the front when the confirmation sheet opens, so let the
@@ -130,6 +127,21 @@ allow_confirmation() {
     [ "$waited" -lt 1800 ] || { echo "the user was never idle for 25 s" >&2; return 1; }
   done
   : > "$ASM_AGY_FAV_GATE-confirm"
+  CONFIRM_ALLOWED_AT=$(date +%s)
+  echo "the user idle for $(idle_seconds) s: the app may open the confirmation"
+}
+
+# AGY_TOUR=fav, once the confirmation is captured: no keyboard or mouse input since the script
+# let the app open it (the user's idle time covers all that time), or how long after it there was
+report_input_since_allowed() {
+  local idle elapsed
+  idle=$(idle_seconds)
+  elapsed=$(( $(date +%s) - CONFIRM_ALLOWED_AT ))
+  if [ "$idle" -ge "$elapsed" ]; then
+    echo "no input in the $elapsed s from letting the app open the confirmation to its capture (idle $idle s)"
+  else
+    echo "WARNING: input $idle s ago, $(( elapsed - idle )) s after the app was allowed to open the confirmation: it may have gone into the sheet"
+  fi
 }
 
 # a cold index first has to be scanned: up to 10 minutes for the first step
@@ -154,6 +166,7 @@ for step in "${STEPS[@]}"; do
   fi
   if [ "$step" = fav-confirm ]; then
     capture_rect "$WX,$WY,$WW,$WH" "$OUT/$n-$step.png"
+    report_input_since_allowed
   else
     capture_window "$WID" "$OUT/$n-$step.png"
   fi

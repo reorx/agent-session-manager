@@ -1,7 +1,7 @@
 //! Favorites actions, including confirmation before trashing the last remaining copy.
 use gpui_kit::*;
 use gpui_kit::component::WindowExt;
-use agent_session_core::{config, favorites};
+use agent_session_core::favorites;
 use crate::{AppRoot, StoreRequest};
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, gpui_kit::Action)]
@@ -20,8 +20,8 @@ impl AppRoot {
         let Some((row, actions)) = self.action_target(Some(id), cx) else { return; };
         let id = row.session_id.clone();
         if !row.is_claude() {
-            // a Codex thread's snapshot needs its history view; an agy conversation is not read
-            // yet: `actions.favorite` says why it cannot be kept
+            // a Codex thread's snapshot needs its history view, an agy conversation its log:
+            // `actions.favorite` says why one cannot be kept
             if let Err(why) = actions.favorite {
                 self.say(why, window, cx);
                 return;
@@ -47,7 +47,7 @@ impl AppRoot {
         }).detach();
     }
     pub(crate) fn change_favorites_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if config::environment_override() { window.push_notification("收藏目录由环境变量 ASM_FAVORITES_DIR 指定", cx); return; }
+        if self.favorites.from_env { window.push_notification("收藏目录由环境变量 ASM_FAVORITES_DIR 指定", cx); return; }
         let response = cx.prompt_for_paths(PathPromptOptions { directories: true, files: false, multiple: false, prompt: None });
         cx.spawn_in(window, async move |this, cx| {
             let result = response.await;
@@ -62,7 +62,7 @@ impl AppRoot {
         }).detach();
     }
     pub(crate) fn default_favorites_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if config::environment_override() { window.push_notification("收藏目录由环境变量 ASM_FAVORITES_DIR 指定", cx); return; }
+        if self.favorites.from_env { window.push_notification("收藏目录由环境变量 ASM_FAVORITES_DIR 指定", cx); return; }
         self.store.request(StoreRequest::SetFavoritesDir(None));
     }
 }

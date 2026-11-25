@@ -20,6 +20,11 @@ pub fn favorites_dir(db: &Path) -> Result<PathBuf> {
 }
 pub fn set_favorites_dir(db: &Path, dir: Option<&Path>) -> Result<()> {
     anyhow::ensure!(!environment_override(), "Favorites directory is controlled by ASM_FAVORITES_DIR");
+    write_favorites_dir(db, dir)
+}
+/// `set_favorites_dir` for a caller that has checked the override itself (the app, when it
+/// starts: `FavoritesDir::from_env`).
+pub fn write_favorites_dir(db: &Path, dir: Option<&Path>) -> Result<()> {
     let path = db.with_file_name("config.json");
     std::fs::create_dir_all(path.parent().unwrap())?;
     let temp = path.with_extension("json.tmp");

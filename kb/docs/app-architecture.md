@@ -355,7 +355,7 @@ Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存�
 
 新增会拿走焦点的界面（弹出层、对话框）时，关闭后要把焦点还给当前视图（`focus_view`）或搜索框；只在会话表里出现的界面才可以直接给表格。
 
-上表说的是窗口里的焦点（GPUI 的 `FocusHandle`，存在窗口自己身上），和应用是否在前台、窗口是否是 key window 无关。正常启动时 `main()` 激活应用、窗口成为 key window；截图导览（autoplay，除了菜单栏常驻那条）不激活应用、窗口不成为 key window，并浮在其他应用的窗口之上（`launch.rs`），窗口里的焦点照上表给出。所以导览期间用户在别的应用里按的键不会进来，导览里 `focus=table` 这类判定照常成立。例外是 `window.prompt` 的确认框：它是 NSAlert sheet，一弹出 macOS 就把应用带到前台，所以 agy 收藏导览（`AGY_TOUR=fav`）的脚本等用户闲置 25 秒才让 app 弹它，截完马上退出。环境变量要哪个导览、应用怎么起来，只在 `launch.rs` 的 `Tour::from_vars` / `Launch::for_tour` 判断一次，`main()` 和 `AppRoot::new` 共用；激活与否、浮不浮起由 `Launch::activates` / `Launch::floats` 回答，`main()` 只照做。
+上表说的是窗口里的焦点（GPUI 的 `FocusHandle`，存在窗口自己身上），和应用是否在前台、窗口是否是 key window 无关。正常启动时 `main()` 激活应用、窗口成为 key window；截图导览（autoplay，除了菜单栏常驻那条）不激活应用、窗口不成为 key window，并浮在其他应用的窗口之上（`launch.rs`），窗口里的焦点照上表给出。所以导览期间用户在别的应用里按的键不会进来，导览里 `focus=table` 这类判定照常成立。例外是 `window.prompt` 的确认框：它是 NSAlert sheet，一弹出 macOS 就把应用带到前台，所以 agy 收藏导览（`AGY_TOUR=fav`）的脚本等用户闲置 25 秒才让 app 弹它，app 弹出前自己再查一次闲置时间，截完马上退出。环境变量要哪个导览、应用怎么起来，只在 `launch.rs` 的 `Tour::from_vars` / `Launch::for_tour` 判断一次，`main()` 和 `AppRoot::new` 共用；激活与否、浮不浮起由 `Launch::activates` / `Launch::floats` 回答，`main()` 只照做。
 
 `ctrl-1` / `ctrl-2` 不绑上下文，搜索框里也能切（`⌘1`–`⌘4` 已是 Preview 模式）。单键快捷键都绑在表格的上下文（`"DataTable"`）上，搜索框里打字不受影响：`n` / `shift-n` 在命中之间跳，`[` / `]` 在卡片之间跳。`[` / `]` 只在详情面板显示、且停在 Conversation tab 时起作用（`AppRoot::step_turn`）：把下一张卡（回合或 AUTO，不含 compact 分隔线）的卡头滚到顶端，`[` 先回到当前卡的开头；到第一张或最后一张不动，不改变展开状态（`DetailState::step_turn`，`keyboard_tests.rs` 的 `brackets_*` 两个测试）。
 

@@ -77,7 +77,7 @@ fn start_at(
         agy: agy(dir.path()),
         db: db(dir.path()),
         state: dir.path().join("state.json"),
-        favorites: agent_session_core::favorites::FavoritesDir { root: dir.path().join("favorites"), trash: agent_session_core::favorites::Trash::Dir(dir.path().join("trash")) },
+        favorites: agent_session_core::favorites::FavoritesDir { root: dir.path().join("favorites"), trash: agent_session_core::favorites::Trash::Dir(dir.path().join("trash")), from_env: false },
     };
     // the store and search threads are real ones; the test scheduler must put up with their wake-ups
     cx.executor().allow_parking();
@@ -5464,6 +5464,9 @@ fn command_d_keeps_an_agy_favorite_readable_after_agy_cleans_it_up_and_confirms_
 
     press(cx, &h, "cmd-d");
     wait_for_prompt(cx);
+    let (message, detail) = cx.pending_prompt().unwrap();
+    assert_eq!(message, "这是此会话的最后一份副本");
+    assert!(detail.starts_with("Antigravity 已不再保存这段对话的日志"), "agy's reason, not Codex's: {detail}");
     cx.simulate_prompt_answer("取消");
     cx.run_until_parked();
     assert!(package.join("manifest.json").is_file(), "kept");

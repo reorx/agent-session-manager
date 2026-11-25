@@ -12,8 +12,10 @@ impl Trash {
         std::env::var_os("ASM_TRASH_DIR").map(|p| Self::Dir(p.into())).unwrap_or(Self::System)
     }
 }
+/// The favorites folder, the trash favorites go to, and whether the folder is set by
+/// `ASM_FAVORITES_DIR` (`config::environment_override` when the app starts), so not to be changed.
 #[derive(Clone, Debug)]
-pub struct FavoritesDir { pub root: PathBuf, pub trash: Trash }
+pub struct FavoritesDir { pub root: PathBuf, pub trash: Trash, pub from_env: bool }
 impl FavoritesDir { pub fn claude(&self) -> ClaudeDir { ClaudeDir::new(self.root.join("claude")) } }
 
 pub(crate) fn validate_component(s: &str) -> Result<()> {
@@ -203,7 +205,7 @@ fn rollback_migration(moved: &[(PathBuf, PathBuf, Provider)]) -> Result<()> {
 fn move_favorite(provider: Provider, from: &Path, to: &Path) -> Result<()> {
     match provider {
         Provider::Claude => move_session(from, to),
-        Provider::Codex | Provider::Agy => move_package(from, to),
+        Provider::Codex | Provider::Agy => move_package(from, to, package_owner(provider)),
     }
 }
 fn move_session(from: &Path, to: &Path) -> Result<()> {
@@ -253,9 +255,19 @@ pub(crate) fn path_exists(path: &Path) -> Result<bool> {
     }
 }
 
-/// A complete package must never replace another entry, even when two writers race.
+/// Whose packages these are, as errors name them: "Codex" (as before agy shared these helpers) or
+/// "Antigravity".
+pub(crate) fn package_owner(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Agy => "Antigravity",
+        Provider::Codex | Provider::Claude => "Codex",
+    }
+}
+
+/// A complete package must never replace another entry, even when two writers race. `owner`
+/// names whose package it is in the error (`package_owner`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn publish(from: &Path, to: &Path, owner: &str) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from_c = CString::new(from.as_os_str().as_bytes())?;
     let to_c = CString::new(to.as_os_str().as_bytes())?;
@@ -265,25 +277,26 @@ pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     let result = unsafe { libc::renameat2(libc::AT_FDCWD, from_c.as_ptr(), libc::AT_FDCWD, to_c.as_ptr(), libc::RENAME_NOREPLACE) };
     if result != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("publish favorite at {}", to.display()));
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("publish {owner} favorite at {}", to.display()));
     }
     Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn publish(from: &Path, to: &Path, _owner: &str) -> Result<()> {
     ensure!(!path_exists(to)?, "favorite destination already exists");
     Ok(fs::rename(from, to)?)
 }
 
-/// Move one published package, keeping its files byte for byte even across volumes.
-pub(crate) fn move_package(from: &Path, to: &Path) -> Result<()> {
-    move_package_with(from, to, publish)
+/// Move one published package, keeping its files byte for byte even across volumes. `owner`
+/// names whose package it is in the errors (`package_owner`).
+pub(crate) fn move_package(from: &Path, to: &Path, owner: &str) -> Result<()> {
+    move_package_with(from, to, owner, |from, to| publish(from, to, owner))
 }
 
 /// `move_package` with the rename it publishes by (a test makes it fail across "volumes").
-fn move_package_with(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
-    let parent = to.parent().context("no favorites directory")?;
+fn move_package_with(from: &Path, to: &Path, owner: &str, rename: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+    let parent = to.parent().with_context(|| format!("no {owner} favorites directory"))?;
     fs::create_dir_all(parent)?;
     match rename(from, to) {
         Ok(()) => return Ok(()),
@@ -302,7 +315,7 @@ fn move_package_with(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> Re
     // leave the old package intact and withdraw the newly published copy.
     let retired = from.with_file_name(name);
     if let Err(error) = rename(from, &retired) {
-        fs::remove_dir_all(to).context("withdraw the new package after migration failed")?;
+        fs::remove_dir_all(to).with_context(|| format!("withdraw the new {owner} package after migration failed"))?;
         return Err(error);
     }
     let _ = fs::remove_dir_all(retired);
@@ -335,7 +348,7 @@ mod tests {
             if from.starts_with(&a) != to.starts_with(&a) {
                 return Err(std::io::Error::from_raw_os_error(libc::EXDEV).into());
             }
-            publish(from, to)
+            publish(from, to, "Antigravity")
         }
     }
 
@@ -376,10 +389,51 @@ mod tests {
         let from = package(tmp.path());
         let before = files(&from);
         let to = tmp.path().join("b/agy/p1");
-        move_package_with(&from, &to, volumes(tmp.path(), None)).unwrap();
+        move_package_with(&from, &to, "Antigravity", volumes(tmp.path(), None)).unwrap();
         assert_eq!(files(&to), before);
         assert!(!from.exists());
         assert_eq!((leftovers(&tmp.path().join("a/agy")), leftovers(&tmp.path().join("b/agy"))), (vec![], vec![]));
+    }
+
+    /// A package's errors say whose package it is: Codex's read as they did before the helpers were
+    /// shared with agy (F7).
+    #[test]
+    fn a_package_error_says_whose_package_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = package(tmp.path());
+        let taken = tmp.path().join("b/agy/p1");
+        fs::create_dir_all(&taken).unwrap();
+        let error = publish(&from, &taken, package_owner(Provider::Codex)).unwrap_err();
+        assert_eq!(format!("{error}"), format!("publish Codex favorite at {}", taken.display()));
+        let error = move_package(&from, Path::new("/"), package_owner(Provider::Codex)).unwrap_err();
+        assert_eq!(format!("{error}"), "no Codex favorites directory");
+        let error = move_package(&from, Path::new("/"), package_owner(Provider::Agy)).unwrap_err();
+        assert_eq!(format!("{error}"), "no Antigravity favorites directory");
+        assert!(from.join("manifest.json").is_file());
+        // a copy published across volumes whose old package cannot be retired, and that cannot be
+        // withdrawn either (its folder is closed)
+        let to = tmp.path().join("b/agy/p2");
+        let calls = std::cell::Cell::new(0);
+        let failing = |f: &Path, t: &Path| -> Result<()> {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => Err(std::io::Error::from_raw_os_error(libc::EXDEV).into()),
+                2 => {
+                    publish(f, t, "Codex")?;
+                    mode(&tmp.path().join("b/agy"), 0o500);
+                    Ok(())
+                }
+                _ => anyhow::bail!("cannot retire"),
+            }
+        };
+        let error = move_package_with(&from, &to, "Codex", failing).unwrap_err();
+        mode(&tmp.path().join("b/agy"), 0o755);
+        assert_eq!(format!("{error}"), "withdraw the new Codex package after migration failed");
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
     /// A copy that cannot be published leaves the old package as it was and no copy; one whose old
@@ -391,7 +445,7 @@ mod tests {
             let from = package(tmp.path());
             let before = files(&from);
             let to = tmp.path().join("b/agy/p1");
-            assert!(move_package_with(&from, &to, volumes(tmp.path(), Some(fail_at))).is_err(), "{fail_at}");
+            assert!(move_package_with(&from, &to, "Antigravity", volumes(tmp.path(), Some(fail_at))).is_err(), "{fail_at}");
             assert_eq!(files(&from), before, "{fail_at}");
             assert!(!to.exists(), "{fail_at}");
             assert_eq!((leftovers(&tmp.path().join("a/agy")), leftovers(&tmp.path().join("b/agy"))), (vec![], vec![]), "{fail_at}");

@@ -585,12 +585,12 @@ impl Worker {
     }
 
     fn set_favorites_dir(&mut self, dir: Option<PathBuf>) -> Result<()> {
-        ensure!(!config::environment_override(), "由环境变量 ASM_FAVORITES_DIR 指定");
+        ensure!(!self.favorites.from_env, "由环境变量 ASM_FAVORITES_DIR 指定");
         let db_path = self.db.path().unwrap().to_path_buf();
         let new = config::canonical_root(&dir.clone().unwrap_or_else(|| config::default_favorites_dir(&db_path)))?;
         let report = favorites::migrate_with_commit(&self.favorites.root, &new, &self.claude, || self.db.transaction(|db| {
             db.set_meta("favorites_root", &config::canonical_root(&new.join("claude"))?.to_string_lossy())?;
-            config::set_favorites_dir(&db_path, dir.as_ref().map(|_| new.as_path()))
+            config::write_favorites_dir(&db_path, dir.as_ref().map(|_| new.as_path()))
         }))?;
         self.favorites.root = new.clone(); self.indexer = indexer(&self.claude, &self.codex, &self.agy, &self.favorites);
         self.scan(false, false)?;
@@ -726,7 +726,7 @@ mod tests {
         let claude = ClaudeDir::new(dir.path().join("claude"));
         write_catalog(&claude, 1_000_000, 1);
         let (tx, events) = async_channel::unbounded();
-        let favorites = FavoritesDir { root: dir.path().join("favorites"), trash: favorites::Trash::Dir(dir.path().join("trash")) };
+        let favorites = FavoritesDir { root: dir.path().join("favorites"), trash: favorites::Trash::Dir(dir.path().join("trash")), from_env: false };
         let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.path().join("codex")), AgyDir::new(dir.path().join("agy")), &dir.path().join("index.sqlite"), favorites, tx).unwrap();
         worker.scan(false, false).unwrap();
         let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
@@ -749,7 +749,7 @@ mod tests {
 
     fn spawn(claude: ClaudeDir, db: PathBuf) -> (Store, Receiver<StoreEvent>) {
         let root = db.with_file_name("favorites"); let trash = favorites::Trash::Dir(db.with_file_name("trash"));
-        Store::spawn(claude, CodexDir::new(db.with_file_name("codex")), AgyDir::new(db.with_file_name("agy")), db, FavoritesDir { root, trash })
+        Store::spawn(claude, CodexDir::new(db.with_file_name("codex")), AgyDir::new(db.with_file_name("agy")), db, FavoritesDir { root, trash, from_env: false })
     }
 
     #[test]
@@ -1582,7 +1582,7 @@ mod tests {
     /// thread: the test sends its requests through `serve` and reads every event.
     fn scanned_worker(dir: &std::path::Path) -> (Worker, ClaudeDir, Receiver<StoreEvent>) {
         let (tx, events) = async_channel::unbounded();
-        let favorites = FavoritesDir { root: dir.join("favorites"), trash: favorites::Trash::Dir(dir.join("trash")) };
+        let favorites = FavoritesDir { root: dir.join("favorites"), trash: favorites::Trash::Dir(dir.join("trash")), from_env: false };
         let claude = fixture_copy(dir);
         let mut worker = Worker::open(claude.clone(), CodexDir::new(dir.join("codex")), AgyDir::new(dir.join("agy")), &dir.join("index.sqlite"), favorites, tx).unwrap();
         worker.serve(StoreRequest::Scan { quiet: false });

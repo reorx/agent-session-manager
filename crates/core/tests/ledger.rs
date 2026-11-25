@@ -674,6 +674,8 @@ fn asm_stats_in(cwd: &std::path::Path, sb: &Sandbox, db: &std::path::Path) -> st
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
         .env_remove("ASM_DB")
+        .env_remove("ASM_FAVORITES_DIR")
+        .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .output()
