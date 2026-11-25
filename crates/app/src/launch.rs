@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use gpui_kit::{Bounds, Pixels, TitlebarOptions, Window, WindowBounds, WindowOptions};
 use objc2_app_kit::NSFloatingWindowLevel;
 
-/// The scripted tour the environment asks for; `AppRoot::new` starts it.
+/// The scripted tour the environment asks for; `AppRoot::new` starts it (`AppRoot::start_tour`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Tour {
     /// `ASM_FAVORITES_AUTOPLAY` (favorites.rs)
@@ -91,6 +91,17 @@ impl Launch {
         }
     }
 
+    /// Whether `main()` activates the app: only when it comes to the front.
+    pub(crate) fn activates(self) -> bool {
+        self == Launch::Front
+    }
+
+    /// Whether `main()` floats the window above the other apps' (`float_window`): only in the
+    /// background. A normal launch keeps the window at the normal level.
+    pub(crate) fn floats(self) -> bool {
+        self == Launch::Background
+    }
+
     /// The main window: centered at `bounds`, key only when the app comes to the front.
     pub(crate) fn window_options(self, bounds: Bounds<Pixels>) -> WindowOptions {
         WindowOptions {
@@ -142,6 +153,8 @@ mod tests {
             assert_eq!(tour(vars), None, "{vars:?}");
             let launch = Launch::for_tour(tour(vars).as_ref());
             assert_eq!(launch, Launch::Front);
+            assert!(launch.activates(), "the app comes to the front");
+            assert!(!launch.floats(), "the window stays at the normal level");
             let options = launch.window_options(bounds());
             assert!(options.focus, "the window takes the keys");
             assert!(options.show);
@@ -168,6 +181,8 @@ mod tests {
             assert_eq!(tour(vars), Some(expected.clone()), "{vars:?}");
             let launch = Launch::for_tour(Some(&expected));
             assert_eq!(launch, Launch::Background, "{expected:?}");
+            assert!(!launch.activates(), "{expected:?}: the app must not come to the front");
+            assert!(launch.floats(), "{expected:?}: the window floats, not to be covered while captured");
             let options = launch.window_options(bounds());
             assert!(!options.focus, "{expected:?}: the window must not take the keys");
             assert!(options.show, "{expected:?}: the window is shown, to be captured by id");
@@ -178,17 +193,35 @@ mod tests {
     fn the_menu_bar_tour_comes_to_the_front() {
         let resident = tour(&[("ASM_RESIDENT_AUTOPLAY", "/tmp/gate")]);
         assert_eq!(resident, Some(Tour::Resident("/tmp/gate".into())));
-        assert_eq!(Launch::for_tour(resident.as_ref()), Launch::Front);
-        assert!(Launch::for_tour(resident.as_ref()).window_options(bounds()).focus);
+        let launch = Launch::for_tour(resident.as_ref());
+        assert_eq!(launch, Launch::Front);
+        assert!(launch.activates());
+        assert!(!launch.floats());
+        assert!(launch.window_options(bounds()).focus);
     }
 
     #[test]
     fn the_first_tour_asked_for_wins_in_the_old_order() {
-        assert_eq!(tour(&[("ASM_SPIKE_AUTOPLAY", "1"), ("ASM_FAVORITES_AUTOPLAY", "1")]), Some(Tour::Favorites));
-        assert_eq!(tour(&[("ASM_AGY_AUTOPLAY", "read"), ("ASM_CODEX_AUTOPLAY", "1")]), Some(Tour::Codex));
+        // the order of the if chain `AppRoot::new` had before launch.rs; every pair, either way
+        // round (the variables are a map, so which one is listed first does not matter)
+        let order = [
+            ("ASM_FAVORITES_AUTOPLAY", "1", Tour::Favorites),
+            ("ASM_SPIKE_AUTOPLAY", "1", Tour::Spike),
+            ("ASM_SEARCH_AUTOPLAY", "1", Tour::Search),
+            ("ASM_DETAIL_AUTOPLAY", "1", Tour::Detail),
+            ("ASM_COST_AUTOPLAY", "1", Tour::Cost),
+            ("ASM_CODEX_AUTOPLAY", "1", Tour::Codex),
+            ("ASM_AGY_AUTOPLAY", "read", Tour::AgyRead),
+            ("ASM_USAGE_AUTOPLAY", "/u", Tour::Usage("/u".into())),
+            ("ASM_RESIDENT_AUTOPLAY", "/r", Tour::Resident("/r".into())),
+            ("ASM_USAGE_VIEW_AUTOPLAY", "/v", Tour::UsageView("/v".into())),
+        ];
+        for (i, (first, first_value, wins)) in order.iter().enumerate() {
+            for (later, later_value, _) in &order[i + 1..] {
+                assert_eq!(tour(&[(later, later_value), (first, first_value)]), Some(wins.clone()), "{first} with {later}");
+            }
+        }
         assert_eq!(tour(&[("ASM_USAGE_VIEW_AUTOPLAY", "/v"), ("ASM_AGY_AUTOPLAY", "1")]), Some(Tour::Agy));
-        assert_eq!(tour(&[("ASM_RESIDENT_AUTOPLAY", "/r"), ("ASM_USAGE_AUTOPLAY", "/u")]), Some(Tour::Usage("/u".into())));
-        assert_eq!(tour(&[("ASM_USAGE_VIEW_AUTOPLAY", "/v"), ("ASM_RESIDENT_AUTOPLAY", "/r")]), Some(Tour::Resident("/r".into())));
         // an empty gate is skipped for the next one
         assert_eq!(tour(&[("ASM_USAGE_AUTOPLAY", ""), ("ASM_USAGE_VIEW_AUTOPLAY", "/v")]), Some(Tour::UsageView("/v".into())));
         // a tour without a gate still runs in the background when another one asks for the front

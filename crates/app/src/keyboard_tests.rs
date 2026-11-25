@@ -5011,6 +5011,21 @@ fn the_labels_trigger_s_recorded_bounds_are_where_a_click_opens_its_menu(cx: &mu
     assert_eq!(focus(cx, &h), (false, false), "the menu took focus");
 }
 
+/// `ASM_AGY_AUTOPLAY=read` and any other value are one variable for two tours (launch.rs), and
+/// each starts its own script: the reading tour records where the Labels trigger is drawn, the
+/// menu tour where the rows are, before either script runs. The scripts are dropped unstarted.
+#[gpui_kit::test]
+fn each_agy_tour_starts_its_own_script(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    let app = h.app.clone();
+    let recorded = |cx: &mut TestAppContext| h.app.read_with(cx, |app, cx| (app.labels_bounds.is_some(), app.table.read(cx).delegate().row_bounds.is_some()));
+    assert_eq!(recorded(cx), (false, false), "no tour without the variable");
+    in_window(cx, &h, |window, cx| drop(app.update(cx, |app, cx| app.start_tour(crate::launch::Tour::AgyRead, window, cx))));
+    assert_eq!(recorded(cx), (true, false), "the reading tour (agy_read_autoplay)");
+    in_window(cx, &h, |window, cx| drop(app.update(cx, |app, cx| app.start_tour(crate::launch::Tour::Agy, window, cx))));
+    assert_eq!(recorded(cx), (true, true), "then the menu tour (agy_autoplay)");
+}
+
 // ---- agy conversations in the detail panel (agy-p2-app) ----------------------------------------
 
 /// gen_fixtures.py, agy_conv_main: `aid(n)`. 0x31 the rich log, 0x34 an empty log, 0x36 only in

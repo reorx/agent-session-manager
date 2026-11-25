@@ -609,20 +609,25 @@ impl AppRoot {
         this.focus_view(window, cx);
         this.sync_resident(cx);
         // `main()` read the same variables to decide whether the app came to the front (launch.rs)
-        this._autoplay = Tour::from_env().map(|tour| match tour {
-            Tour::Favorites => this.favorites_autoplay(window, cx),
-            Tour::Spike => this.autoplay(window, cx),
-            Tour::Search => this.search_autoplay(window, cx),
-            Tour::Detail => this.detail_autoplay(window, cx),
-            Tour::Cost => this.cost_autoplay(window, cx),
-            Tour::Codex => this.codex_autoplay(window, cx),
-            Tour::AgyRead => this.agy_read_autoplay(window, cx),
-            Tour::Agy => this.agy_autoplay(window, cx),
-            Tour::Usage(gate) => this.usage_autoplay(gate, window, cx),
-            Tour::Resident(gate) => this.resident_autoplay(gate, window, cx),
-            Tour::UsageView(gate) => this.usage_view_autoplay(gate, window, cx),
-        });
+        this._autoplay = Tour::from_env().map(|tour| this.start_tour(tour, window, cx));
         this
+    }
+
+    /// The script of a tour; it runs while the returned task is kept.
+    fn start_tour(&mut self, tour: Tour, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        match tour {
+            Tour::Favorites => self.favorites_autoplay(window, cx),
+            Tour::Spike => self.autoplay(window, cx),
+            Tour::Search => self.search_autoplay(window, cx),
+            Tour::Detail => self.detail_autoplay(window, cx),
+            Tour::Cost => self.cost_autoplay(window, cx),
+            Tour::Codex => self.codex_autoplay(window, cx),
+            Tour::AgyRead => self.agy_read_autoplay(window, cx),
+            Tour::Agy => self.agy_autoplay(window, cx),
+            Tour::Usage(gate) => self.usage_autoplay(gate, window, cx),
+            Tour::Resident(gate) => self.resident_autoplay(gate, window, cx),
+            Tour::UsageView(gate) => self.usage_view_autoplay(gate, window, cx),
+        }
     }
 
     /// Apply a batch of store events with a single table recompute.
@@ -2199,7 +2204,7 @@ fn main() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         style::install_theme(cx);
-        if launch == Launch::Front {
+        if launch.activates() {
             cx.activate(true);
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -2243,7 +2248,7 @@ fn main() {
         let options = launch.window_options(Bounds::centered(None, size(px(WINDOW_W), px(WINDOW_H)), cx));
         cx.spawn(async move |cx| {
             cx.open_window(options, |window, cx| {
-                if launch == Launch::Background {
+                if launch.floats() {
                     launch::float_window(window);
                 }
                 let view = cx.new(|cx| {
