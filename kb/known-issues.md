@@ -93,6 +93,12 @@
 - core 的 `ToolResult` 只记文字输出，工具结果里的图片 block 被丢掉。Read 一张图片的步骤结果摘要是空的，展开后只有 input、没有 output，看不出读没读成功、图多大。`5f6eea99` 的 112 次工具调用里有 79 次是这样。
 - 处理方向：core 解析工具结果时像 prompt 附件一样记下图片（`ToolResult` 加 attachments），app 在结果摘要和 output 里显示 `image · 230 KB`。
 
+## 启动：热启动上屏约 540 ms（混合两源约 720 ms），超过 300 ms 的目标
+
+- 记录：2026-11-25（Codex 接入 P4 验收 C3；`kb/sessions/2026-11-25-cdx-p4-verify.md`「二、C3 性能」，数据在 `tmp/2026-11-23-codex-integration/cdx-p4-verify/c3/results/`）
+- release、同一冻结数据、热页缓存，app 日志的 `on screen`：Claude-only 在 Codex 接入前的 `3a243a9` 就是 540 ms（534–564），P4 之后 546 ms；Codex-only 158 ms；两源混合 718 ms（692–766）。时间几乎都在读索引（index read 486 / 493 / 656 ms），随会话行数增长（混合 4765 行对 Claude-only 3686 行）。不是 Codex 接入引入的回退，但 `kb/docs/product-prd.md` 的热启动 <300 ms 一直没达到。
+- 处理方向（推测，未验证）：先按行数拆开 index read 的耗时（SQL 本身、`row_to_session`、`SessionRow::from_summary`）；可能的做法是先读出首屏可见的行和排序列，其余行后台补齐。
+
 ## 详情：记录文件不在页缓存里时，打开 70MB 的 session 首帧约 150–160ms，偶发超过 200ms
 
 - 记录：2026-10-27（M4a 验收；`kb/sessions/2026-10-27-asm-m4a-accept.md`"实测数字"，数据在 `tmp/2026-10-27-m4a-turn-cards/accept/timing/cold-*.log`）
