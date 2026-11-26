@@ -174,6 +174,33 @@ impl AgyLedger {
         Ok(())
     }
 
+    /// What an existing ledger at `path` has for `source_root`, for a reader that must not change
+    /// ASM's files (`asm transcript`): a query-only connection that never creates, migrates or
+    /// repairs it. `None` without a ledger, or with one this build does not use: a newer one (left
+    /// alone, as `Db` leaves it) or a damaged one (the next scan sets it aside and starts empty).
+    /// Read-write underneath for the reason `Db::open_read_only` gives.
+    pub fn read_existing(path: &Path, source_root: &str) -> Result<Option<HashMap<String, LedgerConversation>>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        match Self::query_existing(path, source_root) {
+            Err(e) if crate::ledger::corrupt(&e) => Ok(None),
+            result => result,
+        }
+    }
+
+    fn query_existing(path: &Path, source_root: &str) -> Result<Option<HashMap<String, LedgerConversation>>> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 || version > AGY_LEDGER_VERSION {
+            return Ok(None);
+        }
+        Ok(Some(AgyLedger { conn }.conversations_for_root(source_root)?))
+    }
+
     /// Every conversation the ledger has for `source_root`, by native id.
     pub fn conversations_for_root(&self, source_root: &str) -> Result<HashMap<String, LedgerConversation>> {
         let mut stmt = self.conn.prepare(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE source_root = ?1"))?;
@@ -584,5 +611,45 @@ mod tests {
         let ledger = AgyLedger::open(&path).unwrap();
         assert!(ledger.conversations_for_root("/agy").unwrap().is_empty());
         assert!(std::fs::read_dir(tmp.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt-")));
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn read_existing_reads_a_root_s_rows_and_never_creates_migrates_or_repairs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("usage-ledger-agy.sqlite");
+        // none: nothing is created
+        assert_eq!(AgyLedger::read_existing(&path, "/agy").unwrap(), None);
+        assert!(names(tmp.path()).is_empty());
+
+        let ledger = AgyLedger::open(&path).unwrap();
+        assert!(ledger.write(&[conv("/agy", "a", "kept", AgySource::SummaryDb), conv("/other", "b", "elsewhere", AgySource::SummaryDb)], 0).unwrap());
+        drop(ledger);
+        let rows = AgyLedger::read_existing(&path, "/agy").unwrap().unwrap();
+        assert_eq!(rows.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(rows["a"], conv("/agy", "a", "kept", AgySource::SummaryDb));
+        assert_eq!(AgyLedger::read_existing(&path, "/missing").unwrap(), Some(HashMap::new()));
+
+        // a newer ledger is left as it is
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", AGY_LEDGER_VERSION + 1).unwrap();
+        drop(conn);
+        assert_eq!(AgyLedger::read_existing(&path, "/agy").unwrap(), None);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), AGY_LEDGER_VERSION + 1);
+        drop(conn);
+
+        // a damaged one is not set aside: the next scan does that
+        let damaged = tmp.path().join("damaged.sqlite");
+        std::fs::write(&damaged, b"not a sqlite file").unwrap();
+        let before = names(tmp.path());
+        assert_eq!(AgyLedger::read_existing(&damaged, "/agy").unwrap(), None);
+        assert_eq!(names(tmp.path()), before);
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"not a sqlite file");
     }
 }

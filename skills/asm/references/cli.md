@@ -938,13 +938,15 @@ record file, a plain or zstd-compressed Codex rollout, a Codex favorite package
 manifest, or packaged log). A Codex rollout supplies its thread ID from its first record; an agy
 log under `brain/<id>/.system_generated/logs/` takes its conversation ID from the path, else the
 file stem. Codex text comes from the configured history database or a saved snapshot; agy text
-comes from the log or a saved snapshot. An exact saved favorite ID takes precedence over the live
-copy. If a session's history or log cannot be read (or an agy conversation has no log or only
-follow-up prompts in `history.jsonl`), the command exits 1 and reports why. The command needs no
-ASM index, including for prefix resolution.
+comes from the log or a saved snapshot. A saved favorite takes precedence over its live copy,
+whether the ID is exact or a prefix. If a session's history or log cannot be read (or an agy
+conversation has no log, only follow-up prompts in `history.jsonl`, or was deleted by agy), the
+command exits 1 and reports why. The command needs no ASM index, including for prefix resolution;
+it reads the agy ledger beside the index when one exists, and never creates or changes it.
 The default treats an existing file without a Codex header, agy log content/path, or package manifest
 as a Claude transcript. Source-aware ID lookup includes identities that only
-have input history (Claude, Codex and agy). If the selected session has no exportable record, export
+have input history (Claude, Codex and agy), and agy conversations that agy deleted but the agy
+ledger still keeps, also when agy's data directory is gone (the same identities `session` sees). If the selected session has no exportable record, export
 exits 1 with that reason. Default Claude-only ID lookup keeps its legacy diagnostics.
 
 For a Codex or agy search hit with `turn: null`, use `--grep` without `--turns`

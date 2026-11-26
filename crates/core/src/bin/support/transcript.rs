@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use agent_session_core::agy::{conversation as agy_conv, snapshot as agy_snapshot, transcript as agy_transcript};
-use agent_session_core::claude::paths::{ClaudeDir, expand_user};
+use agent_session_core::claude::paths::{ClaudeDir, agy_ledger_path, expand_user};
 use agent_session_core::codex::{conversation, rollout::transcript_header, snapshot};
 use agent_session_core::index::{agy_transcript_candidates, codex_transcript_candidates};
 use agent_session_core::model::{HistoryView, Provider, Reader, SessionSummary, TranscriptExport, Unreadable};
@@ -129,7 +129,7 @@ impl App {
             (false, Vec::new())
         };
         let (has_agy, agy_rows) = if provider.is_none_or(|p| p == Provider::Agy) {
-            agy_transcript_candidates(&self.agy, favorites, input)?
+            agy_transcript_candidates(&self.agy, favorites, &agy_ledger_path(&self.db_path), input)?
         } else {
             (false, Vec::new())
         };

@@ -41,7 +41,7 @@ use super::agy_usage::{self, AgyUsageScan, LedgerPlan, UsageInput};
 use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, root_key};
 use crate::agy::{AgyDir, snapshot};
-use crate::agy::ledger::LedgerConversation;
+use crate::agy::ledger::{AgyLedger, LedgerConversation};
 use crate::agy::side::{Prompt, read_annotations, read_history};
 use crate::agy::store::{self, SummaryRead, SummaryRow};
 use crate::model::{
@@ -512,11 +512,13 @@ fn agy_version(db: &Db) -> Result<i64> {
     Ok(db.meta(AGY_VERSION)?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
-/// Resolve a native agy conversation ID or prefix using the agy data directory and published
-/// favorites, without opening or creating an ASM index or ledger. Also reports whether any agy
-/// identity exists (even off-prefix) so `asm transcript` keeps Claude-only diagnostics when no
-/// agy data exists.
-pub fn agy_transcript_candidates(dir: &AgyDir, favorites: &Path, prefix: &str) -> Result<(bool, Vec<SessionSummary>)> {
+/// Resolve a native agy conversation ID or prefix using the agy data directory, published
+/// favorites and what an existing agy ledger at `ledger` keeps of this root's conversations
+/// (decision 14: one agy deleted stays a History row, also with agy's root gone), without an ASM
+/// index and without creating or changing the ledger (`AgyLedger::read_existing`). Also reports
+/// whether any agy identity exists (even off-prefix) so `asm transcript` keeps Claude-only
+/// diagnostics when no agy data exists.
+pub fn agy_transcript_candidates(dir: &AgyDir, favorites: &Path, ledger: &Path, prefix: &str) -> Result<(bool, Vec<SessionSummary>)> {
     let mut matches: HashMap<String, SessionSummary> = HashMap::new();
     let snapshots = snapshot::discover_legacy_compatible(favorites)?;
     let has_snapshots = !snapshots.is_empty();
@@ -540,22 +542,24 @@ pub fn agy_transcript_candidates(dir: &AgyDir, favorites: &Path, prefix: &str) -
     if matches.contains_key(prefix) {
         return Ok((true, matches.into_values().collect()));
     }
-    if !dir.root().is_dir() {
-        return Ok((has_snapshots, matches.into_values().collect()));
-    }
+    // the same root string a scan records the ledger's rows under (`Indexer::roots`)
+    let seen = match crate::config::canonical_root(dir.root()) {
+        Ok(root) => AgyLedger::read_existing(ledger, &root.to_string_lossy())?.unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    };
+    // with agy's root gone each of these reads finds nothing
     let summary = read_summary_db(&dir.summary_db()).ok();
     let brain: HashMap<String, PathBuf> = dir.brain_transcripts().into_iter().collect();
     let prompts = read_history(&dir.history_file()).ok().flatten();
     let annotations = read_annotations(&dir.annotations_dir()).ok().flatten();
     let empty_stored = HashMap::new();
-    let empty_ledger = HashMap::new();
     let inputs = Inputs {
         dir,
         prompts,
         annotations,
         known: HashMap::new(),
         stored: &empty_stored,
-        ledger: &empty_ledger,
+        ledger: &seen,
     };
     let by_summary: HashMap<&str, &SummaryRow> = summary
         .as_ref()
@@ -568,6 +572,7 @@ pub fn agy_transcript_candidates(dir: &AgyDir, favorites: &Path, prefix: &str) -
         .copied()
         .chain(brain.keys().map(String::as_str))
         .chain(inputs.prompts.iter().flat_map(|p| p.keys().map(String::as_str)))
+        .chain(seen.keys().map(String::as_str))
         .peekable();
     let has_agy = has_snapshots || known_ids.peek().is_some();
     let ids: BTreeSet<&str> = known_ids.filter(|id| id.starts_with(prefix)).collect();
@@ -581,7 +586,7 @@ pub fn agy_transcript_candidates(dir: &AgyDir, favorites: &Path, prefix: &str) -
         } else if let Some(path) = brain.get(id) {
             transcript_row(id, path.clone(), &inputs)
         } else {
-            deleted_row(id, inputs.prompt_facts(id), None, dir.locate_transcript(id))
+            deleted_row(id, inputs.prompt_facts(id), seen.get(id), dir.locate_transcript(id))
         };
         matches.insert(id.to_string(), row);
     }

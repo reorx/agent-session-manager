@@ -165,6 +165,38 @@ fn three_source_search_filters_by_provider_and_scans_agy_tools_and_regex() {
     assert_eq!(cli_text_total, agy_conv::hit_places(&conv_text).0.len());
 }
 
+/// A `SYSTEM_MESSAGE` agy adds in the middle of a turn (c_rich turn 1: "Reminder: keep edits
+/// small.") is `other`, never `reply`, in the index (FTS) and in both scan paths (`--regex`, and
+/// any search with a tool kind), each kind asked alone.
+#[test]
+fn a_mid_turn_system_message_is_other_not_reply_in_the_index_and_the_scan() {
+    let f = Three::new("agy_conv");
+    let search = |term: &str, regex: bool, kinds: &str| {
+        let mut args = vec!["search", term, "--in", kinds, "--provider", "agy", "-d", "0", "-n", "0", "--json"];
+        if regex {
+            args.push("--regex");
+        }
+        json_out(f.run(&args), 0)
+    };
+    for (path, term, regex, extra) in [
+        ("index", "keep edits small", false, ""),
+        ("regex scan", "keep edits smal+", true, ""),
+        ("tool-kind scan", "keep edits small", false, ",tool-input"),
+    ] {
+        let other = search(term, regex, &format!("other{extra}"));
+        assert_eq!(identities(&other["results"]), [("agy", c_rich().as_str())], "{path}: {other}");
+        let hit = &other["results"][0];
+        assert_eq!(hit["hits"]["total"], 1, "{path}: {hit}");
+        assert_eq!(hit["snippets"][0]["kind"], "other", "{path}: {hit}");
+        assert_eq!(hit["snippets"][0]["turn"], 1, "{path}: {hit}");
+        if path != "index" {
+            assert!(other["meta"]["scan"]["agy_files"].as_u64().unwrap() > 0, "{path} must scan: {other}");
+        }
+        let reply = search(term, regex, &format!("reply{extra}"));
+        assert_eq!(reply["meta"]["total"], 0, "{path}: a system message is not a reply: {reply}");
+    }
+}
+
 #[test]
 fn three_source_projects_merge_real_paths_and_count_agy() {
     let f = Three::new("agy_conv");
@@ -509,6 +541,7 @@ fn agy_transcript_direct_paths_snapshots_reading_options_and_gui_parity() {
     let (by_id_snap, _) = checked(f.run(&["transcript", "--provider", "agy", &c_rich()]), 0);
     assert_eq!(by_id_snap, gui_export.text);
     assert!(!f.sb.db_path().exists(), "transcript must never create ASM index");
+    assert!(!f.sb.db_path().with_file_name("usage-ledger-agy.sqlite").exists(), "nor an agy ledger");
 
     // 8. Legacy plain file named `agy` in favorites root does not break Claude-only transcript lookup (F3 parity).
     let legacy_fav = f.sb.tmp.path().join("legacy-fav");
@@ -524,6 +557,105 @@ fn agy_transcript_direct_paths_snapshots_reading_options_and_gui_parity() {
         0,
     );
     assert!(legacy_out.contains(S1), "{legacy_out}");
+}
+
+/// After a favorite is saved its original goes on: an ID or a prefix reads the favorite's
+/// snapshot (what the app's favorite row shows), the original's own path reads the original.
+#[test]
+fn a_favorite_snapshot_wins_over_its_changed_original_for_ids_and_prefixes() {
+    let f = Three::new("agy_conv");
+    let setup_db_path = f.sb.tmp.path().join("setup/index.sqlite");
+    let mut setup_db = Db::open(&setup_db_path).unwrap();
+    Indexer::new(f.sb.claude.clone(), None).with_agy(f.agy.clone()).scan(&mut setup_db, &mut |_| {}).unwrap();
+    let row = setup_db.session(&SessionId::agy(c_rich())).unwrap().unwrap();
+    drop(setup_db);
+    agy_snapshot::save(&f.sb.fav_root(), &f.agy, &row).unwrap();
+    let log = f.agy_log(&c_rich());
+    let saved = agy_conv::read_transcript(&log, &c_rich()).unwrap().text;
+    append(&log, concat!(
+        r#"{"step_index":40,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-20T10:01:00Z","content":"Only the original has this turn"}"#,
+        "\n",
+        r#"{"step_index":41,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T10:01:01Z","model":"gemini-3-flash","content":"Added after the favorite."}"#,
+        "\n",
+    ));
+    let original = agy_conv::read_transcript(&log, &c_rich()).unwrap().text;
+    assert!(original.contains("Only the original has this turn") && !saved.contains("Only the original has this turn"));
+
+    let id = c_rich();
+    for query in [id.as_str(), &id[..8]] {
+        for provider in [&[][..], &["--provider", "agy"][..]] {
+            let (text, _) = checked(f.asm().args(["transcript", query]).args(provider).output().unwrap(), 0);
+            assert_eq!(text, saved, "{query} {provider:?} must read the favorite's snapshot");
+        }
+        let (outline, _) = checked(f.run(&["transcript", query, "--outline"]), 0);
+        assert!(outline.contains("4 turns") && !outline.contains("Only the original"), "{query}: {outline}");
+    }
+    let (by_path, _) = checked(f.run(&["transcript", log.to_str().unwrap()]), 0);
+    assert_eq!(by_path, original);
+}
+
+/// Decision 14 keeps a conversation agy deleted as a History row from ASM's agy ledger alone.
+/// `transcript` must see that identity too, also with agy's root gone: a Claude session with the
+/// same ID or prefix is ambiguous as in `session`, and `--provider agy` says why it cannot be read.
+#[test]
+fn deleted_agy_rows_only_the_ledger_keeps_take_part_in_transcript_ids_and_prefixes() {
+    let f = Three::new("agy_conv");
+    let gone = c_gone();
+    // A scan records c_gone in the agy ledger; then agy deletes it everywhere (history.jsonl never
+    // had a follow-up prompt for it), and the next scan keeps it from the ledger alone.
+    json_out(f.run(&["session", &gone, "--provider", "agy", "--json"]), 0);
+    let conn = rusqlite::Connection::open(f.agy.summary_db()).unwrap();
+    conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [&gone]).unwrap();
+    drop(conn);
+    fs::remove_dir_all(f.agy.brain_session_dir(&gone)).unwrap();
+    fs::remove_file(f.agy.root().join("conversations").join(format!("{gone}.db"))).unwrap();
+    assert!(!fs::read_to_string(f.agy.root().join("history.jsonl")).unwrap().contains(&gone));
+    let card = json_out(f.run(&["session", &gone, "--provider", "agy", "--json"]), 0);
+    assert_eq!(card["session"]["kind"], "history", "{card}");
+    f.claude(&gone, "/Users/me/Code/collide", "claude side of the collision");
+    json_out(f.run(&["session", &gone, "--provider", "claude", "--json"]), 0);
+
+    // `transcript` reads that ledger beside ASM_DB without an index, and creates neither.
+    let fresh = f.sb.tmp.path().join("ledger-only");
+    fs::create_dir_all(&fresh).unwrap();
+    for suffix in ["", "-wal"] {
+        let from = f.sb.db_path().with_file_name(format!("usage-ledger-agy.sqlite{suffix}"));
+        if from.exists() {
+            fs::copy(&from, fresh.join(format!("usage-ledger-agy.sqlite{suffix}"))).unwrap();
+        }
+    }
+    let fresh_db = fresh.join("index.sqlite");
+    let transcript = |args: &[&str]| f.asm().env("ASM_DB", &fresh_db).arg("transcript").args(args).output().unwrap();
+    let prefix = &gone[..8];
+    for root_gone in [false, true] {
+        if root_gone {
+            fs::rename(f.agy.root(), f.sb.tmp.path().join("agy-moved")).unwrap();
+        }
+        for query in [gone.as_str(), prefix] {
+            let (_, session_err) = checked(f.run(&["session", query, "--no-scan"]), 1);
+            let out_file = f.sb.tmp.path().join(format!("collide-{root_gone}-{query}.txt"));
+            let (stdout, err) = checked(transcript(&[query, "-o", out_file.to_str().unwrap()]), 1);
+            assert!(stdout.is_empty() && !out_file.exists(), "root_gone={root_gone} {query}");
+            assert!(err.contains(&format!("  claude  {gone}  ")) && err.contains(&format!("  agy  {gone}  ")), "{err}");
+            // the same candidates as `session`; transcript's Claude rows do not read the prompt
+            // (`claude_transcript_candidates`, since Codex P4), so their title is left out
+            let comparable = |text: &str| -> Vec<String> {
+                text.lines().map(|l| match l.strip_prefix("  claude  ") {
+                    Some(rest) => rest.splitn(3, "  ").take(2).collect::<Vec<_>>().join("  "),
+                    None => l.to_string(),
+                }).collect()
+            };
+            assert_eq!(comparable(&err), comparable(&session_err), "root_gone={root_gone} {query}");
+
+            let (stdout, err) = checked(transcript(&[query, "--provider", "agy", "-o", out_file.to_str().unwrap()]), 1);
+            assert!(stdout.is_empty() && !out_file.exists());
+            assert!(err.contains("Antigravity deleted this conversation; its log is gone"), "root_gone={root_gone} {query}: {err}");
+
+            let (text, _) = checked(transcript(&[query, "--provider", "claude"]), 0);
+            assert!(text.contains("claude side of the collision"), "{text}");
+        }
+    }
+    assert!(!fresh_db.exists(), "transcript must not create an ASM index");
 }
 
 #[test]
