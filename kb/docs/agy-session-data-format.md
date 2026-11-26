@@ -192,6 +192,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 - 一条带用量的 `PLANNER_RESPONSE` 是一次调用（`agy/usage.rs`，`model::AgyCall`）：`input_tokens` 是没读缓存的输入，`cache_read_tokens` 是缓存读，`output_tokens` 是输出；agy 不报缓存写，恒为 0。总输入 = 两种输入之和（冻结副本 423 对相邻调用里 280 对满足「下一次的缓存读 = 上一次的总输入」，见 `../sessions/2026-11-26-agy-p3-ref.md` §二）。
 - 三个字段都没有的响应不是调用；没有 `step_index` 的也不是（没有键，没法去重）。两种各自计数，记在读取位置的 `carry.calls` 里。缺一个字段按 0。
+- token 数的上限照 Codex（`codex/usage.rs::count`）：超过 `1 << 40` 的当作没有这个字段（不截到上限），在 `agy/transcript.rs::Line::parse` 读入时就去掉，所以 `messages` 的 token 列和回合卡也看不到它；三个都超过的响应不是调用。没有上限时，一条接近 i64 上限的数会让持久库小时表的 `sum()` 溢出，之后每次扫描都失败，连 Claude、Codex 的新会话也写不进索引（agy-p3-review I1）。
 - `model` 为 null 或没有这个键：token 照记，模型未知（表里存 NULL，账本的小时表和分组存 `''`）。
 - `turn` 是这次调用之前日志里 `USER_INPUT` 的条数，第一条输入之前为空（与参考脚本相同）。
 - 调用与 `messages` 行在同一遍读取里得到（`index/agy_transcript.rs::read_lines`），不为用量再读一次日志。
@@ -204,16 +205,20 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
   - 价格：每次调用经 `cost::agy_call_cost` 计价；P3 还没有 agy 模型的价格（模型名带努力档后缀），所以 `cost_usd` 为空、用过的模型全进 `unpriced_models`，归 agy-p3-price。
   - Ctx 只看这行自己的调用：`context_tokens` 是最后一次（按 step）的总输入，`context_peak` 是最大的，`context_model` 是最后一次的模型。窗口归 agy-p3-price。
   - 行被写过（`upsert_session` 会覆盖 context 列）就重算一次，事件在重算后只发一次。
-- 归属（决定 25，照 Codex）：从行的 `parent_id`（状态库的列、`conversation_parents`、`raw_summary` 17.5；收藏行是包里的；已删除的行是持久库记下的）往上走，下一个是已知会话（索引里有行，或 agy 持久库这个根下有它）而且还没走过才继续，停下的那个就是 owner，写进 `sessions.usage_owner`（自己时为空）。父会话不认识的是孤儿，算自己；之后 agy 有了这个父会话，下次扫描就改归它（`AgyUsageScan::regrouped`）。两个会话互指时互为 owner，每次调用在账本里仍只算一次；表里两行各显示自己加对方的。
-- 恢复：一行的调用比 agy 持久库少（agy 清理了会话、索引重建、另一个索引读得更多），扫描前就从持久库取出这行的全部调用，写事务里先写它们、再写这次日志读到的（日志为准），报告 `restored`。只有读了 agy 根的扫描才这样做。
+- 归属（决定 25，照 Codex）：从行的父会话往上走，下一个是已知会话而且还没走过才继续，停下的那个就是 owner，写进 `sessions.usage_owner`（自己时为空）。
+  - 父会话：agy 还有的会话用行的 `parent_id`（状态库的列、`conversation_parents`、`raw_summary` 17.5；收藏行是包里的）。agy 已经没有的会话（已删除的行、原件被清理的收藏）先用持久库 `owners` 记下的 owner，没有再用索引里存的 owner，都没有（或是自己）才用行记的 `parent_id`（持久库的元数据、收藏包）。所以持久库损坏、会话元数据丢了之后，它们仍归原来的 owner，不会被下一次扫描改归自己、再用 `Record::Read` 覆盖 `owners`（agy-p3-review I6）。
+  - 已知会话：索引里有行，agy 持久库这个根下有它，或者持久库的 `owners`、索引的 `usage_owner` 把用量记在它名下。
+  - 父会话不认识的是孤儿，算自己；之后 agy 有了这个父会话，下次扫描就改归它（`AgyUsageScan::regrouped`）。两个会话互指时互为 owner，每次调用在账本里仍只算一次；表里两行各显示自己加对方的。
+- 恢复：一行的调用比 agy 持久库少（agy 清理了会话、索引重建、另一个索引读得更多），扫描前就从持久库取出这行的全部调用，写事务里先写它们、再写这次日志读到的（日志为准），报告 `restored`。读了 agy 根的扫描这样做；没读到根（agy 被卸载，只剩收藏）时，持久库已经存在也这样做（agy-p3-review I2），没有就不新建。
 - 索引重建（版本不符、`clear_index`）前先把 `agy_calls` 抢救进持久库（`salvage_agy_usage`，同 Codex）。
 
 ### 7.3 持久库的用量（版本 2）
 
 - `responses`：一次调用一行，主键 `(conversation_id, step_index)`，不带 `source_root`（同一会话复制到另一个根，调用相同），存 `turn`、`ts`、`model`、三种 token、`seen_at`。只增改不删。
+  - 分叉的副本：同一会话在两个根（两个 `HOME`）里各自续写，分叉后两边的 step 号从同一处往下编，同号的调用不同。这时后读到的覆盖先读的，账本只留一份；一边比另一边多出来的 step 也记在这个会话名下，所以合起来既不是哪一边的，也不是两边之和。只有用户在两个 `HOME` 里恢复同一会话才会这样，不处理。一个索引一次只装一个 agy 根，换根走 `RootsChanged` 和重建；Codex 的 `responses` 也只按 `(thread_id, response_id)` 存。
 - `owners`：会话 → owner 和它名下的父会话，以最后一次记录的索引为准。
 - `usage_hourly`：按 owner、UTC 小时、模型（未知为 `''`）、是否子会话汇总；某个 owner 的调用或名下会话变了，就在同一事务里从 `responses` 重算这个 owner 的行。
-- 写入顺序同 Codex：`Db::transaction` 先写 Claude 的账本、再 Codex 的、再 agy 的，最后提交索引。agy 持久库被别的进程锁住时整次扫描按 busy 失败，索引不动，下次扫描重读这些调用；没有要记的调用时不碰持久库。损坏时改名为 `usage-ledger-agy.corrupt-<时间>.sqlite`、新建一份，用量从索引补回（每次打开索引后第一次读 agy 时也补一次 `reconcile_agy_ledger_once`）；会话元数据由下次扫描补回，已被 agy 清理的会话的元数据补不回来（P1 起就是这样）。
+- 写入顺序同 Codex：`Db::transaction` 先写 Claude 的账本、再 Codex 的、再 agy 的，最后提交索引。agy 持久库被别的进程锁住时整次扫描按 busy 失败，索引不动，下次扫描重读这些调用；没有要记的调用时不碰持久库。损坏时改名为 `usage-ledger-agy.corrupt-<时间>.sqlite`、新建一份，用量从索引补回（每次打开索引后第一次读 agy 时也补一次 `reconcile_agy_ledger_once`）；会话元数据由下次扫描补回，已被 agy 清理的会话的元数据补不回来（P1 起就是这样），但它们的 owner 随用量从索引补回，之后照它归属（7.2）。
 - 读出：`Db::agy_ledger_usage(ids)` 给 Claude 格式的 `SessionUsage`（id 是行键 `agy:<owner>`），小时、模型、`sub`、`long_prompt` 从 `responses` 现算，元数据取各根里最新的那条会话记录。界面还没合并它（agy-p3-app）。
 
 ### 7.4 收藏

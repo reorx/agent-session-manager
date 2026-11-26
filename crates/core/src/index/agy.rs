@@ -37,7 +37,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 
 use super::agy_transcript::{self, LogMark, LogUpdate};
-use super::agy_usage::{self, AgyUsageScan, UsageInput};
+use super::agy_usage::{self, AgyUsageScan, LedgerPlan, UsageInput};
 use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, Db, ListFilter, is_busy};
 use super::indexer::{ScanEvent, root_key};
 use crate::agy::{AgyDir, snapshot};
@@ -45,7 +45,7 @@ use crate::agy::ledger::LedgerConversation;
 use crate::agy::side::{Prompt, read_annotations, read_history};
 use crate::agy::store::{self, SummaryRead, SummaryRow};
 use crate::model::{
-    AgyCall, AgySession, AgySource, Origin, Provider, ResumeBlocker, SessionId, SessionSummary, UNKNOWN_PROJECT,
+    AgySession, AgySource, Origin, Provider, ResumeBlocker, SessionId, SessionSummary, UNKNOWN_PROJECT,
     agy_resume_blocker_of,
 };
 
@@ -163,8 +163,8 @@ pub(super) struct Prepared {
     favorite_originals: HashMap<String, SessionSummary>,
     /// What to write of each favorite original's log (its mark; its calls), by native id.
     original_logs: HashMap<String, LogUpdate>,
-    /// What the agy ledger has of rows the index has fewer calls of (`agy_usage::restore_plan`).
-    usage_restore: Vec<AgyCall>,
+    /// What the agy ledger has of the rows: calls the index lacks, owners (`agy_usage::ledger_plan`).
+    usage_ledger: LedgerPlan,
     favorites_scan: FavoritesScan,
 }
 
@@ -183,7 +183,7 @@ impl Prepared {
             ledger: HashMap::new(),
             favorite_originals: HashMap::new(),
             original_logs: HashMap::new(),
-            usage_restore: Vec::new(),
+            usage_ledger: LedgerPlan::default(),
             favorites_scan: FavoritesScan::Unconfigured,
         }
     }
@@ -299,10 +299,11 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         p.original_logs = logs.updates;
         p.favorite_originals = originals.into_iter().map(|s| (s.id.native().to_string(), s)).collect();
     }
-    // only a read of agy's root gives calls back from the agy ledger (it was opened for it)
-    if p.counts.is_some_and(|c| c.ledger.is_some()) {
+    // what the agy ledger keeps of the rows: read with agy's root, or without it (agy uninstalled,
+    // favorites only) when ASM has a ledger already, which a scan without agy's root never makes
+    if p.counts.is_some_and(|c| c.ledger.is_some() || db.has_agy_ledger()) {
         let rows: HashSet<String> = p.rows.iter().map(|s| s.id.native().to_string()).chain(db.agy_rows()?.into_keys()).collect();
-        p.usage_restore = agy_usage::restore_plan(db, &rows)?;
+        p.usage_ledger = agy_usage::ledger_plan(db, &rows)?;
     }
     p.read = started.elapsed();
     Ok(p)
@@ -502,7 +503,7 @@ fn prepare_live(dir: &AgyDir, db: &Db, root: std::result::Result<String, String>
         ledger,
         favorite_originals: HashMap::new(),
         original_logs: HashMap::new(),
-        usage_restore: Vec::new(),
+        usage_ledger: LedgerPlan::default(),
         favorites_scan: FavoritesScan::Unconfigured,
     })
 }
@@ -851,7 +852,7 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
     let mut listed: HashSet<String> = HashSet::new();
     let source_root = p.root.clone().unwrap_or_default();
     let mut usage = UsageInput {
-        restore: p.usage_restore,
+        ledger: p.usage_ledger,
         ledger_parents: p.ledger.iter().map(|(id, l)| (id.clone(), l.facts.parent_id.clone())).collect(),
         ..Default::default()
     };

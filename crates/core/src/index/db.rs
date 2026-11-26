@@ -43,7 +43,9 @@ use crate::model::{
 // 26: agy conversation logs read into messages (agy_transcripts); the log's turns, prompts and
 //     tools make the row's facts.
 // 27: agy usage: agy_calls, agy_original_marks, sessions.usage_owner of agy rows (index::agy_usage).
-pub const SCHEMA_VERSION: i32 = 27;
+// 28: an agy token count past 2^40 is the field missing (agy_calls, messages): an index of 27 read
+//     it as it was, so its logs are read again.
+pub const SCHEMA_VERSION: i32 = 28;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -1603,6 +1605,15 @@ impl Db {
                 }
             }
             result => result.map(Some).map_err(|e| e.context(LedgerFailure).context("agy ledger")),
+        }
+    }
+
+    /// Whether ASM has an agy ledger already (an index in memory has one in memory): what a scan
+    /// that did not read agy's root may open without making one.
+    pub(super) fn has_agy_ledger(&self) -> bool {
+        match self.path.as_deref() {
+            Some(index) => agy_ledger_path(index).exists(),
+            None => true,
         }
     }
 

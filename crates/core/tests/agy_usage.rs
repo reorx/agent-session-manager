@@ -280,7 +280,95 @@ fn calls_either_side_of_four_count_on_the_usage_day_they_were_made() {
     assert_eq!((on.responses, on.tokens, on.unpriced_responses), (4, t(820, 3700, 147), 4));
 }
 
+/// A token count past 2^40 (Codex's cap: sums of counts that large still fit SQLite's integers) is
+/// no count, as the field missing: the scan goes on, a Claude session new at the same time is
+/// written, the call keeps its other counts, one with none left is no call; the next scan too.
+#[test]
+fn a_token_count_past_two_to_the_forty_is_no_count_and_the_scan_goes_on() {
+    const MAX: u64 = 1 << 40;
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    append(&h.log(&u_main()), &planner_line(12, "2026-11-20T06:00:00Z", FLASH, (i64::MAX as u64, 0, 1)));
+    append(&h.log(&u_main()), &planner_line(13, "2026-11-20T06:00:01Z", FLASH, (MAX, MAX + 1, 2)));
+    append(&h.log(&u_main()), &planner_line(14, "2026-11-20T06:00:02Z", FLASH, (i64::MAX as u64, u64::MAX, MAX * 2)));
+    let claude = h.tmp.path().join("claude/projects").join(BETA);
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::copy(fixture_root().join("projects").join(BETA).join(format!("{S3}.jsonl")), claude.join(format!("{S3}.jsonl"))).unwrap();
+
+    let report = h.indexer().scan(&mut db, &mut |_| {}).map(|r| r.agy.unwrap()).unwrap_or_else(|e| panic!("the scan failed: {e:#}"));
+    assert_eq!(report.usage.calls, 2, "{report:?}");
+    assert!(db.session(&SessionId::claude(S3)).unwrap().is_some(), "the new Claude session is written");
+    let s = |m: &str| Some(m.to_string());
+    assert_eq!(calls(&db, &u_main())[6..], [(12, Some(3), s(FLASH), 0, 0, 1), (13, Some(3), s(FLASH), MAX, 0, 2)]);
+    assert_eq!(tokens(&row(&db, &u_main())), (2020 + MAX, 5200, 297 + 3, 0));
+    assert_eq!(responses(&h.ledger()).len(), CALLS + 2);
+    let again = h.indexer().scan(&mut db, &mut |_| {}).map(|r| r.agy.unwrap()).unwrap_or_else(|e| panic!("the next scan failed: {e:#}"));
+    assert_eq!((again.usage.calls, again.written), (0, 0), "{again:?}");
+}
+
+/// A row agy rewrote without a new call (renamed it) keeps its context: writing the row empties its
+/// usage columns, the scan sums them again.
+#[test]
+fn a_row_agy_renamed_without_a_new_call_keeps_its_usage_and_context() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let before = row(&db, &u_main());
+    assert_eq!(before.context_tokens, Some(400));
+    h.summary_db().execute("UPDATE conversation_summaries SET title = 'Renamed' WHERE conversation_id = ?1", [u_main()]).unwrap();
+    let report = h.scan(&mut db);
+    assert_eq!((report.written, report.usage.calls), (1, 0), "{report:?}");
+    let after = row(&db, &u_main());
+    assert_eq!(after.title.as_deref(), Some("Renamed"));
+    assert_eq!((tokens(&after), groups(&after)), (tokens(&before), groups(&before)));
+    assert_eq!((after.context_tokens, after.context_peak, after.context_model), (before.context_tokens, before.context_peak, before.context_model));
+}
+
 // ---- parents and subagents -----------------------------------------------------------------------
+
+/// A subagent's log read on while its parent's is not: the parent's row counts the new call too.
+#[test]
+fn a_subagent_s_new_call_counts_in_its_parent_s_row_too() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    append(&h.log(&u_child()), &planner_line(5, "2026-11-21T09:03:30Z", FLASH, (7, 0, 3)));
+    let report = h.scan(&mut db);
+    assert_eq!(report.usage.calls, 1, "{report:?}");
+    assert_eq!(tokens(&row(&db, &u_child())), (550 + 7, 600, 80 + 3, 0));
+    assert_eq!(tokens(&row(&db, &u_parent())), (1950 + 7, 120_600, 270 + 3, 0), "the parent follows its subagent");
+}
+
+/// The context is the row's own last call's even when a subagent's call is later: the subagent's
+/// counts in the parent's totals, not in its context.
+#[test]
+fn the_context_is_the_row_s_own_last_call_even_after_a_subagent_s_later_one() {
+    let h = Home::new();
+    append(&h.log(&u_child()), &planner_line(5, "2026-11-21T09:30:00Z", FLASH, (9_000, 1_000, 3)));
+    let mut db = h.open();
+    h.scan(&mut db);
+    let (parent, child) = (row(&db, &u_parent()), row(&db, &u_child()));
+    assert_eq!(tokens(&parent), (1950 + 9_000, 120_600 + 1_000, 270 + 3, 0));
+    assert_eq!((parent.context_tokens, parent.context_peak, parent.context_model.as_deref()), (Some(120_100), Some(120_100), Some(NEON)));
+    assert_eq!((child.context_tokens, child.context_peak), (Some(10_000), Some(10_000)));
+}
+
+/// What the Usage view reads of a conversation's hours (`agy_ledger_usage`) tells its subagents'
+/// calls from its own; one without subagents has only its own.
+#[test]
+fn the_ledger_s_hours_tell_a_subagent_s_calls_from_the_conversation_s_own() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    let usage = ledger_usage(&db, Some(&[SessionId::agy(u_parent()), SessionId::agy(u_main())]));
+    let hours = |id: &str, sub: bool| -> (u64, Tokens) {
+        sum(&usage[&agy_key(id)].hours.iter().filter(|h| h.sub == sub).cloned().collect::<Vec<_>>())
+    };
+    assert_eq!(hours(&u_parent(), false), (2, t(1100, 120_000, 160)), "the parent's own");
+    assert_eq!(hours(&u_parent(), true), (3, t(850, 600, 110)), "its child's and grandchild's");
+    assert_eq!((hours(&u_main(), false).0, hours(&u_main(), true).0), (6, 0));
+}
 
 /// A subagent's calls count once, under the top of the parents agy names (its summary's
 /// `parent_conversation_id`, `conversation_parents`): the parent's row has its own calls and its
@@ -473,6 +561,92 @@ fn a_conversation_agy_cleaned_up_keeps_its_usage_through_a_rebuild() {
     assert_eq!(calls(&fresh, &u_main()), main_calls);
     assert_eq!(tokens(&row(&fresh, &u_parent())), (1950, 120_600, 270, 0));
     assert_eq!(responses(&h.ledger()).len(), CALLS);
+}
+
+/// A rebuild hands the index's agy calls to the ledger before it empties the index: a ledger that
+/// lacks some of them (an older copy put back while ASM ran) still gives them back.
+#[test]
+fn a_rebuild_hands_the_index_s_agy_calls_to_the_ledger_before_emptying_the_index() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    h.clean_up(&u_main());
+    h.scan(&mut db);
+    h.ledger().execute("DELETE FROM responses WHERE conversation_id = ?1", [u_main()]).unwrap();
+    h.indexer().rebuild(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(calls(&db, &u_main()).len(), 6);
+    assert_eq!(tokens(&row(&db, &u_main())), (2020, 5200, 297, 0));
+    assert_eq!(responses(&h.ledger()).len(), CALLS);
+}
+
+/// agy's whole root gone (agy uninstalled): a rebuild still gives a favorite the calls the ledger
+/// has of it besides its package's copy's (its original's read after the favorite was saved).
+#[test]
+fn a_favorite_keeps_the_ledger_s_calls_through_a_rebuild_with_agy_s_root_gone() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    agent_session_core::agy::snapshot::save(&h.fav_root(), &h.agy, &row(&db, &u_main())).unwrap();
+    h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    append(&h.log(&u_main()), &planner_line(12, "2026-11-20T06:00:00Z", FLASH, (10, 20, 5)));
+    h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(tokens(&row(&db, &u_main())), (2030, 5220, 302, 0));
+    std::fs::rename(h.agy.root(), h.tmp.path().join("agy-uninstalled")).unwrap();
+    let gone = h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap().agy.unwrap();
+    assert_eq!(gone.state, AgyState::NoRoot);
+    assert_eq!(tokens(&row(&db, &u_main())), (2030, 5220, 302, 0), "a scan without agy's root");
+
+    // every row the rebuild keeps gets the ledger's calls back: the favorite's, and those of the
+    // rows a scan without agy's root leaves as they were
+    let report = h.fav_indexer().rebuild(&mut db, &mut |_| {}).unwrap().agy.unwrap();
+    assert_eq!(report.usage.restored, CALLS + 1, "{report:?}");
+    assert!(row(&db, &u_main()).favorite);
+    assert_eq!((calls(&db, &u_main()).len(), tokens(&row(&db, &u_main()))), (7, (2030, 5220, 302, 0)), "after the rebuild");
+    assert_eq!((calls(&db, &u_parent()).len(), tokens(&row(&db, &u_parent()))), (2, (1950, 120_600, 270, 0)));
+    assert_eq!(responses(&h.ledger()).len(), CALLS + 1);
+}
+
+/// A subagent agy cleaned up, with its parent, still counts under the parent once the ledger lost
+/// what it kept of the two (damaged, made again from the index: the owners come back, the
+/// conversations' metadata does not), its grandchild too. Its row is a favorite's (the package
+/// names the parent) or what `history.jsonl` keeps of it (nothing names the parent but the
+/// ledger's owners, which come before the parent a row names).
+#[test]
+fn a_subagent_agy_cleaned_up_counts_under_its_parent_after_the_ledger_lost_their_metadata() {
+    for favorite in [true, false] {
+        let h = Home::new();
+        let follow_up = serde_json::json!({ "display": "go on", "timestamp": 1_795_251_800_000_i64, "workspace": "/Users/me/Code/alpha", "conversationId": u_child() });
+        std::fs::write(h.agy.root().join("history.jsonl"), format!("{follow_up}\n")).unwrap();
+        let mut db = h.open();
+        h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+        if favorite {
+            agent_session_core::agy::snapshot::save(&h.fav_root(), &h.agy, &row(&db, &u_child())).unwrap();
+            h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+        }
+        h.clean_up(&u_child());
+        h.clean_up(&u_parent());
+        h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+        assert_eq!(row(&db, &u_child()).usage_owner, Some(SessionId::agy(u_parent())), "favorite: {favorite}");
+        drop(db);
+        let path = agy_ledger_path(&h.index_path());
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(PathBuf::from(format!("{}{suffix}", path.display())));
+        }
+        std::fs::write(&path, b"this is not an SQLite database, only bytes long enough to look like one").unwrap();
+
+        let mut db = h.open();
+        for scan in ["the scan that makes the ledger again", "the one after"] {
+            let at = format!("favorite: {favorite}, {scan}");
+            h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+            let child = row(&db, &u_child());
+            assert_eq!(child.favorite, favorite, "{at}");
+            assert_eq!((child.usage_owner.clone(), tokens(&child)), (Some(SessionId::agy(u_parent())), (550, 600, 80, 0)), "{at}");
+            assert_eq!(owners(&h.ledger())[&u_child()], u_parent(), "{at}");
+            assert_eq!(row(&db, &u_grand()).usage_owner, Some(SessionId::agy(u_parent())), "{at}");
+            let usage = ledger_usage(&db, None);
+            assert_eq!(sum(&usage[&agy_key(&u_parent())].hours), (5, t(1950, 120_600, 270)), "{at}");
+        }
+    }
 }
 
 /// A version 1 agy ledger (P1, P2) gets the usage tables in place: its conversations stay (a

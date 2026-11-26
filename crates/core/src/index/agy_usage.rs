@@ -14,11 +14,13 @@
 //! - a favorite's calls are its original log's while agy has it (read on from a mark of its own),
 //!   and its package's copy's (a prefix of the original's, the same calls) after;
 //! - a conversation's usage counts under the root of the parents agy names (`AgySession::parent_id`)
-//!   as far as ASM knows them (an index row, or the agy ledger has it), as Codex's (decision 25: the
-//!   walk up stops at a parent not known or one already passed, so two conversations naming each
-//!   other count under each other, each call still once): `sessions.usage_owner`. Its row keeps its
-//!   own totals; the owner's hold its calls too. Every agy row's usage columns are written by
-//!   `Db::refresh_agy_usage` alone.
+//!   as far as ASM knows them (an index row, the agy ledger has it, or usage counts under it), as
+//!   Codex's (decision 25: the walk up stops at a parent not known or one already passed, so two
+//!   conversations naming each other count under each other, each call still once):
+//!   `sessions.usage_owner`. A conversation agy no longer has goes up from the owner the ledger
+//!   recorded (else the index's) before the parent its row names, so it keeps its owner after the
+//!   ledger lost the conversations' metadata. Its row keeps its own totals; the owner's hold its
+//!   calls too. Every agy row's usage columns are written by `Db::refresh_agy_usage` alone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -56,8 +58,8 @@ impl AgyUsageScan {
 pub(super) struct UsageInput {
     /// The calls this scan read of its rows' logs and its favorites' originals.
     pub reads: Vec<AgyCall>,
-    /// What the agy ledger has of rows the index had fewer calls of (`restore_plan`).
-    pub restore: Vec<AgyCall>,
+    /// What the agy ledger has that the index may lack (`ledger_plan`).
+    pub ledger: LedgerPlan,
     /// The conversations the agy ledger has, with the parent each named: known parents besides
     /// the index's rows.
     pub ledger_parents: HashMap<String, Option<String>>,
@@ -66,14 +68,25 @@ pub(super) struct UsageInput {
     pub written: BTreeSet<String>,
 }
 
-/// The calls the agy ledger has of `rows` (native ids) the index has fewer of (outside the write
-/// transaction). None when the ledger is held by another process: the next scan gives them back.
-pub(super) fn restore_plan(db: &Db, rows: &HashSet<String>) -> Result<Vec<AgyCall>> {
+/// What a scan reads of the agy ledger before its write transaction.
+#[derive(Default)]
+pub(super) struct LedgerPlan {
+    /// The calls the ledger has of rows the index has fewer of.
+    pub restore: Vec<AgyCall>,
+    /// The conversation each conversation's usage counts under, as the ledger recorded it: what a
+    /// conversation agy no longer has counts under even when the ledger lost its metadata.
+    pub owners: HashMap<String, String>,
+}
+
+/// What the agy ledger has of `rows` (native ids): the calls of those the index has fewer of, and
+/// the owners. Nothing when the ledger is held by another process: the next scan gives the calls
+/// back, and a row agy no longer has keeps the owner the index has.
+pub(super) fn ledger_plan(db: &Db, rows: &HashSet<String>) -> Result<LedgerPlan> {
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(LedgerPlan::default());
     }
-    let counts = match db.with_agy_ledger(|l| l.response_counts()) {
-        Err(e) if is_busy(&e) => return Ok(Vec::new()),
+    let (counts, owners) = match db.with_agy_ledger(|l| Ok((l.response_counts()?, l.owners()?))) {
+        Err(e) if is_busy(&e) => return Ok(LedgerPlan::default()),
         result => result?.unwrap_or_default(),
     };
     let indexed = db.agy_call_counts()?;
@@ -82,13 +95,14 @@ pub(super) fn restore_plan(db: &Db, rows: &HashSet<String>) -> Result<Vec<AgyCal
         .filter(|(id, n)| rows.contains(*id) && indexed.get(*id).copied().unwrap_or(0) < **n)
         .map(|(id, _)| id.clone())
         .collect();
-    if short.is_empty() {
-        return Ok(Vec::new());
-    }
-    match db.with_agy_ledger(|l| l.calls(&short)) {
-        Err(e) if is_busy(&e) => Ok(Vec::new()),
-        result => Ok(result?.unwrap_or_default()),
-    }
+    let restore = match short.is_empty() {
+        true => Vec::new(),
+        false => match db.with_agy_ledger(|l| l.calls(&short)) {
+            Err(e) if is_busy(&e) => Vec::new(),
+            result => result?.unwrap_or_default(),
+        },
+    };
+    Ok(LedgerPlan { restore, owners })
 }
 
 /// Write what the scan read (inside its write transaction, after the rows): the calls, the owners,
@@ -99,7 +113,7 @@ pub(super) fn write(db: &Db, input: UsageInput, emit: &mut dyn FnMut(ScanEvent))
     let mut changed: BTreeSet<String> = input.written;
     let mut batch = UsageBatch::default();
     // the ledger's first: a log read now replaces what it kept
-    for call in input.restore.iter().filter(|c| rows.contains_key(&c.conversation_id)) {
+    for call in input.ledger.restore.iter().filter(|c| rows.contains_key(&c.conversation_id)) {
         db.put_agy_call(call)?;
         report.restored += 1;
         changed.insert(call.conversation_id.clone());
@@ -110,11 +124,23 @@ pub(super) fn write(db: &Db, input: UsageInput, emit: &mut dyn FnMut(ScanEvent))
         changed.insert(call.conversation_id.clone());
         batch.calls.push(call);
     }
-    // the owners, from the parents as they are now
+    // the owners, from the parents as they are now; a conversation agy no longer has names none any
+    // more: the owner the ledger recorded while agy had it, else the index's, else the parent its
+    // facts kept (the ledger's metadata, a favorite's package)
     let mut parents: HashMap<&str, Option<&str>> =
         input.ledger_parents.iter().map(|(id, p)| (id.as_str(), p.as_deref())).collect();
-    parents.extend(rows.iter().map(|(id, f)| (id.as_str(), f.parent.as_deref())));
-    let known = |id: &str| rows.contains_key(id) || input.ledger_parents.contains_key(id);
+    for (id, f) in &rows {
+        let parent = match f.gone {
+            true => [input.ledger.owners.get(id), f.owner.as_ref()].into_iter().flatten().find(|o| *o != id).or(f.parent.as_ref()),
+            false => f.parent.as_ref(),
+        };
+        let parent = parent.map(String::as_str);
+        parents.insert(id.as_str(), parent);
+    }
+    // ASM knows a conversation it has a row of, one the ledger has, and one usage counts under
+    let counted_under: HashSet<&str> =
+        input.ledger.owners.iter().flat_map(|(c, o)| [c.as_str(), o.as_str()]).chain(rows.values().filter_map(|f| f.owner.as_deref())).collect();
+    let known = |id: &str| rows.contains_key(id) || input.ledger_parents.contains_key(id) || counted_under.contains(id);
     let mut owners: HashMap<&str, String> = HashMap::new();
     for (id, facts) in &rows {
         let owner = owner_of(id, &parents, &known);
@@ -153,24 +179,31 @@ fn owner_of(id: &str, parents: &HashMap<&str, Option<&str>>, known: &impl Fn(&st
     }
 }
 
-/// An agy row's owner as the index has it, and the parent agy names.
+/// An agy row's owner as the index has it, the parent agy names, and whether agy no longer has the
+/// conversation (a deleted row, a favorite whose original agy cleaned up).
 pub(super) struct OwnerFacts {
     owner: Option<String>,
     parent: Option<String>,
+    gone: bool,
 }
 
 impl Db {
     /// Every agy row's owner and parent, by native id.
     fn agy_owner_facts(&self) -> Result<BTreeMap<String, OwnerFacts>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT s.native_id, s.usage_owner, json_extract(a.data, '$.parent_id')
+            "SELECT s.native_id, s.usage_owner, json_extract(a.data, '$.parent_id'),
+                    coalesce(json_extract(a.data, '$.resume_blocker.why') = 'deleted', 0)
              FROM sessions s JOIN agy_sessions a ON a.session_id = s.id WHERE s.provider = 'agy'",
         )?;
         let rows = stmt.query_map([], |r| {
             let owner: Option<String> = r.get(1)?;
             Ok((
                 r.get::<_, String>(0)?,
-                OwnerFacts { owner: owner.map(|o| SessionId::from_row_key(&o).native().to_string()), parent: r.get(2)? },
+                OwnerFacts {
+                    owner: owner.map(|o| SessionId::from_row_key(&o).native().to_string()),
+                    parent: r.get(2)?,
+                    gone: r.get(3)?,
+                },
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

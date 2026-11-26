@@ -48,7 +48,8 @@ pub struct Line {
     pub status: Option<String>,
     pub error: Option<String>,
     pub media: Vec<Media>,
-    /// Uncached input, cache read and output tokens of a `PLANNER_RESPONSE` (P3 reads them).
+    /// Uncached input, cache read and output tokens of a `PLANNER_RESPONSE` (P3 reads them); a
+    /// count past `MAX_COUNT` is none.
     pub input_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -78,6 +79,11 @@ where
     let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
     Ok(serde_json::from_str(raw.get()).ok())
 }
+
+/// The largest token count read; a larger one is the field missing. No response comes near it, and
+/// the sums of millions of counts this large still fit SQLite's integers (`sum()` fails on an
+/// overflow, which would fail every scan after): Codex's `MAX_COUNT`.
+const MAX_COUNT: u64 = 1 << 40;
 
 #[derive(Deserialize)]
 struct Raw<'a> {
@@ -137,9 +143,9 @@ impl Line {
             status: raw.status,
             error: raw.error.filter(|e| !e.trim().is_empty()),
             media: raw.media.map(media).unwrap_or_default(),
-            input_tokens: raw.input_tokens,
-            cache_read_tokens: raw.cache_read_tokens,
-            output_tokens: raw.output_tokens,
+            input_tokens: raw.input_tokens.filter(|n| *n <= MAX_COUNT),
+            cache_read_tokens: raw.cache_read_tokens.filter(|n| *n <= MAX_COUNT),
+            output_tokens: raw.output_tokens.filter(|n| *n <= MAX_COUNT),
         })
     }
 

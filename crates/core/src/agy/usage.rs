@@ -4,7 +4,8 @@
 //!
 //! - `input_tokens` is the input not read from the cache, `cache_read_tokens` what was read from
 //!   it (the call's whole input is their sum), `output_tokens` the output; agy writes no cache
-//!   write. A field the record lacks (or of another type) is 0.
+//!   write. A field the record lacks (or of another type, or a count past 2^40: Codex's cap,
+//!   `transcript::MAX_COUNT`) is 0.
 //! - A response with none of the three fields tells no usage, one without a `step_index` has no
 //!   key to count it once by: neither is a call. Both are counted (`CallCounts`).
 //! - `"model": null` and no `model` key keep the tokens; the model is not known.
@@ -117,5 +118,23 @@ mod tests {
             counts.line(&parse(json), "c", 1);
         }
         assert_eq!(counts, CallCounts { calls: 1, unkeyed: 1, without_usage: 1 });
+    }
+
+    /// Codex's cap: a count past 2^40 is the field missing (2^40 itself is a count); a response
+    /// with no count left tells no usage.
+    #[test]
+    fn a_count_past_two_to_the_forty_is_the_field_missing() {
+        let max = 1u64 << 40;
+        let kept = parse(&format!(
+            r#"{{"step_index":5,"type":"PLANNER_RESPONSE","input_tokens":{max},"cache_read_tokens":{},"output_tokens":{}}}"#,
+            max + 1,
+            i64::MAX
+        ));
+        let mut counts = CallCounts::default();
+        let c = counts.line(&kept, "c", 1).unwrap();
+        assert_eq!((c.input, c.cache_read, c.output), (max, 0, 0));
+        let none = parse(&format!(r#"{{"step_index":6,"type":"PLANNER_RESPONSE","input_tokens":{},"output_tokens":{}}}"#, max + 1, u64::MAX));
+        assert_eq!(counts.line(&none, "c", 1), None);
+        assert_eq!(counts, CallCounts { calls: 1, unkeyed: 0, without_usage: 1 });
     }
 }
