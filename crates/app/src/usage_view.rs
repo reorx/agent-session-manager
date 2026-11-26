@@ -176,8 +176,6 @@ pub enum Empty {
     NoCalls,
     /// This run has no ledger: the whole view is one sentence.
     Unavailable,
-    /// Source = Antigravity: agy's usage is not read yet (P3), whatever the ledgers hold.
-    NotRead,
 }
 
 impl Empty {
@@ -185,7 +183,6 @@ impl Empty {
     pub fn message(self) -> &'static str {
         match self {
             Empty::NoUsage => "No usage recorded yet",
-            Empty::NotRead => "Antigravity usage is not read yet",
             Empty::Unavailable => UNAVAILABLE,
             Empty::No | Empty::NoCalls => "No calls in this range",
         }
@@ -396,7 +393,7 @@ pub fn usage_filter(filter: &Filter) -> UsageFilter {
 /// `metric` of `t`: dollars, tokens, or the share of In read from the cache (`None` without In).
 pub fn metric_value(t: &UsageTotals, metric: Metric) -> Option<f64> {
     match metric {
-        Metric::Cost if t.codex.responses == 0 => Some(t.known_cost()),
+        Metric::Cost if !t.estimated() => Some(t.known_cost()),
         Metric::Cost => t.visible_cost(),
         Metric::In => Some(t.input() as f64),
         Metric::Out => Some(t.output() as f64),
@@ -518,20 +515,28 @@ impl UsageSnapshot {
         Self::build_mixed(data, &CodexUsageData::default(), available, q, now_ms, today, tz)
     }
 
+    /// `build_all` without agy's ledger.
+    #[cfg(test)]
     pub fn build_mixed<T: TimeZone>(claude: &UsageData, codex: &CodexUsageData, available: Option<bool>, q: &UsageQuery, now_ms: i64, today: NaiveDate, tz: &T) -> Self {
-        let data = UsageScope { claude, codex, query: q };
+        Self::build_all(claude, codex, &UsageData::default(), available, q, now_ms, today, tz)
+    }
+
+    /// Everything the view shows of the three ledgers (agy's in Claude's format, keyed by row
+    /// key). `available` is about Claude's ledger: Codex's and agy's calls show without it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_all<T: TimeZone>(claude: &UsageData, codex: &CodexUsageData, agy: &UsageData, available: Option<bool>, q: &UsageQuery, now_ms: i64, today: NaiveDate, tz: &T) -> Self {
+        let data = UsageScope { claude, codex, agy, query: q };
         let span = range_span(q.range, today, q.custom, q.day, tz);
         let range_label = range_label(q, span, today.year(), tz).into();
         let has_usage = data.has_usage();
-        let ready = available == Some(true) || (q.source.matches(Provider::Codex) && data.has_codex_calls());
+        let ready = available == Some(true)
+            || (q.source.matches(Provider::Codex) && data.has_codex_calls())
+            || (q.source.matches(Provider::Agy) && data.has_agy_calls());
         let summary = if ready { data.summary(span) } else { Summary::default() };
         let groups = ModelGroups::new(&summary.by_model, data.dynamic_models());
         let chart = chart(&data, &groups, span, now_ms, today, tz);
         let dashes = || CARD_LABELS.iter().map(|label| Card { label: (*label).into(), value: "—".into(), sub: Vec::new() }).collect();
-        if q.source == Source::Agy {
-            return UsageSnapshot { empty: Empty::NotRead, span: Some(span), range_label, cards: dashes(), chart, ..Default::default() };
-        }
-        if available == Some(false) && !has_usage && q.source != Source::Codex {
+        if available == Some(false) && !has_usage && !matches!(q.source, Source::Codex | Source::Agy) {
             return UsageSnapshot { empty: Empty::Unavailable, span: Some(span), range_label, chart, ..Default::default() };
         }
         if !ready || !has_usage {
@@ -573,9 +578,10 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>) -> Vec<C
     };
     let coverage = t.coverage();
     let gap = coverage.partial + coverage.unknown;
-    let has_codex = t.codex.responses > 0;
+    // Codex or agy in it: its cost is an estimate with a coverage
+    let has_codex = t.estimated();
     let mut cost_sub = match earlier {
-        Some((label, before)) if (has_codex || before.codex.responses > 0)
+        Some((label, before)) if (has_codex || before.estimated())
             && (gap > 0 || before.coverage().complete_usd().is_none()) =>
         {
             vec![(format!("{label} {}", range_cost(*before)).into(), Tone::Plain)]
@@ -622,23 +628,28 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>) -> Vec<C
 /// "Where the money goes": cache read, cache write (both lifetimes), output, uncached input, and
 /// web searches when there were any.
 fn parts(t: &UsageTotals) -> Vec<PartRow> {
-    let (c, d, k) = (t.claude.cost, t.codex_breakdown, t.claude.tokens);
+    // agy's lines are Claude's kinds of lines, at agy's rates
+    let mut c = t.claude.cost;
+    c.add(&t.agy.cost);
+    let (d, k) = (t.codex_breakdown, t.claude.tokens);
     let total = t.known_cost();
     let shares_known = t.cost_shares_known();
-    let claude_gaps = if t.codex.responses > 0 { t.claude.unpriced_responses } else { 0 };
+    let claude_gaps = if t.estimated() { t.claude.unpriced_responses } else { 0 };
+    // an unpriced agy call hides what its input, cache reads and output cost; agy writes no cache
+    let agy_gaps = t.agy.unpriced_responses;
     let split_count = |n| cache_bucket_tokens(n, t.codex.unsplit);
     let mut rows = vec![
-        (Part::CacheRead, "Cache read", split_count(t.cache_read()), c.cache_read, d.cache_read),
-        (Part::CacheWrite, "Cache write", split_count(t.cache_write()), c.cache_write_5m + c.cache_write_1h, d.cache_write),
-        (Part::Output, "Output", fmt_tokens(t.output()), c.output, d.output),
-        (Part::Uncached, "Uncached input", if t.codex.unsplit == 0 { fmt_tokens(t.uncached()) } else { "—".into() }, c.input, d.input),
+        (Part::CacheRead, "Cache read", split_count(t.cache_read()), c.cache_read, d.cache_read, agy_gaps),
+        (Part::CacheWrite, "Cache write", split_count(t.cache_write()), c.cache_write_5m + c.cache_write_1h, d.cache_write, 0),
+        (Part::Output, "Output", fmt_tokens(t.output()), c.output, d.output, agy_gaps),
+        (Part::Uncached, "Uncached input", if t.codex.unsplit == 0 { fmt_tokens(t.uncached()) } else { "—".into() }, c.input, d.input, agy_gaps),
     ];
     if c.web_search > 0.0 || k.web_search > 0 {
-        rows.push((Part::WebSearch, "Web search", format!("{} searches", thousands(k.web_search)), c.web_search, Default::default()));
+        rows.push((Part::WebSearch, "Web search", format!("{} searches", thousands(k.web_search)), c.web_search, Default::default(), 0));
     }
     rows.into_iter()
-        .map(|(part, name, tokens, claude, codex)| {
-            let missing_prices = codex.missing + claude_gaps;
+        .map(|(part, name, tokens, claude, codex, agy_gaps)| {
+            let missing_prices = codex.missing + claude_gaps + agy_gaps;
             let usd = claude + codex.usd;
             PartRow {
                 part, name: name.into(), tokens: tokens.into(), missing_prices,
@@ -669,7 +680,7 @@ fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &
         hit: t.hit_rate().map_or("—".into(), fmt_pct).into(),
         output: fmt_tokens(t.output()).into(),
         // Keep the Claude table's original distinction between an unpriced row and a known zero.
-        cost: if t.codex.responses == 0 && t.responses > 0 && t.claude.unpriced_responses == t.responses {
+        cost: if !t.estimated() && t.responses > 0 && t.claude.unpriced_responses == t.responses {
             "—".into()
         } else { range_cost(*t).into() },
         share: if slot.is_none() { "".into() } else if !shares_known {
@@ -723,7 +734,7 @@ fn projects(by_project: &[ProjectTotal], total: UsageTotals, picked: Option<&str
 }
 
 fn range_cost(totals: UsageTotals) -> String {
-    if totals.codex.responses > 0 { totals.marked_cost(fmt_money) } else { fmt_money(totals.known_cost()) }
+    if totals.estimated() { totals.marked_cost(fmt_money) } else { fmt_money(totals.known_cost()) }
 }
 
 fn session_line(s: &SessionTotal) -> SessionLine {
@@ -910,7 +921,7 @@ fn day_chart<T: TimeZone>(data: &UsageScope, groups: &ModelGroups, span: Span, t
     let average = moving_average(&values, AVERAGE_DAYS);
     let coverage: Vec<_> = series.iter().map(|s| {
         let t = s.totals;
-        (t.codex.responses > 0, t.responses == 0 || t.coverage().complete_usd().is_some())
+        (t.estimated(), t.responses == 0 || t.coverage().complete_usd().is_some())
     }).collect();
     days.into_iter()
         .zip(series)
@@ -998,13 +1009,13 @@ impl AppRoot {
         }
         let started = Instant::now();
         let query = self.usage_query(cx);
-        let mut snapshot = UsageSnapshot::build_mixed(&self.usage, &self.codex_usage, self.usage_available, &query, crate::now_ms(), self.usage_day, &Local);
+        let mut snapshot = UsageSnapshot::build_all(&self.usage, &self.codex_usage, &self.agy_usage, self.usage_available, &query, crate::now_ms(), self.usage_day, &Local);
         let delegate = self.table.read(cx).delegate();
         for line in &mut snapshot.sessions {
             line.listed = delegate.row_by_id(&line.id).is_some();
         }
         let u = &mut self.usage_view;
-        (u.projects, u.models, u.kind_counts) = (UsageScope { claude: &self.usage, codex: &self.codex_usage, query: &query }).menus();
+        (u.projects, u.models, u.kind_counts) = (UsageScope { claude: &self.usage, codex: &self.codex_usage, agy: &self.agy_usage, query: &query }).menus();
         u.projects.sort_by_cached_key(|p| p.name.to_lowercase());
         if snapshot != u.snapshot {
             let t = &snapshot.totals;
@@ -1166,7 +1177,7 @@ impl AppRoot {
         for (ix, (metric, label)) in METRIC_BUTTONS.iter().copied().enumerate() {
             metrics = metrics.child(segment(("usage-metric", ix), label, u.metric == metric).on_click(cx.listener(move |this, _, _, cx| this.set_usage_metric(metric, cx))));
         }
-        let no_usage = matches!(u.snapshot.empty, Empty::NoUsage | Empty::NotRead);
+        let no_usage = u.snapshot.empty == Empty::NoUsage;
         let area = div().id(CHART_ID).w_full().h(px(CHART_H)).flex_none();
         let area = if no_usage {
             area.flex().items_center().justify_center().text_size(px(12.5)).text_color(style::muted()).child(u.snapshot.empty.message())
@@ -1238,7 +1249,7 @@ impl AppRoot {
     /// One row a model by cost, then the total.
     fn render_models(&self, cx: &App) -> Div {
         let snap = &self.usage_view.snapshot;
-        let cost_width = if snap.totals.codex.responses > 0 { NUM_W + 16. } else { NUM_W };
+        let cost_width = if snap.totals.estimated() { NUM_W + 16. } else { NUM_W };
         let rows = snap.models.iter().map(|r| {
             let total = r.slot.is_none();
             let name = match r.slot {
@@ -1333,6 +1344,7 @@ impl AppRoot {
                 .gap(px(8.))
                 .min_w_0()
                 .when(s.source == Provider::Codex, |el| el.child(style::codex_badge(cx)))
+                .when(s.source == Provider::Agy, |el| el.child(style::agy_badge(cx)))
                 .child(short_id)
                 .child(div().min_w_0().truncate().child(s.title.clone()))
                 .child(div().flex_none().max_w(px(140.)).truncate().text_size(px(11.5)).text_color(style::muted()).child(s.project.clone()));
@@ -1564,6 +1576,11 @@ pub const AUTOPLAY_STEPS: [&str; 18] = [
 /// The window width of the autoplay's `narrow` step: under `NARROW_W`, so the panels stack.
 const AUTOPLAY_NARROW_W: f32 = 900.;
 const CODEX_AUTOPLAY_STEPS: [&str; 5] = ["mixed", "codex-drawer", "codex-jump", "codex-partial", "codex-cost"];
+/// Opt-in agy steps (agy-p3-app): the mixed table on a project (`ASM_USAGE_VIEW_AGY_PROJECT`, or
+/// that of agy's costliest row) with its costliest agy row selected (Metadata); agy's costliest
+/// row of all (Metadata), its Cost tab; Usage with Source = Antigravity, then All; agy's costliest
+/// owner in the drawer, its title back to the table.
+const AGY_AUTOPLAY_STEPS: [&str; 7] = ["agy-table", "agy-meta", "agy-cost", "agy-usage", "agy-all", "agy-drawer", "agy-jump"];
 /// The window width of `sessions-narrow`: the session table's toolbar takes more than one row.
 const AUTOPLAY_SESSIONS_NARROW_W: f32 = 700.;
 
@@ -1603,7 +1620,7 @@ impl AppRoot {
                 && !this.today_label.is_empty()
                 && matches!(this.index_status, crate::IndexStatus::Idle(_))
                 && this.usage_drawer.detail.load != crate::detail::Load::Loading
-                && this.codex_cost_settled()
+                && this.api_cost_settled()
         };
         cx.spawn_in(window, async move |this, cx| {
             if !crate::autoplay_wait(&this, cx, 1200, |this, _| settled(this)).await {
@@ -1612,7 +1629,8 @@ impl AppRoot {
             }
             let requested = |step: &&str| only.as_ref().is_some_and(|only| only.iter().any(|name| name == *step));
             let steps = AUTOPLAY_STEPS.into_iter().filter(|step| only.is_none() || requested(step))
-                .chain(CODEX_AUTOPLAY_STEPS.into_iter().filter(requested));
+                .chain(CODEX_AUTOPLAY_STEPS.into_iter().filter(requested))
+                .chain(AGY_AUTOPLAY_STEPS.into_iter().filter(requested));
             for step in steps {
                 let Ok(done) = this.update_in(cx, |this, window, cx| this.usage_autoplay_step(step, window, cx)) else { return };
                 let restore = match done {
@@ -1771,6 +1789,61 @@ impl AppRoot {
                 }
                 self.set_detail_tab(crate::detail::DetailTab::Cost, cx);
             }
+            "agy-table" | "agy-meta" => {
+                self.close_drawer(window, cx);
+                self.set_view(MainView::Sessions, window, cx);
+                self.set_source(Source::All, cx);
+                let costliest = |rows: &mut dyn Iterator<Item = &std::sync::Arc<crate::model::SessionRow>>| {
+                    rows.filter(|r| r.is_agy()).max_by(|a, b| a.cost.unwrap_or(-1.0).total_cmp(&b.cost.unwrap_or(-1.0))).cloned()
+                };
+                // `-`: every project, the agy rows among the others of their time.
+                let project = match std::env::var("ASM_USAGE_VIEW_AGY_PROJECT").ok().filter(|p| !p.is_empty() && step == "agy-table") {
+                    Some(project) if project == "-" => None,
+                    Some(project) => Some(SharedString::from(project)),
+                    None => costliest(&mut self.table.read(cx).delegate().rows.iter()).map(|r| r.project_key.clone()),
+                };
+                self.set_project(if step == "agy-table" { project } else { None }, cx);
+                let ix = {
+                    let delegate = self.table.read(cx).delegate();
+                    let row = costliest(&mut delegate.ix.iter().map(|i| &delegate.rows[*i])).ok_or("no agy row listed")?;
+                    (0..delegate.ix.len()).find(|ix| delegate.row(*ix).id == row.id).ok_or("the agy row is not listed")?
+                };
+                self.table.update(cx, |table, cx| table.scroll_to_row(ix, cx));
+                self.select_row(ix, cx);
+                self.set_detail_tab(crate::detail::DetailTab::Metadata, cx);
+            }
+            "agy-cost" => {
+                if self.view != MainView::Sessions || !self.selected.as_ref().is_some_and(|row| row.is_agy()) {
+                    return Err("select an agy row with agy-table".into());
+                }
+                self.set_detail_tab(crate::detail::DetailTab::Cost, cx);
+            }
+            "agy-usage" | "agy-all" => {
+                self.set_project(None, cx);
+                self.set_view(MainView::Usage, window, cx);
+                self.set_source(if step == "agy-usage" { Source::Agy } else { Source::All }, cx);
+                range(self, UsageRange::Days30, cx);
+                if self.usage_view.snapshot.totals.agy.responses == 0 {
+                    return Err("no agy calls in the last 30 days".into());
+                }
+            }
+            "agy-drawer" => {
+                self.set_view(MainView::Usage, window, cx);
+                self.set_source(Source::Agy, cx);
+                range(self, UsageRange::Days30, cx);
+                let id = self.usage_view.snapshot.sessions.iter().find(|s| s.listed && s.source == Provider::Agy)
+                    .map(|s| s.id.clone()).ok_or("no listed agy owner in this range")?;
+                self.set_detail_tab(crate::detail::DetailTab::Metadata, cx);
+                self.open_in_drawer(&id, window, cx);
+            }
+            "agy-jump" => {
+                let id = self.usage_drawer.row_key().filter(|id| SessionId::from_row_key(id).provider() == Provider::Agy)
+                    .ok_or("the agy drawer is closed")?.to_owned();
+                self.reveal_session(&id, window, cx);
+                if !self.selected.as_ref().is_some_and(|row| row.id == id) {
+                    return Err("the agy owner was not selected".into());
+                }
+            }
             other => return Err(format!("unknown step {other}")),
         }
         Ok(None)
@@ -1794,7 +1867,6 @@ impl AppRoot {
             Empty::NoUsage => "no-usage",
             Empty::NoCalls => "no-calls",
             Empty::Unavailable => "unavailable",
-            Empty::NotRead => "not-read",
         };
         let metric = match u.metric {
             Metric::Cost => "cost",
@@ -1828,9 +1900,17 @@ impl AppRoot {
             crate::detail::Load::Unreadable(_) => "unreadable",
         };
         let usage_sessions = snap.cards.iter().find(|c| c.label == "Sessions").map_or(String::from("-"), |c| c.value.replace(',', ""));
+        // the agy rows the session table lists: all / an estimated subtotal (`*`) / unknown (`—`)
+        let agy_rows = {
+            let shown: Vec<&crate::model::SessionRow> = delegate.ix.iter().map(|i| delegate.rows[*i].as_ref()).filter(|r| r.is_agy()).collect();
+            let star = shown.iter().filter(|r| r.cost_fmt.ends_with('*')).count();
+            let dash = shown.iter().filter(|r| r.cost_fmt.as_ref() == "—").count();
+            format!("{}/{star}/{dash}", shown.len())
+        };
         format!(
             "view={} range={} metric={metric} chart={}/{} hover={} empty={empty} calls={} cost={} project={} width={:.0} {} today-matches={today_matches} \
-             active={} updated={} rows={} selected={} detail={} focus={focus} drawer={} drawer-load={drawer_load} usage-sessions={usage_sessions} toolbar={} claude-calls={} codex-calls={} selected-key={} selected-cost={} tab={}",
+             active={} updated={} rows={} selected={} detail={} focus={focus} drawer={} drawer-load={drawer_load} usage-sessions={usage_sessions} toolbar={} claude-calls={} codex-calls={} selected-key={} selected-cost={} tab={} \
+             agy-calls={} agy-rows={agy_rows}",
             if self.view == MainView::Usage { "usage" } else { "sessions" },
             snap.range_label,
             if chart.hourly { "hourly" } else { "daily" },
@@ -1856,6 +1936,7 @@ impl AppRoot {
             self.selected.as_ref().map_or("-", |row| row.id.as_ref()),
             self.selected.as_ref().map_or("-", |row| row.cost_fmt.as_ref()),
             self.shown_detail().tab.label(),
+            snap.totals.agy.responses,
         )
     }
 }
@@ -2034,16 +2115,15 @@ pub(crate) mod tests {
         assert_eq!((claude.empty, claude.totals.known_cost()), (Empty::No, build(&two_days(), &query(UsageRange::Today)).totals.known_cost()));
     }
 
-    /// Source = Antigravity: no usage of agy is read before P3, whatever the ledgers hold, so
-    /// the view says so instead of that none was recorded; no other source's calls show. The
-    /// sentence does not depend on whether this run has a ledger.
+    /// Source = Antigravity without any agy call (agy-p3-app; P1 said "not read yet"): the
+    /// ledger has none, like Codex's; no other source's calls show, ledger or not.
     #[test]
-    fn the_antigravity_source_says_its_usage_is_not_read_yet() {
+    fn the_antigravity_source_without_any_agy_calls_shows_an_empty_ledger() {
         let mut q = query(UsageRange::Today);
         q.source = Source::Agy;
         for available in [Some(true), Some(false), None] {
             let snap = UsageSnapshot::build(&two_days(), available, &q, now(), day("2026-11-16"), &tz());
-            assert_eq!((snap.empty, snap.empty.message()), (Empty::NotRead, "Antigravity usage is not read yet"), "{available:?}");
+            assert_eq!((snap.empty, snap.empty.message()), (Empty::NoUsage, "No usage recorded yet"), "{available:?}");
             assert!(snap.cards.iter().all(|c| c.value == "—"), "{:?}", snap.cards);
             assert!(snap.sessions.is_empty() && snap.projects.is_empty() && snap.models.is_empty());
         }
@@ -2127,7 +2207,7 @@ pub(crate) mod tests {
                 bucket("2026-11-16T16:00:00+08:00", 10, Some(50.0), 0),
             ], ..Default::default()
         }]);
-        let t = today_totals(&claude, &codex, day("2026-11-16"), now(), &tz());
+        let t = today_totals(&claude, &codex, &UsageData::default(), day("2026-11-16"), now(), &tz());
         assert_eq!((t.responses, t.claude.responses, t.codex.responses, t.input(), t.output()), (3, 1, 2, 56_000, 1_500));
         assert_eq!(t.coverage().unknown, 1);
         let menu = ResidentView::new(Some(&t), &ScanRecord::default(), false);
@@ -2228,6 +2308,157 @@ pub(crate) mod tests {
             assert!(tip.lines.iter().all(|(label, _)| *label != "Estimate"));
         }
         assert_eq!(mixed.cards[0].value, "—");
+    }
+
+    // ---- agy (agy-p3-app) ------------------------------------------------------------------
+
+    /// An agy hour as `AgyLedger::usage` gives it: `n` calls of `model` with these totals.
+    fn agy_hour(at: &str, model: &str, n: u64, (input, cache_read, output): (u64, u64, u64)) -> HourlyUsage {
+        HourlyUsage { hour: ms(at).div_euclid(3_600_000), model: model.into(), responses: n, tokens: Tokens { input, cache_read, output, ..Default::default() }, ..Default::default() }
+    }
+
+    /// agy's ledger in the Claude format, its ids row keys (`agy:<owner>`), as the store hands it.
+    /// Hand-priced (Gemini Standard, USD per million: Neon 3 / 0.15 / 15, 3.8 Flash 1.50 / 0.15 /
+    /// 7.50; GPT-OSS 120B has no price):
+    /// - `agy:a1` (alpha), today 09:00: 2 Neon-high calls of 10,000 + 90,000 read + 2,000 out
+    ///   each, $0.147; 1 Neon-low call of 4,000 + 196,000 read + 1,000 out, $0.0564; 10:00: 1
+    ///   GPT-OSS call, 2,000 + 500 out, unpriced;
+    /// - `agy:a2` (beta), today 15:00: 1 Flash-low call of 10,000 + 100,000 read + 1,000 out,
+    ///   $0.0375; yesterday 10:00 (+8): 1 Flash-low call of the same, $0.0375; today 03:00 (+8,
+    ///   still yesterday's usage day): 1 Neon-high call of 1,000 + 0 + 100, $0.0045.
+    ///
+    /// Today: 5 calls, $0.2409 known, 1 unpriced.
+    fn agy_ledger() -> UsageData {
+        let session = |id: &str, project: &str, title: &str, hours| SessionUsage {
+            session: LedgerSession { id: SessionId::agy(id).row_key().to_string(), project_key: format!("/p/{project}"), project_path: Some(format!("/p/{project}")), title: title.into(), ..Default::default() },
+            hours,
+        };
+        let mut data = UsageData::default();
+        data.replace_all(vec![
+            session("a1", "alpha", "Agy one", vec![
+                agy_hour("2026-11-16T09:00:00+08:00", "gemini-4-neon-high", 2, (20_000, 180_000, 4_000)),
+                agy_hour("2026-11-16T09:00:00+08:00", "gemini-4-neon-low", 1, (4_000, 196_000, 1_000)),
+                agy_hour("2026-11-16T10:00:00+08:00", "gpt-oss-120b-medium", 1, (2_000, 0, 500)),
+            ]),
+            session("a2", "beta", "Agy two", vec![
+                agy_hour("2026-11-15T10:00:00+08:00", "gemini-3.8-flash-low", 1, (10_000, 100_000, 1_000)),
+                agy_hour("2026-11-16T03:00:00+08:00", "gemini-4-neon-high", 1, (1_000, 0, 100)),
+                agy_hour("2026-11-16T15:00:00+08:00", "gemini-3.8-flash-low", 1, (10_000, 100_000, 1_000)),
+            ]),
+        ]);
+        data
+    }
+
+    fn build_agy(claude: &UsageData, agy: &UsageData, q: &UsageQuery) -> UsageSnapshot {
+        UsageSnapshot::build_all(claude, &CodexUsageData::default(), agy, Some(true), q, now(), day("2026-11-16"), &tz())
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    /// U1 / U4: Source = Antigravity shows agy's calls alone, priced at agy's rates, the unpriced
+    /// ones counted and not $0; models grouped by base name, the chart stacked by the models seen.
+    #[test]
+    fn the_antigravity_source_shows_agy_s_calls_priced_and_unpriced() {
+        let mut q = query(UsageRange::Today);
+        q.source = Source::Agy;
+        for claude in [UsageData::default(), two_days()] {
+            let snap = build_agy(&claude, &agy_ledger(), &q);
+            assert_eq!(snap.empty, Empty::No);
+            let t = snap.totals;
+            assert_eq!((t.responses, t.claude.responses, t.agy.responses, t.agy.unpriced_responses), (5, 0, 5, 1));
+            assert!(close(t.known_cost(), 0.147 + 0.0564 + 0.0375), "{}", t.known_cost());
+            assert_eq!((t.uncached(), t.cache_read(), t.cache_write(), t.output()), (36_000, 476_000, 0, 6_500));
+            let c = t.coverage();
+            assert_eq!((c.complete, c.unknown, c.complete_usd()), (4, 1, None));
+            assert_eq!(snap.cards[0].value, "$0.24*");
+            assert!(snap.cards[0].sub_text().ends_with(" · estimated subtotal · 1 calls unpriced"), "{}", snap.cards[0].sub_text());
+            assert_eq!(snap.cards[3].value, "5");
+            assert_eq!(snap.cards[4].value, "2");
+            // yesterday by 16:00: one Flash call, $0.0375, compared as an estimate
+            assert!(snap.cards[0].sub_text().starts_with("yesterday by 16:00 "), "{}", snap.cards[0].sub_text());
+            let models: Vec<(&str, &str, &str)> = snap.models.iter().map(|m| (m.name.as_ref(), m.calls.as_ref(), m.cost.as_ref())).collect();
+            assert_eq!(models, [("gemini-4-neon", "3", "$0.20"), ("gemini-3.8-flash", "1", "$0.04"), ("gpt-oss-120b", "1", "—"), ("Total", "5", "$0.24*")]);
+            assert!(snap.models.iter().take(3).all(|m| m.share == "—"), "the shares of an estimated subtotal are unknown");
+            let legend: Vec<&str> = snap.chart.legend.iter().filter_map(|l| match l { Legend::Model(_, name) => Some(name.as_ref()), _ => None }).collect();
+            assert_eq!(legend, ["gemini-4-neon", "gemini-3.8-flash", "gpt-oss-120b"], "the models agy ran, not Claude's families");
+            let nine = snap.chart.slots.iter().find(|s| s.label == "09").unwrap();
+            assert_eq!(nine.by_model.iter().map(|t| t.responses).collect::<Vec<_>>(), [3, 0, 0]);
+            let sessions: Vec<(&str, &str, Provider, &str)> = snap.sessions.iter().map(|s| (s.id.as_ref(), s.short_id.as_ref(), s.source, s.cost.as_ref())).collect();
+            assert_eq!(sessions, [("agy:a1", "a1", Provider::Agy, "$0.20*"), ("agy:a2", "a2", Provider::Agy, "$0.04")]);
+            let projects: Vec<(&str, &str)> = snap.projects.iter().map(|p| (p.name.as_ref(), p.cost.as_ref())).collect();
+            assert_eq!(projects, [("alpha", "$0.20*"), ("beta", "$0.04")]);
+            let read = snap.parts.iter().find(|p| p.part == Part::CacheRead).unwrap();
+            assert!((read.cost.ends_with('*'), read.share.as_ref()) == (true, "—"), "{read:?}");
+            let write = snap.parts.iter().find(|p| p.part == Part::CacheWrite).unwrap();
+            assert_eq!((write.tokens.as_ref(), write.cost.as_ref()), ("0", "$0.00"), "agy writes no cache: none of it is missing");
+        }
+    }
+
+    /// U4: All mixes the three sources; Claude stays Claude, and a Model filter of an agy base
+    /// name picks all its effort levels, agy's calls only.
+    #[test]
+    fn all_mixes_agy_with_claude_and_the_model_filter_takes_agy_s_base_names() {
+        let claude = two_days();
+        let mut q = query(UsageRange::Today);
+        let mixed = build_agy(&claude, &agy_ledger(), &q);
+        let claude_only = build(&claude, &q);
+        assert_eq!((mixed.totals.claude.responses, mixed.totals.agy.responses), (4, 5));
+        assert!(close(mixed.totals.known_cost(), claude_only.totals.known_cost() + 0.2409));
+        assert!(mixed.cards[0].value.ends_with('*') && mixed.cards[0].sub_text().contains("1 calls unpriced"));
+        let legend: Vec<&str> = mixed.chart.legend.iter().filter_map(|l| match l { Legend::Model(_, name) => Some(name.as_ref()), _ => None }).collect();
+        assert!(legend.contains(&"Opus 5.5") && legend.contains(&"gemini-4-neon"), "{legend:?}");
+        assert_eq!(mixed.sessions.len(), 4);
+        q.source = Source::Claude;
+        assert_eq!(build_agy(&claude, &agy_ledger(), &q), claude_only, "Source = Claude: as without agy");
+
+        q.source = Source::All;
+        q.filter.model = Some("gemini-4-neon".into());
+        q.model_source = Some(Provider::Agy);
+        let neon = build_agy(&claude, &agy_ledger(), &q);
+        assert_eq!((neon.totals.claude.responses, neon.totals.agy.responses, neon.totals.agy.unpriced_responses), (0, 3, 0));
+        assert_eq!(neon.cards[0].value, "$0.20");
+        q.filter.model = Some("gemini-4-neon-high".into());
+        assert_eq!(build_agy(&claude, &agy_ledger(), &q).totals.responses, 0, "the filter names base models");
+        q.filter.model = Some("gemini-4-neon".into());
+        q.filter.project = Some("/p/beta".into());
+        assert_eq!(build_agy(&claude, &agy_ledger(), &q).totals.responses, 0, "Project applies to agy's owners");
+        q.filter.project = None;
+        q.kinds.cli = false;
+        assert_eq!(build_agy(&claude, &agy_ledger(), &q).empty, Empty::NoCalls, "agy's main conversations are CLI ones");
+
+        let data = agy_ledger();
+        let scope = UsageScope { claude: &claude, codex: &CodexUsageData::default(), agy: &data, query: &query(UsageRange::Today) };
+        let (projects, models, kinds) = scope.menus();
+        let agy_models: Vec<(&str, usize)> = models.iter().filter(|m| m.source == Provider::Agy).map(|m| (m.model.as_ref(), m.count)).collect();
+        assert_eq!(agy_models, [("gemini-4-neon", 4), ("gemini-3.8-flash", 2), ("gpt-oss-120b", 1)]);
+        assert!(projects.iter().any(|p| p.key == "/p/beta"));
+        assert_eq!(kinds[Kind::Cli as usize], 2 + 3, "Claude's three sessions with calls and agy's two");
+    }
+
+    /// Today (from 04:00 local, a fixed clock): agy's calls priced at agy's rates, the calls of
+    /// 03:00 left out; the menu bar marks the estimated subtotal and says what is unpriced.
+    #[test]
+    fn today_and_the_menu_bar_take_agy_s_estimate_and_unpriced_calls_from_four() {
+        use crate::resident::{ResidentView, ScanRecord, today_cost};
+        use crate::usage_data::today_totals;
+        let none = CodexUsageData::default();
+        let t = today_totals(&UsageData::default(), &none, &agy_ledger(), day("2026-11-16"), now(), &tz());
+        assert_eq!((t.responses, t.agy.responses, t.agy.unpriced_responses), (5, 5, 1));
+        assert!(close(t.known_cost(), 0.2409));
+        let menu = ResidentView::new(Some(&t), &ScanRecord::default(), false);
+        assert_eq!(menu.title, "<$1*");
+        assert_eq!(menu.today, "Today  $0.24* (estimated subtotal · 1 calls unpriced)");
+        assert_eq!(menu.tokens, "In 512k · Out 7k");
+        // just before 04:00 the day is still yesterday's: the 03:00 call and yesterday's
+        let early = today_totals(&UsageData::default(), &none, &agy_ledger(), day("2026-11-15"), ms("2026-11-16T03:59:00+08:00"), &tz());
+        assert_eq!(early.agy.responses, 2);
+        assert!(close(early.known_cost(), 0.0375 + 0.0045));
+        assert_eq!(today_cost(&early), "$0.04 (API estimate)");
+        // only Claude: as before agy
+        let claude = today_totals(&two_days(), &none, &UsageData::default(), day("2026-11-16"), now(), &tz());
+        assert_eq!(ResidentView::new(Some(&claude), &ScanRecord::default(), false).title, crate::resident::title(Some(claude.claude.cost.total())));
     }
 
     #[test]

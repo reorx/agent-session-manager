@@ -79,6 +79,12 @@ impl AppRoot {
                 h.totals.responses > 0 && span.contains_hour(h.hour) && model.is_none_or(|name| name == h.model)
             })).map(|s| SharedString::from(SessionId::codex(&s.id).row_key().to_string())));
         }
+        if source.matches(Provider::Agy) && model_source.is_none_or(|p| p == Provider::Agy) {
+            // agy's ledger is keyed by row key; its models by base name
+            ids.extend(self.agy_usage.sessions.values().filter(|session| session.hours.iter().any(|h| {
+                h.responses > 0 && span.contains_hour(h.hour) && model.is_none_or(|name| name == agent_session_core::pricing::agy_base_model(&h.model))
+            })).map(|s| SharedString::from(s.session.id.clone())));
+        }
         Arc::new(ids)
     }
 
@@ -189,7 +195,7 @@ impl AppRoot {
         }
         let mut query = self.usage_query(cx);
         query.filter = usage_filter(&filter);
-        let counted = (UsageScope { claude: &self.usage, codex: &self.codex_usage, query: &query }).summary(span);
+        let counted = (UsageScope { claude: &self.usage, codex: &self.codex_usage, agy: &self.agy_usage, query: &query }).summary(span);
         println!("active: {} – {} · project {}", range.first, range.last, filter.project.as_deref().unwrap_or("all"));
         self.range = RangePreset::Any;
         if self.searching() {

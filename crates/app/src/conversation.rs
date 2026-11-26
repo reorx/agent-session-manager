@@ -135,13 +135,17 @@ impl ConversationView {
 
         let compared = calls.iter().filter(|entry| entry.comparable).count();
         let dropped = calls.iter().filter(|entry| entry.dropped.is_some()).count();
-        if dropped == 0 {
-            self.notes.push(if compared == 0 {
-                "Cache diagnostics unavailable: no comparable main-thread calls.".into()
-            } else {
-                format!("No cache read drops of 10k tokens or more across {compared} comparable call pairs. Cache causes and lifetimes are unknown.").into()
-            });
-        }
+        self.notes.push(match (compared, dropped) {
+            (0, 0) => "Cache diagnostics unavailable: no comparable main-thread calls.".into(),
+            (_, 0) => format!("No cache read drops of 10k tokens or more across {compared} comparable call pairs. Cache causes and lifetimes are unknown.").into(),
+            // as agy's: what was compared, above the cards with the drops
+            _ => format!(
+                "{} of 10k tokens or more across {}. Cache causes and lifetimes are unknown.",
+                count(dropped, "cache read drop", "cache read drops"),
+                count(compared, "comparable call pair", "comparable call pairs"),
+            )
+            .into(),
+        });
 
         let mut by_card: BTreeMap<usize, Vec<&CacheCall>> = BTreeMap::new();
         let mut unplaced = 0;

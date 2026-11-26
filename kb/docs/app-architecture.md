@@ -34,7 +34,7 @@ tags:
 - **搜索有自己的线程和连接。** store 线程一次只做一件事，一次冷扫描要 3–4 秒，搜索排在它后面的话输入时会卡住。索引是 WAL 模式，读和写可以同时进行。
 - **读详情也有自己的线程。** 冷启动或 Rebuild 期间选中一行，对话可以立即读取。Codex 历史库在一次读取或导出期间单独只读打开，读取线程不依赖 ASM 的索引。线程由 `Store::spawn` 一起启动，事件走 store 的同一条通道。
 - **两个来源在同一张表里。** Claude 的 session 和 Codex 的线程（行键 `codex:<uuid>`）都来自同一个索引，store 线程的 `Indexer` 带着 `CodexDir::from_env()`（`ASM_CODEX_DIR` > `CODEX_HOME` > `~/.codex`）。Source 过滤（All / Claude / Codex）是 `Filter.source`，两个视图共用；工具栏的 Source 下拉带三个计数（`AppRoot.source_counts`，不受 Source 本身影响），Kind 的计数只算选中的来源。Kind 下拉总是列出 Claude 的四种，Codex 的四种（Subagent / Exec / App server / Other）只在有这种线程或它被关掉时列出，所以只有 Claude 数据时界面和以前一样，只多一个 Source 下拉。Codex 的 `history.jsonl` 只记 TUI 的 prompt，exec / app-server / subagent 的 prompt 数常是 0：「没有 prompt」按 `SessionRow.has_input`（prompt 数 > 0，或 Codex 线程有首条 prompt）算，Codex 行 prompt 数为 0 时显示 `—`；最近活动时间未知（core 记成 `updated_at = 0`）时，表格的 Updated 和详情都显示 `—`，不显示 1970 年，排序仍把它当最旧的。没有工作目录的线程和 history-only 的行归进 `(unknown project)`，显示名是 `Unknown project`，不隐藏
-- **agy（Antigravity CLI）是第三个来源（P1）。** 行键 `agy:<uuid>`，同一个索引；store 的 `Indexer` 带 `AgyDir::from_env()`（`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini/antigravity-cli`，`AppPaths.agy`），扫描报告的 `agy.written + agy.removed > 0` 同样算「有改动」。Source 下拉多一项 Antigravity（`Source::Agy`，`state.json` 存 `"Agy"`；不认识的 source 值按 All 读，其余视图状态照旧，`settings.rs::lenient_source`），它只在有 agy 行或它正被选中时列出（`model.rs::offered_sources`），所以没有 agy 数据时界面和以前一样。Kind 与来源分开：agy 子代理是 Subagent，agy 删掉、只剩 `history.jsonl` 的是 History，其余 CLI。agy 行带 AGY 徽章，用量列在 P3 之前显示 `—`，状态栏合计只要显示了 agy 行就标为不完整，Cost tab 和 Usage（Source = Antigravity，`Empty::NotRead`）说用量还没读。「没有 prompt」对 agy 行和 Codex 一样看首条 prompt（复核 C4）。项目别名只给非 Claude 行用，所以按目录名隐藏或选中的项目对 Codex 和 agy 的行一样生效。Conversation tab 只放一段说明（读不了或还不支持阅读的原因，都由定位器按 agy 的措辞给出：`Locator::unreadable_reason`），Metadata 列 agy 的事实（`SessionRow.agy_meta`：来源、事实从哪来、Kind、状态、Agent、子代理角色、父会话、深度、步数、工作区、日志路径、有没有会话库和输入历史）和恢复命令或原因
+- **agy（Antigravity CLI）是第三个来源（P1）。** 行键 `agy:<uuid>`，同一个索引；store 的 `Indexer` 带 `AgyDir::from_env()`（`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini/antigravity-cli`，`AppPaths.agy`），扫描报告的 `agy.written + agy.removed > 0` 同样算「有改动」。Source 下拉多一项 Antigravity（`Source::Agy`，`state.json` 存 `"Agy"`；不认识的 source 值按 All 读，其余视图状态照旧，`settings.rs::lenient_source`），它只在有 agy 行或它正被选中时列出（`model.rs::offered_sources`），所以没有 agy 数据时界面和以前一样。Kind 与来源分开：agy 子代理是 Subagent，agy 删掉、只剩 `history.jsonl` 的是 History，其余 CLI。agy 行带 AGY 徽章。P3 起（agy-p3-app）用量照 Codex 显示：金额全部有价时照显示，只有正的已估金额带 `*`，其余 `—`；Ctx 按 agy 的窗口；状态栏合计跳过 owner 也显示着的子会话（互为 owner 的两行只跳 key 大的那行），金额不全时带 `*`；Cost tab、Usage、Today 和菜单栏的规则见 [agy 数据格式](agy-session-data-format.md) §7.7。「没有 prompt」对 agy 行和 Codex 一样看首条 prompt（复核 C4）。项目别名只给非 Claude 行用，所以按目录名隐藏或选中的项目对 Codex 和 agy 的行一样生效。Conversation tab 只放一段说明（读不了或还不支持阅读的原因，都由定位器按 agy 的措辞给出：`Locator::unreadable_reason`），Metadata 列 agy 的事实（`SessionRow.agy_meta`：来源、事实从哪来、Kind、状态、Agent、子代理角色、父会话、深度、步数、工作区、日志路径、有没有会话库和输入历史）和恢复命令或原因
 - **过滤和排序留在主线程。** 5488 行过滤加排序 0–1ms，10k 行排序 7ms，送到后台再传回来更慢，还多出一套同步问题。后台只做 SQLite 查询和文件扫描。
 
 ## 启动与扫描
@@ -50,12 +50,13 @@ store 线程启动后先自己走完一遍固定流程，然后才开始处理�
 | 事件 | 内容 | 界面的处理 |
 |---|---|---|
 | `Loaded` | 索引里的全部行 | 整表替换 |
-| `Usage { full: true, codex }` | Claude 账本的完整小时汇总，紧跟第一个 `Loaded`；可附 Codex 账本的独立更新 | 替换 Claude 快照，按 Codex 更新的标记合并，再算今天的费用 |
+| `Usage { full: true, codex, agy }` | Claude 账本的完整小时汇总，紧跟第一个 `Loaded`；可附 Codex 账本的独立更新，以及 agy 持久库的全部用量（`AgyUsageUpdate { full: true }`，只在持久库文件已经存在时读：读会新建它） | 替换 Claude 快照，按 Codex、agy 更新的标记合并（agy 存在 `AppRoot.agy_usage`，Claude 格式、以行键为键），再算今天的费用 |
 | `UsageUnavailable` | Claude 账本读不到（例如账本版本比应用新），Codex 的更新可独立送达 | 没有可用的 Codex 用量时显示 `Today —` |
 | `Progress` | 已处理与总文件数；安静的扫描不发 | 状态栏进度 |
 | `Session` | 扫描刚写入的一行（新增或有变化）；安静的扫描等事务提交后才一起发 | 按 session id 新增或替换 |
-| `Usage { full: false, codex }` | 这次扫描写过的 Claude session 以及 Codex 的新旧 owner 或完整快照，在 `ScanDone` 之前 | 按来源合并小时桶，刷新 Today、Usage、Active 和 Codex Cost |
+| `Usage { full: false, codex, agy }` | 这次扫描写过的 Claude session 以及 Codex 的新旧 owner 或完整快照；agy 是这次写过的 agy 行和它们的 owner（不再是 owner 的给空条目），在 `ScanDone` 之前 | 按来源合并小时桶，刷新 Today、Usage、Active 和 Codex / agy 的 Cost |
 | `CodexCost` | store 为 Cost 面板查询的计入调用，带 `lane`、`seq`、会话键 | 只更新还匹配的面板，在主线程计算换模型比较 |
+| `AgyCost` | 同上，agy 行计入的调用（`Db::agy_counted_calls`：自己的加子会话的），由 `StoreRequest::AgyCost` 请求 | 只更新还匹配的面板，在主线程用 `cost::compare_agy` 算比较 |
 | `ScanDone` | 扫描报告、消息数、索引大小、是不是安静的扫描（`quiet`） | 状态栏摘要（安静的扫描什么都没变时不改）；结束扫描计时 |
 | `ScanSkipped` | 安静的扫描等不到索引或账本的锁，回滚了；在它之前这次扫描什么都没发 | 只结束扫描计时，界面没有反应 |
 | `Conversation` | 读取线程读好的回合卡（`ConversationView`）或出错信息，带 `seq` 和读取 / 转换耗时 | 见下文"详情的读取" |
@@ -235,7 +236,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 | 扫描刷新了当前搜索 | 重读仍被选中的 Codex 命中行，同一首处命中下优先保留用户跳到的地址；选中的 agy 行（`AgyTranscript`）只在行上的计数和详情的位置数不同时重读，停在原来的序号（`AppRoot::agy_refresh_hit`，日志只追加，序号不变）。Claude 行不重读 |
 | 定位器判为不可读，或实际读取失败 | 对话区展示具体原因。已知不可读立即显示，读取时失败随事件返回。Usage 抽屉同样处理 |
 
-Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存诊断能覆盖的范围。匹配到当前线程回合的诊断与用量显示在卡片上，会话表和 Usage 抽屉共用这套渲染。agy 卡片同样：上方一条说明缓存诊断的范围（agy 只记缓存读，只报读取下降），每次调用的命中、下降和换模型按 step 显示在它的卡上（`kb/docs/agy-session-data-format.md` §8）。Cost tab 使用索引中归到该线程的调用估价。状态栏的消息总数包含两种来源已经索引的消息。
+Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存诊断能覆盖的范围（有下降时也写下降几次、比较了几对，同 agy 的写法，agy-p3-app）。匹配到当前线程回合的诊断与用量显示在卡片上，会话表和 Usage 抽屉共用这套渲染。agy 卡片同样：上方一条说明缓存诊断的范围（agy 只记缓存读，只报读取下降），每次调用的命中、下降和换模型按 step 显示在它的卡上（`kb/docs/agy-session-data-format.md` §8）。Cost tab 使用索引中归到该线程的调用估价。状态栏的消息总数包含两种来源已经索引的消息。
 
 每次换 session，第一帧画出对话时 stdout 打一行 `detail: <短 id> <大小> read <ms> build <ms> first frame <ms>`，起点是 `select_row`，终点是这一帧的 paint（列表后面的一个 `canvas` 在 paint 阶段打这行）。debug 下 70MB 的 `5f6eea99` 约 read 21ms、build 0.7ms、first frame 50–70ms。
 

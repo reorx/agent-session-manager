@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_session_core::cost::{CodexComparison, Comparison, compare, compare_codex};
+use agent_session_core::cost::{AgyComparison, CodexComparison, Comparison, agy_call_cost, compare, compare_agy, compare_codex};
 use agent_session_core::format::{fmt_change, fmt_tokens, fmt_usd};
-use agent_session_core::model::{CodexCall, CodexSessionCost, CodexTotals, CostCoverage, SessionId};
-use agent_session_core::pricing::{CURRENT_MODELS, EARLIER_MODELS, LONG_PROMPT, OPENAI_MODELS, ModelPrice, display_name, price};
+use agent_session_core::model::{AgyCall, CodexCall, CodexSessionCost, CodexTotals, CostCoverage, SessionId};
+use agent_session_core::pricing::{CURRENT_MODELS, EARLIER_MODELS, GEMINI_MODELS, LONG_PROMPT, OPENAI_MODELS, ModelPrice, agy_price, display_name, price};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::table::ColumnSort;
@@ -25,6 +25,9 @@ use crate::toolbar::{menu_item, trigger};
 /// What a session is compared with until another model is picked.
 pub const DEFAULT_COMPARE_MODEL: &str = "claude-fable-5-2";
 pub const DEFAULT_CODEX_COMPARE_MODEL: &str = "gpt-6.2-sol";
+/// An agy conversation's comparison until another model is picked: Gemini's cheaper everyday
+/// model beside agy's default Neon.
+pub const DEFAULT_AGY_COMPARE_MODEL: &str = "gemini-3.8-flash";
 
 pub struct CodexCostRead {
     id: SessionId,
@@ -36,6 +39,69 @@ struct CodexCostData {
     calls: Vec<CodexCall>,
     usage: CodexSessionCost,
     comparison: Option<CodexComparison>,
+}
+
+/// The calls an agy row counts (`StoreRequest::AgyCost`), read for its Cost tab.
+pub struct AgyCostRead {
+    id: SessionId,
+    seq: u64,
+    result: Option<Result<AgyCostData, String>>,
+}
+
+struct AgyCostData {
+    calls: Vec<AgyCall>,
+    comparison: Option<AgyComparison>,
+}
+
+/// One model of an agy row's calls, as it ran (effort level and all).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AgyModelCost {
+    pub model: Option<String>,
+    pub responses: u64,
+    pub input: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    pub cost: CostCoverage,
+}
+
+/// An agy row's calls by model, the costliest first (an unpriced one last), and their coverage.
+pub(crate) fn agy_models(calls: &[AgyCall]) -> (CostCoverage, Vec<AgyModelCost>) {
+    let mut total = CostCoverage::default();
+    let mut models: Vec<AgyModelCost> = Vec::new();
+    for call in calls {
+        let usd = agy_call_cost(call);
+        let coverage = CostCoverage { estimated_usd: usd, complete: u64::from(usd.is_some()), partial: 0, unknown: u64::from(usd.is_none()) };
+        total.add(coverage);
+        let ix = match models.iter().position(|m| m.model == call.model) {
+            Some(ix) => ix,
+            None => {
+                models.push(AgyModelCost { model: call.model.clone(), ..Default::default() });
+                models.len() - 1
+            }
+        };
+        let m = &mut models[ix];
+        m.responses += 1;
+        (m.input, m.cache_read, m.output) = (m.input + call.input, m.cache_read + call.cache_read, m.output + call.output);
+        m.cost.add(coverage);
+    }
+    models.sort_by(|a, b| b.cost.estimated_usd.unwrap_or(-1.0).total_cmp(&a.cost.estimated_usd.unwrap_or(-1.0)).then(b.responses.cmp(&a.responses)));
+    (total, models)
+}
+
+/// `3 calls · in 202k · out 5k · cache read 180k · hit 89.1%`: In is uncached + cache read.
+pub(crate) fn agy_tokens_line(m: &AgyModelCost) -> String {
+    crate::usage_data::codex_tokens_line(m.responses, m.input + m.cache_read, m.output, m.cache_read, 0)
+}
+
+#[cfg(test)]
+impl AgyCostRead {
+    pub fn comparison(&self) -> Option<&AgyComparison> {
+        self.result.as_ref()?.as_ref().ok()?.comparison.as_ref()
+    }
+
+    pub fn calls(&self) -> Option<&[AgyCall]> {
+        self.result.as_ref()?.as_ref().ok().map(|data| &data.calls[..])
+    }
 }
 
 #[cfg(test)]
@@ -169,27 +235,54 @@ pub(crate) fn codex_model_tokens(t: CodexTotals) -> String {
     crate::usage_data::codex_tokens_line(t.responses, t.input + t.cache_read + t.cache_write, t.output, t.cache_read, t.unsplit)
 }
 
-/// The Cost tab of an agy conversation: its usage is read in a later version (P3).
-pub const AGY_COST_NOTE: &str = "Antigravity's usage is not read yet; its cost is not known";
-
 impl AppRoot {
-    pub(crate) fn request_codex_cost(&mut self) {
+    /// Ask the store for the calls of the Cost tab's Codex thread or agy conversation (read once
+    /// for each; a Claude session's tab prices its rows' groups).
+    pub(crate) fn request_api_cost(&mut self) {
         if self.shown_detail().tab != DetailTab::Cost
             || !match self.view { MainView::Sessions => self.detail_visible, MainView::Usage => self.usage_drawer.open }
         {
             return;
         }
-        let Some(id) = self.shown_session().filter(|row| row.is_codex()).map(|row| row.session_id.clone()) else { return };
+        let Some(row) = self.shown_session().filter(|row| row.is_codex() || row.is_agy()) else { return };
+        let (id, agy) = (row.session_id.clone(), row.is_agy());
+        let lane = match self.view { MainView::Sessions => ReadLane::Table, MainView::Usage => ReadLane::Usage };
+        if agy {
+            if self.shown_detail().agy_cost.as_ref().is_some_and(|read| read.id == id) {
+                return;
+            }
+            self.codex_cost_seq += 1;
+            let seq = self.codex_cost_seq;
+            let sent = self.store.request(StoreRequest::AgyCost { lane, seq, id: id.clone() });
+            self.shown_detail_mut().agy_cost = Some(AgyCostRead { id, seq, result: (!sent).then(|| Err("Usage store unavailable".into())) });
+            return;
+        }
         if self.shown_detail().codex_cost.as_ref().is_some_and(|read| read.id == id) {
             return;
         }
-        let lane = match self.view { MainView::Sessions => ReadLane::Table, MainView::Usage => ReadLane::Usage };
         self.codex_cost_seq += 1;
         let seq = self.codex_cost_seq;
         let sent = self.store.request(StoreRequest::CodexCost { lane, seq, id: id.clone() });
         self.shown_detail_mut().codex_cost = Some(CodexCostRead {
             id, seq, result: (!sent).then(|| Err("Usage store unavailable".into())),
         });
+    }
+
+    pub(crate) fn show_agy_cost(&mut self, lane: ReadLane, seq: u64, id: SessionId, calls: Result<Vec<AgyCall>, String>) {
+        let detail = match lane { ReadLane::Table => &mut self.detail, ReadLane::Usage => &mut self.usage_drawer.detail };
+        if let Some(read) = detail.agy_cost.as_mut().filter(|read| read.seq == seq && read.id == id) {
+            read.result = Some(calls.map(|calls| AgyCostData { comparison: compare_agy(&calls, &self.compare_agy_model), calls }));
+        }
+    }
+
+    fn set_agy_compare_model(&mut self, model: &'static str, cx: &mut Context<Self>) {
+        self.compare_agy_model = model.into();
+        for detail in [&mut self.detail, &mut self.usage_drawer.detail] {
+            if let Some(Ok(data)) = detail.agy_cost.as_mut().and_then(|read| read.result.as_mut()) {
+                data.comparison = compare_agy(&data.calls, model);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn show_codex_cost(&mut self, lane: ReadLane, seq: u64, id: SessionId, calls: Result<Vec<CodexCall>, String>) {
@@ -203,8 +296,9 @@ impl AppRoot {
         }
     }
 
-    pub(crate) fn codex_cost_settled(&self) -> bool {
-        self.shown_detail().codex_cost.as_ref().is_none_or(|read| read.result.is_some())
+    pub(crate) fn api_cost_settled(&self) -> bool {
+        let detail = self.shown_detail();
+        detail.codex_cost.as_ref().is_none_or(|read| read.result.is_some()) && detail.agy_cost.as_ref().is_none_or(|read| read.result.is_some())
     }
 
     fn set_codex_compare_model(&mut self, model: &'static str, cx: &mut Context<Self>) {
@@ -229,7 +323,7 @@ impl AppRoot {
         let target = (self.detail_visible && self.detail.tab == DetailTab::Cost && self.selected.as_ref().is_none_or(|r| r.is_claude()))
             .then(|| self.compare_model.clone());
         self.table.update(cx, |table, _| table.delegate_mut().set_compare_model(target));
-        self.request_codex_cost();
+        self.request_api_cost();
     }
 
     fn compare_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -257,7 +351,7 @@ impl AppRoot {
             return self.render_codex_cost(row, cx);
         }
         if row.is_agy() {
-            return div().flex_1().flex().items_center().justify_center().text_color(style::muted()).child(AGY_COST_NOTE).into_any_element();
+            return self.render_agy_cost(row, cx);
         }
         let Some(c) = compare(&row.model_usage, &self.compare_model) else {
             return div()
@@ -370,6 +464,88 @@ impl AppRoot {
             body = body.child(note("Comparison requires a priced primary model".into()));
         }
         div().id("codex-cost").flex_1().min_h_0().overflow_y_scrollbar().child(body).into_any_element()
+    }
+
+    /// An agy conversation's Cost tab, as a Codex thread's: the API estimate of the calls it
+    /// counts (its subagents' too) by model as they ran, and the main model (a base name) priced
+    /// as another Gemini or Claude model (`cost::compare_agy`).
+    fn render_agy_cost(&self, row: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        let target = self.compare_agy_model.clone();
+        let label: SharedString = display_name(&target).into();
+        let menu = trigger("compare-agy-model", "", label, cx).dropdown_menu(move |menu, _, _| {
+            let mut menu = menu.min_w(px(220.));
+            for (ix, &model) in GEMINI_MODELS.iter().chain(CURRENT_MODELS.iter()).enumerate() {
+                if ix == GEMINI_MODELS.len() {
+                    menu = menu.separator();
+                }
+                let rates = agy_price(model).map_or_else(String::new, |p| menu_rates(&p));
+                let this = this.clone();
+                menu = menu.item(menu_item(display_name(model).into(), rates.into(), true, target.as_ref() == model, move |cx| {
+                    this.update(cx, |app, cx| app.set_agy_compare_model(model, cx)).ok();
+                }));
+            }
+            menu
+        });
+        let result = self.shown_detail().agy_cost.as_ref().filter(|read| read.id == row.session_id).and_then(|read| read.result.as_ref());
+        let mut body = v_flex().px(px(14.)).py(px(12.)).gap(px(6.));
+        let Some(result) = result else {
+            return body.child(note("Loading API usage…".into())).into_any_element();
+        };
+        let data = match result {
+            Ok(data) if data.calls.is_empty() => return body.child(note(agy_no_calls(row))).into_any_element(),
+            Ok(data) => data,
+            Err(error) => return body.child(note(format!("Could not read API usage · {error}"))).into_any_element(),
+        };
+        let (total, models) = agy_models(&data.calls);
+        let native = row.session_id.native();
+        let others = data.calls.iter().filter(|c| c.conversation_id != native).count();
+        body = body.child(section_label("API-equivalent estimate"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(codex_cost_label(total)))
+            .when(others > 0, |body| body.child(note(format!("Includes {} of its subagents.", count_calls(others)))))
+            .when_some(agy_counted_under(row), |body, text| body.child(note(text)))
+            .children(models.iter().map(|m| {
+                v_flex().gap(px(2.)).border_t_1().border_color(style::hairline()).pt(px(5.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(m.model.clone().unwrap_or_else(|| "Unknown model".into())))
+                    .child(note(agy_tokens_line(m)))
+                    .child(note(codex_cost_label(m.cost)))
+            }));
+        if let Some(c) = &data.comparison {
+            let delta = c.actual.complete_usd().zip(c.predicted.complete_usd()).map(|(a, p)| fmt_change(a, p));
+            let unpriced_target = agy_price(&c.target).is_none();
+            body = body.child(h_flex().mt(px(8.)).gap(px(8.)).child(section_label("Compare with")).child(menu))
+                .child(note(agy_reprices(c.switched_responses, &c.source, &c.target)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(codex_cost_label(c.predicted)))
+                .when_some(delta, |el, delta| el.child(note(format!("Change {delta}"))))
+                .when(unpriced_target, |el| el.child(note(format!("{} has no price.", display_name(&c.target)))));
+        } else {
+            body = body.child(note("Comparison requires a priced primary model".into()));
+        }
+        div().id("agy-cost").flex_1().min_h_0().overflow_y_scrollbar().child(body).into_any_element()
+    }
+}
+
+fn count_calls(n: usize) -> String {
+    if n == 1 { "1 call".into() } else { format!("{n} calls") }
+}
+
+/// `Reprices 1 gemini-4-argon call as gemini-3.8-flash.`, one call or more.
+fn agy_reprices(n: u64, source: &str, target: &str) -> String {
+    let calls = if n == 1 { "call" } else { "calls" };
+    format!("Reprices {n} {source} {calls} as {}. Other models retain their estimates.", display_name(target))
+}
+
+/// A subagent's row: its calls are in its parent's cost too.
+pub(crate) fn agy_counted_under(row: &SessionRow) -> Option<String> {
+    let owner = row.agy.as_deref()?.usage_owner.as_ref().filter(|owner| **owner != row.session_id)?;
+    Some(format!("Also counted in the cost of {}, the conversation it ran under.", owner.native().chars().take(8).collect::<String>()))
+}
+
+/// Why an agy row's Cost tab has no call: under its parent, or no log ASM could read.
+pub(crate) fn agy_no_calls(row: &SessionRow) -> String {
+    match agy_counted_under(row) {
+        Some(_) => "No API usage of its own: its calls are counted under the conversation it ran under".into(),
+        None => "No API usage recorded for this conversation".into(),
     }
 }
 
@@ -486,6 +662,12 @@ mod tests {
         assert_eq!(rates(&haiku), "Input $0.10 · Output $0.50 · Cache write $0.125 / $0.20 (1h) · Cache read $0.01 per MTok");
         assert_eq!(menu_rates(&price("claude-fable-5-2").unwrap()), "$8 / $40");
         assert_eq!(menu_rates(&haiku), "$0.10 / $0.50");
+    }
+
+    #[test]
+    fn an_agy_comparison_says_how_many_calls_it_reprices() {
+        assert_eq!(agy_reprices(1, "gemini-4-argon", "gemini-3.8-flash"), "Reprices 1 gemini-4-argon call as gemini-3.8-flash. Other models retain their estimates.");
+        assert_eq!(agy_reprices(3, "gemini-4-neon", "claude-haiku-5-5"), "Reprices 3 gemini-4-neon calls as Haiku 5.5. Other models retain their estimates.");
     }
 
     #[test]

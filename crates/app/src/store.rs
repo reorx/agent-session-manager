@@ -33,7 +33,7 @@ use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side, snapshot};
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
-use agent_session_core::model::{CodexCall, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::model::{AgyCall, CodexCall, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
 use agent_session_core::usage::CodexUsageUpdate;
@@ -53,6 +53,8 @@ pub enum StoreRequest {
     UnfavoriteConfirmed { id: SessionId, generation: String },
     SetFavoritesDir(Option<PathBuf>),
     CodexCost { lane: ReadLane, seq: u64, id: SessionId },
+    /// The calls an agy row counts (its own and its subagents'), for its Cost tab.
+    AgyCost { lane: ReadLane, seq: u64, id: SessionId },
     /// An incremental scan. `quiet` ones (automatic) show nothing until they are through (no
     /// `Progress`, `Session`s after the commit) and give up without a `Failed` when another
     /// process holds the index or the ledger (`ScanSkipped`).
@@ -75,10 +77,11 @@ pub enum StoreEvent {
     /// Usage ledger rows: every session in the ledger (`full`, once after the first `Loaded`),
     /// or those of the sessions a scan wrote (always before its `ScanDone`). Sessions a scan did
     /// not write keep what the UI has: the ledger never forgets a call.
-    Usage { sessions: Vec<SessionUsage>, full: bool, codex: Option<CodexUsageUpdate> },
+    Usage { sessions: Vec<SessionUsage>, full: bool, codex: Option<CodexUsageUpdate>, agy: Option<AgyUsageUpdate> },
     /// This run has no usage ledger (one written by a newer version, or it cannot be read).
     UsageUnavailable,
     CodexCost { lane: ReadLane, seq: u64, id: SessionId, calls: Result<Vec<CodexCall>, String> },
+    AgyCost { lane: ReadLane, seq: u64, id: SessionId, calls: Result<Vec<AgyCall>, String> },
     /// A transcript read for the detail panel (`Store::read_conversation`), or the prompts of a
     /// history-only session (`Store::read_history`), already built into cards. `read` is the
     /// file read, `build` the conversion; both ran on the reader thread.
@@ -93,6 +96,15 @@ pub enum StoreEvent {
     FavoritesDirChanged { dir: PathBuf, moved: usize, skipped: usize },
     RebuildingRoots,
     Failed(String),
+}
+
+/// agy's ledger usage (`Db::agy_ledger_usage`, Claude's format keyed by row key): every owner
+/// (`full`, once after the first `Loaded`, when ASM has an agy ledger), or the owners whose rows a
+/// scan wrote, an owner that no longer owns anything given empty.
+#[derive(Debug)]
+pub struct AgyUsageUpdate {
+    pub full: bool,
+    pub sessions: Vec<SessionUsage>,
 }
 
 pub struct Store {
@@ -491,6 +503,9 @@ struct Worker {
     catalog: Arc<ModelCatalog>,
     favorites: FavoritesDir,
     db: Db,
+    /// ASM's agy ledger beside the index (`agy_ledger_path`): read at start-up only when it is
+    /// there, since reading opens (makes) it.
+    agy_ledger: PathBuf,
     indexer: Indexer,
     events: Sender<StoreEvent>,
 }
@@ -501,7 +516,8 @@ impl Worker {
         let catalog = Arc::new(ModelCatalog::load(&claude));
         log_catalog(&catalog, started.elapsed());
         let indexer = indexer(&claude, &codex, &agy, &favorites);
-        Ok(Worker { db: Db::open(db_path)?, indexer, claude, codex, agy, catalog, favorites, events })
+        let agy_ledger = agent_session_core::claude::paths::agy_ledger_path(db_path);
+        Ok(Worker { db: Db::open(db_path)?, agy_ledger, indexer, claude, codex, agy, catalog, favorites, events })
     }
 
     /// One request; a failure becomes `Failed`, or `ScanSkipped` for a quiet scan that found the
@@ -516,6 +532,10 @@ impl Worker {
             StoreRequest::CodexCost { lane, seq, id } => {
                 let calls = self.db.codex_counted_calls(&id).map_err(|error| format!("{error:#}"));
                 self.events.send_blocking(StoreEvent::CodexCost { lane, seq, id, calls }).map_err(Into::into)
+            }
+            StoreRequest::AgyCost { lane, seq, id } => {
+                let calls = self.db.agy_counted_calls(&id).map_err(|error| format!("{error:#}"));
+                self.events.send_blocking(StoreEvent::AgyCost { lane, seq, id, calls }).map_err(Into::into)
             }
             StoreRequest::Scan { quiet } => self.scan(false, quiet),
             StoreRequest::Rebuild => self.scan(true, false),
@@ -618,17 +638,28 @@ impl Worker {
     /// Every session in the usage ledger, or `UsageUnavailable` when this run has none.
     fn load_usage(&self) -> Result<()> {
         let codex = self.codex_usage_update();
+        // a run that never read agy leaves the agy ledger unmade
+        let agy = if self.agy_ledger.exists() { self.agy_usage_update(None) } else { None };
         let claude = self.db.ledger_usage(None);
         if let Ok(Some(sessions)) = claude {
-            self.events.send_blocking(StoreEvent::Usage { sessions, full: true, codex })?;
+            self.events.send_blocking(StoreEvent::Usage { sessions, full: true, codex, agy })?;
         } else {
-            if codex.is_some() {
-                self.events.send_blocking(StoreEvent::Usage { sessions: Vec::new(), full: false, codex })?;
+            if codex.is_some() || agy.is_some() {
+                self.events.send_blocking(StoreEvent::Usage { sessions: Vec::new(), full: false, codex, agy })?;
             }
             claude?;
             self.events.send_blocking(StoreEvent::UsageUnavailable)?;
         }
         Ok(())
+    }
+
+    /// agy's ledger usage of the owners of `written` (`None`: all of it). Like Codex's, a failure
+    /// is logged and leaves the usage the UI has.
+    fn agy_usage_update(&self, written: Option<&[SessionId]>) -> Option<AgyUsageUpdate> {
+        self.db.agy_ledger_usage(written).map(|sessions| sessions.map(|sessions| AgyUsageUpdate { full: written.is_none(), sessions })).unwrap_or_else(|error| {
+            eprintln!("agy usage: {error:#}");
+            None
+        })
     }
 
     fn codex_usage_update(&self) -> Option<CodexUsageUpdate> {
@@ -646,6 +677,8 @@ impl Worker {
         }
         let events = self.events.clone();
         let mut written = Vec::new();
+        // the agy rows written and the owners they count under: whose usage may have changed
+        let mut agy_owners = Vec::new();
         // A quiet scan shows nothing until it is through: no progress, and the rows it wrote only
         // once its transaction committed (one that waited for a lock and gave up rolled back).
         let mut held = Vec::new();
@@ -656,6 +689,10 @@ impl Worker {
             }
             ScanEvent::Session(s) => {
                 written.push(s.id.clone());
+                if s.id.provider() == Provider::Agy {
+                    agy_owners.push(s.id.clone());
+                    agy_owners.extend(s.usage_owner.clone());
+                }
                 if quiet {
                     held.push(s);
                 } else {
@@ -675,8 +712,11 @@ impl Worker {
         }
         let sessions = self.db.ledger_usage(Some(&written))?.unwrap_or_default();
         let codex = self.codex_usage_update();
-        if !sessions.is_empty() || codex.is_some() {
-            self.events.send_blocking(StoreEvent::Usage { sessions, full: false, codex })?;
+        agy_owners.sort_unstable();
+        agy_owners.dedup();
+        let agy = if agy_owners.is_empty() { None } else { self.agy_usage_update(Some(&agy_owners)) };
+        if !sessions.is_empty() || codex.is_some() || agy.is_some() {
+            self.events.send_blocking(StoreEvent::Usage { sessions, full: false, codex, agy })?;
         }
         // a Codex thread or agy conversation deleted, or turned into a history row, has no event
         // of its own: the reload takes it off the table; what Codex added to a conversation
@@ -1156,6 +1196,9 @@ mod tests {
             }).flatten().collect();
             assert!(notes.iter().any(|note| note.contains("context compacted")));
             assert!(notes.iter().any(|note| note.contains("model changed")));
+            // above the cards, as agy's: what was compared (agy-p3-app; before, only without drops)
+            let drops = "1 cache read drop of 10k tokens or more across 5 comparable call pairs. Cache causes and lifetimes are unknown.";
+            assert!(got.notes.iter().any(|note| note.as_ref() == drops), "{lane:?}: {:?}", got.notes);
         }
     }
 
@@ -1325,6 +1368,82 @@ mod tests {
             let seq = store.read_row(lane, &child, None, None);
             let got = ok_view(until_conversation(&events, seq).last().unwrap()).notes.clone();
             assert_eq!(got, ["Cache read drops are compared in main conversations only: this is a subagent's."]);
+        }
+    }
+
+    fn agy_usage_root(dir: &std::path::Path) {
+        crate::keyboard_tests::copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy_usage")), &dir.join("agy"));
+    }
+
+    fn agy_updates(seen: &[StoreEvent]) -> Vec<&AgyUsageUpdate> {
+        seen.iter().filter_map(|e| match e { StoreEvent::Usage { agy: Some(agy), .. } => Some(agy), _ => None }).collect()
+    }
+
+    /// (calls, uncached, cache read, output) of an owner in an update.
+    fn owner_usage(update: &AgyUsageUpdate, n: u32) -> Option<(u64, u64, u64, u64)> {
+        let key = SessionId::agy(aid(n));
+        update.sessions.iter().find(|s| s.session.id == key.row_key()).map(|s| {
+            s.hours.iter().fold((0, 0, 0, 0), |(c, i, r, o), h| (c + h.responses, i + h.tokens.input, r + h.tokens.cache_read, o + h.tokens.output))
+        })
+    }
+
+    /// agy's ledger usage reaches the UI as Claude's does (agy-p3-app; core's `agy_usage`
+    /// fixture, 0x52 the parent of 0x53, whose child is 0x54): the first scan's `Usage` names the
+    /// owners of the agy rows it wrote, the parent with its subagents' calls, a subagent with none
+    /// of its own; the next start sends the whole ledger once, right after `Loaded`.
+    #[test]
+    fn agy_usage_is_sent_after_a_scan_and_whole_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        agy_usage_root(dir.path());
+        let db = dir.path().join("index.sqlite");
+        let (store, events) = spawn(fixture_claude(), db.clone());
+        let first = until_settled(&events);
+        let [scanned] = agy_updates(&first)[..] else { panic!("one agy update in {first:?}") };
+        assert!(!scanned.full);
+        assert_eq!(owner_usage(scanned, 0x52), Some((5, 1950, 120_600, 270)), "own calls and the subagents'");
+        assert_eq!(owner_usage(scanned, 0x53), Some((0, 0, 0, 0)), "counted under its parent");
+        assert_eq!(owner_usage(scanned, 0x51).map(|u| u.0), Some(6));
+        drop(store);
+
+        let (_store, events) = spawn(fixture_claude(), db.clone());
+        let next = until_settled(&events);
+        assert!(matches!(&next[..2], [StoreEvent::Loaded { .. }, StoreEvent::Usage { full: true, agy: Some(AgyUsageUpdate { full: true, .. }), .. }]), "{next:?}");
+        let [whole, ..] = agy_updates(&next)[..] else { unreachable!() };
+        assert_eq!(owner_usage(whole, 0x52), Some((5, 1950, 120_600, 270)));
+        assert!(agy_updates(&next)[1..].iter().all(|u| !u.full), "a scan that wrote nothing of agy's sends no agy usage");
+    }
+
+    /// Without agy: no agy usage, and no agy ledger made beside the index.
+    #[test]
+    fn a_run_without_agy_makes_no_agy_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        for _ in 0..2 {
+            let (_store, events) = spawn(fixture_claude(), db.clone());
+            let seen = until_settled(&events);
+            assert!(agy_updates(&seen).is_empty(), "{seen:?}");
+        }
+        assert!(!agent_session_core::claude::paths::agy_ledger_path(&db).exists());
+    }
+
+    /// The Cost tab's calls of an agy row: its own and its subagents', by time.
+    #[test]
+    fn the_cost_tab_reads_the_calls_an_agy_row_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        agy_usage_root(dir.path());
+        let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
+        until_settled(&events);
+        for (n, calls) in [(0x52, 5), (0x53, 2)] {
+            store.request(StoreRequest::AgyCost { lane: ReadLane::Usage, seq: 7, id: SessionId::agy(aid(n)) });
+            let got = loop {
+                match events.recv_blocking().unwrap() {
+                    StoreEvent::AgyCost { lane: ReadLane::Usage, seq: 7, id, calls } if id == SessionId::agy(aid(n)) => break calls.unwrap(),
+                    StoreEvent::Failed(e) => panic!("{e}"),
+                    _ => {}
+                }
+            };
+            assert_eq!(got.len(), calls, "{n:#x}");
+            assert!(got.windows(2).all(|w| w[0].ts <= w[1].ts));
         }
     }
 

@@ -23,6 +23,15 @@ pub struct UsageTotals {
     pub claude: Totals,
     pub codex: CodexTotals,
     pub codex_breakdown: CodexCostBreakdown,
+    /// agy's calls, priced at agy's rates (`pricing::agy_price`): its unpriced ones are
+    /// `unpriced_responses`, never $0. agy records no cache write.
+    pub agy: Totals,
+}
+
+/// What a source's calls of `Totals` cover: those priced complete, the rest unknown.
+fn totals_coverage(t: &Totals) -> CostCoverage {
+    let complete = t.responses.saturating_sub(t.unpriced_responses);
+    CostCoverage { estimated_usd: (complete > 0).then(|| t.cost.total()), complete, partial: 0, unknown: t.unpriced_responses }
 }
 
 impl UsageTotals {
@@ -31,16 +40,32 @@ impl UsageTotals {
         self.claude.add(&other.claude);
         self.codex.add(other.codex);
         self.codex_breakdown.add(other.codex_breakdown);
+        self.agy.add(&other.agy);
+    }
+
+    /// agy's calls of an hour, a day or a range.
+    pub fn of_agy(agy: Totals) -> Self {
+        Self { responses: agy.responses, agy, ..Default::default() }
+    }
+
+    /// Calls of a source whose cost is an API estimate with its coverage (Codex, agy): the totals
+    /// are then shown as one, marked when some calls are unpriced. Claude's alone keep their
+    /// old display (`$` of the priced calls, the unpriced ones counted beside).
+    pub fn estimated(self) -> bool {
+        self.codex.responses > 0 || self.agy.responses > 0
     }
 
     pub fn input(self) -> u64 {
         self.uncached() + self.cache_read() + self.cache_write()
     }
 
-    pub fn uncached(self) -> u64 { self.claude.tokens.input + self.codex.input }
-    pub fn cache_read(self) -> u64 { self.claude.tokens.cache_read + self.codex.cache_read }
-    pub fn cache_write(self) -> u64 { self.claude.tokens.cache_write_5m + self.claude.tokens.cache_write_1h + self.codex.cache_write }
-    pub fn output(self) -> u64 { self.claude.tokens.output + self.codex.output }
+    pub fn uncached(self) -> u64 { self.claude.tokens.input + self.codex.input + self.agy.tokens.input }
+    pub fn cache_read(self) -> u64 { self.claude.tokens.cache_read + self.codex.cache_read + self.agy.tokens.cache_read }
+    pub fn cache_write(self) -> u64 {
+        let agy = self.agy.tokens.cache_write_5m + self.agy.tokens.cache_write_1h;
+        self.claude.tokens.cache_write_5m + self.claude.tokens.cache_write_1h + self.codex.cache_write + agy
+    }
+    pub fn output(self) -> u64 { self.claude.tokens.output + self.codex.output + self.agy.tokens.output }
     pub fn hit_rate(self) -> Option<f64> {
         let input = self.input();
         (self.codex.unsplit == 0 && input > 0).then(|| self.cache_read() as f64 / input as f64)
@@ -48,15 +73,16 @@ impl UsageTotals {
 
     pub fn coverage(self) -> CostCoverage {
         let mut cost = self.codex.cost;
-        let complete = self.claude.responses.saturating_sub(self.claude.unpriced_responses);
-        cost.add(CostCoverage {
-            estimated_usd: (complete > 0).then(|| self.claude.cost.total()),
-            complete, partial: 0, unknown: self.claude.unpriced_responses,
-        });
+        cost.add(totals_coverage(&self.claude));
+        if self.agy.responses > 0 {
+            cost.add(totals_coverage(&self.agy));
+        }
         cost
     }
 
-    pub fn known_cost(self) -> f64 { self.claude.cost.total() + self.codex.cost.estimated_usd.unwrap_or_default() }
+    pub fn known_cost(self) -> f64 {
+        self.claude.cost.total() + self.codex.cost.estimated_usd.unwrap_or_default() + self.agy.cost.total()
+    }
 
     pub fn visible_cost(self) -> Option<f64> {
         let coverage = self.coverage();
@@ -73,7 +99,7 @@ impl UsageTotals {
     }
 
     pub fn cost_shares_known(self) -> bool {
-        self.codex.responses == 0 || self.coverage().complete_usd().is_some()
+        !self.estimated() || self.coverage().complete_usd().is_some()
     }
 }
 
@@ -132,14 +158,24 @@ pub fn coverage_note(coverage: CostCoverage) -> String {
     notes.join(" · ")
 }
 
-/// Global Today ignores all view filters and includes the current UTC hour's bucket.
-pub fn today_totals<T: TimeZone>(claude: &UsageData, codex: &CodexUsageData, day: NaiveDate, now_ms: i64, tz: &T) -> UsageTotals {
+/// Global Today ignores all view filters and includes the current UTC hour's bucket. agy's
+/// calls are priced at agy's rates (its ledger is in Claude's format, `UsageData`).
+pub fn today_totals<T: TimeZone>(claude: &UsageData, codex: &CodexUsageData, agy: &UsageData, day: NaiveDate, now_ms: i64, tz: &T) -> UsageTotals {
     let from_ms = usage::day_start_ms(day, tz);
     let until_ms = (now_ms.div_euclid(3_600_000) + 1) * 3_600_000;
     let totals = usage::source_totals(claude, codex, Span { from_ms, until_ms });
-    UsageTotals { responses: totals.claude.responses + totals.codex.responses, claude: totals.claude, codex: totals.codex, ..Default::default() }
+    let agy = agy.totals_with(from_ms, until_ms, pricing::agy_price);
+    UsageTotals {
+        responses: totals.claude.responses + totals.codex.responses + agy.responses,
+        claude: totals.claude,
+        codex: totals.codex,
+        agy,
+        ..Default::default()
+    }
 }
 
+/// A model of the Usage view: Claude's normalized, Codex's as it ran, agy's base name
+/// (`pricing::agy_base_model`: its effort levels together).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UsageModel(pub Provider, pub String);
 
@@ -147,8 +183,9 @@ impl UsageModel {
     pub fn label(&self) -> String {
         match self.0 {
             _ if self.1.is_empty() => "Unknown model".into(),
-            Provider::Codex | Provider::Agy => self.1.clone(),
-            Provider::Claude => pricing::display_name(&self.1),
+            Provider::Codex => self.1.clone(),
+            // Claude's names as Claude's (`Opus 5.5`), Gemini's as they are
+            Provider::Claude | Provider::Agy => pricing::display_name(&self.1),
         }
     }
 }
@@ -190,7 +227,18 @@ pub struct SlotTotals {
 pub struct UsageScope<'a> {
     pub claude: &'a UsageData,
     pub codex: &'a CodexUsageData,
+    /// agy's ledger (`Db::agy_ledger_usage`), keyed by row key (`agy:<owner>`).
+    pub agy: &'a UsageData,
     pub query: &'a UsageQuery,
+}
+
+fn has_agy_calls(session: &agent_session_core::model::SessionUsage) -> bool {
+    session.hours.iter().any(|hour| hour.responses > 0)
+}
+
+/// The native id of an agy owner of the ledger (`agy:<owner>`).
+fn agy_native(session: &agent_session_core::model::SessionUsage) -> &str {
+    session.session.id.strip_prefix("agy:").unwrap_or(&session.session.id)
 }
 
 fn codex_project(session: &CodexSessionUsage) -> &str {
@@ -218,12 +266,27 @@ impl UsageScope<'_> {
     pub fn has_usage(&self) -> bool {
         (self.query.source.matches(Provider::Claude) && self.claude.sessions.values().any(|s| s.hours.iter().any(|h| h.responses > 0)))
             || (self.query.source.matches(Provider::Codex) && self.has_codex_calls())
+            || (self.query.source.matches(Provider::Agy) && self.has_agy_calls())
     }
 
     pub fn has_codex_calls(&self) -> bool { self.codex.sessions.values().any(has_calls) }
 
+    pub fn has_agy_calls(&self) -> bool { self.agy.sessions.values().any(has_agy_calls) }
+
+    /// The chart stacks the models that ran instead of Claude's five families once another
+    /// source is in view.
     pub fn dynamic_models(&self) -> bool {
-        self.query.source == Source::Codex || (self.query.source == Source::All && self.has_codex_calls())
+        match self.query.source {
+            Source::Codex | Source::Agy => true,
+            Source::All => self.has_codex_calls() || self.has_agy_calls(),
+            Source::Claude => false,
+        }
+    }
+
+    /// The project of an agy owner and the names a filter may know it by (`codex_aliases`).
+    fn agy_project<'s>(&self, session: &'s agent_session_core::model::SessionUsage) -> (&'s str, BTreeSet<String>) {
+        let project = usage::project_key(&session.session);
+        (project, self.codex_aliases(project))
     }
 
     fn codex_aliases(&self, project: &str) -> BTreeSet<String> {
@@ -272,6 +335,28 @@ impl UsageScope<'_> {
                 for h in &session.hours {
                     if h.totals.responses > 0 && filter.model.as_deref().is_none_or(|m| m == h.model) && accepts_hour(h.hour) {
                         visit(Provider::Codex, &owner, &h.model, h.hour, h.into());
+                    }
+                }
+            }
+        }
+        if self.query.source.matches(Provider::Agy) && self.query.model_source.is_none_or(|p| p == Provider::Agy) {
+            // agy's owners are its main conversations: CLI ones (`SessionKind::of`)
+            if !self.query.kinds.contains(Kind::Cli) {
+                return;
+            }
+            for session in self.agy.sessions.values().filter(|s| has_agy_calls(s)) {
+                let (project, aliases) = self.agy_project(session);
+                if filter.project.as_deref().is_some_and(|p| p != project && !aliases.contains(p)) {
+                    continue;
+                }
+                let owner = Owner {
+                    id: agy_native(session), project, project_name: codex_project_name(project).into(), aliases,
+                    title: &session.session.title,
+                };
+                for h in &session.hours {
+                    let model = pricing::agy_base_model(&h.model);
+                    if h.responses > 0 && filter.model.as_deref().is_none_or(|m| m == model) && accepts_hour(h.hour) {
+                        visit(Provider::Agy, &owner, model, h.hour, UsageTotals::of_agy(usage::hour_totals(h, &pricing::agy_price)));
                     }
                 }
             }
@@ -357,6 +442,20 @@ impl UsageScope<'_> {
                 kinds[codex_owner_kind(s) as usize] += 1;
                 for h in s.hours.iter().filter(|h| h.totals.responses > 0 && !h.model.is_empty()) {
                     *models.entry((Provider::Codex, h.model.clone())).or_default() += h.totals.responses;
+                }
+            }
+        }
+        if self.query.source.matches(Provider::Agy) {
+            for s in self.agy.sessions.values().filter(|s| has_agy_calls(s)) {
+                let (key, aliases) = self.agy_project(s);
+                let entry = projects.entry(key.into()).or_insert_with(|| ProjectEntry {
+                    key: key.into(), name: codex_project_name(key).into(), sessions: 0, aliases: BTreeSet::new(),
+                });
+                entry.sessions += 1;
+                entry.aliases.extend(aliases);
+                kinds[Kind::Cli as usize] += 1;
+                for h in s.hours.iter().filter(|h| h.responses > 0 && !h.model.is_empty()) {
+                    *models.entry((Provider::Agy, pricing::agy_base_model(&h.model).to_string())).or_default() += h.responses;
                 }
             }
         }

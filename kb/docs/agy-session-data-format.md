@@ -11,7 +11,7 @@ tags:
 
 本文记录 Antigravity CLI（`agy`，cli-1.5.16）在本机保存会话的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 和 Codex 的对应文档分别是 [Claude 数据格式](claude-session-data-format.md) 和 [Codex 数据格式](codex-session-data-format.md)。依据：`agy-p1-probe` 的隔离实测（`../sessions/2026-11-25-agy-p1-probe.md`）、`agy-p1-core` 在冻结副本上的对账（`../sessions/2026-11-25-agy-p1-core.md`）；方案见 `../plans/2026-11-24-agy-integration/sessions.md`。代码在 core `agy/`（读取与持久库；对话日志的逐行规则在 `agy/transcript.rs`，回合卡与导出在 `agy/conversation.rs`）、`index/agy.rs`（建行、增量与降级）、`index/agy_transcript.rs`（对话日志进 `messages` 与行的事实），行为测试是 `crates/core/tests/agy_sessions.rs`（P1）和 `crates/core/tests/agy_conversation.rs`（P2 读取器，fixture `fixtures/agy_conv/`）。
 
-P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏快照已完成，见 §6.6）；P3 接入用量入账与缓存观察（core 入账已完成，见 §7；价格与 Ctx 见 §7.6；缓存读取下降的判定与回合卡见 §8；会话表、Usage 等界面显示另做）；P4 接入 CLI 参数与 skill。
+P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏快照已完成，见 §6.6）；P3 接入用量入账与缓存观察（core 入账已完成，见 §7；价格与 Ctx 见 §7.6；缓存读取下降的判定与回合卡见 §8；会话表、Usage 等界面显示见 §7.7）；P4 接入 CLI 参数与 skill。
 
 ## 1. 数据源
 
@@ -219,7 +219,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - `owners`：会话 → owner 和它名下的父会话，以最后一次记录的索引为准。
 - `usage_hourly`：按 owner、UTC 小时、模型（未知为 `''`）、是否子会话汇总；某个 owner 的调用或名下会话变了，就在同一事务里从 `responses` 重算这个 owner 的行。
 - 写入顺序同 Codex：`Db::transaction` 先写 Claude 的账本、再 Codex 的、再 agy 的，最后提交索引。agy 持久库被别的进程锁住时整次扫描按 busy 失败，索引不动，下次扫描重读这些调用；没有要记的调用时不碰持久库。损坏时改名为 `usage-ledger-agy.corrupt-<时间>.sqlite`、新建一份，用量从索引补回（每次打开索引后第一次读 agy 时也补一次 `reconcile_agy_ledger_once`）；会话元数据由下次扫描补回，已被 agy 清理的会话的元数据补不回来（P1 起就是这样），但它们的 owner 随用量从索引补回，之后照它归属（7.2）。
-- 读出：`Db::agy_ledger_usage(ids)` 给 Claude 格式的 `SessionUsage`（id 是行键 `agy:<owner>`），小时、模型、`sub`、`long_prompt` 从 `responses` 现算，元数据取各根里最新的那条会话记录。它的小时行要用 `pricing::agy_price` 计价（`usage::hour_totals(h, &pricing::agy_price)`、`UsageData::totals_with`），用 Claude 的 `pricing::price` 会全算成未计价。界面还没合并它（agy-p3-app）。
+- 读出：`Db::agy_ledger_usage(ids)` 给 Claude 格式的 `SessionUsage`（id 是行键 `agy:<owner>`），小时、模型、`sub`、`long_prompt` 从 `responses` 现算，元数据取各根里最新的那条会话记录。它的小时行要用 `pricing::agy_price` 计价（`usage::hour_totals(h, &pricing::agy_price)`、`UsageData::totals_with`），用 Claude 的 `pricing::price` 会全算成未计价。界面怎么用它见 §7.7。
 
 ### 7.4 收藏
 
@@ -239,6 +239,17 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - **窗口**（`pricing::agy_window`，和价格分开）：Neon 512,000、3.8 Flash 256,000，用 agy 自己在 `gen_metadata` 里记的数（决定 24、29），不用 API 的 1,048,576；Hydrogen / Carbon / Argon 1,048,576，GPT-OSS 120B 131,072（有窗口没有价）；Claude 的查 Claude 的表；其他（含有价的 3.5 Flash-Lite）未知。不读 Claude Code 的模型目录：那是 Claude Code 的窗口。窗口在显示时查，改窗口不用重建索引；改单价、模型名映射或长档门槛要提升 `SCHEMA_VERSION`（金额存在索引里）。
 - **覆盖与换模型**：`cost::agy_coverage(&row.model_usage)` 给一行的估价、有价调用数和没有价的调用数（`complete_usd` 只在全部有价时有值，同 Codex 的「部分估价」写法）。`cost::compare_agy(&Db::agy_counted_calls(..), target)` 逐调用换算：主模型是已知金额最高的基础名（同一模型的各努力档算一个），这些调用按目标的价和目标自己的长档重算（Neon 一次 120,100 的 prompt 换成 Haiku 5.5 时按高档），其他调用保持原价或保持未知，两边都带覆盖数；目标没有价时换过去的调用为未知；没有任何有价调用时返回空。不用 Claude 的 `cost::compare`：它把没有价的其他模型当 $0，长档标记也是按原模型而不是目标算的。
 - **对账**：`scripts/agy-usage/expected_usage.py --index` 的 `index.sessions.cost_usd`、`index.sessions.unpriced_models`、`index.session_model_usage.cost_usd` 三项比这里的金额（容差 1e-9）。
+
+### 7.7 界面（agy-p3-app）
+
+金额的写法同 Codex：全部有价时照显示，只有正的已估金额带 `*`，其余（没有有价调用）是 `—`，从不把没有价的调用算成 $0。
+
+- **会话表**（`model.rs::from_summary`）：Cost 来自 `cost::agy_coverage(&row.model_usage)`；Tokens 同 Claude 的写法（`in` 是未读缓存的输入），没有缓存写入那一项；In / Hit / Hit% 的总输入 = 未读缓存 + 缓存读（`AgyCall::input_total`），算的是这行计入的调用（含子会话的，所以和回合卡上只算自己调用的命中率在父会话行上不同）；Ctx 用 §7.6 的窗口；主模型是已知金额最高的基础名（同金额取调用多的），Model 过滤和 Usage 一样按基础名。没有调用的行（没有日志、日志里没有用量）各列是 `—`。
+- **合计**（`table.rs::recompute`）：`usage_owner` 指向另一行、而那一行也显示着时跳过（同 Codex）；两行互为 owner（决定 25 的环，每行都含对方的调用）时只跳 key 较大的那行，所以只算一次（Codex 的规则在这里两行都会跳）。显示着的 agy 行有一行金额不全（`*` 或 `—`）就给合计带 `*`；有 agy 或 Codex 的估价时，Claude 的未计价调用也让合计带 `*`。
+- **Metadata**（`detail.rs::agy_usage_lines`）：API 估价（带「estimated subtotal · N calls unpriced」）、子会话写「Counted under <父会话>」、Tokens、Context（带模型）、每个原始模型一行（调用数和金额，没有价写 `no price`）；有调用但已经没有日志时写「Its log is gone: this usage is what ASM recorded from it before」（agy 删掉的会话、日志文件被删的会话）。
+- **Cost tab**（`cost_tab.rs::render_agy_cost`）：store 线程取 `Db::agy_counted_calls`（`StoreRequest::AgyCost`），按原始模型列调用、token 和覆盖，子会话的调用数单列一句；比较用 `cost::compare_agy`，目标列表是 `pricing::GEMINI_MODELS` 加 Claude 的 `CURRENT_MODELS`，单价提示用 `pricing::agy_price`，默认比 `gemini-3.8-flash`（`DEFAULT_AGY_COMPARE_MODEL`）。
+- **Usage、Today、菜单栏**（`usage_data.rs`）：store 在 `Loaded` 后发 agy 持久库的全部用量、每次扫描后发写过的 agy 行和它们 owner 的用量（`StoreEvent::Usage` 的 `agy`）；只有持久库文件已经存在才在启动时读，没有 agy 的机器不会多出这个文件。小时行用 `usage::hour_totals(h, &pricing::agy_price)` 计价，进 `UsageTotals.agy`（Claude 格式的 `Totals`，未计价调用数在 `unpriced_responses`）。Source 可选 Antigravity，也可三来源混看；有 Codex 或 agy 的调用时卡片、模型表、项目和会话榜单、图表、Today 与菜单栏都按「估价 + 覆盖」显示（`UsageTotals::estimated`），只有 Claude 时和以前一样。模型按基础名分组（显示名用 `pricing::display_name`，`claude-opus-5-5-high` 显示为 Opus 5.5），图表按实际出现的模型堆叠。agy 的 owner 算 CLI 会话，项目按路径。
+- **抽屉与下钻**：Usage 里点 agy 会话在抽屉打开（行键 `agy:<id>`），标题和 `↗` 回会话表（`active_ids_in` 的 agy 分支按基础名比模型）。agy 删掉的会话还有行（History），用量照常；只有持久库有、表里没有的 owner 在抽屉里显示账本里的用量（同 Codex 的 ledger-only）。
 
 ## 8. 缓存读取下降（P3，agy-p3-cache）
 

@@ -62,11 +62,18 @@ impl UsageDrawer {
 
 impl AppRoot {
     /// A click on a session line in Usage: open it in the drawer, or swap the drawer to it. The
-    /// one the drawer shows already stays as it is. A Codex owner may only exist in the ledger.
+    /// one the drawer shows already stays as it is. A Codex thread or agy conversation may only
+    /// exist in its ledger.
     pub(crate) fn open_in_drawer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.table.read(cx).delegate().row_by_id(id).cloned() else {
             let session = SessionId::from_row_key(id);
-            if session.provider() == Provider::Codex && self.codex_usage.sessions.contains_key(session.native()) {
+            let in_ledger = match session.provider() {
+                Provider::Codex => self.codex_usage.sessions.contains_key(session.native()),
+                // agy's ledger is keyed by row key
+                Provider::Agy => self.agy_usage.sessions.contains_key(id),
+                Provider::Claude => false,
+            };
+            if in_ledger {
                 self.show_ledger_owner(session);
                 self.usage_drawer.open = true;
                 self.focus_view(window, cx);
@@ -86,7 +93,7 @@ impl AppRoot {
         self.usage_drawer.session = Some(row);
         self.usage_drawer.ledger_only = None;
         self.usage_drawer.open = true;
-        self.request_codex_cost();
+        self.request_api_cost();
         self.focus_view(window, cx);
         cx.notify();
     }
@@ -100,6 +107,12 @@ impl AppRoot {
 
     pub(crate) fn ledger_drawer_totals(&self, id: &SessionId) -> UsageTotals {
         let mut totals = UsageTotals::default();
+        if id.provider() == Provider::Agy {
+            for hour in self.agy_usage.sessions.get(id.row_key()).into_iter().flat_map(|s| &s.hours) {
+                totals.add(UsageTotals::of_agy(agent_session_core::usage::hour_totals(hour, &agent_session_core::pricing::agy_price)));
+            }
+            return totals;
+        }
         for hour in self.codex_usage.sessions.get(id.native()).into_iter().flat_map(|s| &s.hours) {
             totals.add(hour.into());
         }
@@ -110,10 +123,18 @@ impl AppRoot {
         crate::usage_data::codex_tokens_line(totals.responses, totals.input(), totals.output(), totals.cache_read(), totals.codex.unsplit)
     }
 
+    /// The title of an owner only its ledger has.
+    fn ledger_owner_title(&self, id: &SessionId) -> Option<String> {
+        let title = match id.provider() {
+            Provider::Agy => self.agy_usage.sessions.get(id.row_key()).map(|s| s.session.title.clone()),
+            _ => self.codex_usage.sessions.get(id.native()).and_then(|s| s.thread.as_ref()).and_then(|t| t.title.clone()),
+        };
+        title.filter(|t| !t.trim().is_empty())
+    }
+
     pub(crate) fn render_usage_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(id) = self.usage_drawer.ledger_only.clone() else { return self.render_detail(cx).into_any_element() };
-        let owner = self.codex_usage.sessions.get(id.native());
-        let title = owner.and_then(|s| s.thread.as_ref()).and_then(|t| t.title.as_deref()).filter(|t| !t.trim().is_empty()).unwrap_or(id.native());
+        let title = self.ledger_owner_title(&id).unwrap_or_else(|| id.native().to_owned());
         let totals = self.ledger_drawer_totals(&id);
         let amount = if totals.responses == 0 { "—".into() } else { totals.marked_cost(fmt_usd) };
         let coverage = coverage_note(totals.coverage());
@@ -122,7 +143,7 @@ impl AppRoot {
         let native = id.native().to_owned();
         v_flex().w_full().p(px(14.)).gap(px(8.))
             .child(h_flex().gap(px(8.))
-                .child(style::codex_badge(cx))
+                .child(if id.provider() == Provider::Agy { style::agy_badge(cx) } else { style::codex_badge(cx) })
                 .child(div().id(DRAWER_TITLE_SELECTOR).debug_selector(|| DRAWER_TITLE_SELECTOR.into())
                     .flex_1().min_w_0().truncate().cursor_pointer().child(title)
                     .on_click(cx.listener(move |this, _, window, cx| this.reveal_session(id.row_key(), window, cx))))
@@ -175,7 +196,10 @@ impl AppRoot {
         let Some(id) = self.usage_drawer.row_key() else { return };
         let old = self.usage_drawer.session.as_ref();
         let Some(row) = self.table.read(cx).delegate().row_by_id(id).cloned() else {
-            if let Some(old) = old.filter(|r| r.is_codex() && self.codex_usage.sessions.contains_key(r.session_id.native())) {
+            let in_ledger = |r: &&Arc<SessionRow>| {
+                (r.is_codex() && self.codex_usage.sessions.contains_key(r.session_id.native())) || (r.is_agy() && self.agy_usage.sessions.contains_key(r.id.as_ref()))
+            };
+            if let Some(old) = old.filter(in_ledger) {
                 self.show_ledger_owner(old.session_id.clone());
             }
             return;
@@ -205,7 +229,7 @@ impl AppRoot {
             self.close_drawer(window, cx);
         } else if self.usage_drawer.row_key().is_some() {
             self.usage_drawer.open = true;
-            self.request_codex_cost();
+            self.request_api_cost();
             self.focus_view(window, cx);
             cx.notify();
         }

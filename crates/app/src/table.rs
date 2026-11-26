@@ -341,16 +341,27 @@ impl SessionTableDelegate {
         self.passes_filters(row) && self.search.as_ref().is_none_or(|hits| hits.contains_key(&row.id))
     }
 
+    /// An agy row whose calls are in another shown row's cost (`usage_owner`, its parent's), so
+    /// the total leaves it out. Two that count under each other (decision 25: each has the
+    /// other's calls) would both be left out: the one with the smaller key stays.
+    fn agy_counted_elsewhere(&self, row: &SessionRow, summary: &agent_session_core::model::SessionSummary) -> bool {
+        let Some(owner) = summary.usage_owner.as_ref().filter(|id| **id != row.session_id).and_then(|id| self.row_by_id(id.row_key())) else {
+            return false;
+        };
+        let mutual = owner.agy.as_deref().and_then(|o| o.usage_owner.as_ref()) == Some(&row.session_id);
+        self.shows(owner) && !(mutual && row.id < owner.id)
+    }
+
     fn recompute(&mut self) {
         let t = Instant::now();
         self.ix = (0..self.rows.len()).filter(|i| self.shows(&self.rows[*i])).collect();
         self.shown_cost = 0.0;
         self.shown_cost_incomplete = false;
-        let mut has_codex = false;
+        let mut has_estimate = false;
         let mut claude_unpriced = false;
         for row in self.ix.iter().map(|&i| &self.rows[i]) {
             if let Some(summary) = row.codex.as_deref() {
-                has_codex = true;
+                has_estimate = true;
                 // A client total belongs to the executing thread and is absent from the owner's calls.
                 self.shown_cost_incomplete |= summary.has_codex_client_total();
                 if summary.usage_owner.as_ref().filter(|id| **id != row.session_id)
@@ -359,15 +370,20 @@ impl SessionTableDelegate {
                     continue;
                 }
                 self.shown_cost_incomplete |= summary.codex_usage.as_ref().is_none_or(|usage| usage.cost.complete_usd().is_none());
-            } else if row.is_agy() {
-                // an agy conversation's usage is not read yet (P3): the total leaves it out
-                self.shown_cost_incomplete = true;
+            } else if let Some(summary) = row.agy.as_deref() {
+                has_estimate = true;
+                if self.agy_counted_elsewhere(row, summary) {
+                    continue;
+                }
+                // as its row shows it: `*` or `—` unless every call it counts is priced
+                self.shown_cost_incomplete |= agent_session_core::cost::agy_coverage(&summary.model_usage).complete_usd().is_none();
             } else {
                 claude_unpriced |= !row.unpriced.is_empty();
             }
             self.shown_cost += row.cost.unwrap_or_default();
         }
-        self.shown_cost_incomplete |= has_codex && claude_unpriced;
+        // beside an estimate (Codex's, agy's), Claude's unpriced calls make the total partial
+        self.shown_cost_incomplete |= has_estimate && claude_unpriced;
         self.project();
         match self.sort.clone() {
             Some((key, sort)) => self.sort(&key, sort),
@@ -1042,6 +1058,55 @@ mod tests {
         assert_eq!(d.shown_cost, 1.0);
         d.upsert(vec![priced("a", "/p/x", 400, Some(4.0), None)]);
         assert_eq!(d.shown_cost, 4.0, "a row streamed in again brings its new cost");
+    }
+
+    /// An agy row with `own` priced calls of $1 each and `unpriced` ones, counting under `owner`
+    /// (`usage_owner`): a parent's cost is its own and its subagents' (`refresh_agy_usage`).
+    fn agy_counted(n: &str, owner: Option<&str>, usd: f64, unpriced: u64) -> Arc<SessionRow> {
+        use agent_session_core::model::{ModelUsage, SessionId};
+        let mut s = crate::model::tests::agy_summary(n, Some("/p/x"), 100);
+        s.usage_owner = owner.map(SessionId::agy);
+        s.model_usage = vec![ModelUsage { model: "gemini-4-neon-high".into(), responses: 1, cost_usd: Some(usd), ..Default::default() }];
+        if unpriced > 0 {
+            s.model_usage.push(ModelUsage { model: "gpt-oss-120b-medium".into(), responses: unpriced, cost_usd: None, ..Default::default() });
+            s.unpriced_models = ["gpt-oss-120b-medium".to_string()].into();
+        }
+        s.cost_usd = Some(usd);
+        Arc::new(builtin_row(&s))
+    }
+
+    /// agy-p3-app: a subagent's calls are in its parent's cost, so with the parent shown it is
+    /// left out of the total (Codex's rule); alone it counts. Two naming each other (decision 25:
+    /// each counts the other's calls) would both be left out by that rule: only the one with the
+    /// larger key is. A row with unpriced calls makes the total an estimated subtotal, and so
+    /// does one without a call ASM read (its cost unknown, `—`, as a Codex thread's).
+    #[test]
+    fn the_shown_cost_counts_an_agy_subagent_once_and_marks_unpriced_calls() {
+        let mut d = delegate();
+        let (parent, child) = (agy_counted("p", None, 3.0, 0), agy_counted("c", Some("p"), 1.0, 0));
+        d.set_rows(vec![parent.clone(), child.clone()]);
+        assert_eq!((d.shown_cost, d.shown_cost_incomplete), (3.0, false), "the child's $1 is in the parent's $3");
+        d.set_rows(vec![child.clone()]);
+        assert_eq!(d.shown_cost, 1.0, "its parent not shown: the child counts");
+
+        let (a, b) = (agy_counted("a", Some("b"), 2.0, 0), agy_counted("b", Some("a"), 2.0, 0));
+        d.set_rows(vec![a.clone(), b.clone()]);
+        assert_eq!(d.shown_cost, 2.0, "a cycle counts once");
+        d.set_rows(vec![b.clone()]);
+        assert_eq!(d.shown_cost, 2.0);
+
+        d.set_rows(vec![parent.clone(), agy_counted("u", None, 0.5, 2)]);
+        assert_eq!((d.shown_cost, d.shown_cost_incomplete), (3.5, true));
+        let none = Arc::new(builtin_row(&crate::model::tests::agy_summary("n", Some("/p/x"), 100)));
+        d.set_rows(vec![parent.clone(), none]);
+        assert_eq!((d.shown_cost, d.shown_cost_incomplete), (3.0, true), "a conversation without a call read: its cost is not known");
+        // beside agy's estimate, Claude's unpriced calls make the total partial, as beside Codex's
+        let mut claude = summary("cl", "/p/x", 100);
+        claude.unpriced_models = ["claude-unknown-9".to_string()].into();
+        d.set_rows(vec![Arc::new(builtin_row(&claude))]);
+        assert!(!d.shown_cost_incomplete, "Claude alone: as before");
+        d.set_rows(vec![parent, Arc::new(builtin_row(&claude))]);
+        assert!(d.shown_cost_incomplete);
     }
 
     // ---- the Active filter (a jump from Usage) ---------------------------------------------

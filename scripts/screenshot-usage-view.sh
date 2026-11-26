@@ -55,6 +55,13 @@
 #   ASM_STATE           defaults to a fresh file in <out-dir>, so the tour starts from defaults
 #   ASM_USAGE_VIEW_STEPS  comma-separated steps to run instead of all (their names above)
 #                       Opt-in Codex steps, in order: mixed,codex-drawer,codex-jump,codex-partial,codex-cost
+#                       Opt-in agy steps (set ASM_AGY_DIR to a copy), in order:
+#                       agy-table,agy-meta,agy-cost,agy-usage,agy-all,agy-drawer,agy-jump: the mixed
+#                       table on a project (ASM_USAGE_VIEW_AGY_PROJECT, `-` for all of them, or that
+#                       of agy's costliest row) with its costliest agy row selected (Metadata); agy's costliest row of
+#                       all (Metadata), its Cost tab;
+#                       Usage in 30 days with Source = Antigravity, then All; agy's costliest owner
+#                       in the drawer (Metadata); the drawer's title back to the table
 #   ASM_USAGE_VIEW_CODEX_ID  Native ID for codex-partial (requires a subtotal with pricing gaps)
 #   USAGE_VIEW_FRESH=0  skip the second launch (18-no-usage)
 #
@@ -219,6 +226,17 @@ check() {
     empty) has empty view=usage ; has empty empty=no-calls ; has empty calls=0 ; has empty project=- ; has empty drawer=- ;;
     mixed) has mixed view=usage ; lacks mixed claude-calls=0 ; lacks mixed codex-calls=0 ;;
     codex-drawer) has codex-drawer view=usage ; has codex-drawer claude-calls=0 ; lacks codex-drawer codex-calls=0 ; lacks codex-drawer drawer=- ; has codex-drawer tab=Metadata ;;
+    agy-table | agy-meta | agy-cost | agy-jump)
+      has "$name" view=sessions
+      echo "$LINE" | grep -q " selected-key=agy:" || fail_check "$name: expected an agy row"
+      case "$name" in
+        agy-table | agy-meta) has "$name" tab=Metadata ; lacks "$name" agy-rows=0/0/0 ;;
+        agy-cost) has agy-cost tab=Cost ;;
+      esac
+      ;;
+    agy-usage) has agy-usage view=usage ; has agy-usage claude-calls=0 ; has agy-usage codex-calls=0 ; lacks agy-usage agy-calls=0 ;;
+    agy-all) has agy-all view=usage ; lacks agy-all agy-calls=0 ; lacks agy-all claude-calls=0 ;;
+    agy-drawer) has agy-drawer view=usage ; lacks agy-drawer drawer=- ; has agy-drawer tab=Metadata ; lacks agy-drawer agy-calls=0 ;;
     codex-jump | codex-partial | codex-cost)
       has "$name" view=sessions
       echo "$LINE" | grep -q " selected-key=codex:" || fail_check "$name: expected a Codex row"

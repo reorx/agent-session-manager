@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use agent_session_core::format::fmt_usd;
 use agent_session_core::model::{HitPlace, ItemAddress, Part, Provider};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::assets::IconName;
@@ -94,6 +95,8 @@ pub struct DetailState {
     /// Metadata lists every file the session changed, not only the first `FILES_SHOWN`.
     pub(crate) files_open: bool,
     pub(crate) codex_cost: Option<crate::cost_tab::CodexCostRead>,
+    /// The calls of the agy conversation in view, for its Cost tab.
+    pub(crate) agy_cost: Option<crate::cost_tab::AgyCostRead>,
 }
 
 impl Default for DetailState {
@@ -115,6 +118,7 @@ impl Default for DetailState {
             actions: SessionActions::default(),
             files_open: false,
             codex_cost: None,
+            agy_cost: None,
         }
     }
 }
@@ -483,7 +487,47 @@ fn meta_pair(label: &'static str, value: AnyElement) -> Div {
 const CODEX_LABEL_W: f32 = 96.;
 
 /// What an agy conversation's Metadata says of its usage before P3 reads it.
-pub const AGY_USAGE_NOTE: &str = "Antigravity's usage is not read yet: cost and token columns show —";
+/// An agy row whose calls ASM has although its log is gone (deleted by agy, or the file alone).
+pub const AGY_LOG_GONE_NOTE: &str = "Its log is gone: this usage is what ASM recorded from it before";
+
+/// The usage lines of an agy conversation's Metadata: the API estimate of the calls it counts
+/// (`cost::agy_coverage`), under which conversation a subagent's are counted too, tokens,
+/// context, each model as it ran, and that the log is gone when only ASM's record is left.
+pub(crate) fn agy_usage_lines(row: &SessionRow) -> Vec<(&'static str, SharedString)> {
+    let Some(s) = row.agy.as_deref() else { return Vec::new() };
+    let coverage = agent_session_core::cost::agy_coverage(&s.model_usage);
+    let calls = coverage.complete + coverage.partial + coverage.unknown;
+    let mut lines = vec![("API estimate", if calls == 0 { "No API usage recorded".into() } else { crate::cost_tab::codex_cost_label(coverage).into() })];
+    if let Some(owner) = s.usage_owner.as_ref().filter(|owner| **owner != row.session_id) {
+        let short: String = owner.native().chars().take(8).collect();
+        lines.push(("Counted under", format!("{short} · its calls are in that conversation's cost too").into()));
+    }
+    if calls == 0 {
+        return lines;
+    }
+    lines.push(("Tokens", row.tokens_fmt.clone()));
+    if s.context_tokens.is_some() {
+        let model = s.context_model.as_deref().map_or_else(String::new, |m| format!(" · {m}"));
+        lines.push(("Context", format!("{}{model}", row.context_detail).into()));
+    }
+    // the groups split a model by its long-prompt tier: one line a model as it ran
+    let mut models: Vec<(&str, u64, Option<f64>)> = Vec::new();
+    for g in &s.model_usage {
+        match models.iter_mut().find(|(m, ..)| *m == g.model) {
+            Some((_, n, usd)) => (*n, *usd) = (*n + g.responses, usd.zip(g.cost_usd).map(|(a, b)| a + b)),
+            None => models.push((&g.model, g.responses, g.cost_usd)),
+        }
+    }
+    for (model, n, usd) in models {
+        let name = if model.is_empty() { "Unknown model" } else { model };
+        let calls = if n == 1 { "1 call".to_string() } else { format!("{n} calls") };
+        lines.push(("Model", format!("{name} · {calls} · {}", usd.map_or_else(|| "no price".into(), fmt_usd)).into()));
+    }
+    if row.agy_log().is_none() {
+        lines.push(("Log", AGY_LOG_GONE_NOTE.into()));
+    }
+    lines
+}
 
 fn meta_pair_w(label_w: f32, label: &'static str, value: AnyElement) -> Div {
     h_flex()
@@ -815,8 +859,9 @@ impl AppRoot {
 
     /// An Antigravity conversation's Metadata: what it shares with the other sources (project,
     /// working directory, id, times, prompts, size, branch), its own facts (`agy_meta`: status,
-    /// agent, subagent role, parent, steps, workspaces, where its log is), the resume command or
-    /// why there is none, and its first and last prompts. No usage before P3.
+    /// agent, subagent role, parent, steps, workspaces, where its log is), its usage
+    /// (`agy_usage_lines`), the resume command or why there is none, and its first and last
+    /// prompts.
     fn render_agy_metadata(&self, row: &Arc<SessionRow>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pair_row = |a, b| h_flex().w_full().gap(px(8.)).child(a).child(b);
         let mono = |value: &SharedString, cx: &App| mono_value(value.clone(), cx).into_any_element();
@@ -841,7 +886,10 @@ impl AppRoot {
                     .child(pair_row(meta_pair("Started", mono(&row.started_full, cx)), meta_pair("Updated", mono(&row.updated_full, cx))))
                     .child(pair_row(meta_pair("Prompts", mono(&row.prompts_fmt, cx)), meta_pair("Size", mono(&row.size_fmt, cx))))
                     .child(meta_pair("Models", mono(&row.models, cx)))
-                    .child(meta_pair("Usage", div().text_size(px(11.)).text_color(style::muted()).child(AGY_USAGE_NOTE).into_any_element()))
+                    .children(agy_usage_lines(row).into_iter().map(|(label, value)| match label {
+                        "Log" | "Counted under" => meta_pair(label, div().text_size(px(11.)).text_color(style::muted()).child(value).into_any_element()),
+                        _ => meta_pair(label, mono(&value, cx)),
+                    }))
                     .children(agy)
                     .child(meta_pair("Resume", self.resume_value(cx)))
                     .child(section("First prompt", row.first_prompt_full.clone()))

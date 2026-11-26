@@ -1901,7 +1901,7 @@ fn the_cards_numbers_keep_to_one_line_in_a_narrow_window(cx: &mut TestAppContext
         ..Default::default()
     });
     let app = h.app.clone();
-    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None }], window, cx)));
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None, agy: None }], window, cx)));
     let day = local_day(at);
     usage_on(cx, &h, (day, day));
     let cost = h.app.read_with(cx, |app, _| app.usage_view.snapshot.cards[0].value.to_string());
@@ -2075,7 +2075,7 @@ fn ledger_only(cx: &mut TestAppContext, h: &Harness, id: &str, project: &str, at
         hours: vec![HourlyUsage { hour, model: "claude-opus-5".into(), responses: 1, tokens: Tokens { input: 10, output: 10, ..Default::default() }, ..Default::default() }],
     };
     let app = h.app.clone();
-    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None }], window, cx)));
+    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None, agy: None }], window, cx)));
     cx.run_until_parked();
 }
 
@@ -2514,7 +2514,7 @@ fn more_calls(cx: &mut TestAppContext, h: &Harness, id: &str, calls: &[(&str, &s
         session.hours.push(HourlyUsage { hour, model: model.to_string(), responses: 1, tokens: Tokens { input: 10, output: 10, ..Default::default() }, ..Default::default() });
     }
     let app = h.app.clone();
-    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None }], window, cx)));
+    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage { sessions: vec![session], full: false, codex: None, agy: None }], window, cx)));
     cx.run_until_parked();
 }
 
@@ -3892,7 +3892,7 @@ fn codex_usage_drawer_reads_cost_and_its_title_relaxes_only_the_source(cx: &mut 
     open_in_drawer(cx, &h, &id);
     assert_eq!(drawer_session(cx, &h).as_deref(), Some(id.as_str()));
     h.app.update(cx, |app, cx| app.set_detail_tab(DetailTab::Cost, cx));
-    wait_until(cx, &h, "the Codex Cost request", |app, _| app.codex_cost_settled());
+    wait_until(cx, &h, "the Codex Cost request", |app, _| app.api_cost_settled());
     h.app.read_with(cx, |app, _| assert!(app.shown_detail().codex_cost.as_ref().is_some_and(|read| read.comparison().is_some())));
     set_source(cx, &h, Source::Claude);
     let before = h.app.read_with(cx, |app, cx| app.current_filter(cx));
@@ -3985,7 +3985,7 @@ fn codex_app_r1_cost_model_reports_the_fixture_cache_read_as_a_lower_bound(cx: &
     set_source(cx, &h, Source::Codex);
     open_in_drawer(cx, &h, &id);
     h.app.update(cx, |app, cx| app.set_detail_tab(DetailTab::Cost, cx));
-    wait_until(cx, &h, "the Codex Cost request", |app, _| app.codex_cost_settled());
+    wait_until(cx, &h, "the Codex Cost request", |app, _| app.api_cost_settled());
     h.app.read_with(cx, |app, _| {
         let read = app.shown_detail().codex_cost.as_ref().unwrap();
         let totals = read.usage().unwrap().models.iter().find(|m| m.model.as_deref() == Some("gpt-6-astra")).unwrap().totals;
@@ -4066,7 +4066,7 @@ fn codex_app_r1_parent_metadata_keeps_its_client_total_alongside_child_calls(cx:
         assert_eq!(snapshot.totals.responses, 3);
         assert!(snapshot.sessions.iter().any(|s| s.id == id));
         let at = chrono::DateTime::parse_from_rfc3339("2026-10-11T10:06:00Z").unwrap().timestamp_millis();
-        let today = crate::usage_data::today_totals(&app.usage, &app.codex_usage, range.1, at, &chrono::Local);
+        let today = crate::usage_data::today_totals(&app.usage, &app.codex_usage, &app.agy_usage, range.1, at, &chrono::Local);
         assert_eq!(today.codex.responses, 3, "only the two child responses and the edgeless thread");
     });
 }
@@ -4149,7 +4149,7 @@ fn active_keeps_source_keys_and_a_codex_owner_without_a_row_has_a_usage_drawer(c
     };
     let app = h.app.clone();
     in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![
-        crate::store::StoreEvent::Usage { sessions: Vec::new(), full: false, codex: Some(CodexUsageUpdate { sessions: vec![owner.clone()], full: true }) }
+        crate::store::StoreEvent::Usage { sessions: Vec::new(), full: false, codex: Some(CodexUsageUpdate { sessions: vec![owner.clone()], full: true }), agy: None }
     ], window, cx)));
     let key = codex_key(S1);
     h.app.read_with(cx, |app, _| {
@@ -4173,7 +4173,7 @@ fn active_keeps_source_keys_and_a_codex_owner_without_a_row_has_a_usage_drawer(c
     known.hours[0].totals.unsplit = 0;
     let app = h.app.clone();
     in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![
-        crate::store::StoreEvent::Usage { sessions: Vec::new(), full: false, codex: Some(CodexUsageUpdate { sessions: vec![known], full: false }) }
+        crate::store::StoreEvent::Usage { sessions: Vec::new(), full: false, codex: Some(CodexUsageUpdate { sessions: vec![known], full: false }), agy: None }
     ], window, cx)));
     let confirmed_zero = h.app.read_with(cx, |app, _| AppRoot::ledger_drawer_tokens(app.ledger_drawer_totals(&id)));
     assert!(missing.contains("Cache read —") && confirmed_zero.contains("Cache read 0"), "{missing} / {confirmed_zero}");
@@ -4957,8 +4957,9 @@ fn an_automatic_scan_in_which_only_agy_changed_reloads_the_table_and_keeps_the_s
     assert_eq!(offset(cx), scrolled, "the table stays where the user scrolled to");
 }
 
-/// What agy's conversations cost is not read yet, so the status bar's total cannot include it:
-/// agy rows alone total `—`, not `$0.00`; with Claude sessions the total is marked incomplete.
+/// An agy conversation without a call ASM read (`agy_conv`'s plain one has no usage in its
+/// log; P1 said all were unread) has an unknown cost, as its row shows (`—`): agy rows alone
+/// total `—`, not `$0.00`; with Claude sessions the total is marked incomplete. Codex's rule.
 #[gpui_kit::test]
 fn the_status_bar_total_of_shown_agy_conversations_is_not_known(cx: &mut TestAppContext) {
     use agent_session_core::format::fmt_usd;
@@ -5480,4 +5481,220 @@ fn command_d_keeps_an_agy_favorite_readable_after_agy_cleans_it_up_and_confirms_
     assert_eq!(std::fs::read_dir(dir.join("trash")).unwrap().count(), 1);
     let kept = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().rows.iter().find(|r| r.id == key).map(|r| (r.favorite, r.agy.as_ref().unwrap().locator().carrier)));
     assert_eq!(kept, Some((false, Carrier::History)), "what agy's ledger keeps of it");
+}
+
+// ---- agy's usage (agy-p3-app) -------------------------------------------------------------
+
+/// core's agy fixture `name` (`agy_pricing`, `agy_usage`) at the harness's default agy root.
+fn copy_agy_fixture(dir: &std::path::Path, name: &str) {
+    copy_fixture(&std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures")).join(name), default_agy(dir).root());
+}
+
+/// The app on the fixture's Claude sessions and core's agy fixture `name`, once its rows and
+/// agy's ledger usage are in.
+fn launch_agy_usage(cx: &mut TestAppContext, name: &'static str) -> Harness {
+    let h = start(cx, |dir| copy_agy_fixture(dir, name), |dir| dir.join("index.sqlite"));
+    wait_until(cx, &h, "agy's rows and ledger usage", |app, cx| {
+        matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().rows.iter().any(|r| r.is_agy()) && !app.agy_usage.sessions.is_empty()
+    });
+    h
+}
+
+fn agy_cell(cx: &mut TestAppContext, h: &Harness, n: u32, cell: fn(&crate::model::SessionRow) -> String) -> String {
+    h.app.read_with(cx, |app, cx| cell(app.table.read(cx).delegate().row_by_id(&agy_key(&aid(n))).unwrap_or_else(|| panic!("row {n:#x}"))))
+}
+
+fn agy_rows(cx: &mut TestAppContext, h: &Harness, ns: &[u32]) -> Vec<std::sync::Arc<crate::model::SessionRow>> {
+    h.app.read_with(cx, |app, cx| ns.iter().map(|n| app.table.read(cx).delegate().row_by_id(&agy_key(&aid(*n))).unwrap().clone()).collect())
+}
+
+/// `agy_pricing`'s days (UTC 2026-11-24 10:00 to 2026-11-25 12:06) as local usage days.
+fn agy_pricing_days() -> (chrono::NaiveDate, chrono::NaiveDate) {
+    (local_day("2026-11-24T10:00:00Z"), local_day("2026-11-25T12:30:00Z"))
+}
+
+/// U1 / U4 on core's `agy_pricing` (hand-priced in its generator; 0x61..0x66): the rows' cost
+/// as an estimate (`*`) or unknown (`—`), Ctx by agy's windows; the status bar's total marked;
+/// Source = Antigravity, then All with Claude's calls; the Model filter by base name in Usage
+/// and back in the session table.
+#[gpui_kit::test]
+fn agy_usage_shows_in_the_table_and_the_usage_view_priced_and_unpriced(cx: &mut TestAppContext) {
+    use crate::model::Source;
+    let h = launch_agy_usage(cx, "agy_pricing");
+    let cost = |r: &crate::model::SessionRow| r.cost_fmt.to_string();
+    // $0.1299 of 2 priced calls, 3 not; $0.03939 all priced; $0.2275, 2 unpriced; none priced
+    assert_eq!([0x61, 0x62, 0x63, 0x64, 0x65, 0x66].map(|n| agy_cell(cx, &h, n, cost)), ["$0.13*", "$0.04", "$0.23*", "—", "$0.01", "$0.10"]);
+    let ctx = |r: &crate::model::SessionRow| r.context_fmt.to_string();
+    assert_eq!([0x61, 0x62, 0x63, 0x64, 0x65, 0x66].map(|n| agy_cell(cx, &h, n, ctx)), ["—", "<1%", "43%", "50%", "—", "50%"]);
+    let all = agy_rows(cx, &h, &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66]);
+    let mut status = |ns: &[u32]| {
+        let rows = ns.iter().map(|n| all[(*n - 0x61) as usize].clone()).collect();
+        h.app.update(cx, |app, cx| app.table.update(cx, |table, _| table.delegate_mut().set_rows(rows)));
+        h.app.read_with(cx, |app, cx| app.status_counts(cx))
+    };
+    assert_eq!(status(&[0x61, 0x62]), "2 / 2 sessions · $0.17*");
+    assert_eq!(status(&[0x62, 0x65]), "2 / 2 sessions · $0.04", "all priced: the whole amount");
+    assert_eq!(status(&[0x64]), "1 / 1 sessions · —", "none priced: not known, not $0.00");
+    h.app.update(cx, |app, cx| app.table.update(cx, |table, _| table.delegate_mut().set_rows(Vec::new())));
+    // the rows back: a scan reloads them
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Rebuild));
+    wait_until(cx, &h, "the rows again", |app, cx| matches!(app.index_status, IndexStatus::Idle(_)) && app.table.read(cx).delegate().rows.iter().filter(|r| r.is_agy()).count() == 6);
+
+    usage_on(cx, &h, agy_pricing_days());
+    set_source(cx, &h, Source::Agy);
+    h.app.read_with(cx, |app, _| {
+        let snap = &app.usage_view.snapshot;
+        let t = snap.totals;
+        // 18 calls, 12 priced at $0.50279 in all, 6 without a price
+        assert_eq!((t.responses, t.agy.responses, t.agy.unpriced_responses, t.claude.responses), (18, 18, 6, 0));
+        assert!((t.known_cost() - 0.50279).abs() < 1e-9, "{}", t.known_cost());
+        assert_eq!(snap.cards[0].value, "$0.50*");
+        assert!(snap.cards[0].sub_text().contains("6 calls unpriced"), "{}", snap.cards[0].sub_text());
+        let sessions: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_ref()).collect();
+        assert_eq!(sessions, [0x63, 0x61, 0x66, 0x62, 0x65, 0x64].map(|n| agy_key(&aid(n))), "by cost, the unpriced one last");
+        assert!(snap.models.iter().any(|m| m.name == "gemini-4-neon") && snap.models.iter().any(|m| m.name == "Opus 5.5"), "{:?}", snap.models);
+    });
+
+    // All: Claude's September calls beside agy's November ones
+    let claude = |cx: &mut TestAppContext| h.app.read_with(cx, |app, _| app.usage_view.snapshot.totals.claude.responses);
+    usage_on(cx, &h, (s1_day(), agy_pricing_days().1));
+    set_source(cx, &h, Source::Claude);
+    let claude_only = claude(cx);
+    assert!(claude_only > 0);
+    set_source(cx, &h, Source::All);
+    h.app.read_with(cx, |app, _| {
+        let t = app.usage_view.snapshot.totals;
+        assert_eq!((t.claude.responses, t.agy.responses), (claude_only, 18));
+        assert!(app.usage_view.snapshot.cards[0].value.ends_with('*'));
+    });
+
+    // the Model filter by base name: Neon-high, -low and -medium together
+    usage_on(cx, &h, agy_pricing_days());
+    click_on(cx, &h, "toolbar-usage-model");
+    click_on(cx, &h, "model-option:gemini-4-neon:3 calls:false");
+    h.app.read_with(cx, |app, _| {
+        let snap = &app.usage_view.snapshot;
+        assert_eq!((snap.totals.agy.responses, snap.totals.agy.unpriced_responses), (3, 0));
+        assert_eq!(snap.cards[0].value, "$0.23", "0.0735 + 0.0564 + 0.1005, all priced");
+    });
+    press(cx, &h, "ctrl-1");
+    let mut neon = [agy_key(&aid(0x61)), agy_key(&aid(0x66))];
+    neon.sort();
+    assert_eq!(h.app.read_with(cx, listed), neon, "the rows whose main model is Neon");
+}
+
+/// U2 / U4 on core's `agy_usage` (0x51 calls across 04:00 UTC; 0x52 the parent of 0x53, whose
+/// child 0x54 counts under 0x52 too; 0x56 and 0x57 name each other): a subagent counted once in
+/// the status bar's total, a cycle once; Today from 04:00 by a fixed clock.
+#[gpui_kit::test]
+fn agy_subagents_count_once_and_today_starts_at_four(cx: &mut TestAppContext) {
+    let h = launch_agy_usage(cx, "agy_usage");
+    // a subagent's conversation has no prompt of its own: shown with the empty ones
+    shows_empty(cx, &h);
+    let cost = |r: &crate::model::SessionRow| format!("{:.6}", r.cost.unwrap_or_default());
+    // parent: Neon 0.0045 + 0.0192, child's Flash 0.001125 + 0.00039, grandchild's Sonnet 0.0009
+    assert_eq!([0x52, 0x53, 0x54].map(|n| agy_cell(cx, &h, n, cost)), ["0.026115", "0.001515", "0.000900"]);
+    let all = agy_rows(cx, &h, &[0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57]);
+    let mut shown = |ns: &[u32]| {
+        let rows = ns.iter().map(|n| all[(*n - 0x51) as usize].clone()).collect();
+        h.app.update(cx, |app, cx| app.table.update(cx, |table, _| table.delegate_mut().set_rows(rows)));
+        h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().shown_cost)
+    };
+    assert!((shown(&[0x52, 0x53, 0x54]) - 0.026115).abs() < 1e-9, "the subagents are in the parent's cost");
+    let without = shown(&[0x53, 0x54]);
+    assert!((without - 0.002415).abs() < 1e-9, "without the parent they count: {without}");
+    // each of the two counts the other's calls: once
+    assert!((shown(&[0x56, 0x57]) - 0.00135).abs() < 1e-9);
+
+    // Today of 2026-11-20 at 06:00 UTC, the day from 04:00 UTC: steps 5–11 of 0x51, not 1 and 3
+    let utc = chrono::FixedOffset::east_opt(0).unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-11-20T06:00:00Z").unwrap().timestamp_millis();
+    let day = "2026-11-20".parse().unwrap();
+    let today = h.app.read_with(cx, |app, _| crate::usage_data::today_totals(&app.usage, &app.codex_usage, &app.agy_usage, day, at, &utc));
+    // Opus-high $0.00314, Flash-low $0.0009; the null and the unnamed model unpriced
+    assert_eq!((today.responses, today.agy.responses, today.agy.unpriced_responses), (4, 4, 2));
+    assert!((today.known_cost() - 0.00404).abs() < 1e-9, "{}", today.known_cost());
+    let menu = crate::resident::ResidentView::new(Some(&today), &crate::resident::ScanRecord::default(), false);
+    assert_eq!((menu.title.as_str(), menu.today.as_str()), ("<$1*", "Today  <$0.01* (estimated subtotal · 2 calls unpriced)"));
+    let before = h.app.read_with(cx, |app, _| crate::usage_data::today_totals(&app.usage, &app.codex_usage, &app.agy_usage, "2026-11-19".parse().unwrap(), at - 2 * 3_600_000 - 60_000, &utc));
+    assert_eq!((before.agy.responses, before.agy.unpriced_responses), (2, 0), "03:59: the day before, steps 1 and 3");
+    assert!((before.known_cost() - (0.0045 + 0.001575)).abs() < 1e-9);
+}
+
+/// U4: an agy conversation in the drawer from Usage's most expensive sessions, its Cost tab
+/// priced from the calls it counts; the drawer's title back to the session table with it
+/// selected, `↗` to the conversations with calls; one agy deleted since keeps its usage and says
+/// its log is gone; one only agy's ledger has opens in the drawer all the same.
+#[gpui_kit::test]
+fn an_agy_conversation_opens_in_the_drawer_and_drills_down_even_once_agy_deleted_it(cx: &mut TestAppContext) {
+    use crate::detail::DetailTab;
+    use crate::model::{MainView, Source};
+    let h = launch_agy_usage(cx, "agy_usage");
+    let (parent, orphan) = (agy_key(&aid(0x52)), agy_key(&aid(0x55)));
+    usage_on(cx, &h, (local_day("2026-11-20T03:00:00Z"), local_day("2026-11-22T12:00:00Z")));
+    set_source(cx, &h, Source::Agy);
+    let top = h.app.read_with(cx, |app, _| app.usage_view.snapshot.sessions[0].id.to_string());
+    assert_eq!(top, parent, "the parent with its subagents' calls costs the most");
+    h.app.update(cx, |app, cx| app.set_detail_tab(DetailTab::Cost, cx));
+    click_on(cx, &h, crate::usage_view::SESSION_LINE_SELECTOR);
+    assert_eq!((view(cx, &h), drawer_session(cx, &h)), (MainView::Usage, Some(parent.clone())));
+    wait_until(cx, &h, "the drawer's Cost tab", |app, _| app.usage_drawer.detail.agy_cost.as_ref().is_some_and(|read| read.calls().is_some()));
+    h.app.read_with(cx, |app, _| {
+        let read = app.usage_drawer.detail.agy_cost.as_ref().unwrap();
+        assert_eq!(read.calls().unwrap().len(), 5, "its own calls and its subagents'");
+        let c = read.comparison().unwrap();
+        assert_eq!((c.source.as_str(), c.target.as_str(), c.switched_responses), ("gemini-4-neon", crate::cost_tab::DEFAULT_AGY_COMPARE_MODEL, 2));
+        assert!(app.detail.agy_cost.is_none(), "the session table's panel is not touched");
+    });
+
+    click_on(cx, &h, crate::usage_drawer::DRAWER_TITLE_SELECTOR);
+    assert_eq!((view(cx, &h), selected_id(cx, &h)), (MainView::Sessions, Some(parent.clone())));
+    press(cx, &h, "ctrl-2");
+    click_on(cx, &h, crate::usage_view::SESSIONS_JUMP_SELECTOR);
+    assert_eq!(view(cx, &h), MainView::Sessions);
+    let mut active = [0x51, 0x52, 0x55, 0x56, 0x57].map(|n| agy_key(&aid(n)));
+    active.sort();
+    assert_eq!(h.app.read_with(cx, listed), active, "the owners of calls in the days; the subagents' are their parent's");
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.clear_active(window, cx)));
+
+    // agy deletes the orphan: a History row with its usage, from ASM's ledger
+    let root = default_agy(h._dir.path()).root().to_path_buf();
+    let conn = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [aid(0x55)]).unwrap();
+    drop(conn);
+    std::fs::remove_dir_all(root.join("brain").join(aid(0x55))).unwrap();
+    let _ = std::fs::remove_file(root.join("conversations").join(format!("{}.db", aid(0x55))));
+    h.app.update(cx, |app, _| app.store.request(crate::store::StoreRequest::Scan { quiet: false }));
+    wait_until(cx, &h, "the deleted row", |app, cx| {
+        app.table.read(cx).delegate().row_by_id(&orphan).is_some_and(|r| r.kind == crate::model::Kind::History)
+    });
+    let row = h.app.read_with(cx, |app, cx| app.table.read(cx).delegate().row_by_id(&orphan).unwrap().clone());
+    assert_eq!(row.cost_fmt, "$0.00", "Neon 600 + 60 out: $0.0027");
+    let lines = crate::detail::agy_usage_lines(&row);
+    assert!(lines.contains(&("Log", crate::detail::AGY_LOG_GONE_NOTE.into())), "{lines:?}");
+    assert_eq!(lines[0], ("API estimate", "$0.00".into()), "every call priced: no note");
+    press(cx, &h, "ctrl-2");
+    open_in_drawer(cx, &h, &orphan);
+    assert_eq!(drawer_session(cx, &h), Some(orphan.clone()));
+    assert!(h.app.read_with(cx, |app, _| app.usage_view.snapshot.sessions.iter().any(|s| s.id.as_ref() == orphan)), "Usage still has its calls");
+
+    // an owner only agy's ledger has: its usage in the drawer, priced at agy's rates
+    let ghost = agy_key(&aid(0x5f));
+    let hour = h.app.read_with(cx, |app, _| app.agy_usage.sessions[&parent].hours[0].hour);
+    let usage = agent_session_core::model::SessionUsage {
+        session: agent_session_core::model::LedgerSession { id: ghost.clone(), title: "Only in the ledger".into(), ..Default::default() },
+        hours: vec![agent_session_core::model::HourlyUsage { hour, model: "gemini-4-neon-high".into(), responses: 1, tokens: agent_session_core::model::Tokens { input: 1_000, output: 100, ..Default::default() }, ..Default::default() }],
+    };
+    let app = h.app.clone();
+    in_window(cx, &h, |window, cx| app.update(cx, |app, cx| app.on_store_events(vec![crate::store::StoreEvent::Usage {
+        sessions: Vec::new(), full: false, codex: None, agy: Some(crate::store::AgyUsageUpdate { full: false, sessions: vec![usage] }),
+    }], window, cx)));
+    open_in_drawer(cx, &h, &ghost);
+    h.app.read_with(cx, |app, _| {
+        assert_eq!(app.usage_drawer.row_key(), Some(ghost.as_str()));
+        let totals = app.ledger_drawer_totals(&SessionId::from_row_key(&ghost));
+        assert_eq!((totals.agy.responses, totals.marked_cost(agent_session_core::format::fmt_usd)), (1, "$0.00".to_string()));
+        assert!((totals.known_cost() - 0.0045).abs() < 1e-9);
+    });
 }

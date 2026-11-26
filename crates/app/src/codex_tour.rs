@@ -172,8 +172,11 @@ impl AppRoot {
     }
 
     fn codex_cache_autoplay(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        let drop = std::env::var("ASM_AUTOPLAY_SESSION").unwrap_or_default();
         let mut steps = vec![
-            ("cache-drop", std::env::var("ASM_AUTOPLAY_SESSION").unwrap_or_default()),
+            ("cache-drop", drop.clone()),
+            // the same thread at the top: what was compared, above the cards (agy-p3-app)
+            ("cache-drop-note", drop),
             ("cache-hit", std::env::var("ASM_AUTOPLAY_CACHE_HIT").unwrap_or_default()),
         ];
         if let Ok(session) = std::env::var("ASM_AUTOPLAY_CACHE_PARTIAL") && !session.is_empty() {
@@ -197,6 +200,13 @@ impl AppRoot {
                 }
                 let shown = this.update(cx, |this, cx| {
                     let Some(view) = &this.detail.view else { return false };
+                    if name == "cache-drop-note" {
+                        let Some(note) = view.notes.iter().find(|note| !note.starts_with("No ") && note.contains(" of 10k tokens or more across ")) else { return false };
+                        println!("codex-tour: {name} {session} | {note}");
+                        this.detail.list.scroll_to(gpui_kit::ListOffset::default());
+                        cx.notify();
+                        return true;
+                    }
                     let no_drop = view.notes.iter().find(|note| note.starts_with("No cache read drops"));
                     let target = view.cards.iter().enumerate().find_map(|(ix, card)| {
                         let Card::Turn(turn) = card else { return None };

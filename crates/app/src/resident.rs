@@ -68,10 +68,11 @@ impl ResidentView {
     pub fn new(today: Option<&UsageTotals>, scans: &ScanRecord, scanning: bool) -> Self {
         ResidentView {
             title: match today {
-                Some(t) if t.codex.responses > 0 && t.coverage().complete_usd().is_none() => {
+                // Codex's or agy's calls in it: an API estimate, marked when some are unpriced
+                Some(t) if t.estimated() && t.coverage().complete_usd().is_none() => {
                     crate::usage_data::partial_cost(t.known_cost(), 1.0, |cost| title(Some(cost)))
                 }
-                Some(t) if t.codex.responses > 0 => title(Some(t.known_cost())),
+                Some(t) if t.estimated() => title(Some(t.known_cost())),
                 _ => title(today.map(|t| t.claude.cost.total())),
             },
             today: menu_today(today),
@@ -111,7 +112,7 @@ pub fn menu_today(today: Option<&UsageTotals>) -> String {
 }
 
 pub fn today_cost(today: &UsageTotals) -> String {
-    if today.codex.responses > 0 {
+    if today.estimated() {
         let amount = today.marked_cost(fmt_usd);
         let note = coverage_note(today.coverage());
         return if note.is_empty() { format!("{amount} (API estimate)") } else { format!("{amount} ({note})") };

@@ -14,8 +14,9 @@
 # ASM_CODEX_AUTOPLAY=read needs a readable thread, ASM_AUTOPLAY_QUERY (at least two hits),
 # a fork with a gap and a history-only row. ASM_AUTOPLAY_FORK and ASM_AUTOPLAY_HISTORY can pick
 # the last two by native id prefix. The export goes to the output directory.
-# ASM_CODEX_AUTOPLAY=cache uses ASM_AUTOPLAY_SESSION for the drop and ASM_AUTOPLAY_CACHE_HIT
-# for a thread with comparable calls and no recorded drop.
+# ASM_CODEX_AUTOPLAY=cache uses ASM_AUTOPLAY_SESSION for the drop (its card, then the top of the
+# conversation with the note above the cards) and ASM_AUTOPLAY_CACHE_HIT for a thread with
+# comparable calls and no recorded drop.
 # ASM_AUTOPLAY_CACHE_PARTIAL optionally adds a card with incomplete input after a rollback.
 set -euo pipefail
 
@@ -30,7 +31,7 @@ case "$MODE" in
   1) STEPS=(start table metadata cannot-resume cost codex-only usage-codex) ;;
   read) STEPS=(conversation search-hit next-hit export fork-gap history) ;;
   cache)
-    STEPS=(cache-drop cache-hit)
+    STEPS=(cache-drop cache-drop-note cache-hit)
     if [ -n "${ASM_AUTOPLAY_CACHE_PARTIAL:-}" ]; then
       STEPS+=(cache-partial)
     fi

@@ -245,6 +245,9 @@ pub struct AppRoot {
     /// Hourly usage from the ledger: every call the app ever read, by session.
     usage: UsageData,
     codex_usage: CodexUsageData,
+    /// agy's ledger (`Db::agy_ledger_usage`), in Claude's format keyed by row key (`agy:<owner>`):
+    /// priced at agy's rates wherever it is read (`UsageScope`, `today_totals`).
+    agy_usage: UsageData,
     /// `None` until the store says whether this run has a ledger.
     usage_available: Option<bool>,
     /// The usage day (from 4:00 local) the range presets, the date picker and `today` are on;
@@ -255,6 +258,7 @@ pub struct AppRoot {
     /// `Today $1.23 (2 unpriced)`, `Today —` without a ledger; empty until the ledger is read.
     today_label: SharedString,
     compare_codex_model: SharedString,
+    compare_agy_model: SharedString,
     codex_cost_seq: u64,
     /// A scan was asked for (or the start-up one runs) and has not ended.
     scan_in_flight: bool,
@@ -569,8 +573,10 @@ impl AppRoot {
             usage_day,
             today: UsageTotals::default(),
             codex_usage: CodexUsageData::default(),
+            agy_usage: UsageData::default(),
             today_label: "".into(),
             compare_codex_model: cost_tab::DEFAULT_CODEX_COMPARE_MODEL.into(),
+            compare_agy_model: cost_tab::DEFAULT_AGY_COMPARE_MODEL.into(),
             codex_cost_seq: 0,
             // the store thread scans right after it opened the index
             scan_in_flight: true,
@@ -683,7 +689,7 @@ impl AppRoot {
                     self.scan_record.failed(Local::now().time());
                     self.scan_ended(cx);
                 }
-                StoreEvent::Usage { sessions, full, codex } => {
+                StoreEvent::Usage { sessions, full, codex, agy } => {
                     if full {
                         self.usage.replace_all(sessions);
                         self.usage_available = Some(true);
@@ -699,6 +705,16 @@ impl AppRoot {
                             self.codex_usage.apply(codex.sessions);
                         }
                     }
+                    if let Some(agy) = agy {
+                        // the calls of the Cost tab's conversation may have changed: read again
+                        self.detail.agy_cost = None;
+                        self.usage_drawer.detail.agy_cost = None;
+                        if agy.full {
+                            self.agy_usage.replace_all(agy.sessions);
+                        } else {
+                            self.agy_usage.apply(agy.sessions);
+                        }
+                    }
                     usage_changed = true;
                 }
                 StoreEvent::UsageUnavailable => {
@@ -706,6 +722,7 @@ impl AppRoot {
                     usage_changed = true;
                 }
                 StoreEvent::CodexCost { lane, seq, id, calls } => self.show_codex_cost(lane, seq, id, calls),
+                StoreEvent::AgyCost { lane, seq, id, calls } => self.show_agy_cost(lane, seq, id, calls),
                 StoreEvent::Conversation { seq, session_id, conversation, read, build } => {
                     // the session table's panel and the Usage drawer each have their own reads
                     if seq == self.conversation_seq && self.selected.as_ref().is_some_and(|row| row.session_id == session_id) {
@@ -759,7 +776,7 @@ impl AppRoot {
         }
         if usage_changed {
             self.roll_day(now_ms(), cx);
-            self.request_codex_cost();
+            self.request_api_cost();
         }
         // new calls in the Active filter's days: other sessions are listed, as after a scan
         let active_changed = usage_changed && self.sync_active_ids(cx);
@@ -1054,11 +1071,16 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// Codex's or agy's ledger has calls: Today has something to say without Claude's ledger.
+    fn other_ledgers_have_calls(&self) -> bool {
+        self.codex_usage.sessions.values().any(|s| !s.hours.is_empty()) || self.agy_usage.sessions.values().any(|s| s.hours.iter().any(|h| h.responses > 0))
+    }
+
     /// Today's totals and the status bar's `Today …`. The upper end is the next whole UTC hour:
     /// the ledger's hours are whole, and `now` would leave out the hour under way.
     fn refresh_today(&mut self, now_ms: i64) {
-        self.today = today_totals(&self.usage, &self.codex_usage, self.usage_day, now_ms, &Local);
-        let ready = self.usage_available == Some(true) || self.codex_usage.sessions.values().any(|s| !s.hours.is_empty());
+        self.today = today_totals(&self.usage, &self.codex_usage, &self.agy_usage, self.usage_day, now_ms, &Local);
+        let ready = self.usage_available == Some(true) || self.other_ledgers_have_calls();
         let label: SharedString = match self.usage_available.or(ready.then_some(true)) {
             None => "".into(),
             Some(_) if ready => format!("Today {}", resident::today_cost(&self.today)).into(),
@@ -1073,7 +1095,7 @@ impl AppRoot {
     /// The menu bar item's title and menu from today's totals and the scans, pushed to it when
     /// they changed (tests have no menu bar item: only `resident_view` changes).
     fn sync_resident(&mut self, cx: &mut Context<Self>) {
-        let today = (self.usage_available == Some(true) || self.codex_usage.sessions.values().any(|s| !s.hours.is_empty())).then_some(&self.today);
+        let today = (self.usage_available == Some(true) || self.other_ledgers_have_calls()).then_some(&self.today);
         let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight);
         if self.resident_view.as_ref() == Some(&view) {
             return;
@@ -1765,7 +1787,7 @@ impl AppRoot {
             self.persist(cx);
         }
         self.focus_view(window, cx);
-        self.request_codex_cost();
+        self.request_api_cost();
         cx.notify();
     }
 

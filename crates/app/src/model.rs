@@ -298,10 +298,11 @@ fn context_detail(s: &SessionSummary, catalog: &ModelCatalog) -> SharedString {
         return NONE.into();
     }
     let mut text = s.context_tokens.map_or_else(|| NONE.into(), fmt_tokens);
-    let window = if codex {
-        s.codex_context_window
-    } else {
-        s.context_model.as_deref().and_then(|model| context_window(catalog, model))
+    let window = match s.id.provider() {
+        Provider::Codex => s.codex_context_window,
+        // agy's window by its model's base name (`SessionSummary::context_ratio`)
+        Provider::Agy => s.context_model.as_deref().and_then(agent_session_core::pricing::agy_window),
+        Provider::Claude => s.context_model.as_deref().and_then(|model| context_window(catalog, model)),
     };
     if let Some(window) = window {
         text.push_str(&format!(" / {}", fmt_tokens(window)));
@@ -312,21 +313,50 @@ fn context_detail(s: &SessionSummary, catalog: &ModelCatalog) -> SharedString {
     text.into()
 }
 
-/// `s` as it was before its usage was read: no tokens, cost, context or model groups.
-fn without_usage(s: &SessionSummary) -> SessionSummary {
-    SessionSummary {
-        cost_usd: None,
-        tokens_in: 0,
-        tokens_out: 0,
-        tokens_cache_read: 0,
-        tokens_cache_write: 0,
-        context_tokens: None,
-        context_peak: None,
-        context_model: None,
-        unpriced_models: Default::default(),
-        model_usage: Vec::new(),
-        ..s.clone()
+/// An agy row's cost: the whole amount when every call it counts is priced, a positive
+/// estimate of the priced ones marked `*`, otherwise unknown (`—`), never $0 for an unpriced call.
+fn agy_cost(s: &SessionSummary) -> SharedString {
+    let coverage = agent_session_core::cost::agy_coverage(&s.model_usage);
+    match coverage.complete_usd() {
+        Some(usd) => fmt_usd(usd).into(),
+        None if coverage.partial + coverage.unknown > 0 => crate::usage_data::partial_cost(coverage.estimated_usd.unwrap_or_default(), 0.01, fmt_usd).into(),
+        None => NONE.into(),
     }
+}
+
+/// An agy row's tokens, as Claude's (`in` is the uncached input) without a cache write.
+fn agy_tokens(s: &SessionSummary) -> SharedString {
+    let total = s.input_tokens_total();
+    if total == 0 && s.tokens_out == 0 {
+        return NONE.into();
+    }
+    let mut text = format!("in {} · out {} · cache read {}", fmt_tokens(s.tokens_in), fmt_tokens(s.tokens_out), fmt_tokens(s.tokens_cache_read));
+    if total > 0 {
+        // per mille, rounded down like the Hit% column
+        let pm = s.tokens_cache_read * 1000 / total;
+        text.push_str(&format!(" · hit {}.{}%", pm / 10, pm % 10));
+    }
+    text.into()
+}
+
+/// An agy row's main model: the base name (`pricing::agy_base_model`, its effort levels
+/// together) with the largest known cost, more calls breaking a tie (`cost::compare_agy`'s).
+fn agy_primary_model(s: &SessionSummary) -> Option<&str> {
+    let mut by_model: Vec<(&str, f64, u64)> = Vec::new();
+    for group in s.model_usage.iter().filter(|g| !g.model.is_empty()) {
+        let base = agent_session_core::pricing::agy_base_model(&group.model);
+        let usd = group.cost_usd.unwrap_or(0.0);
+        match by_model.iter_mut().find(|(m, ..)| *m == base) {
+            Some((_, total, n)) => (*total, *n) = (*total + usd, *n + group.responses),
+            None => by_model.push((base, usd, group.responses)),
+        }
+    }
+    by_model.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2))).map(|(model, ..)| model)
+}
+
+/// The models of a row without a price, an unknown one (agy's `""`) named so.
+fn unpriced_names(s: &SessionSummary) -> SharedString {
+    s.unpriced_models.iter().map(|m| if m.is_empty() { "unknown model" } else { m.as_str() }).collect::<Vec<_>>().join(", ").into()
 }
 
 /// The Hit% column, rounded down so that `100%` means every input token was a cache hit.
@@ -577,16 +607,7 @@ impl SessionRow {
         let agy = s.agy.is_some();
         // a source whose counts, activity and first prompt come from its own records
         let other = codex || agy;
-        // agy's usage is in the index since P3 (agy-p3-ingest); its cells stay dashes until the
-        // table shows it (agy-p3-app): they are formatted from a copy without it
-        let usage_free;
-        let u = match agy {
-            true => {
-                usage_free = without_usage(s);
-                &usage_free
-            }
-            false => s,
-        };
+        let u = s;
         let usage = s.codex_usage.as_deref();
         let context_pct = u.context_ratio(catalog).map(|r| r as f32);
         let unsplit: u64 = usage.into_iter().flat_map(|u| &u.models).map(|m| m.totals.unsplit).sum();
@@ -601,12 +622,12 @@ impl SessionRow {
                 format!("in {} · out {} · cache read {read_fmt}{hit}{missing}", fmt_tokens(u.input_tokens_total()), fmt_tokens(u.tokens_out)).into()
             })
         } else if agy {
-            // an agy conversation's usage is not read yet (P3): a dash, not zeros
-            NONE.into()
+            agy_tokens(u)
         } else {
             tokens_summary(u)
         };
         let cost_fmt = match usage.map(|usage| usage.cost) {
+            _ if agy => agy_cost(s),
             Some(c) if (c.partial + c.unknown > 0) || s.has_codex_client_total() => {
                 crate::usage_data::partial_cost(c.estimated_usd.unwrap_or_default(), 0.01, fmt_usd).into()
             }
@@ -616,7 +637,7 @@ impl SessionRow {
             usage.and_then(|u| u.display_model()).and_then(|m| m.model.as_deref())
                 .or_else(|| s.models.iter().next().map(String::as_str))
         } else if agy {
-            s.models.iter().next().map(String::as_str)
+            agy_primary_model(s)
         } else {
             primary_model(&s.model_usage).map(normalize)
         };
@@ -682,7 +703,7 @@ impl SessionRow {
             cache_hit_fmt: hit_fmt,
             primary_model: primary.map(|m| SharedString::from(m.to_string())),
             model_usage: u.model_usage.clone(),
-            unpriced: u.unpriced_models.iter().cloned().collect::<Vec<_>>().join(", ").into(),
+            unpriced: unpriced_names(u),
             branch: or_none(s.git_branch.as_deref()),
             tools: s.tool_use_count,
             tools_fmt: unread(s.tool_use_count.to_string().into()),
@@ -1351,14 +1372,17 @@ pub fn project_entries<'a>(rows: impl Iterator<Item = &'a Arc<SessionRow>>) -> V
 pub fn model_key(source: Provider, model: &str) -> &str {
     match source {
         Provider::Claude => normalize(model),
-        Provider::Codex | Provider::Agy => model,
+        Provider::Codex => model,
+        // agy's effort levels as one model, as the Usage view groups them
+        Provider::Agy => agent_session_core::pricing::agy_base_model(model),
     }
 }
 
 pub fn model_name(source: Provider, model: &str) -> SharedString {
     match source {
-        Provider::Claude => display_name(model).into(),
-        Provider::Codex | Provider::Agy => model.to_owned().into(),
+        // agy's Claude models as Claude's (`Opus 5.5`), its Gemini ones as they are
+        Provider::Claude | Provider::Agy => display_name(model).into(),
+        Provider::Codex => model.to_owned().into(),
     }
 }
 
@@ -1818,27 +1842,58 @@ pub mod tests {
     /// The usage columns of an agy row are dashes until P3 reads its usage; its counts are the
     /// prompts core counted, its other columns as for Codex: tools and messages not read.
     #[test]
-    fn an_agy_row_shows_missing_usage_as_dashes_and_its_own_metadata() {
+    fn an_agy_row_shows_its_usage_and_its_own_metadata() {
         let mut s = agy_summary("a1000001-a999-4000-8000-000000000001", Some("/Users/me/Code/alpha"), 10_000);
         s.user_msg_count = 3;
         s.git_branch = Some("main".into());
-        // the index has its usage since P3 (agy-p3-ingest); the table shows it from agy-p3-app on
-        (s.tokens_in, s.tokens_cache_read, s.tokens_out) = (2020, 5200, 297);
-        (s.context_tokens, s.context_peak, s.context_model) = (Some(400), Some(2050), Some("gemini-3.8-flash-low".into()));
-        s.unpriced_models = ["gemini-3.8-flash-low".to_string()].into();
-        s.model_usage = vec![ModelUsage { model: "gemini-3.8-flash-low".into(), fast: false, long_prompt: false, responses: 1, tokens: Tokens { input: 2020, cache_read: 5200, output: 297, ..Default::default() }, cost_usd: None }];
+        // as `refresh_agy_usage` writes it (agy-p3-ingest): 2 Neon-high calls of 10,000 + 90,000
+        // read + 2,000 out each at $3 / $0.15 / $15 a million, $0.147; 1 GPT-OSS call, no price
+        let neon = ModelUsage { model: "gemini-4-neon-high".into(), fast: false, long_prompt: false, responses: 2, tokens: Tokens { input: 20_000, cache_read: 180_000, output: 4_000, ..Default::default() }, cost_usd: Some(0.147) };
+        let oss = ModelUsage { model: "gpt-oss-120b-medium".into(), fast: false, long_prompt: false, responses: 1, tokens: Tokens { input: 2_000, output: 500, ..Default::default() }, cost_usd: None };
+        s.model_usage = vec![neon.clone(), oss.clone()];
+        (s.cost_usd, s.tokens_in, s.tokens_cache_read, s.tokens_out) = (Some(0.147), 22_000, 180_000, 4_500);
+        (s.context_tokens, s.context_peak, s.context_model) = (Some(100_000), Some(150_000), Some("gemini-4-neon-high".into()));
+        s.unpriced_models = ["gpt-oss-120b-medium".to_string()].into();
         let r = builtin_row(&s);
         assert_eq!(r.kind, Kind::Cli);
         assert_eq!((r.title.as_ref(), r.prompts_fmt.as_ref(), r.size_fmt.as_ref(), r.branch.as_ref()), ("title of a1000001-a999-4000-8000-000000000001", "3", "2 KB", "main"));
-        for (name, value) in [
-            ("cost", &r.cost_fmt), ("CC cost", &r.cc_cost_fmt), ("context", &r.context_fmt), ("context detail", &r.context_detail),
-            ("tokens", &r.tokens_fmt), ("in", &r.input_fmt), ("out", &r.output_fmt), ("hit", &r.cache_read_fmt), ("hit%", &r.cache_hit_fmt),
-            ("tools", &r.tools_fmt), ("messages", &r.messages_fmt), ("duration", &r.duration_fmt),
-        ] {
+        // an estimated subtotal: the priced calls' $0.147, marked
+        assert_eq!((r.cost, r.cost_fmt.as_ref()), (Some(0.147), "$0.15*"));
+        // Neon's window, 512k (decision 29)
+        assert_eq!((r.context_pct, r.context_fmt.as_ref(), r.context_detail.as_ref()), (Some(100_000.0 / 512_000.0), "20%", "100k / 512k · peak 150k"));
+        // In is uncached + cache read: agy writes no cache; Hit% rounds down
+        assert_eq!((r.input_tokens, r.input_fmt.as_ref(), r.output_fmt.as_ref(), r.cache_read_fmt.as_ref(), r.cache_hit_fmt.as_ref()), (202_000, "202k", "5k", "180k", "89%"));
+        assert_eq!(r.tokens_fmt.as_ref(), "in 22k · out 5k · cache read 180k · hit 89.1%");
+        assert_eq!(r.primary_model.as_deref(), Some("gemini-4-neon"), "the base name with the largest known cost");
+        assert_eq!((r.model_usage.len(), r.unpriced.as_ref()), (2, "gpt-oss-120b-medium"));
+        for (name, value) in [("CC cost", &r.cc_cost_fmt), ("tools", &r.tools_fmt), ("messages", &r.messages_fmt), ("duration", &r.duration_fmt)] {
             assert_eq!(value.as_ref(), NONE, "{name}");
         }
-        assert_eq!((r.cost, r.context_pct, r.cache_hit, r.primary_model.clone()), (None, None, None, None));
-        assert!(r.model_usage.is_empty() && r.unpriced.is_empty(), "no Cost tab, no unpriced models yet");
+
+        // every call priced: the whole amount, plain
+        let mut priced = s.clone();
+        priced.model_usage = vec![neon.clone()];
+        priced.unpriced_models.clear();
+        assert_eq!(builtin_row(&priced).cost_fmt.as_ref(), "$0.15");
+        // nothing priced: unknown, not $0; an unknown model named so
+        let mut unpriced = s.clone();
+        unpriced.model_usage = vec![oss.clone(), ModelUsage { model: String::new(), responses: 1, cost_usd: None, ..oss.clone() }];
+        (unpriced.cost_usd, unpriced.unpriced_models) = (None, ["gpt-oss-120b-medium".to_string(), String::new()].into());
+        let u = builtin_row(&unpriced);
+        assert_eq!((u.cost, u.cost_fmt.as_ref(), u.unpriced.as_ref()), (None, NONE, "unknown model, gpt-oss-120b-medium"));
+        assert_eq!(u.primary_model.as_deref(), Some("gpt-oss-120b"), "no known cost: the one with the most calls");
+        // a model without a window (Flash-Lite): the context without a share
+        let mut lite = s.clone();
+        lite.context_model = Some("gemini-3.5-flash-lite".into());
+        let lite = builtin_row(&lite);
+        assert_eq!((lite.context_pct, lite.context_fmt.as_ref(), lite.context_detail.as_ref()), (None, NONE, "100k · peak 150k"));
+        // no call read (no log): dashes, not zeros
+        let none = builtin_row(&agy_summary("n", Some("/p/a"), 10_000));
+        for (name, value) in [("cost", &none.cost_fmt), ("context", &none.context_fmt), ("tokens", &none.tokens_fmt), ("in", &none.input_fmt), ("hit%", &none.cache_hit_fmt)] {
+            assert_eq!(value.as_ref(), NONE, "{name}");
+        }
+        assert_eq!((none.cost, none.primary_model.clone()), (None, None));
+
         assert!(r.agy.is_some() && r.codex.is_none() && r.codex_meta.is_empty());
         assert_eq!(r.transcript_path, None, "a regex search does not scan agy's log as Claude's (P2)");
         assert_eq!(r.reader, Reader::AgyTranscript, "the detail panel reads its log");
