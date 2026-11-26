@@ -3693,7 +3693,8 @@ def agy_cache_main():
     conversation are compared, a drop is the call before reading 10,000 or more tokens from the
     cache than this one, its cause `model_switch` when both models are known and their base names
     (`pricing::agy_base_model`) differ, else unknown. A subagent (a parent, an orphan's too, or
-    `nesting_depth > 0`) is not diagnosed (decision 25); a response without usage is no call
+    `nesting_depth > 0`) is not diagnosed (decision 25): 0x73 has only a parent (one agy does not
+    have), 0x74 only `nesting_depth = 1`, 0x72 both; a response without usage is no call
     (decision 30)."""
     if AGY_CACHE_OUT.exists():
         shutil.rmtree(AGY_CACHE_OUT)
@@ -3729,7 +3730,9 @@ def agy_cache_main():
     rows = [
         row(c_main, 'Cache drops', '2026-11-23T09:00:00Z'),
         row(c_child, '', '2026-11-23T09:20:00Z', agent_name='self', parent_conversation_id=c_main, nesting_depth=1),
-        row(c_orphan, 'Orphan', '2026-11-23T10:00:00Z', parent_conversation_id=c_missing_parent, nesting_depth=1),
+        # decision 25's conditions apart: the orphan only names a parent agy does not have, the nested
+        # one names none (each alone keeps it from being compared); the child has both
+        row(c_orphan, 'Orphan', '2026-11-23T10:00:00Z', parent_conversation_id=c_missing_parent),
         row(c_deep, 'Nested', '2026-11-23T10:30:00Z', nesting_depth=1),
         row(c_steady, 'Steady', '2026-11-24T09:00:00Z'),
         row(c_single, 'Single call', '2026-11-24T10:00:00Z'),

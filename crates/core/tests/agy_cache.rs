@@ -2,9 +2,10 @@
 //! in step order, adjacent calls of a main conversation are compared; one that read 10,000 or more
 //! tokens fewer from the cache than the call before is a drop, its cause `model_switch` when both
 //! models are known and their base names (`pricing::agy_base_model`) differ, else unknown (agy logs
-//! no cache writes, TTL or request settings). A subagent's calls (a parent, an orphan's too, or
-//! `nesting_depth > 0`) are not compared (decision 25); a response without usage is no call
-//! (decision 30). The detail panel's cards and the cache report read the same diagnosis
+//! no cache writes, TTL or request settings). A subagent's calls (a parent, an orphan's too,
+//! `nesting_depth > 0`, or usage counted under another row) are not compared (decision 25); a
+//! response without usage is no call (decision 30). The detail panel's cards and the cache report
+//! read the same diagnosis
 //! (`agy::cache::diagnose` through `Db::agy_cache`). Fixture: `fixtures/agy_cache/`
 //! (`gen_fixtures.py::agy_cache_main`), worked out by hand there.
 
@@ -275,20 +276,30 @@ fn a_main_conversation_s_drops_and_model_changes_are_where_the_fixture_says() {
     assert_eq!(d.calls.iter().map(|c| c.call.clone()).collect::<Vec<_>>(), db.agy_calls(&SessionId::agy(c_main())).unwrap());
 }
 
-/// A subagent's conversation (its parent's, an orphan whose parent agy does not have, one only
-/// `nesting_depth` says is nested) is not diagnosed: each has a 50,000 drop, none is reported; its
-/// calls are still there to show its cache reads.
+/// A subagent's conversation is not diagnosed, whichever of decision 25's marks it has: a parent
+/// that counts its usage (0x72, nested too), only a parent agy does not have (the orphan 0x73,
+/// which counts under itself and is not nested), only `nesting_depth > 0` (0x74, no parent named).
+/// Each has a 50,000 drop, none is reported; its calls are still there to show its cache reads.
+/// The third mark, usage counted under another row with neither of the others, is a conversation
+/// agy cleaned up whose metadata is lost: `tests/agy_usage.rs::a_subagent_only_history_names_keeps_its_owner_after_a_damaged_ledger_and_a_new_index`.
 #[test]
 fn a_subagent_s_conversation_is_not_diagnosed_and_keeps_its_calls() {
     let db = Home::new().scanned();
-    for id in [c_child(), c_orphan(), c_deep()] {
+    // (id, parent named, nesting_depth, owner): each mark alone
+    let marks = [
+        (c_child(), Some(c_main()), 1, Some(SessionId::agy(c_main()))),
+        (c_orphan(), Some(aid(0x7F)), 0, None),
+        (c_deep(), None, 1, None),
+    ];
+    for (id, parent, depth, owner) in marks {
+        let row = db.session(&SessionId::agy(&id)).unwrap().unwrap();
+        let agy = row.agy.as_ref().unwrap();
+        assert_eq!((agy.parent_id.clone(), agy.nesting_depth, row.usage_owner.clone()), (parent, depth, owner), "{id}'s marks");
         let d = cache(&db, &id);
         assert!(!d.main, "{id}");
         assert_eq!(seen(&d), vec![s(1, false, None, None, None), s(3, false, None, None, None)], "{id}");
         assert_eq!(d.calls.iter().map(|c| c.call.cache_read).collect::<Vec<_>>(), [50_000, 0], "{id}");
     }
-    assert_eq!(db.session(&SessionId::agy(c_child())).unwrap().unwrap().usage_owner, Some(SessionId::agy(c_main())));
-    assert_eq!(db.session(&SessionId::agy(c_orphan())).unwrap().unwrap().usage_owner, None, "an orphan counts under itself");
 }
 
 /// No drop across compared pairs, nothing to compare (one call) and no call at all are three

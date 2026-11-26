@@ -952,10 +952,10 @@ fn agy_cache_stats(calls: &[&AgyCacheCall]) -> SharedString {
 }
 
 /// An agy call's drop (`position`: which call it is), then a model change before it. A drop after
-/// a model change gives no cause: the change is the observation below it.
+/// a model change says so (the change itself is the line below it), any other's cause is unknown.
 fn agy_cache_notes(entry: &AgyCacheCall, position: &str) -> Vec<SharedString> {
     let drop = entry.dropped.map(|n| match entry.drop_cause() {
-        Some(DropCause::ModelSwitch) => format!("Cache read drop · {position} · {n} fewer tokens"),
+        Some(DropCause::ModelSwitch) => format!("Cache read drop · {position} · {n} fewer tokens · after a model change"),
         _ => format!("Cache read drop · {position} · {n} fewer tokens · cause unknown"),
     });
     let change = entry
@@ -1539,7 +1539,7 @@ pub mod tests {
                 (
                     "TURN 3".into(),
                     s("Cache hit 0.0% · 0 read / 20k input"),
-                    v(&["Cache read drop · call 1 · 29000 fewer tokens", "Before call 1 · model changed from gemini-4-neon-low to gemini-3.8-flash-low"]),
+                    v(&["Cache read drop · call 1 · 29000 fewer tokens · after a model change", "Before call 1 · model changed from gemini-4-neon-low to gemini-3.8-flash-low"]),
                 ),
                 (
                     "TURN 4".into(),

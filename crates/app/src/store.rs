@@ -1317,7 +1317,7 @@ mod tests {
             let turns: Vec<_> = got.cards.iter().filter_map(|card| match card { Card::Turn(t) => Some(t), _ => None }).collect();
             assert!(turns.iter().all(|t| t.cache_notes.is_empty()), "{lane:?}");
             assert_eq!(turns[1].cache_read_notes[0].as_ref(), "Cache read drop · call 2 · 10000 fewer tokens · cause unknown", "{lane:?}");
-            assert_eq!(turns[2].cache_read_notes.iter().map(|n| n.as_ref()).collect::<Vec<_>>(), ["Cache read drop · call 1 · 29000 fewer tokens", "Before call 1 · model changed from gemini-4-neon-low to gemini-3.8-flash-low"]);
+            assert_eq!(turns[2].cache_read_notes.iter().map(|n| n.as_ref()).collect::<Vec<_>>(), ["Cache read drop · call 1 · 29000 fewer tokens · after a model change", "Before call 1 · model changed from gemini-4-neon-low to gemini-3.8-flash-low"]);
             assert_eq!(turns.last().unwrap().label.as_ref(), "AUTO");
             assert!(turns.last().unwrap().cache_read_stats.is_some(), "the response after a system message is on its card");
             assert!(got.notes[0].starts_with("3 cache read drops of 10k tokens or more across 10 comparable call pairs."), "{:?}", got.notes);

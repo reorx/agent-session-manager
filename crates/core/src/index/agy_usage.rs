@@ -420,7 +420,9 @@ impl Db {
     /// An agy conversation's own calls, diagnosed for cache read drops (`agy::cache::diagnose`):
     /// compared when it is a main conversation (no parent named, not nested, its usage counted
     /// under itself: decision 25), from one snapshot of the index. Nothing for other rows. What
-    /// the detail panel's cards and the cache report show.
+    /// the detail panel's cards and the cache report show. The owner is no mere guard: it is all
+    /// that marks a subagent agy cleaned up once the ledger lost its metadata (its row names no
+    /// parent and is not nested, its usage still its parent's).
     pub fn agy_cache(&self, id: &SessionId) -> Result<AgyCache> {
         if id.provider() != Provider::Agy {
             return Ok(AgyCache::default());

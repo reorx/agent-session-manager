@@ -667,7 +667,9 @@ fn a_subagent_agy_cleaned_up_counts_under_its_parent_after_the_ledger_lost_their
 /// index, the conversations' metadata does not), then the index is made anew (another version's,
 /// a new `ASM_DB`: no agy row, no owner of its own; `rebuild` would keep both). A subagent agy
 /// cleaned up that only `history.jsonl` names (its row names no parent) keeps its parent as owner,
-/// and its grandchild, which agy still has, keeps counting under that parent in the ledger.
+/// and its grandchild, which agy still has, keeps counting under that parent in the ledger. That
+/// owner is then all that tells the child is a subagent (no parent named, not nested): its calls
+/// are still not compared for cache read drops (decision 25, `Db::agy_cache`, agy-p3-cache r1).
 #[test]
 fn a_subagent_only_history_names_keeps_its_owner_after_a_damaged_ledger_and_a_new_index() {
     let h = Home::new();
@@ -700,6 +702,10 @@ fn a_subagent_only_history_names_keeps_its_owner_after_a_damaged_ledger_and_a_ne
         assert_eq!(sum(&ledger_usage(&db, None)[&agy_key(&u_parent())].hours).0, 5, "{scan}: the parent's calls in the ledger");
         assert_eq!(row(&db, &u_child()).usage_owner, Some(SessionId::agy(u_parent())), "{scan}: the child's row");
         assert_eq!(row(&db, &u_grand()).usage_owner, Some(SessionId::agy(u_parent())), "{scan}: the grandchild's row");
+        let marks = row(&db, &u_child()).agy.map(|a| (a.parent_id, a.nesting_depth));
+        assert_eq!(marks, Some((None, 0)), "{scan}: only the owner tells the child is a subagent");
+        let cache = db.agy_cache(&SessionId::agy(u_child())).unwrap();
+        assert_eq!((cache.main, cache.calls.len(), cache.comparable_pairs()), (false, 2, 0), "{scan}: the child's calls, not compared");
         h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
     }
 }
