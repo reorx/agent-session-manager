@@ -1,0 +1,2 @@
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-25T10:00:00Z","content":"<USER_REQUEST>\nGo\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-20T10:00:00+00:00.\n</ADDITIONAL_METADATA>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T10:01:00Z","model":"gpt-oss-120b-medium","content":"call 1","input_tokens":65536,"cache_read_tokens":0,"output_tokens":10}

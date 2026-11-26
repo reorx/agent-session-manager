@@ -1,8 +1,9 @@
-//! API token prices for Claude transcripts and Codex rollouts.
+//! API token prices for Claude transcripts, Codex rollouts and agy logs.
 //!
 //! Checked against https://platform.claude.com/docs/en/about-claude/pricing on 2026-10-23;
 //! Fable 5.2 / Mythos 5.2 added from Anthropic's model list on 2026-11-10; every row re-checked
-//! on 2026-11-12 against the copy in `kb/refs/claude-api-pricing.md`.
+//! on 2026-11-12 against the copy in `kb/refs/claude-api-pricing.md`. agy's Gemini models: the
+//! Gemini API's Standard prices of 2026-11-26 (`kb/refs/gemini-api-pricing.md`), see `agy_price`.
 //! Stored costs are computed at index time: after changing a price, bump
 //! `index::db::SCHEMA_VERSION` so the index is rebuilt (about 4 seconds).
 //! Context windows prefer Claude Code's cached catalog, then this table. They are resolved
@@ -181,6 +182,77 @@ pub fn builtin_window(model: &str) -> Option<u64> {
 
 pub fn context_window(catalog: &ModelCatalog, model: &str) -> Option<u64> {
     catalog.window(model).or_else(|| builtin_window(model))
+}
+
+// ---- agy (plan 2026-11-24-agy-integration, P3 usage-cache.md §2) ----------------------------------
+//
+// agy names a model with the effort it ran at (`gemini-4-neon-high`, `claude-opus-5-5-high`). The
+// suffix comes off agy's names alone (decision 24): Codex's exact ids end in `-max` too, and
+// `normalize` is Claude's and the Usage view's. The raw name stays in the calls, the groups and
+// `unpriced_models`; prices, long-prompt tiers and windows go by the base name.
+
+const AGY_EFFORTS: [&str; 5] = ["-low", "-medium", "-high", "-xhigh", "-max"];
+
+/// `gemini-4-neon-high` → `gemini-4-neon`, `claude-opus-5-5-high` → `claude-opus-5-5`: an agy
+/// model name without the effort suffix at its end (one; a name that is only a suffix stays).
+/// For agy's names only.
+pub fn agy_base_model(model: &str) -> &str {
+    AGY_EFFORTS
+        .iter()
+        .find_map(|suffix| model.strip_suffix(suffix).filter(|base| !base.is_empty()))
+        .unwrap_or(model)
+}
+
+/// agy's Gemini models with a price, by base name: what an agy session can be compared as besides
+/// Claude's models (`cost::compare_agy`).
+pub const GEMINI_MODELS: &[&str] =
+    &["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
+
+/// The Standard rates of an agy call's model, by its base name, or `None` without a public price:
+/// GPT-OSS 120B (OpenAI sells no API of it; Google Cloud's price has no cache read), the
+/// orchestrator, Hydrogen's sonar and tiered models, a Claude thinking model, an unknown one.
+/// Claude's models are Claude's table's, as Claude's names have them. Gemini's (Gemini API, Paid
+/// Tier, verified 2026-11-26, `kb/refs/gemini-api-pricing.md`) have no long-prompt tier, no fast
+/// mode, and only the doubled prices of Carbon, Argon (from 2026-12-01) and 3.8 Flash (from
+/// 2027-01-01), whatever a call's date (decision 26: calls before those dates are priced high).
+/// agy writes no cache write. The `window` of a Gemini price is not agy's: `agy_window` has those.
+pub fn agy_price(model: &str) -> Option<ModelPrice> {
+    let base = agy_base_model(model);
+    let gemini = |input, cache_read, output| Some(p(input, output, cache_read, 0));
+    match base {
+        "gemini-4-neon" => gemini(3.00, 0.15, 15.00),
+        "gemini-4-hydrogen" => gemini(1.50, 0.075, 7.50),
+        "gemini-4-carbon" | "gemini-4-argon" => gemini(4.00, 0.20, 20.00),
+        "gemini-3.8-flash" => gemini(1.50, 0.15, 7.50),
+        "gemini-3.5-flash-lite" => gemini(0.30, 0.03, 2.50),
+        _ if base.starts_with("claude-") => price(base),
+        _ => None,
+    }
+}
+
+/// Whether an agy call of `model` with a prompt (uncached input and cache reads) of `prompt`
+/// tokens is past its model's long-prompt threshold: Claude's `LONG_PROMPT` for a Claude model
+/// (Claude's rule: its groups split there, and `ModelPrice::long_prompt` says whether the price
+/// changes), never for Gemini (G1 lists no long-prompt tier) or a model with no known tier.
+/// Groups, the ledger's hours and prices all use it.
+pub fn agy_long_prompt(model: &str, prompt: u64) -> bool {
+    agy_base_model(model).starts_with("claude-") && prompt > LONG_PROMPT
+}
+
+/// The context window of an agy call's model, apart from its price (`None`: not known). Neon's
+/// and 3.8 Flash's are the ones agy itself records in `gen_metadata` and Antigravity states
+/// (512,000 and 256,000: decisions 24, 29), not the API's 1,048,576; the other Gemini 4 models'
+/// and GPT-OSS 120B's are their model pages'; Claude's are Claude's table's. 3.5 Flash-Lite's is not
+/// known.
+pub fn agy_window(model: &str) -> Option<u64> {
+    match agy_base_model(model) {
+        "gemini-4-neon" => Some(512_000),
+        "gemini-3.8-flash" => Some(256_000),
+        "gemini-4-hydrogen" | "gemini-4-carbon" | "gemini-4-argon" => Some(1_048_576),
+        "gpt-oss-120b" => Some(131_072),
+        base if base.starts_with("claude-") => builtin_window(base),
+        _ => None,
+    }
 }
 
 /// Models with verified OpenAI Standard API prices. Codex keeps the exact model id.

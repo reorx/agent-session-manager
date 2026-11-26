@@ -1036,7 +1036,8 @@ impl SessionSummary {
         let window = match self.id.provider() {
             Provider::Claude => crate::pricing::context_window(catalog, self.context_model.as_deref()?)?,
             Provider::Codex => self.codex_context_window?,
-            Provider::Agy => return None,
+            // agy's own windows, apart from prices and from Claude Code's catalog
+            Provider::Agy => crate::pricing::agy_window(self.context_model.as_deref()?)?,
         };
         Some(self.context_tokens? as f64 / window as f64)
     }

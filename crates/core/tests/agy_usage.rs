@@ -129,10 +129,15 @@ fn group(model: &str, long_prompt: bool, responses: u64, tokens: Tokens) -> Mode
     ModelUsage { model: model.into(), fast: false, long_prompt, responses, tokens, cost_usd: None }
 }
 
+/// A row's groups by model, their costs left out (`tests/agy_pricing.rs` checks those).
 fn groups(s: &SessionSummary) -> Vec<ModelUsage> {
-    let mut g = s.model_usage.clone();
+    let mut g: Vec<ModelUsage> = s.model_usage.iter().map(|g| ModelUsage { cost_usd: None, ..g.clone() }).collect();
     g.sort_by(|a, b| (&a.model, a.long_prompt).cmp(&(&b.model, b.long_prompt)));
     g
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-12
 }
 
 /// A call as (step, turn, model, input, cache read, output).
@@ -210,8 +215,10 @@ fn planner_line(step: i64, at: &str, model: &str, (input, cache_read, output): (
 
 /// Uncached input and cache reads mixed: a row's input is the uncached part, its cache read the
 /// rest, no cache write; `"model": null` and no `model` key keep their tokens with the model not
-/// known; a response without usage or without a step is no call. No agy model has a price yet
-/// (agy-p3-price): the row has no cost and lists every model it ran, the unknown one as `""`.
+/// known; a response without usage or without a step is no call. The priced calls (agy-p3-price,
+/// `tests/agy_pricing.rs`): Neon 1,000 × $3 + 100 × $15 and 200 × $3 + 1,500 × $0.15 + 50 × $15,
+/// Opus 5.5 300 × $4 + 1,700 × $0.20 + 80 × $20, 3.8 Flash 400 × $1.50 + 40 × $7.50 per million;
+/// the two without a model are unpriced, listed as `""`.
 #[test]
 fn a_conversation_s_usage_is_its_calls_with_uncached_input_and_cache_reads_apart() {
     let h = Home::new();
@@ -221,8 +228,10 @@ fn a_conversation_s_usage_is_its_calls_with_uncached_input_and_cache_reads_apart
     assert_eq!(report.usage.calls, CALLS);
     let main = row(&db, &u_main());
     assert_eq!(tokens(&main), (2020, 5200, 297, 0));
-    assert_eq!(main.cost_usd, None);
-    assert_eq!(main.unpriced_models, BTreeSet::from(["".to_string(), OPUS.into(), FLASH.into(), NEON.into()]));
+    let cost = main.cost_usd.unwrap();
+    assert!(close(cost, 0.0045 + 0.001575 + 0.00314 + 0.0009), "{cost}");
+    assert_eq!(main.unpriced_models, BTreeSet::from(["".to_string()]));
+    assert_eq!(main.context_ratio(&Default::default()), Some(400.0 / 256_000.0), "3.8 Flash's window in agy (decision 29)");
     // the context is the last call's whole input; the peak the largest
     assert_eq!((main.context_tokens, main.context_peak, main.context_model.as_deref()), (Some(400), Some(2050), Some(FLASH)));
     assert_eq!(main.usage_owner, None);
@@ -273,13 +282,17 @@ fn calls_either_side_of_four_count_on_the_usage_day_they_were_made() {
             (at(5), FLASH, 1, t(400, 0, 40)),
         ]
     );
+    // priced at agy's prices (`pricing::agy_price`): Neon's two the day before, Opus's and Flash's
+    // on the day, the two without a model unpriced
     let mut data = UsageData::default();
     data.apply(main.into_values().collect());
     let day = |d: u32| day_start_ms(NaiveDate::from_ymd_opt(2026, 11, d).unwrap(), &Utc);
-    let before = data.totals(day(19), day(20));
-    assert_eq!((before.responses, before.tokens, before.unpriced_responses), (2, t(1200, 1500, 150), 2));
-    let on = data.totals(day(20), day(21));
-    assert_eq!((on.responses, on.tokens, on.unpriced_responses), (4, t(820, 3700, 147), 4));
+    let before = data.totals_with(day(19), day(20), agent_session_core::pricing::agy_price);
+    assert_eq!((before.responses, before.tokens, before.unpriced_responses), (2, t(1200, 1500, 150), 0));
+    assert!(close(before.cost.total(), 0.0045 + 0.001575), "{:?}", before.cost);
+    let on = data.totals_with(day(20), day(21), agent_session_core::pricing::agy_price);
+    assert_eq!((on.responses, on.tokens, on.unpriced_responses), (4, t(820, 3700, 147), 2));
+    assert!(close(on.cost.total(), 0.00314 + 0.0009), "{:?}", on.cost);
 }
 
 /// A token count past 2^40 (Codex's cap: sums of counts that large still fit SQLite's integers) is
@@ -390,10 +403,9 @@ fn a_subagent_s_calls_count_once_under_the_conversation_at_the_top() {
         [
             group(SONNET, false, 1, t(300, 0, 30)),
             group(FLASH, false, 2, t(550, 600, 80)),
-            group(NEON, false, 1, t(1000, 0, 100)),
-            group(NEON, true, 1, t(100, 120_000, 60)),
+            group(NEON, false, 2, t(1100, 120_000, 160)),
         ],
-        "a prompt past LONG_PROMPT is its own group"
+        "Gemini has no long-prompt tier: Neon's prompt past 100,000 is in the same group (agy-p3-price)"
     );
     // the context is the row's own last call's, not a subagent's
     assert_eq!((parent.context_tokens, parent.context_peak, parent.context_model.as_deref()), (Some(120_100), Some(120_100), Some(NEON)));

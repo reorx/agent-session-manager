@@ -3564,6 +3564,126 @@ def agy_usage_main():
     print(f'wrote {AGY_USAGE_OUT}')
 
 
+AGY_PRICING_OUT = Path(__file__).parent / 'agy_pricing'
+
+
+def agy_pricing_main():
+    """`agy_pricing/`: an agy root whose calls are priced and their context worked out by hand
+    (`tests/agy_pricing.rs`, P3 agy-p3-price), at the Standard rates of
+    `kb/refs/gemini-api-pricing.md` and `kb/refs/claude-api-pricing.md`, USD per million tokens
+    (input / cache read / output): Neon 3 / 0.15 / 15; Carbon and Argon 4 / 0.20 / 20 and 3.8 Flash
+    1.50 / 0.15 / 7.50 (the doubled prices, whatever the call's date: decision 26); Hydrogen
+    1.50 / 0.075 / 7.50; 3.5 Flash-Lite 0.30 / 0.03 / 2.50; Opus 5.5 4 / 0.20 / 20; Sonnet 5.5
+    2 / 0.10 / 10; Haiku 5.5 0.10 / 0.01 / 0.50, five times that for a prompt over 100,000.
+    Windows: Neon 512,000 and 3.8 Flash 256,000 (agy's own, decisions 24 and 29), GPT-OSS 120B
+    131,072 (no price), Claude 5.5 1M; 3.5 Flash-Lite has a price and no known window."""
+    if AGY_PRICING_OUT.exists():
+        shutil.rmtree(AGY_PRICING_OUT)
+    for sub in ('annotations', 'brain', 'conversations'):
+        (AGY_PRICING_OUT / sub).mkdir(parents=True)
+    p_mixed, p_claude, p_new, p_oss, p_lite, p_neon = (aid(n) for n in range(0x61, 0x67))
+
+    def row(id_, preview, created):
+        sec = int(datetime.fromisoformat(created.replace('Z', '+00:00')).timestamp())
+        stamp = created.replace('T', ' ').replace('Z', '.000000+00:00')
+        return {
+            'id': id_,
+            'title': '',
+            'preview': preview,
+            'step_count': 4,
+            'last_modified_time': stamp,
+            'last_user_input_time': stamp,
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(created_sec=sec, workspaces=[(f'file://{ALPHA}', 'master')]),
+        }
+
+    rows = [
+        row(p_mixed, 'Priced and unpriced', '2026-11-24T10:00:00Z'),
+        row(p_claude, 'Claude in agy', '2026-11-24T11:00:00Z'),
+        row(p_new, 'New prices', '2026-11-25T09:00:00Z'),
+        row(p_oss, 'GPT-OSS only', '2026-11-25T10:00:00Z'),
+        row(p_lite, 'Flash-Lite', '2026-11-25T11:00:00Z'),
+        row(p_neon, 'Neon window', '2026-11-25T12:00:00Z'),
+    ]
+    conn = open_agy_summaries(AGY_PRICING_OUT / 'conversation_summaries.db')
+    for r in rows:
+        insert_agy_summary(conn, r)
+        (AGY_PRICING_OUT / 'conversations' / f'{r["id"]}.db').write_bytes(b'placeholder')
+    conn.commit()
+    conn.close()
+
+    def log(id_, start, calls):
+        """A prompt, then `calls` ((model, tokens), ...) at odd steps a minute apart."""
+        at = datetime.fromisoformat(start.replace('Z', '+00:00'))
+        lines = [agy_input(0, start, 'Go')]
+        for n, (model, tokens) in enumerate(calls):
+            created = (at.replace(minute=n + 1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            lines.append(agy_planner(2 * n + 1, created, model, tokens, content=f'call {n + 1}'))
+        write_jsonl(AGY_PRICING_OUT / 'brain' / id_ / '.system_generated' / 'logs' / 'transcript_full.jsonl', lines)
+
+    # priced and unpriced in one row: Neon-high 10,000 × 3 + 90,000 × 0.15 + 2,000 × 15 = $0.0735;
+    # Neon-low (a 200,000 prompt: Gemini has no long-prompt tier) 4,000 × 3 + 196,000 × 0.15 +
+    # 1,000 × 15 = $0.0564; GPT-OSS, the orchestrator and `"model": null` have no price. The row:
+    # $0.1299, 2 calls priced, 3 not. The last call has no model: no Ctx (500 tokens known).
+    log(
+        p_mixed,
+        '2026-11-24T10:00:00Z',
+        [
+            ('gemini-4-neon-high', (10_000, 90_000, 2_000)),
+            ('gpt-oss-120b-medium', (2_000, 0, 500)),
+            ('gemini-pro-orchestrator', (1_000, 0, 100)),
+            ('gemini-4-neon-low', (4_000, 196_000, 1_000)),
+            (None, (500, 0, 50)),
+        ],
+    )
+    # Claude as agy names it: Opus-high 1,000 × 4 + 9,000 × 0.20 + 500 × 20 = $0.0158; Haiku-low
+    # with a 101,000 prompt at its long tier 1,000 × 0.50 + 100,000 × 0.05 + 1,000 × 2.50 = $0.008;
+    # with a 100,000 one at its standard rates 1,000 × 0.10 + 99,000 × 0.01 + 1,000 × 0.50 =
+    # $0.00159; Sonnet-medium 2,000 × 2 + 1,000 × 10 = $0.014. The row: $0.03939; Ctx 2,000 / 1M.
+    log(
+        p_claude,
+        '2026-11-24T11:00:00Z',
+        [
+            ('claude-opus-5-5-high', (1_000, 9_000, 500)),
+            ('claude-haiku-5-5-low', (1_000, 100_000, 1_000)),
+            ('claude-haiku-5-5-low', (1_000, 99_000, 1_000)),
+            ('claude-sonnet-5-5-medium', (2_000, 0, 1_000)),
+        ],
+    )
+    # the new prices on calls made before they start: Carbon and Argon 10,000 × 4 + 100,000 × 0.20 +
+    # 1,000 × 20 = $0.08 each (old prices: $0.04); Hydrogen 10,000 × 1.50 + 100,000 × 0.075 +
+    # 1,000 × 7.50 = $0.03; Hydrogen-tiered and -sonar have no price; 3.8 Flash 10,000 × 1.50 +
+    # 100,000 × 0.15 + 1,000 × 7.50 = $0.0375 (old: $0.01875). The row: $0.2275; Ctx
+    # 110,000 / 256,000.
+    log(
+        p_new,
+        '2026-11-25T09:00:00Z',
+        [
+            ('gemini-4-carbon-medium', (10_000, 100_000, 1_000)),
+            ('gemini-4-argon-high', (10_000, 100_000, 1_000)),
+            ('gemini-4-hydrogen-xhigh', (10_000, 100_000, 1_000)),
+            ('gemini-4-hydrogen-tiered-high', (1_000, 0, 100)),
+            ('gemini-4-hydrogen-sonar', (1_000, 0, 100)),
+            ('gemini-3.8-flash-high', (10_000, 100_000, 1_000)),
+        ],
+    )
+    # a window without a price: no cost, Ctx 65,536 / 131,072 = 0.5
+    log(p_oss, '2026-11-25T10:00:00Z', [('gpt-oss-120b-medium', (65_536, 0, 10))])
+    # a price without a known window: 10,000 × 0.30 + 1,000 × 2.50 = $0.0055, no Ctx
+    log(p_lite, '2026-11-25T11:00:00Z', [('gemini-3.5-flash-lite', (10_000, 0, 1_000))])
+    # Neon's window: 6,000 × 3 + 250,000 × 0.15 + 3,000 × 15 = $0.1005; Ctx 256,000 / 512,000 = 0.5
+    log(p_neon, '2026-11-25T12:00:00Z', [('gemini-4-neon-medium', (6_000, 250_000, 3_000))])
+    print(f'wrote {AGY_PRICING_OUT}')
+
+
 def keep_empty_dirs(root: Path):
     """Put a `.gitkeep` in every empty directory under `root`: git carries no empty directory, and
     a fresh checkout (the release CI) would lack one a test needs (`agy/brain/<id>` of a
@@ -3588,6 +3708,7 @@ if __name__ == '__main__':
     agy_main()
     agy_conv_main()
     agy_usage_main()
+    agy_pricing_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

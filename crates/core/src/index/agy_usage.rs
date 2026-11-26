@@ -32,7 +32,7 @@ use super::indexer::{ScanEvent, emit_session};
 use crate::agy::ledger::{self, INDEX_CALL_COLUMNS, OwnerEdge, Record, UsageBatch, call_at};
 use crate::cost::agy_call_cost;
 use crate::model::{AgyCall, Provider, SessionId, SessionUsage};
-use crate::pricing::LONG_PROMPT;
+use crate::pricing::agy_long_prompt;
 
 /// What a scan did with agy's usage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -271,8 +271,11 @@ impl Db {
 
     /// Sum the calls counted under an agy row (its own and its subagents') into its usage
     /// columns and its model groups (Claude's format: no cache write, never fast, a group per
-    /// model, `''` when not known, and whether the prompt is past `LONG_PROMPT`). Only the row's
-    /// own calls give its context: the whole input of its last call (by step), and the largest.
+    /// model as agy names it, `''` when not known, and whether the prompt is past the model's own
+    /// long-prompt threshold, `pricing::agy_long_prompt`). Each call is priced by
+    /// `cost::agy_call_cost`; a model without a price goes into `unpriced_models` by its raw
+    /// name. Only the row's own calls give its context: the whole input of its last call (by
+    /// step), and the largest.
     pub(super) fn refresh_agy_usage(&self, id: &SessionId) -> Result<()> {
         let calls = self.agy_counted_calls(id)?;
         let mut groups: BTreeMap<(String, bool), (u64, u64, u64, u64, Option<f64>)> = BTreeMap::new();
@@ -281,7 +284,7 @@ impl Db {
         for c in &calls {
             let model = c.model.clone().unwrap_or_default();
             let usd = agy_call_cost(c);
-            let g = groups.entry((model.clone(), c.input_total() > LONG_PROMPT)).or_default();
+            let g = groups.entry((model.clone(), agy_long_prompt(&model, c.input_total()))).or_default();
             g.0 += 1;
             g.1 += c.input;
             g.2 += c.cache_read;

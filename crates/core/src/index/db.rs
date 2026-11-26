@@ -45,7 +45,9 @@ use crate::model::{
 // 27: agy usage: agy_calls, agy_original_marks, sessions.usage_owner of agy rows (index::agy_usage).
 // 28: an agy token count past 2^40 is the field missing (agy_calls, messages): an index of 27 read
 //     it as it was, so its logs are read again.
-pub const SCHEMA_VERSION: i32 = 28;
+// 29: agy calls priced (pricing::agy_price: effort suffix off, Gemini's Standard rates), groups
+//     split at each model's long-prompt threshold (pricing::agy_long_prompt).
+pub const SCHEMA_VERSION: i32 = 29;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";

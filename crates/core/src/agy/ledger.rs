@@ -301,8 +301,10 @@ impl AgyLedger {
     }
 
     /// The usage of owners `ids` (`None`: of every one) in Claude's format, by UTC hour, model,
-    /// whether a subagent's and whether the prompt is past `pricing::LONG_PROMPT` (worked out from
-    /// each response, not from `usage_hourly`, so a later price rule needs no migration), with
+    /// whether a subagent's and whether the prompt is past the model's own long-prompt threshold
+    /// (`pricing::agy_long_prompt`, as the index's groups; worked out from each response, not from
+    /// `usage_hourly`, so a later price rule needs no migration), priced at `pricing::agy_price`
+    /// (`usage::hour_totals`), with
     /// what the ledger last saw of the owner. An owner is named by its row key (`agy:<id>`), so it
     /// sits beside Claude's sessions in one `UsageData`. An explicit list includes an empty entry
     /// for an owner with no usage, so an incremental consumer can drop it.
@@ -326,7 +328,7 @@ impl AgyLedger {
             let hour = call.ts.div_euclid(3_600_000);
             let model = call.model.clone().unwrap_or_default();
             let sub = owner != call.conversation_id;
-            let long = call.input_total() > crate::pricing::LONG_PROMPT;
+            let long = crate::pricing::agy_long_prompt(&model, call.input_total());
             let h = hours.entry((owner, hour, model.clone(), sub, long)).or_insert_with(|| HourlyUsage {
                 hour,
                 model,

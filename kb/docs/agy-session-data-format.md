@@ -201,9 +201,9 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 - `agy_calls` 一次调用一行，主键 `(session_id, step_index)`，按这个键增改、**不删**（与 Codex 的 `codex_calls` 不同）：日志被截短、改写、换成收藏副本、会话被 agy 清理，之前读到的调用都留着；同一 step 再读到时以这次为准，没时间的不抹掉已知时间。
 - 行的用量列（`tokens_*`、`cost_usd`、`unpriced_models`、`context_*`）和 `session_model_usage` 只由 `Db::refresh_agy_usage` 写（`index/agy_usage.rs`），算的是这行计入的调用：自己的，加上 `usage_owner` 指向它的行的。
-  - 分组用 Claude 的格式：一个模型一组（未知为 `''`），`fast` 恒为 0，总输入超过 `pricing::LONG_PROMPT` 的单独一组。
-  - 价格：每次调用经 `cost::agy_call_cost` 计价；P3 还没有 agy 模型的价格（模型名带努力档后缀），所以 `cost_usd` 为空、用过的模型全进 `unpriced_models`，归 agy-p3-price。
-  - Ctx 只看这行自己的调用：`context_tokens` 是最后一次（按 step）的总输入，`context_peak` 是最大的，`context_model` 是最后一次的模型。窗口归 agy-p3-price。
+  - 分组用 Claude 的格式：一个模型一组，按 agy 写的原始名（未知为 `''`），`fast` 恒为 0；总输入超过这个模型自己的长 prompt 门槛的单独一组（`pricing::agy_long_prompt`：Claude 的模型照 Claude 的规则是 `LONG_PROMPT` = 100,000，Gemini 和其他模型没有长档、从不单独成组）。持久库读出的小时行（`AgyLedger::usage`）用同一条规则。
+  - 价格（7.6）：每次调用经 `cost::agy_call_cost` 计价，行的 `cost_usd` 和每组的 `cost_usd` 是有价调用的和；没有价的模型按原始名进 `unpriced_models`（没有模型记 `""`，决定 29），一行全没有价时 `cost_usd` 为空，不是 $0。
+  - Ctx 只看这行自己的调用：`context_tokens` 是最后一次（按 step）的总输入，`context_peak` 是最大的，`context_model` 是最后一次的模型（原始名）。比例 = `context_tokens` / `pricing::agy_window(context_model)`（`SessionSummary::context_ratio`），显示时算，不存表；窗口未知时为空。
   - 行被写过（`upsert_session` 会覆盖 context 列）就重算一次，事件在重算后只发一次。
 - 归属（决定 25，照 Codex）：从行的父会话往上走，下一个是已知会话而且还没走过才继续，停下的那个就是 owner，写进 `sessions.usage_owner`（自己时为空）。
   - 父会话：agy 还有的会话用行的 `parent_id`（状态库的列、`conversation_parents`、`raw_summary` 17.5；收藏行是包里的）。agy 已经没有的会话（已删除的行、原件被清理的收藏）先用持久库 `owners` 记下的 owner，没有再用索引里存的 owner，都没有（或是自己）才用行记的 `parent_id`（持久库的元数据、收藏包）。所以持久库损坏、会话元数据丢了之后，它们仍归原来的 owner，不会被下一次扫描改归自己、再用 `Record::Read` 覆盖 `owners`（agy-p3-review I6）。
@@ -219,7 +219,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - `owners`：会话 → owner 和它名下的父会话，以最后一次记录的索引为准。
 - `usage_hourly`：按 owner、UTC 小时、模型（未知为 `''`）、是否子会话汇总；某个 owner 的调用或名下会话变了，就在同一事务里从 `responses` 重算这个 owner 的行。
 - 写入顺序同 Codex：`Db::transaction` 先写 Claude 的账本、再 Codex 的、再 agy 的，最后提交索引。agy 持久库被别的进程锁住时整次扫描按 busy 失败，索引不动，下次扫描重读这些调用；没有要记的调用时不碰持久库。损坏时改名为 `usage-ledger-agy.corrupt-<时间>.sqlite`、新建一份，用量从索引补回（每次打开索引后第一次读 agy 时也补一次 `reconcile_agy_ledger_once`）；会话元数据由下次扫描补回，已被 agy 清理的会话的元数据补不回来（P1 起就是这样），但它们的 owner 随用量从索引补回，之后照它归属（7.2）。
-- 读出：`Db::agy_ledger_usage(ids)` 给 Claude 格式的 `SessionUsage`（id 是行键 `agy:<owner>`），小时、模型、`sub`、`long_prompt` 从 `responses` 现算，元数据取各根里最新的那条会话记录。界面还没合并它（agy-p3-app）。
+- 读出：`Db::agy_ledger_usage(ids)` 给 Claude 格式的 `SessionUsage`（id 是行键 `agy:<owner>`），小时、模型、`sub`、`long_prompt` 从 `responses` 现算，元数据取各根里最新的那条会话记录。它的小时行要用 `pricing::agy_price` 计价（`usage::hour_totals(h, &pricing::agy_price)`、`UsageData::totals_with`），用 Claude 的 `pricing::price` 会全算成未计价。界面还没合并它（agy-p3-app）。
 
 ### 7.4 收藏
 
@@ -228,6 +228,14 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 ### 7.5 验证
 
-- 行为测试：`tests/agy_usage.rs`（fixture `agy_usage/`，`gen_fixtures.py::agy_usage_main`，数字都在生成脚本里手算过）；差分测试在 `index/agy_transcript.rs`（分几次读的调用 = 整份读的）。
+- 行为测试：`tests/agy_usage.rs`（fixture `agy_usage/`，`gen_fixtures.py::agy_usage_main`，数字都在生成脚本里手算过）、`tests/agy_pricing.rs`（计价、窗口与换模型，fixture `agy_pricing/`，`gen_fixtures.py::agy_pricing_main`）；差分测试在 `index/agy_transcript.rs`（分几次读的调用 = 整份读的）。
 - 参考实现：`scripts/agy-usage/expected_usage.py`，`--ledger` / `--index` 逐调用比对账本和索引（用法在 `../sessions/2026-11-26-agy-p3-ref.md` 文末）。冻结副本上 453 次调用 0 差异，会话行的合计、Ctx 分子和模型分组也一致（`../sessions/2026-11-26-agy-p3-ingest.md`）。改入账规则时两边一起改。
 - `asm` 在 P1–P3 期间不输出 agy 的用量（决定 8，`tests/agy_usage.rs::asm_output_is_the_same_with_or_without_agy_s_usage`）。
+
+### 7.6 估价与窗口（agy-p3-price）
+
+- **基础名**：`pricing::agy_base_model` 只对 agy 的名字剥掉末尾一个努力档后缀（`-low` / `-medium` / `-high` / `-xhigh` / `-max`；剥完为空的不剥，`-highest` 这类不剥）。Codex 也有以 `-max` 结尾的型号，Claude 的 `pricing::normalize` 和 Usage 视图的模型名照旧（决定 24）。表里、分组、`unpriced_models`、`context_model` 存原始名；价格、长档、窗口和换模型的主模型按基础名。
+- **单价**（`pricing::agy_price`，出处与核实日期见 `../refs/gemini-api-pricing.md`）：Gemini 4 Neon / Hydrogen / Carbon / Argon、3.8 Flash、3.5 Flash-Lite 用 Gemini API 的 Standard 价；Carbon、Argon、3.8 Flash 一律用翻倍后的新价，不按调用日期选（决定 26）；Gemini 没有长 prompt 档。`claude-*` 的基础名查 Claude 的价格表（`claude-opus-5-5-high` 就是 Opus 5.5 的价，Haiku 5.5 超过 100,000 按高档）。GPT-OSS 120B、orchestrator、Hydrogen 的 sonar / tiered、Claude 的 thinking 型号、没有模型的调用都没有价。agy 不记缓存写入、没有 fast，一次调用要么三项都按价算，要么整次没有价，没有「部分估价」的调用。
+- **窗口**（`pricing::agy_window`，和价格分开）：Neon 512,000、3.8 Flash 256,000，用 agy 自己在 `gen_metadata` 里记的数（决定 24、29），不用 API 的 1,048,576；Hydrogen / Carbon / Argon 1,048,576，GPT-OSS 120B 131,072（有窗口没有价）；Claude 的查 Claude 的表；其他（含有价的 3.5 Flash-Lite）未知。不读 Claude Code 的模型目录：那是 Claude Code 的窗口。窗口在显示时查，改窗口不用重建索引；改单价、模型名映射或长档门槛要提升 `SCHEMA_VERSION`（金额存在索引里）。
+- **覆盖与换模型**：`cost::agy_coverage(&row.model_usage)` 给一行的估价、有价调用数和没有价的调用数（`complete_usd` 只在全部有价时有值，同 Codex 的「部分估价」写法）。`cost::compare_agy(&Db::agy_counted_calls(..), target)` 逐调用换算：主模型是已知金额最高的基础名（同一模型的各努力档算一个），这些调用按目标的价和目标自己的长档重算（Neon 一次 120,100 的 prompt 换成 Haiku 5.5 时按高档），其他调用保持原价或保持未知，两边都带覆盖数；目标没有价时换过去的调用为未知；没有任何有价调用时返回空。不用 Claude 的 `cost::compare`：它把没有价的其他模型当 $0，长档标记也是按原模型而不是目标算的。
+- **对账**：`scripts/agy-usage/expected_usage.py --index` 的 `index.sessions.cost_usd`、`index.sessions.unpriced_models`、`index.session_model_usage.cost_usd` 三项比这里的金额（容差 1e-9）。

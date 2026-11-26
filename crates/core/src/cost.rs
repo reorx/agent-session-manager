@@ -4,8 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{CodexCall, CodexModelUsage, CodexSessionCost, CostCoverage, ModelUsage, Provider, SessionSummary, Tokens};
-use crate::pricing::{CodexCostLines, CostLines, PromptTier, openai_price, price, price_codex_as_claude, price_openai_tokens, price_tokens};
+use crate::model::{AgyCall, CodexCall, CodexModelUsage, CodexSessionCost, CostCoverage, ModelUsage, Provider, SessionSummary, Tokens};
+use crate::pricing::{
+    CodexCostLines, CostLines, PromptTier, agy_base_model, agy_long_prompt, agy_price, openai_price, price, price_codex_as_claude,
+    price_openai_tokens, price_tokens,
+};
 
 /// A model of the session other than the main one, priced as it ran.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,15 +119,75 @@ fn add_other(c: &mut Comparison, group: &ModelUsage) {
     }
 }
 
-/// What one agy call costs at its model's API price; `None` when its model has none or is not
-/// known. The one place agy's usage is priced (`index::agy_usage`): P3 prices no agy model yet
-/// (agy names carry an effort suffix `pricing::price` does not take off), so every agy call is
-/// unpriced until agy-p3-price.
-pub fn agy_call_cost(call: &crate::model::AgyCall) -> Option<f64> {
-    let model = call.model.as_deref()?;
+/// What one agy call costs at its model's API price (`pricing::agy_price`, by the base name, at
+/// the model's own long-prompt tier); `None` when its model has none or is not known, never $0
+/// for that. The one place agy's usage is priced (`index::agy_usage` sums it into the rows and
+/// their groups).
+pub fn agy_call_cost(call: &AgyCall) -> Option<f64> {
+    agy_cost_as(call, call.model.as_deref()?)
+}
+
+/// An agy call at `model`'s price and tier (its own model's, or a comparison's target's).
+fn agy_cost_as(call: &AgyCall, model: &str) -> Option<f64> {
+    let price = agy_price(model)?;
     let tokens = Tokens { input: call.input, cache_read: call.cache_read, output: call.output, ..Default::default() };
-    let price = price(model)?;
-    Some(price_tokens(&price, &tokens, false, call.input_total() > crate::pricing::LONG_PROMPT).total())
+    Some(price_tokens(&price, &tokens, false, agy_long_prompt(model, call.input_total())).total())
+}
+
+/// An agy call's share of a coverage: a priced model prices all of it (its three counts are all
+/// there: a missing one is 0), so a call is complete or unknown, never partly priced.
+fn agy_call_coverage(usd: Option<f64>) -> CostCoverage {
+    CostCoverage { estimated_usd: usd, complete: u64::from(usd.is_some()), partial: 0, unknown: u64::from(usd.is_none()) }
+}
+
+/// What an agy row's groups (`SessionSummary::model_usage`, each one model's calls, its cost
+/// `None` when the model has no price) cover: the estimate of the priced calls and how many calls
+/// have no price. `complete_usd` is the whole cost only when every call is priced.
+pub fn agy_coverage(groups: &[ModelUsage]) -> CostCoverage {
+    let mut coverage = CostCoverage::default();
+    for group in groups {
+        let (priced, n) = (group.cost_usd.is_some(), group.responses);
+        coverage.add(CostCoverage {
+            estimated_usd: group.cost_usd,
+            complete: if priced { n } else { 0 },
+            partial: 0,
+            unknown: if priced { 0 } else { n },
+        });
+    }
+    coverage
+}
+
+/// An agy comparison: the main model (a base name) as `target`, as Codex's (`CodexComparison`).
+pub type AgyComparison = CodexComparison;
+
+/// Reprice the main model's calls of an agy session as `target` (a Claude id, a Gemini base name
+/// of `pricing::GEMINI_MODELS`; an effort suffix comes off). Pass the counted calls
+/// (`Db::agy_counted_calls`: the row's own and its subagents'). The main model is the base model
+/// with the largest known cost (its effort levels together), more calls breaking a tie; each of
+/// its calls is priced at the target's own tier (a Neon prompt past 100,000 pays Haiku 5.5's long
+/// rates). A target without a price leaves those calls unknown; every other call keeps its price,
+/// or stays unknown, on both sides, so either side can be an estimated subtotal (Codex's rule).
+/// `None` when no call has a price.
+pub fn compare_agy(calls: &[AgyCall], target: &str) -> Option<AgyComparison> {
+    let mut by_model: Vec<(&str, f64, u64)> = Vec::new();
+    for call in calls {
+        let (Some(model), Some(usd)) = (call.model.as_deref(), agy_call_cost(call)) else { continue };
+        let base = agy_base_model(model);
+        match by_model.iter_mut().find(|(m, ..)| *m == base) {
+            Some((_, total, n)) => (*total, *n) = (*total + usd, *n + 1),
+            None => by_model.push((base, usd, 1)),
+        }
+    }
+    let (source, ..) = by_model.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)))?;
+    let (mut actual, mut predicted, mut switched) = (CostCoverage::default(), CostCoverage::default(), 0);
+    for call in calls {
+        let own = agy_call_cost(call);
+        actual.add(agy_call_coverage(own));
+        let main = call.model.as_deref().is_some_and(|m| agy_base_model(m) == source);
+        switched += u64::from(main);
+        predicted.add(agy_call_coverage(if main { agy_cost_as(call, target) } else { own }));
+    }
+    Some(AgyComparison { source: source.to_string(), target: target.to_string(), switched_responses: switched, actual, predicted })
 }
 
 /// The price and tier of one observed Codex call under its own model provider.
@@ -169,6 +232,8 @@ impl CodexSessionCost {
     }
 }
 
+/// The main model's calls of a session priced as `target`, over its calls (Codex's,
+/// `compare_codex`, and agy's, `compare_agy`): both sides with how many calls they cover.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodexComparison {
     pub source: String,
