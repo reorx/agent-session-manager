@@ -205,6 +205,37 @@ class Calls(Base):
         self.assertEqual(totals(conv), (3, 2**40 + 9, 5, 4, 2**40 + 14))
         self.assertEqual(conv.unknown_tokens, 2)
 
+    def test_a_response_without_any_token_count_is_not_a_call_and_is_counted_apart(self):
+        # r4 (I7, decision 30): Codex enters usage records only. A PLANNER_RESPONSE with none of the three
+        # counts (absent, null, or all past 1 << 40) gives no call and changes none
+        none = ('input_tokens', 'cache_read_tokens', 'output_tokens')
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(
+            self.root,
+            P,
+            [
+                user(0),
+                call(1, 100, 0, 10),
+                call(2, 0, 0, 0, drop=none),
+                call(3, 2**40 + 1, 2**41, 2**63),
+                call(4, None, None, None),
+                call(5, None, 7, None),  # one count known: a call with unknown parts
+                call(1, 0, 0, 0, drop=none),  # step 1 again without usage: its call stays
+            ],
+        )
+        log = read_log(self.root / 'brain' / P / '.system_generated' / 'logs' / 'transcript_full.jsonl', P)
+        self.assertEqual(
+            [(c.step, c.input, c.cache_read, c.output) for c in log.ordered()], [(1, 100, 0, 10), (5, None, 7, None)]
+        )
+        self.assertEqual((log.without_usage, log.repeated, log.changed), (4, 0, 0))
+        out = self.dir / 'out'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC'])
+        conv = read_tsv(out / 'conversations.tsv')[0]
+        self.assertEqual((conv['calls'], conv['unknown_tokens'], conv['without_usage']), ('2', '1', '4'))
+        self.assertEqual(read_tsv(out / 'rows.tsv')[0]['calls'], '2')
+        summary = json.loads((out / 'summary.json').read_text())
+        self.assertEqual((summary['calls'], summary['without_usage']), (2, 4))
+
     def test_only_whole_lines_of_json_objects_with_a_step_index_are_calls(self):
         partial = json.dumps(call(9, 999, 0, 9))[:40]
         log = read_log(
@@ -1406,6 +1437,35 @@ class Comparisons(Base):
             [(d['check'], d['conversation'], d['key'], d['field']) for d in read_tsv(out / 'comparison.tsv')],
             [('index.agy_calls', P, '2', 'missing'), ('index.agy_calls', C, '1', 'missing')],
         )
+
+    def test_a_wal_ledger_and_index_closed_without_their_shm_are_read_without_writing_beside_them(self):
+        # r4: SQLite 3.51 will not open such a database with mode=ro ('unable to open database file');
+        # 3.50 opens it but leaves -wal / -shm beside ASM's files, and cannot in a read-only folder
+        self.make_root()
+        for writable in (True, False):
+            with self.subTest(writable=writable):
+                folder = self.dir / f'asm-{writable}'
+                folder.mkdir()
+                ledger = self.ledger(f'{folder.name}/usage-ledger-agy.sqlite')
+                index = self.index(f'{folder.name}/index.sqlite')
+                for path in (ledger, index):
+                    db = sqlite3.connect(path)
+                    db.execute('PRAGMA journal_mode=WAL')
+                    db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    db.close()
+                    for suffix in ('-wal', '-shm'):  # a build that keeps them on close (persistent WAL)
+                        Path(f'{path}{suffix}').unlink(missing_ok=True)
+                    self.assertEqual(path.read_bytes()[18:20], b'\x02\x02', 'a WAL database')
+                names = sorted(p.name for p in folder.iterdir())
+                folder.chmod(0o755 if writable else 0o555)
+                try:
+                    convs = read_root(self.root, read_seen(ledger, self.root))
+                    checks = compare_ledger(convs, ledger, self.root, SHANGHAI) + compare_index(convs, index)
+                    checks += compare_prices(convs, index)
+                finally:
+                    folder.chmod(0o755)
+                self.assertEqual(found(checks), set())
+                self.assertEqual(sorted(p.name for p in folder.iterdir()), names, 'nothing written beside them')
 
     def test_an_index_s_estimates_and_unpriced_models_are_compared_per_row_and_model_group(self):
         # r2: the three checks for agy-p3-price; groups are summed over fast and long_prompt

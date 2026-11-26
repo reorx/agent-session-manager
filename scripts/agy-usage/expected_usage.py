@@ -9,7 +9,8 @@ the cache read drops. Written from the plan and agy's raw files only; shares no 
 crates/core/src/agy/ or index/agy_*.rs, so a difference between the two means one of them is
 wrong. Reads an agy root without writing it (the state database through a read-only connection:
 immutable when it has no write-ahead log, else mode=ro), and, to compare, ASM's agy ledger or
-index read-only. Writes only under --out, which is required: point it at the git-ignored tmp/.
+index the same way (r4: SQLite 3.51 will not open a WAL database without its -shm with mode=ro).
+Writes only under --out, which is required: point it at the git-ignored tmp/.
 Run from the repo root.
 
 Tests (behavior contracts; -B keeps __pycache__ out of scripts/):
@@ -49,8 +50,10 @@ dirs too), then give either or both:
   -> comparison.tsv (check, conversation, key, field, expected, actual): key is the step_index of
      a call, the model of a group, `hour model sub` of a bucket, the day of a day; field is a
      column, or missing (here, not there) / extra (there, not here). comparison.md: compared and
-     differences per check, and the notes. Not compared: long_prompt (its threshold is pricing's)
-     and the Ctx ratio (output only, rows.tsv, for checking the UI). Expected differences: calls
+     differences per check, and the notes. Not compared: long_prompt (its threshold is pricing's),
+     the Ctx ratio (output only, rows.tsv, for checking the UI), and the calls of a conversation
+     whose log agy has deleted (this script reads logs only: after a deletion only its owner and
+     row can be compared, the calls ASM kept show as extra). Expected differences: calls
      the ledger kept after agy cleaned their log are extra; with a zone whose offset is not whole
      hours the day of the hour across 04:00 can differ in ledger.days; an index that prices no agy
      call (35b9fa3 and before) differs in the three estimate checks on every row with a priced call.
@@ -61,7 +64,7 @@ Outputs (tab separated, a header line, blank = unknown; sorted by the first colu
   conversations.tsv  conversation listed row parent parent_from nesting_depth subagent owner
                      relation log calls input cache_read output total_input unknown_tokens models
                      model_bases last_step last_model last_total_input peak_total_input
-                     comparable drops repeated changed unkeyed bad_lines
+                     comparable drops repeated changed unkeyed bad_lines without_usage
   models.tsv         conversation model model_base calls input cache_read output total_input
   owners.tsv         owner conversations calls input cache_read output total_input
                      unknown_tokens models model_bases
@@ -106,6 +109,9 @@ Rules (usage-cache.md and sessions.md, independently restated):
 - A call is a PLANNER_RESPONSE record. Its key is (conversation, step_index); a record without a
   whole-number step_index is unkeyed and left out. A step_index seen again is the same call and
   its last record counts (an upsert); `changed` counts repeats that differ in time, model or tokens.
+  A keyed record with none of the three token counts (each missing or not a count, past 2**40
+  included) is no call and changes none (decision 30, as Codex enters usage records only):
+  without_usage counts it, and a step seen again that way keeps the call it had.
 - input_tokens is the uncached input, cache_read_tokens the cache read, output_tokens the output;
   total input = input + cache_read. A field that is missing or not a whole number from 0 to 2**40
   is unknown (past 2**40 it is not clamped: Codex's codex/usage.rs::count): blank in calls.tsv,
@@ -323,6 +329,7 @@ class Log:
     changed: int = 0
     unkeyed: int = 0
     bad_lines: int = 0
+    without_usage: int = 0
 
     def ordered(self):
         return [self.calls[step] for step in sorted(self.calls)]
@@ -349,18 +356,12 @@ def read_log(path: Path, conversation: str) -> Log:
             if step is None:
                 log.unkeyed += 1
                 continue
+            tokens = [count(rec.get(k)) for k in ('input_tokens', 'cache_read_tokens', 'output_tokens')]
+            if tokens == [None, None, None]:  # decision 30: no usage, no call (and no change to one)
+                log.without_usage += 1
+                continue
             created = rec.get('created_at') if isinstance(rec.get('created_at'), str) else None
-            call = Call(
-                conversation,
-                step,
-                turn or None,
-                created,
-                ts_ms(created),
-                name(rec.get('model')),
-                count(rec.get('input_tokens')),
-                count(rec.get('cache_read_tokens')),
-                count(rec.get('output_tokens')),
-            )
+            call = Call(conversation, step, turn or None, created, ts_ms(created), name(rec.get('model')), *tokens)
             old = log.calls.get(step)
             if old is not None:
                 log.repeated += 1
@@ -845,14 +846,14 @@ def write_tables(convs: Root, tz, out: Path):
             + [spread(model_counts(items)), spread(model_counts(items, base=True))]
             + [last and last.step, last and last.model, last and last.total_input, peak]
             + [conv.comparable(), len(conv.drops())]
-            + ([log.repeated, log.changed, log.unkeyed, log.bad_lines] if log else [0, 0, 0, 0])
+            + ([log.repeated, log.changed, log.unkeyed, log.bad_lines, log.without_usage] if log else [0] * 5)
         )
     write_tsv(
         out / 'conversations.tsv',
         ('conversation', 'listed', 'row', 'parent', 'parent_from', 'nesting_depth', 'subagent', 'owner', 'relation')
         + ('log', *SUMS, 'unknown_tokens', 'models', 'model_bases')
         + ('last_step', 'last_model', 'last_total_input', 'peak_total_input', 'comparable', 'drops')
-        + ('repeated', 'changed', 'unkeyed', 'bad_lines'),
+        + ('repeated', 'changed', 'unkeyed', 'bad_lines', 'without_usage'),
         lines,
     )
     write_tsv(
@@ -965,7 +966,10 @@ def write_tables(convs: Root, tz, out: Path):
         'untimed_calls': sum(c.ms is None for c in calls),
         'tokens': {k: v for k, v in tally(calls).items() if k not in ('calls', 'unknown_tokens')},
         'unknown_tokens': sum(c.unknown for c in calls),
-        **{k: sum(getattr(log, k) for log in logs) for k in ('repeated', 'changed', 'unkeyed', 'bad_lines')},
+        **{
+            k: sum(getattr(log, k) for log in logs)
+            for k in ('repeated', 'changed', 'unkeyed', 'bad_lines', 'without_usage')
+        },
         'models': {m or UNKNOWN: n for m, n in sorted(model_counts(calls).items(), key=lambda kv: kv[0] or '')},
         'model_bases': {
             m or UNKNOWN: n for m, n in sorted(model_counts(calls, base=True).items(), key=lambda kv: kv[0] or '')
@@ -1121,9 +1125,11 @@ def compare_hourly(convs: Root, rows: list, tz) -> list:
 
 
 def connect_read_only(path: Path):
+    """ASM's ledger or index, as open_read_only opens agy's state database: SQLite 3.51 will not open
+    a WAL database without its -shm with mode=ro, and 3.50 leaves -wal / -shm beside it (r4)."""
     if not path.is_file():
         raise Missing(f'{path} does not exist')
-    return sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
+    return open_read_only(path)
 
 
 def read_seen(path: Path, root: Path) -> Seen:
