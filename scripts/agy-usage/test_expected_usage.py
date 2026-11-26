@@ -11,21 +11,26 @@ import sqlite3
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from expected_usage import (
     EFFORTS,
+    Call,
     base_model,
     compare_index,
     compare_ledger,
+    compare_prices,
     day_start_ms,
     main,
+    price,
     read_log,
     read_root,
     read_seen,
     ts_ms,
     usage_day,
+    window,
 )
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -753,6 +758,361 @@ class Outputs(Base):
         self.assertEqual(summary['models'], {'gemini-4-neon-high': 2, '(unknown)': 1})
 
 
+def priced(model, input_tokens, cache_read, output):
+    return price(Call(P, 1, None, None, None, model, input_tokens, cache_read, output))
+
+
+def amount(text):
+    return Decimal(text) if text else Decimal(0)
+
+
+class Prices(Base):
+    """r2: Standard-tier estimates of each call, row, model group and 4:00 day. Rates are
+    pricing.md §1's (agy-p3-research) and kb/refs/claude-api-pricing.md's, written out here again;
+    decision 26: Carbon / Argon and 3.8 Flash at their raised prices only."""
+
+    def run_main(self, tz='UTC'):
+        out = self.dir / f'out-{tz.replace("/", "-")}'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', tz])
+        return out
+
+    def test_each_part_of_a_call_is_priced_at_its_own_rate_per_million(self):
+        rates = {  # input, cache read, output in USD per million tokens
+            'gemini-4-neon-high': ('3', '0.15', '15'),
+            'gemini-4-hydrogen-low': ('1.50', '0.075', '7.50'),
+            'gemini-4-carbon-medium': ('4', '0.20', '20'),
+            'gemini-4-argon-xhigh': ('4', '0.20', '20'),
+            'gemini-3.8-flash-low': ('1.50', '0.15', '7.50'),
+            'gemini-3.5-flash-lite': ('0.30', '0.03', '2.50'),
+            'claude-opus-5-5-high': ('4', '0.20', '20'),
+            'claude-sonnet-5-5-low': ('2', '0.10', '10'),
+        }
+        for model, (i, r, o) in rates.items():
+            with self.subTest(model=model):
+                self.assertEqual(priced(model, 1_000_000, 0, 0), (Decimal(i), 'priced'))
+                self.assertEqual(priced(model, 0, 1_000_000, 0), (Decimal(r), 'priced'))
+                self.assertEqual(priced(model, 0, 0, 1_000_000), (Decimal(o), 'priced'))
+
+    def test_uncached_input_and_cache_reads_are_priced_apart(self):
+        # 20,000 × $3 + 180,000 × $0.15 + 1,500 × $15 per million = $0.06 + $0.027 + $0.0225
+        self.assertEqual(priced('gemini-4-neon-high', 20_000, 180_000, 1_500), (Decimal('0.1095'), 'priced'))
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(self.root, P, [user(0), call(1, 20_000, 180_000, 1_500)])
+        out = self.run_main()
+        self.assertEqual([(c['cost_usd'], c['price']) for c in read_tsv(out / 'calls.tsv')], [('0.1095', 'priced')])
+        row = read_tsv(out / 'rows.tsv')[0]
+        self.assertEqual(
+            (row['cost_usd'], row['cost_status'], row['unpriced_calls'], row['unpriced_models']),
+            ('0.1095', 'all', '0', ''),
+        )
+
+    def test_the_raised_prices_apply_whatever_the_call_s_date(self):
+        # flash: 1,000 × 1.50 + 10,000 × 0.15 + 100 × 7.50 = 3,750 millionths; carbon: 1,000 × 4 + 100 × 20
+        write_state(self.root, [(P, '', 0, None)])
+        flash = 'gemini-3.8-flash-low'
+        write_log(
+            self.root,
+            P,
+            [
+                call(1, 1_000, 10_000, 100, model=flash, at='2026-11-18T10:00:00Z'),
+                call(2, 1_000, 10_000, 100, model=flash, at='2027-01-02T10:00:00Z'),
+                call(3, 1_000, 0, 100, model='gemini-4-carbon-medium', at='2026-11-20T10:00:00Z'),
+            ],
+        )
+        calls = read_tsv(self.run_main() / 'calls.tsv')
+        self.assertEqual([c['cost_usd'] for c in calls], ['0.00375', '0.00375', '0.006'])
+
+    def test_a_row_of_priced_and_unpriced_models_shows_the_priced_part_and_counts_the_rest(self):
+        write_state(self.root, [(P, '', 0, None), (C, '', 0, None), (G, '', 0, None), (X, '', 0, None)])
+        oss = 'gpt-oss-120b-medium'
+        write_log(
+            self.root,
+            P,
+            [
+                call(1, 1_000, 0, 100),  # Neon: 3,000 + 1,500 millionths
+                call(2, 5_000, 0, 50, model=oss),
+                call(3, 10, 0, 1, model=None),
+                call(4, 2_000, 0, 0, model=oss),
+            ],
+        )
+        write_log(self.root, C, [call(1, 5_000, 0, 50, model=oss)])
+        write_log(self.root, G, [call(1, 1_000, 0, 100)])
+        out = self.run_main()
+        rows = {r['conversation']: r for r in read_tsv(out / 'rows.tsv')}
+        pick = ('cost_usd', 'cost_status', 'priced_calls', 'partial_calls', 'unpriced_calls', 'unpriced_models')
+        self.assertEqual(
+            {cid: tuple(r[k] for k in pick) for cid, r in rows.items()},
+            {
+                P: ('0.0045', 'partial', '1', '0', '3', f'{oss}=2,(unknown)=1'),
+                C: ('', 'none', '0', '0', '1', f'{oss}=1'),
+                G: ('0.0045', 'all', '1', '0', '0', ''),
+                X: ('', '', '0', '0', '0', ''),
+            },
+            'an unpriced part is no amount, not $0',
+        )
+        groups = [
+            (m['model'], m['calls'], m['cost_usd'], m['unpriced_calls'])
+            for m in read_tsv(out / 'row_models.tsv')
+            if m['conversation'] == P
+        ]
+        self.assertEqual(groups, [('', '1', '', '1'), (NEON, '1', '0.0045', '0'), (oss, '2', '', '2')])
+        cost = json.loads((out / 'summary.json').read_text())['cost']
+        self.assertEqual(cost['cost_usd'], '0.009')
+        self.assertEqual(cost['calls'], {'priced': 2, 'partial': 0, 'unpriced': 4})
+        self.assertEqual(cost['unpriced_models'], {oss: 3, '(unknown)': 1})
+        self.assertEqual(cost['rows'], {'all': 1, 'partial': 1, 'none': 1, 'no_calls': 1})
+        self.assertEqual(
+            cost['models'],
+            {
+                NEON: {
+                    'model_base': 'gemini-4-neon',
+                    'calls': 2,
+                    'cost_usd': '0.009',
+                    'partial_calls': 0,
+                    'unpriced_calls': 0,
+                    'window': 512_000,
+                },
+                oss: {
+                    'model_base': 'gpt-oss-120b',
+                    'calls': 3,
+                    'cost_usd': None,
+                    'partial_calls': 0,
+                    'unpriced_calls': 3,
+                    'window': 131_072,
+                },
+                '(unknown)': {
+                    'model_base': None,
+                    'calls': 1,
+                    'cost_usd': None,
+                    'partial_calls': 0,
+                    'unpriced_calls': 1,
+                    'window': None,
+                },
+            },
+        )
+
+    def test_claude_5_5_with_an_effort_suffix_is_priced_as_its_base_model(self):
+        # Opus 5.5: 10,000 × 4 + 50,000 × 0.20 + 2,000 × 20 = 90,000 millionths; Sonnet 5.5 half of it
+        self.assertEqual(priced('claude-opus-5-5-high', 10_000, 50_000, 2_000), (Decimal('0.09'), 'priced'))
+        self.assertEqual(priced('claude-opus-5-5', 10_000, 50_000, 2_000), (Decimal('0.09'), 'priced'))
+        self.assertEqual(priced('claude-sonnet-5-5-low', 10_000, 50_000, 2_000), (Decimal('0.045'), 'priced'))
+        # no long-prompt tier for Opus / Sonnet 5.5: 900,000 of prompt at the standard rates
+        self.assertEqual(priced('claude-opus-5-5-medium', 100_000, 800_000, 0), (Decimal('0.56'), 'priced'))
+        self.assertEqual(priced('claude-opus-5-5-thinking', 10_000, 50_000, 2_000), (None, 'unpriced'))
+
+    def test_claude_haiku_5_5_prices_a_prompt_over_100k_at_its_long_prompt_rates(self):
+        # up to 100,000 of prompt (input + cache read) $0.10 / $0.01 / $0.50, over it $0.50 / $0.05 / $2.50
+        self.assertEqual(priced('claude-haiku-5-5-medium', 0, 100_000, 1_000), (Decimal('0.0015'), 'priced'))
+        self.assertEqual(priced('claude-haiku-5-5-medium', 1, 100_000, 1_000), (Decimal('0.0075005'), 'priced'))
+        self.assertEqual(priced('claude-haiku-5-5', 100_001, 0, 0), (Decimal('0.0500005'), 'priced'))
+        self.assertEqual(priced('claude-haiku-5-5-low', 1_000, None, 10), (None, 'unpriced'), 'its tier is unknown')
+
+    def test_models_without_a_public_price_are_unpriced_not_free(self):
+        for model in (
+            'gpt-oss-120b-medium',
+            'gpt-oss-120b',
+            'gemini-pro-orchestrator',
+            'gemini-pro-orchestrator-high',
+            'gemini-4-hydrogen-sonar',
+            'gemini-4-hydrogen-tiered-high',
+            'gemini-4-hydrogen-tiered-xhigh',
+            'gemini-4-neon-ultra',
+            'gemini-4',
+            None,
+        ):
+            with self.subTest(model=model):
+                self.assertEqual(priced(model, 1_000, 1_000, 1_000), (None, 'unpriced'))
+                self.assertEqual(priced(model, 0, 0, 0), (None, 'unpriced'))
+        self.assertEqual(priced('gemini-4-hydrogen-high', 1_000_000, 0, 0), (Decimal('1.5'), 'priced'))
+        self.assertEqual(priced(NEON, 0, 0, 0), (Decimal(0), 'priced'), 'a known zero is $0')
+
+    def test_a_call_with_model_null_is_unpriced_and_has_no_window(self):
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(self.root, P, [call(1, 1_000, 0, 10), call(2, 3_000, 9_000, 20, model=None)])
+        out = self.run_main()
+        self.assertEqual(
+            [(c['model'], c['cost_usd'], c['price']) for c in read_tsv(out / 'calls.tsv')],
+            [(NEON, '0.00315', 'priced'), ('', '', 'unpriced')],
+        )
+        row = read_tsv(out / 'rows.tsv')[0]
+        pick = ('cost_usd', 'cost_status', 'unpriced_models', 'context_tokens', 'context_model', 'context_window')
+        self.assertEqual(
+            tuple(row[k] for k in (*pick, 'ctx_ratio')), ('0.00315', 'partial', '(unknown)=1', '12000', '', '', '')
+        )
+        self.assertIsNone(window(None))
+
+    def test_only_agy_names_lose_an_effort_suffix(self):
+        # decision 24: only agy ends a model name in an effort. Codex names such as gpt-6.1-codex-max are
+        # whole names; this script reads agy alone, so it strips every name it meets, and the rule is
+        # keyed by source so that it does not carry over to another source's names
+        self.assertEqual(base_model('gpt-6.1-codex-max', source='codex'), 'gpt-6.1-codex-max')
+        self.assertEqual(base_model('gpt-6.2-sol-high', source='codex'), 'gpt-6.2-sol-high')
+        self.assertEqual(base_model('claude-opus-5-5-high', source='claude'), 'claude-opus-5-5-high')
+        self.assertEqual(base_model('claude-opus-5-5-high', source='agy'), 'claude-opus-5-5')
+        self.assertEqual(base_model('gpt-6.1-codex-max'), 'gpt-6.1-codex')
+        self.assertEqual(priced('gpt-6.2-sol', 1_000, 0, 0), (None, 'unpriced'), 'agy has no Codex prices')
+
+    def test_a_priced_model_with_an_unknown_count_is_priced_on_what_is_known(self):
+        # Codex's rule (scripts/codex-usage/expected_price.py): the known parts, marked partial; with
+        # nothing known to price it is no amount, never $0
+        self.assertEqual(priced(NEON, 1_000, 1_000, None), (Decimal('0.00315'), 'partial'))
+        self.assertEqual(priced(NEON, None, 0, 0), (None, 'unpriced'))
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(self.root, P, [call(1, 1_000, 0, 100), call(2, 1_000, 1_000, 0, drop=('output_tokens',))])
+        row = read_tsv(self.run_main() / 'rows.tsv')[0]
+        pick = ('cost_usd', 'cost_status', 'priced_calls', 'partial_calls', 'unpriced_calls', 'unpriced_models')
+        self.assertEqual(tuple(row[k] for k in pick), ('0.00765', 'partial', '1', '1', '0', ''))
+
+    def test_a_row_s_estimate_includes_the_calls_of_the_conversations_it_owns(self):
+        write_state(self.root, [(P, '', 0, None), (C, P, 1, None)])
+        write_log(self.root, P, [call(1, 1_000, 0, 100)])
+        write_log(self.root, C, [call(1, 1_000, 0, 0), call(2, 1, 0, 0, model='gemini-4-hydrogen-sonar')])
+        out = self.run_main()
+        rows = {r['conversation']: r for r in read_tsv(out / 'rows.tsv')}
+        pick = ('cost_usd', 'cost_status', 'priced_calls', 'unpriced_calls', 'unpriced_models')
+        self.assertEqual(
+            {cid: tuple(r[k] for k in pick) for cid, r in rows.items()},
+            {
+                P: ('0.0075', 'partial', '2', '1', 'gemini-4-hydrogen-sonar=1'),
+                C: ('0.003', 'partial', '1', '1', 'gemini-4-hydrogen-sonar=1'),
+            },
+        )
+        groups = [(m['model'], m['cost_usd']) for m in read_tsv(out / 'row_models.tsv') if m['conversation'] == P]
+        self.assertEqual(groups, [('gemini-4-hydrogen-sonar', ''), (NEON, '0.0075')])
+        self.assertEqual(json.loads((out / 'summary.json').read_text())['cost']['cost_usd'], '0.0075', 'once each')
+
+    def test_amounts_split_into_4am_days(self):
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(
+            self.root,
+            P,
+            [
+                call(1, 1_000, 0, 0, at='2026-11-24T19:59:59Z'),  # 03:59:59 in Shanghai: 11-24, $0.003
+                call(2, 0, 0, 1_000, at='2026-11-24T20:00:00Z'),  # 04:00: 11-25, $0.015
+                call(3, 10, 0, 1, model=None, at='2026-11-24T20:30:00Z'),
+                call(4, 10, 0, 1, model='gpt-oss-120b-medium', at='2026-11-26T05:00:00Z'),  # 13:00 on 11-26
+            ],
+        )
+        out = self.run_main('Asia/Shanghai')
+        days = [(d['day'], d['calls'], d['cost_usd'], d['unpriced_calls']) for d in read_tsv(out / 'days.tsv')]
+        self.assertEqual(
+            days, [('2026-11-24', '1', '0.003', '0'), ('2026-11-25', '2', '0.015', '1'), ('2026-11-26', '1', '', '1')]
+        )
+        models = [(m['day'], m['model'], m['cost_usd'], m['unpriced_calls']) for m in read_tsv(out / 'day_models.tsv')]
+        self.assertEqual(
+            models,
+            [
+                ('2026-11-24', NEON, '0.003', '0'),
+                ('2026-11-25', '', '', '1'),
+                ('2026-11-25', NEON, '0.015', '0'),
+                ('2026-11-26', 'gpt-oss-120b-medium', '', '1'),
+            ],
+        )
+        utc = [(d['day'], d['calls'], d['cost_usd']) for d in read_tsv(self.run_main('UTC') / 'days.tsv')]
+        self.assertEqual(utc, [('2026-11-24', '3', '0.018'), ('2026-11-26', '1', '')])
+
+    def test_estimates_add_up_the_same_across_calls_rows_groups_and_days(self):
+        rng = random.Random(20261126)
+        models = [NEON, 'gemini-3.8-flash-low', 'claude-haiku-5-5-medium', 'claude-opus-5-5-high']
+        models += ['gpt-oss-120b-medium', None, 'gemini-4-hydrogen-tiered-high']
+        ids = [f'{i:08x}-0000-4000-8000-000000000000' for i in range(6)]
+        parents = {ids[3]: ids[0], ids[4]: ids[3], ids[5]: ids[1]}
+        lo = ts_ms('2026-11-24T00:00:00Z')
+        tokens = lambda: None if rng.random() < 0.1 else rng.randrange(0, 300_000)  # noqa: E731
+        for run in range(20):
+            root = self.dir / f'agy-{run}'
+            write_state(root, [(cid, parents.get(cid, ''), int(cid in parents), None) for cid in ids])
+            for cid in ids:
+                records = []
+                for step in range(rng.randrange(0, 12)):
+                    at = datetime.fromtimestamp((lo + rng.randrange(0, 3 * 86_400_000)) / 1000, timezone.utc)
+                    stamp = at.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+                    records.append(call(step, tokens(), tokens(), tokens(), model=rng.choice(models), at=stamp))
+                write_log(root, cid, records)
+            out = self.dir / f'out-{run}'
+            main(['--agy-dir', str(root), '--out', str(out), '--tz', 'Asia/Shanghai'])
+            calls = read_tsv(out / 'calls.tsv')
+            total = sum(amount(c['cost_usd']) for c in calls)
+            unpriced = sum(c['cost_usd'] == '' for c in calls)
+            for table in ('days', 'day_models'):
+                rows = read_tsv(out / f'{table}.tsv')
+                self.assertEqual(sum(amount(r['cost_usd']) for r in rows), total, table)
+                self.assertEqual(sum(int(r['unpriced_calls']) for r in rows), unpriced, table)
+            rows = read_tsv(out / 'rows.tsv')
+            owners = [r for r in rows if not r['usage_owner']]
+            self.assertEqual(sum(amount(r['cost_usd']) for r in owners), total, 'each call in one owner row')
+            self.assertEqual(sum(int(r['unpriced_calls']) for r in owners), unpriced)
+            groups = read_tsv(out / 'row_models.tsv')
+            for r in rows:
+                mine = [g for g in groups if g['conversation'] == r['conversation']]
+                self.assertEqual(sum(amount(g['cost_usd']) for g in mine), amount(r['cost_usd']))
+                with_amount = int(r['priced_calls']) + int(r['partial_calls'])
+                self.assertEqual(r['cost_usd'] == '', with_amount == 0, 'no amount only when nothing was priced')
+                self.assertEqual(with_amount + int(r['unpriced_calls']), int(r['calls']))
+            for g in groups:
+                if g['cost_usd'] == '':
+                    self.assertEqual(g['unpriced_calls'], g['calls'], 'a group without an amount priced nothing')
+            summary = json.loads((out / 'summary.json').read_text())['cost']
+            self.assertEqual(amount(summary['cost_usd']), total)
+            self.assertEqual(sum(m['calls'] for m in summary['models'].values()), len(calls))
+
+    def test_doubling_every_count_doubles_the_estimate_of_a_model_without_tiers(self):
+        rng = random.Random(26)
+        for _ in range(500):
+            model = rng.choice([NEON, 'gemini-4-carbon-low', 'gemini-3.8-flash-high', 'claude-sonnet-5-5-max'])
+            counts = [rng.randrange(0, 10**9) for _ in range(3)]
+            usd, status = priced(model, *counts)
+            self.assertEqual(priced(model, *(2 * n for n in counts)), (2 * usd, status))
+            self.assertEqual(
+                sum(priced(model, *(n if i == j else 0 for j, n in enumerate(counts)))[0] for i in range(3)), usd
+            )
+
+
+class Contexts(Base):
+    """r2: Ctx is the last own call's input + cache read over its model's window (usage-cache.md §2)."""
+
+    def test_windows_are_neon_s_512k_and_the_public_ones_and_unknown_otherwise(self):
+        windows = {
+            NEON: 512_000,  # decision 24
+            'gemini-4-neon': 512_000,
+            'gemini-4-hydrogen-low': 1_048_576,
+            'gemini-4-carbon-medium': 1_048_576,
+            'gemini-4-argon-high': 1_048_576,
+            'gemini-3.8-flash-low': 1_048_576,
+            'claude-opus-5-5-high': 1_000_000,
+            'claude-sonnet-5-5-low': 1_000_000,
+            'gpt-oss-120b-medium': 131_072,  # a window without a price
+            'claude-haiku-5-5-low': None,  # a price without a window
+            'gemini-3.5-flash-lite': None,
+            'gemini-4-hydrogen-tiered-high': None,
+            'gemini-4-hydrogen-sonar': None,
+            'gemini-pro-orchestrator': None,
+            None: None,
+        }
+        self.assertEqual({m: window(m) for m in windows}, windows)
+
+    def test_a_row_s_ratio_is_its_own_last_call_over_that_call_s_model_window(self):
+        write_state(self.root, [(P, '', 0, None), (C, P, 1, None), (G, '', 0, None), (X, '', 0, None)])
+        write_log(self.root, P, [call(1, 6_000, 300_000, 10), call(2, 2_000, 254_000, 10)])
+        write_log(self.root, C, [call(1, 65_536, 0, 1, model='gpt-oss-120b-medium')])
+        write_log(self.root, G, [call(1, 500_000, 0, 1), call(2, 2_144, 260_000, 1, model='gemini-3.8-flash-low')])
+        write_log(self.root, X, [call(1, 7, 0, 1, model=None)])
+        out = self.dir / 'out'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC'])
+        pick = ('context_tokens', 'context_peak', 'context_model', 'context_window', 'ctx_ratio')
+        rows = {r['conversation']: tuple(r[k] for k in pick) for r in read_tsv(out / 'rows.tsv')}
+        self.assertEqual(
+            rows,
+            {
+                P: ('256000', '306000', NEON, '512000', '0.500000'),
+                C: ('65536', '65536', 'gpt-oss-120b-medium', '131072', '0.500000'),
+                G: ('262144', '500000', 'gemini-3.8-flash-low', '1048576', '0.250000'),
+                X: ('7', '7', '', '', ''),
+            },
+        )
+        self.assertEqual(json.loads((out / 'summary.json').read_text())['cost']['rows_with_ctx_ratio'], 3)
+
+
 def found(checks):
     """(check, conversation, key, field) of every difference the checks report."""
     return {(c.name, *d[:3]) for c in checks for d in c.diffs}
@@ -914,13 +1274,15 @@ class Comparisons(Base):
         self.assertEqual(found(checks), set())
         self.assertEqual([c.name for c in checks if c.note], ['ledger.owners', 'ledger.usage_hourly', 'ledger.days'])
 
-    def index(self, name='index.sqlite', *, sessions=None, groups=None, calls=None, full=True):
-        """An ASM index's agy parts: sessions (row totals and context), session_model_usage, agy_calls."""
+    def index(self, name='index.sqlite', *, sessions=None, groups=None, calls=None, full=True, group_cost=True):
+        """An ASM index's agy parts: sessions (row totals, context and estimate), session_model_usage, agy_calls.
+        A sessions or groups tuple may stop before the estimate columns (left NULL / '[]')."""
         path = self.dir / name
         db = sqlite3.connect(path)
         usage = (
             ', tokens_in INTEGER, tokens_out INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, '
-            'context_tokens INTEGER, context_peak INTEGER, context_model TEXT'
+            'context_tokens INTEGER, context_peak INTEGER, context_model TEXT, cost_usd REAL, '
+            "unpriced_models TEXT NOT NULL DEFAULT '[]'"
         )
         db.execute(
             'CREATE TABLE sessions (id TEXT PRIMARY KEY, provider TEXT, native_id TEXT, usage_owner TEXT'
@@ -931,34 +1293,48 @@ class Comparisons(Base):
             'CREATE TABLE session_model_usage (session_id TEXT NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL, '
             'long_prompt INTEGER NOT NULL, responses INTEGER NOT NULL, input INTEGER NOT NULL, '
             'cache_write_5m INTEGER NOT NULL DEFAULT 0, cache_write_1h INTEGER NOT NULL DEFAULT 0, '
-            'cache_read INTEGER NOT NULL, output INTEGER NOT NULL, web_search INTEGER NOT NULL DEFAULT 0, '
-            'cost_usd REAL, PRIMARY KEY (session_id, model, fast, long_prompt))'
+            'cache_read INTEGER NOT NULL, output INTEGER NOT NULL, web_search INTEGER NOT NULL DEFAULT 0'
+            + (', cost_usd REAL' if group_cost else '')
+            + ', PRIMARY KEY (session_id, model, fast, long_prompt))'
         )
         db.execute(
             'CREATE TABLE agy_calls (session_id TEXT NOT NULL, step_index INTEGER NOT NULL, turn INTEGER, ts INTEGER NOT NULL, '
             'model TEXT, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, output INTEGER NOT NULL, PRIMARY KEY (session_id, step_index))'
         )
         if sessions is None:
+            # r2: P's Neon calls cost 450 + 240 millionths; C's call has no model, so both rows list ''
             sessions = [
-                (f'agy:{P}', 'agy', P, None, 220, 22, 100, 0, 150, 150, NEON),
-                (f'agy:{C}', 'agy', C, f'agy:{P}', 70, 7, 0, 0, 70, 70, None),
-                (P, 'claude', P, None, 9, 9, 9, 9, 9, 9, 'claude-opus-5-5'),
+                (f'agy:{P}', 'agy', P, None, 220, 22, 100, 0, 150, 150, NEON, 0.00069, '[""]'),
+                (f'agy:{C}', 'agy', C, f'agy:{P}', 70, 7, 0, 0, 70, 70, None, None, '[""]'),
+                (P, 'claude', P, None, 9, 9, 9, 9, 9, 9, 'claude-opus-5-5', 1.0, '[]'),
             ]
-        width = 11 if full else 4
-        db.executemany(f'INSERT INTO sessions VALUES ({", ".join("?" * width)})', [s[:width] for s in sessions])
+        names = ['id', 'provider', 'native_id', 'usage_owner', 'tokens_in', 'tokens_out', 'tokens_cache_read']
+        names += [
+            'tokens_cache_write',
+            'context_tokens',
+            'context_peak',
+            'context_model',
+            'cost_usd',
+            'unpriced_models',
+        ]
+        width = 13 if full else 4
+        for s in sessions:
+            s = s[:width]
+            db.execute(f'INSERT INTO sessions ({", ".join(names[: len(s)])}) VALUES ({", ".join("?" * len(s))})', s)
         if groups is None:
             groups = [
-                (f'agy:{P}', NEON, 0, 0, 1, 100, 0, 10),
-                (f'agy:{P}', NEON, 0, 1, 1, 50, 100, 5),
-                (f'agy:{P}', '', 0, 0, 1, 70, 0, 7),
-                (f'agy:{C}', '', 0, 0, 1, 70, 0, 7),
-                (P, 'claude-opus-5-5', 0, 0, 1, 9, 9, 9),
+                (f'agy:{P}', NEON, 0, 0, 1, 100, 0, 10, 0.00045),
+                (f'agy:{P}', NEON, 0, 1, 1, 50, 100, 5, 0.00024),
+                (f'agy:{P}', '', 0, 0, 1, 70, 0, 7, None),
+                (f'agy:{C}', '', 0, 0, 1, 70, 0, 7, None),
+                (P, 'claude-opus-5-5', 0, 0, 1, 9, 9, 9, 1.0),
             ]
-        db.executemany(
-            'INSERT INTO session_model_usage (session_id, model, fast, long_prompt, responses, input, cache_read, output) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            groups,
-        )
+        names = ['session_id', 'model', 'fast', 'long_prompt', 'responses', 'input', 'cache_read', 'output', 'cost_usd']
+        for g in groups:
+            g = g[: 9 if group_cost else 8]
+            db.execute(
+                f'INSERT INTO session_model_usage ({", ".join(names[: len(g)])}) VALUES ({", ".join("?" * len(g))})', g
+            )
         if calls is None:
             calls = [
                 (f'agy:{P}', 1, 1, T10, NEON, 100, 0, 10),
@@ -1030,6 +1406,79 @@ class Comparisons(Base):
             [(d['check'], d['conversation'], d['key'], d['field']) for d in read_tsv(out / 'comparison.tsv')],
             [('index.agy_calls', P, '2', 'missing'), ('index.agy_calls', C, '1', 'missing')],
         )
+
+    def test_an_index_s_estimates_and_unpriced_models_are_compared_per_row_and_model_group(self):
+        # r2: the three checks for agy-p3-price; groups are summed over fast and long_prompt
+        convs = self.make_root()
+        checks = compare_prices(convs, self.index())
+        self.assertEqual(found(checks), set())
+        self.assertEqual(
+            {c.name: c.compared for c in checks},
+            {
+                'index.sessions.cost_usd': 2,
+                'index.sessions.unpriced_models': 2,
+                'index.session_model_usage.cost_usd': 3,
+            },
+        )
+        sessions = [
+            (f'agy:{P}', 'agy', P, None, 220, 22, 100, 0, 150, 150, NEON, 0.00069, f'["", "{NEON}"]'),
+            (f'agy:{C}', 'agy', C, f'agy:{P}', 70, 7, 0, 0, 70, 70, None, 0.0, '[]'),
+        ]
+        groups = [
+            (f'agy:{P}', NEON, 0, 0, 1, 100, 0, 10, 0.00045),
+            (f'agy:{P}', NEON, 0, 1, 1, 50, 100, 5, None),
+            (f'agy:{P}', '', 0, 0, 1, 70, 0, 7, 0.0),
+            (f'agy:{C}', '', 0, 0, 1, 70, 0, 7, None),
+        ]
+        checks = compare_prices(convs, self.index('bad.sqlite', sessions=sessions, groups=groups))
+        self.assertEqual(
+            found(checks),
+            {
+                ('index.sessions.unpriced_models', P, None, 'unpriced_models'),
+                ('index.sessions.cost_usd', C, None, 'cost_usd'),
+                ('index.sessions.unpriced_models', C, None, 'unpriced_models'),
+                ('index.session_model_usage.cost_usd', P, NEON, 'cost_usd'),
+                ('index.session_model_usage.cost_usd', P, '(unknown)', 'cost_usd'),
+            },
+            'an unpriced row or group stored as $0 differs from no amount',
+        )
+
+    def test_amounts_within_a_billionth_of_a_dollar_are_equal_and_unpriced_models_are_a_set(self):
+        convs = self.make_root()
+        for stored, same in ((0.00069 + 9e-10, True), (0.00069 - 9e-10, True), (0.00069 + 1.1e-9, False)):
+            with self.subTest(stored=stored):
+                sessions = [(f'agy:{P}', 'agy', P, None, 220, 22, 100, 0, 150, 150, NEON, stored, '[""]')]
+                checks = compare_prices(convs, self.index(f'{stored}.sqlite', sessions=sessions))
+                self.assertEqual(found(checks) == set(), same)
+        root = self.dir / 'two'
+        write_state(root, [(P, '', 0, None)])
+        write_log(root, P, [call(1, 10, 0, 1, model='gpt-oss-120b-medium'), call(2, 10, 0, 1, model=None)])
+        convs = read_root(root)
+        for stored, same in (
+            ('["gpt-oss-120b-medium", ""]', True),
+            ('["", "gpt-oss-120b-medium", ""]', True),
+            ('["", "gpt-oss-120b"]', False),
+            ('["gpt-oss-120b-medium"]', False),
+            ('gpt-oss-120b-medium', False),
+        ):
+            with self.subTest(stored=stored):
+                sessions = [(f'agy:{P}', 'agy', P, None, 20, 2, 0, 0, 10, 10, None, None, stored)]
+                checks = compare_prices(convs, self.index(f'{len(stored)}.sqlite', sessions=sessions, groups=[]))
+                self.assertEqual(found(checks) == set(), same)
+
+    def test_an_index_without_the_estimate_columns_says_so(self):
+        convs = self.make_root()
+        notes = {c.name: c.note for c in compare_prices(convs, self.index(full=False, group_cost=False))}
+        self.assertEqual(
+            set(notes),
+            {'index.sessions.cost_usd', 'index.sessions.unpriced_models'} | {'index.session_model_usage.cost_usd'},
+        )
+        self.assertTrue(all(notes.values()), notes)
+        out = self.dir / 'out'
+        index = self.index('partial.sqlite', group_cost=False)
+        args = ['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC', '--index', str(index)]
+        self.assertEqual(main(args), 1, 'a check that could not run fails the comparison')
+        self.assertIn('no column session_model_usage.cost_usd', (out / 'comparison.md').read_text())
 
 
 if __name__ == '__main__':

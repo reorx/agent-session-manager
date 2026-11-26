@@ -40,17 +40,24 @@ dirs too), then give either or both:
                                responses), context_tokens, context_peak, context_model, usage_owner
     index.session_model_usage  a row's (model) group summed over fast and long_prompt: responses,
                                input, cache_read, output
+    index.sessions.cost_usd    (r2, for agy-p3-price) a row's estimate, equal when less than
+                               $1e-9 apart; NULL only when none of its calls has an amount
+    index.sessions.unpriced_models  the raw names of a row's calls whose model has no price ('' for
+                               a call without one), as a set (the JSON array's order is not compared)
+    index.session_model_usage.cost_usd  a row's (model) group estimate summed over fast and
+                               long_prompt, within $1e-9 (groups both sides have)
   -> comparison.tsv (check, conversation, key, field, expected, actual): key is the step_index of
      a call, the model of a group, `hour model sub` of a bucket, the day of a day; field is a
      column, or missing (here, not there) / extra (there, not here). comparison.md: compared and
-     differences per check, and the notes. Not compared: cost_usd and unpriced_models (pricing),
-     long_prompt (its threshold is pricing's). Expected differences: calls the ledger kept after
-     agy cleaned their log are extra; with a zone whose offset is not whole hours the day of the
-     hour across 04:00 can differ in ledger.days.
+     differences per check, and the notes. Not compared: long_prompt (its threshold is pricing's)
+     and the Ctx ratio (output only, rows.tsv, for checking the UI). Expected differences: calls
+     the ledger kept after agy cleaned their log are extra; with a zone whose offset is not whole
+     hours the day of the hour across 04:00 can differ in ledger.days; an index that prices no agy
+     call (35b9fa3 and before) differs in the three estimate checks on every row with a priced call.
 
 Outputs (tab separated, a header line, blank = unknown; sorted by the first columns):
   calls.tsv          conversation step_index turn created_at ts_ms day model model_base input
-                     cache_read output total_input owner sub
+                     cache_read output total_input owner sub cost_usd price
   conversations.tsv  conversation listed row parent parent_from nesting_depth subagent owner
                      relation log calls input cache_read output total_input unknown_tokens models
                      model_bases last_step last_model last_total_input peak_total_input
@@ -59,14 +66,25 @@ Outputs (tab separated, a header line, blank = unknown; sorted by the first colu
   owners.tsv         owner conversations calls input cache_read output total_input
                      unknown_tokens models model_bases
   rows.tsv           conversation owner usage_owner calls input cache_read output total_input
-                     context_tokens context_peak context_model models
+                     context_tokens context_peak context_model models cost_usd cost_status
+                     priced_calls partial_calls unpriced_calls unpriced_models context_window
+                     ctx_ratio
   row_models.tsv     conversation model model_base calls input cache_read output total_input
+                     cost_usd unpriced_calls
   hourly.tsv         owner hour start model sub calls input cache_read output total_input
   days.tsv           day calls input cache_read output total_input conversations owners models
-  day_models.tsv     day model model_base calls input cache_read output total_input
+                     cost_usd unpriced_calls
+  day_models.tsv     day model model_base calls input cache_read output total_input cost_usd
+                     unpriced_calls
   drops.tsv          conversation turn prev_step step prev_model model prev_cache_read
                      cache_read dropped reason
-  summary.json       the counts of all the above (and of the comparison when there is one)
+  summary.json       the counts of all the above (and of the comparison when there is one);
+                     cost: the estimate of all row calls, calls priced / partial / unpriced, the
+                     unpriced models, rows by cost_status, and per raw model its base, calls,
+                     cost_usd, partial and unpriced calls and window
+  cost_usd is exact USD (blank: no amount, never $0 for what could not be priced); price is
+  priced / partial / unpriced; cost_status all / partial / none ('' for a row without calls);
+  unpriced_models is `name=calls` as models are; ctx_ratio has six decimals.
   conversations.tsv lists every conversation found, with its own calls; row = 0 marks one ASM
   gives no row, whose calls are in no other table. models.tsv and conversations.tsv hold a
   conversation's own calls, owners.tsv each owner's (once per call), rows.tsv / row_models.tsv
@@ -114,11 +132,25 @@ Rules (usage-cache.md and sessions.md, independently restated):
   and nesting_depth 0) with both cache reads known are compared; a drop is prev cache_read >=
   cache_read + 10,000. reason is model_switch when both models are known and their base names
   differ, else unknown (agy logs no cache writes, TTL or server reason).
+- Estimates (r2: pricing.md of agy-p3-research, kb/refs/claude-api-pricing.md, decisions 24 and
+  26; written out in PRICES with their sources): a call is priced by its base model's Standard
+  rates, input x uncached + cache read x read + output x output per million, exact (Decimal). No
+  date picks a price: Carbon / Argon and 3.8 Flash cost their raised prices. Gemini has no
+  long-prompt tier; Claude Haiku 5.5 over 100,000 tokens of input + cache read takes its long
+  rates for the whole call. A model not in PRICES (GPT-OSS 120B, orchestrator, hydrogen-sonar /
+  tiered, no model) is unpriced: no amount. A priced call with an unknown count is partial, priced
+  on what is known (Codex's rule), and no amount when that adds up to 0 or its tier is unknown.
+  A row's estimate is of the calls it holds; a group's or day's of its calls; an amount is blank
+  when none of the calls has one.
+- Ctx (usage-cache.md §2): context_tokens over the window of context_model's base (WINDOWS: Neon
+  512,000 by decision 24, the public windows of the others; a model with a window may have no
+  price and the other way round); blank when the window is unknown.
 """
 
 import argparse
 import csv
 import json
+import operator
 import os
 import re
 import sqlite3
@@ -126,8 +158,45 @@ import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+# USD per million tokens, Standard (Global) tier: uncached input, cache read, output. agy logs no
+# cache writes, so there are no write rates. Sources are pricing.md §2's (agy-p3-research, checked
+# 2026-11-26; G1 the Gemini API price page, C1 Claude's, also kb/refs/claude-api-pricing.md).
+# Decision 26: Carbon / Argon at their price from 2026-12-01 and 3.8 Flash at its price from
+# 2027-01-01, for every call whatever its date. Keyed by base model (base_model below).
+PRICES = {
+    'gemini-4-neon': ('3.00', '0.15', '15.00'),  # G1
+    'gemini-4-hydrogen': ('1.50', '0.075', '7.50'),  # G1
+    'gemini-4-carbon': ('4.00', '0.20', '20.00'),  # G1, from 2026-12-01
+    'gemini-4-argon': ('4.00', '0.20', '20.00'),  # G1, from 2026-12-01
+    'gemini-3.8-flash': ('1.50', '0.15', '7.50'),  # G1, from 2027-01-01
+    'gemini-3.5-flash-lite': ('0.30', '0.03', '2.50'),  # G1
+    'claude-opus-5-5': ('4', '0.20', '20'),  # C1
+    'claude-sonnet-5-5': ('2', '0.10', '10'),  # C1
+    'claude-haiku-5-5': ('0.10', '0.01', '0.50'),  # C1, a prompt of up to 100,000 tokens
+}
+# C1 "Long context pricing": a Haiku 5.5 call whose prompt (input + cache read) is over 100,000
+# tokens pays these for all of it. Gemini has no long-prompt tier (G1); Opus / Sonnet 5.5 keep their
+# price over the whole 1M window (C1).
+LONG_PROMPT = {'claude-haiku-5-5': (100_000, ('0.50', '0.05', '2.50'))}
+# Not priced (pricing.md §1, decision 24): GPT-OSS 120B, gemini-pro-orchestrator*,
+# gemini-4-hydrogen-sonar, gemini-4-hydrogen-tiered-*, a call without a model, any other name.
+# Context windows in tokens, apart from the prices: a model can have one and not the other.
+WINDOWS = {
+    'gemini-4-neon': 512_000,  # decision 24: A1's "Up to 512K", the number agy itself records
+    'gemini-4-hydrogen': 1_048_576,  # G2
+    'gemini-4-carbon': 1_048_576,  # G2
+    'gemini-4-argon': 1_048_576,  # G2
+    'gemini-3.8-flash': 1_048_576,  # G2's input limit (agy records 256,000 for it: r2 summary)
+    'claude-opus-5-5': 1_000_000,  # C1 / C2: 1M
+    'claude-sonnet-5-5': 1_000_000,  # C1 / C2: 1M
+    'gpt-oss-120b': 131_072,  # O1, V3
+}
+MILLION = Decimal(1_000_000)
+TOLERANCE = 1e-9  # USD: an index amount (REAL) this close to the exact sum is the same amount
 
 EFFORTS = ('-low', '-medium', '-high', '-xhigh', '-max')
 DROP_AT = 10_000
@@ -156,10 +225,12 @@ def name(value):
     return value if isinstance(value, str) and value else None
 
 
-def base_model(model):
-    """The model without its effort suffix (claude-opus-5-5-high -> claude-opus-5-5)."""
-    if model is None:
-        return None
+def base_model(model, source='agy'):
+    """The model without its effort suffix (claude-opus-5-5-high -> claude-opus-5-5). Only agy's
+    names end in one (decision 24); another source's name is its own base (Codex has …-max models).
+    This script reads agy alone."""
+    if model is None or source != 'agy':
+        return model
     for suffix in EFFORTS:
         if model.endswith(suffix) and len(model) > len(suffix):
             return model[: -len(suffix)]
@@ -461,6 +532,61 @@ def model_counts(calls, base=False) -> Counter:
     return Counter(base_model(c.model) if base else c.model for c in calls)
 
 
+def price(call: Call):
+    """(USD, status) of a call at its base model's rates: priced when every count is known;
+    partial when one is not (its known parts, Codex's rule); unpriced (no amount) when the model
+    has no price, its tier cannot be told, or what is known adds up to nothing. Never $0 for an
+    unknown."""
+    base = base_model(call.model)
+    rates = PRICES.get(base)
+    if rates is None:
+        return None, 'unpriced'
+    if base in LONG_PROMPT:
+        if call.total_input is None:
+            return None, 'unpriced'
+        threshold, long_rates = LONG_PROMPT[base]
+        if call.total_input > threshold:
+            rates = long_rates
+    counts = (call.input, call.cache_read, call.output)
+    usd = sum((n * Decimal(r) for n, r in zip(counts, rates) if n is not None), Decimal(0)) / MILLION
+    if not call.unknown:
+        return usd, 'priced'
+    return (usd, 'partial') if usd else (None, 'unpriced')
+
+
+def window(model):
+    """The context window of a model (by its base name), None when unknown."""
+    return WINDOWS.get(base_model(model))
+
+
+def costs(calls) -> dict:
+    """The estimate of some calls: cost_usd (None when none of them has an amount), how many are
+    priced / partial / unpriced, the raw names of those whose model has no price ('' for unknown),
+    and cost_status: all (every call priced), none (no amount), partial, or '' without calls."""
+    calls = list(calls)
+    estimates = [price(c) for c in calls]
+    amounts = [usd for usd, _ in estimates if usd is not None]
+    statuses = Counter(status for _, status in estimates)
+    if not calls:
+        status = ''
+    elif statuses['priced'] == len(calls):
+        status = 'all'
+    else:
+        status = 'partial' if amounts else 'none'
+    return {
+        'cost_usd': sum(amounts, Decimal(0)) if amounts else None,
+        'priced_calls': statuses['priced'],
+        'partial_calls': statuses['partial'],
+        'unpriced_calls': statuses['unpriced'],
+        'unpriced_models': Counter(c.model or '' for c in calls if base_model(c.model) not in PRICES),
+        'cost_status': status,
+    }
+
+
+def money(usd):
+    return None if usd is None else format(usd.normalize(), 'f')
+
+
 @dataclass
 class Drop:
     conversation: str
@@ -620,6 +746,16 @@ def expected_row(convs: Root, cid: str, held: list) -> dict:
     }
 
 
+def expected_cost(convs: Root, cid: str, held: list) -> dict:
+    """The estimate ASM's agy row should show (of the calls it holds) and its Ctx: its own last
+    call's input + cache read over that call's model window (usage-cache.md §2), None when unknown."""
+    c = costs(held)
+    tokens, _, model = context(convs[cid].items)
+    c['context_window'] = size = window(model) if tokens is not None else None
+    c['ctx_ratio'] = tokens / size if size else None
+    return c
+
+
 def hourly(convs: Root) -> dict:
     """(owner, UTC hour, model or '', sub) -> the calls in that bucket (calls with a time only)."""
     buckets = defaultdict(list)
@@ -648,6 +784,28 @@ def write_tsv(path: Path, header, rows):
 
 
 SUMS = ('calls', 'input', 'cache_read', 'output', 'total_input')
+ROW_COSTS = ('cost_usd', 'cost_status', 'priced_calls', 'partial_calls', 'unpriced_calls', 'unpriced_models')
+ROW_COSTS += ('context_window', 'ctx_ratio')
+GROUP_COSTS = ('cost_usd', 'unpriced_calls')
+
+
+def estimate_cells(call):
+    usd, status = price(call)
+    return [money(usd), status]
+
+
+def group_cost_cells(group):
+    k = costs(group)
+    return [money(k['cost_usd']), k['unpriced_calls']]
+
+
+def row_cost_cells(k):
+    ratio = None if k['ctx_ratio'] is None else f'{k["ctx_ratio"]:.6f}'
+    return [money(k['cost_usd']), k['cost_status'], k['priced_calls'], k['partial_calls'], k['unpriced_calls']] + [
+        spread(k['unpriced_models']),
+        k['context_window'],
+        ratio,
+    ]
 
 
 def by_model(calls) -> dict:
@@ -666,11 +824,11 @@ def write_tables(convs: Root, tz, out: Path):
     write_tsv(
         out / 'calls.tsv',
         ('conversation', 'step_index', 'turn', 'created_at', 'ts_ms', 'day', 'model', 'model_base')
-        + ('input', 'cache_read', 'output', 'total_input', 'owner', 'sub'),
+        + ('input', 'cache_read', 'output', 'total_input', 'owner', 'sub', 'cost_usd', 'price'),
         (
             [c.conversation, c.step, c.turn, c.created_at, c.ms, day(c), c.model, base_model(c.model)]
             + [c.input, c.cache_read, c.output, c.total_input, owner_of[c.conversation]]
-            + [owner_of[c.conversation] != c.conversation]
+            + [owner_of[c.conversation] != c.conversation, *estimate_cells(c)]
             for c in calls
         ),
     )
@@ -719,21 +877,24 @@ def write_tables(convs: Root, tz, out: Path):
         ),
     )
     held = held_calls(convs)
+    row_costs = {cid: expected_cost(convs, cid, held[cid]) for cid in rows}
     write_tsv(
         out / 'rows.tsv',
-        ('conversation', 'owner', 'usage_owner', *SUMS, 'context_tokens', 'context_peak', 'context_model', 'models'),
+        ('conversation', 'owner', 'usage_owner', *SUMS, 'context_tokens', 'context_peak', 'context_model', 'models')
+        + ROW_COSTS,
         [
             [cid, conv.owner, r['usage_owner'], r['calls'], r['tokens_in'], r['tokens_cache_read'], r['tokens_out']]
             + [r['tokens_in'] + r['tokens_cache_read'], r['context_tokens'], r['context_peak'], r['context_model']]
             + [spread(model_counts(held[cid]))]
+            + row_cost_cells(row_costs[cid])
             for cid, conv, r in ((cid, conv, expected_row(convs, cid, held[cid])) for cid, conv in sorted(rows.items()))
         ],
     )
     write_tsv(
         out / 'row_models.tsv',
-        ('conversation', 'model', 'model_base', *SUMS),
+        ('conversation', 'model', 'model_base', *SUMS, *GROUP_COSTS),
         (
-            [cid, model, base_model(model or None), *(tally(group)[k] for k in SUMS)]
+            [cid, model, base_model(model or None), *(tally(group)[k] for k in SUMS), *group_cost_cells(group)]
             for cid in sorted(held)
             for model, group in sorted(by_model(held[cid]).items())
         ),
@@ -752,11 +913,11 @@ def write_tables(convs: Root, tz, out: Path):
         by_day[day(c)].append(c)
     write_tsv(
         out / 'days.tsv',
-        ('day', *SUMS, 'conversations', 'owners', 'models'),
+        ('day', *SUMS, 'conversations', 'owners', 'models', *GROUP_COSTS),
         (
             [d, *(tally(group)[k] for k in SUMS)]
             + [len({c.conversation for c in group}), len({owner_of[c.conversation] for c in group})]
-            + [spread(model_counts(group))]
+            + [spread(model_counts(group)), *group_cost_cells(group)]
             for d, group in sorted(by_day.items())
         ),
     )
@@ -765,9 +926,9 @@ def write_tables(convs: Root, tz, out: Path):
         by_day_model[(day(c), c.model or '')].append(c)
     write_tsv(
         out / 'day_models.tsv',
-        ('day', 'model', 'model_base', *SUMS),
+        ('day', 'model', 'model_base', *SUMS, *GROUP_COSTS),
         (
-            [d, model, base_model(model or None), *(tally(group)[k] for k in SUMS)]
+            [d, model, base_model(model or None), *(tally(group)[k] for k in SUMS), *group_cost_cells(group)]
             for (d, model), group in sorted(by_day_model.items())
         ),
     )
@@ -785,6 +946,10 @@ def write_tables(convs: Root, tz, out: Path):
     logs = [conv.log for conv in rows.values() if conv.log]
     relations = Counter(conv.relation for conv in convs.values())
     rowless = [conv for conv in convs.values() if not conv.row and conv.calls]
+    total, statuses = costs(calls), Counter(k['cost_status'] for k in row_costs.values())
+    named = defaultdict(list)
+    for c in calls:
+        named[c.model or ''].append(c)
     return {
         'state': convs.state,
         'conversations': len(convs),
@@ -821,6 +986,26 @@ def write_tables(convs: Root, tz, out: Path):
             'model_switch': sum(d.reason == 'model_switch' for d in drops),
             'unknown': sum(d.reason == 'unknown' for d in drops),
         },
+        'cost': {
+            'cost_usd': money(total['cost_usd']),
+            'calls': {k: total[f'{k}_calls'] for k in ('priced', 'partial', 'unpriced')},
+            'unpriced_models': {m or UNKNOWN: n for m, n in sorted(total['unpriced_models'].items())},
+            'rows': {'all': statuses['all'], 'partial': statuses['partial'], 'none': statuses['none']}
+            | {'no_calls': statuses['']},
+            'rows_with_ctx_ratio': sum(k['ctx_ratio'] is not None for k in row_costs.values()),
+            'models': {
+                m or UNKNOWN: {
+                    'model_base': base_model(m or None),
+                    'calls': len(group),
+                    'cost_usd': money(k['cost_usd']),
+                    'partial_calls': k['partial_calls'],
+                    'unpriced_calls': k['unpriced_calls'],
+                    'window': window(m or None),
+                }
+                for m, group in sorted(named.items())
+                for k in [costs(group)]
+            },
+        },
     }
 
 
@@ -835,7 +1020,7 @@ class Check:
     note: str = ''
 
 
-def compare_keyed(check: Check, mine: dict, theirs: dict, fields) -> Check:
+def compare_keyed(check: Check, mine: dict, theirs: dict, fields, same=operator.eq) -> Check:
     """mine / theirs: (conversation, key) -> {field: value}; a field either side lacks is not compared."""
     keys = mine.keys() | theirs.keys()
     check.compared = len(keys)
@@ -846,9 +1031,30 @@ def compare_keyed(check: Check, mine: dict, theirs: dict, fields) -> Check:
             check.diffs.append((*k, 'extra', 'absent', 'present'))
         else:
             for f in fields:
-                if f in mine[k] and f in theirs[k] and mine[k][f] != theirs[k][f]:
+                if f in mine[k] and f in theirs[k] and not same(mine[k][f], theirs[k][f]):
                     check.diffs.append((*k, f, mine[k][f], theirs[k][f]))
     return check
+
+
+def same_amount(mine, theirs):
+    """mine: an exact amount as text (None: no amount); theirs: the index's REAL. Equal when both
+    have none, or they are less than TOLERANCE apart: an unpriced part stored as $0 differs."""
+    if mine is None or theirs is None:
+        return mine is None and theirs is None
+    if isinstance(theirs, bool) or not isinstance(theirs, (int, float)):
+        return False
+    return abs(float(Decimal(mine)) - theirs) < TOLERANCE
+
+
+def same_models(mine, theirs):
+    """mine: the sorted raw names as a JSON array; theirs: the index's text. Compared as sets."""
+    try:
+        names = json.loads(theirs) if isinstance(theirs, str) else None
+    except ValueError:
+        return False
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return False
+    return sorted(set(names)) == json.loads(mine)
 
 
 def compare_calls(check: Check, convs: Root, rows: dict, fields) -> Check:
@@ -1065,6 +1271,60 @@ def compare_index(convs: Root, path: Path) -> list:
     return checks + compare_sessions(convs, sessions, groups, present)
 
 
+def compare_prices(convs: Root, path: Path) -> list:
+    """r2's checks, for agy-p3-price: each agy row's sessions.cost_usd and unpriced_models, and its
+    (model) groups' session_model_usage.cost_usd summed over fast and long_prompt. Only rows and
+    groups both sides have are compared (index.rows / index.session_model_usage report the rest)."""
+    db = connect_read_only(path)
+    try:
+        have = columns(db, 'sessions')
+        if 'id' not in have:
+            raise Missing(f'{path.name}: sessions lacks id')
+        present = [c for c in ('cost_usd', 'unpriced_models') if c in have]
+        query = f"SELECT {', '.join(['id', *present])} FROM sessions WHERE id LIKE 'agy:%'"
+        sessions = {sid.removeprefix('agy:'): dict(zip(present, values)) for sid, *values in db.execute(query)}
+        stored = None
+        if {'session_id', 'model', 'cost_usd'} <= columns(db, 'session_model_usage'):
+            stored = {
+                (sid.removeprefix('agy:'), model or UNKNOWN): usd
+                for sid, model, usd in db.execute(
+                    'SELECT session_id, model, sum(cost_usd) FROM session_model_usage '
+                    "WHERE session_id LIKE 'agy:%' GROUP BY session_id, model"
+                )
+            }
+    finally:
+        db.close()
+    held = held_calls(convs)
+    shown = sorted(set(convs.rows()) & set(sessions))
+    want = {cid: costs(held[cid]) for cid in shown}
+    checks = []
+    for column, expect, same in (
+        ('cost_usd', lambda k: money(k['cost_usd']), same_amount),
+        ('unpriced_models', lambda k: json.dumps(sorted(k['unpriced_models'])), same_models),
+    ):
+        check = Check(f'index.sessions.{column}')
+        if column in present:
+            mine = {(cid, None): {column: expect(want[cid])} for cid in shown}
+            theirs = {(cid, None): {column: sessions[cid][column]} for cid in shown}
+            compare_keyed(check, mine, theirs, (column,), same)
+        else:
+            check.note = f'no column sessions.{column}'
+        checks.append(check)
+    check = Check('index.session_model_usage.cost_usd')
+    if stored is None:
+        check.note = 'no column session_model_usage.cost_usd'
+    else:
+        mine = {}
+        for cid in shown:
+            for model, group in by_model(held[cid]).items():
+                mine[(cid, model or UNKNOWN)] = {'cost_usd': money(costs(group)['cost_usd'])}
+        both = mine.keys() & stored.keys()
+        theirs = {k: {'cost_usd': stored[k]} for k in both}
+        compare_keyed(check, {k: mine[k] for k in both}, theirs, ('cost_usd',), same_amount)
+    checks.append(check)
+    return checks
+
+
 def local_zone():
     if tz := os.environ.get('TZ', '').lstrip(':'):
         return ZoneInfo(tz)
@@ -1115,7 +1375,7 @@ def main(argv=None):
         checks = []
         for label, path, run in (
             ('ledger', args.ledger, lambda p: compare_ledger(convs, p, args.agy_dir, tz)),
-            ('index', args.index, lambda p: compare_index(convs, p)),
+            ('index', args.index, lambda p: compare_index(convs, p) + compare_prices(convs, p)),
         ):
             if path is None:
                 continue
