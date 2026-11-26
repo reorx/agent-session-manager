@@ -803,13 +803,45 @@ mod tests {
     }
 
     /// The detail panel's places of agy conversation `path` for a search with `options`, read as
-    /// the reader thread reads it (`store.rs`), and the label of the first.
+    /// the reader thread reads it (`store.rs`), and the label of the first; each one drawn
+    /// (`assert_drawn`).
     fn agy_places(path: &std::path::Path, query: &str, options: &SearchOptions) -> (usize, Option<String>) {
         let Some(matcher) = options.matcher(query) else { return (0, None) };
         let scope = options.codex_scope(query);
         let conv = agent_session_core::agy::conversation::read_conversation_scoped(path, &matcher, &|role, label, text| scope.accepts(role, label, text)).unwrap();
         let view = crate::conversation::build_agy(&conv, "/Users/me/Code/alpha", chrono::Local::now().date_naive());
+        assert_drawn(&view, &format!("{} {query:?} {options:?}", path.display()));
         (view.hits.len(), (!view.hits.is_empty()).then(|| agy_place_label(&conv, &view, 0)))
+    }
+
+    /// Every place of `view` is drawn: the row it goes to (`row_of`, every turn open, as stepping
+    /// to a hit opens its turn) shows a mark where it parks: the prompt, the step (a call's input
+    /// field or its output, as `tool_part` says), or the reply of `Tail::Reply`. Counting the
+    /// places misses a mark core made and the card dropped (agy-p2-search-r2: a reply behind an
+    /// API error box).
+    fn assert_drawn(view: &crate::conversation::ConversationView, at: &str) {
+        use crate::conversation::{Card, Row, StepBody, Tail, row_of, rows};
+        use agent_session_core::model::Part;
+        let open: std::collections::HashSet<usize> = (0..view.cards.len()).collect();
+        let rows = rows(view, &open);
+        for (i, place) in view.hits.iter().enumerate() {
+            let row = row_of(&rows, place).map(|r| rows[r]).unwrap_or_else(|| panic!("{at}: no row for place {i} {place:?}"));
+            let Card::Turn(card) = &view.cards[row.card()] else { panic!("{at}: place {i} {place:?} on {row:?}, no turn") };
+            let drawn = match (row, place.part) {
+                (Row::Head(_), Part::Prompt) => !card.prompt.hits.is_empty(),
+                (Row::Step(_, s), Part::Step(_)) => match (&card.steps[s].body, view.tool_part(i)) {
+                    (StepBody::Tool { input, output }, Some(part)) => match input.get(part) {
+                        Some(line) => !line.hits.is_empty(),
+                        None => part == input.len() && output.as_ref().is_some_and(|o| !o.hits.is_empty()),
+                    },
+                    (StepBody::Text(text) | StepBody::Thinking(text), None) => !text.hits.is_empty(),
+                    _ => false,
+                },
+                (Row::Tail(_), Part::Reply) => matches!(&card.tail, Tail::Reply { text, .. } if !text.hits.is_empty()),
+                _ => false,
+            };
+            assert!(drawn, "{at}: place {i} {place:?} (part {:?}) goes to {row:?}, which shows no mark there", view.tool_part(i));
+        }
     }
 
     /// R2: the detail panel of an agy conversation has a place for every match its row counts,

@@ -200,7 +200,7 @@ Claude-only（agy 根和 Codex 根都不存在）：
 
 - **原因，已核实**：验收说的没错。`agy/conversation.rs::Builder::close` 先用 `candidate.take()` 把回复从步骤里摘走，再看最后一步是不是 `API error`。形态是「错误 → 纯文字重试回复」时，摘走回复后错误成了最后一步，卡片就成了 `end = ApiError` 且 `reply = Some`。app 的 `turn_card` 对 `(ApiError, _)` 只画错误框，所以回复不显示。core 的标记一直是对的：回复带标记，扫描也把它算成一段。所以之前 core 层的差分测试全过，只有卡片层能抓到。
 - **修法**：判断是不是以错误结尾，挪到摘回复之前。重试回复带 thinking 时本来就不出这个问题，因为错误不在末尾。挪动不会误伤别的形态：有候选回复时，它一定是卡片的最后一步（之后任何 `push` 都会清掉候选），所以「以错误结尾」只会在没有回复时成立。模块注释和 `kb/docs/agy-session-data-format.md` 的 `ERROR_MESSAGE` 一行、§6.4 的搜索口径也改了。导出和索引不受影响：`last_message` 和 `<agent>pong</agent>` 本来就对，`compare.sh` 也确认了。
-- **S1 的口径**（决定 20）：原来写的是「卡片以 API 错误结尾时，那段错误文字不搜」。实际执行时，被重试过、后面只跟一段纯文字回复的错误也被当成了结尾，所以也搜不到。现在只有错误之后再没有任何记录时，它才是卡片的结尾（`TurnEnd::ApiError`），这一种不搜。被重试过的错误，后面不管跟的是回复、thinking 还是调用，都是卡内的 `API error` 步骤，按 `tool_result` 搜（要 Tools 范围），卡片在那里标命中。冻结副本里 5 个 `ERROR_MESSAGE` 全都被重试过，现在都能搜到；以错误结尾的卡片一张也没有，S1 只剩 fixture 里 `quota exceeded` 那种形态。这 3 份日志的卡片从红灯「API error」变成绿灯，多出一步 `1 error`。用 Tools 范围搜错误文字时，每份日志多 1 个命中。
+- **S1 的口径**（决定 20）：原来写的是「卡片以 API 错误结尾时，那段错误文字不搜」。实际执行时，被重试过、后面只跟一段纯文字回复的错误也被当成了结尾，所以也搜不到。现在只有本卡里错误之后再没有记录时（用户随后直接发了新提示也算，如 fixture 的 `quota exceeded`），它才是卡片的结尾（`TurnEnd::ApiError`），这一种不搜。被重试过的错误，后面不管跟的是回复、thinking 还是调用，都是卡内的 `API error` 步骤，按 `tool_result` 搜（要 Tools 范围），卡片在那里标命中。冻结副本里 5 个 `ERROR_MESSAGE` 全都被重试过，现在都能搜到；以错误结尾的卡片一张也没有，S1 只剩 fixture 里 `quota exceeded` 那种形态。这 3 份日志的卡片从红灯「API error」变成绿灯，多出一步 `1 error`。用 Tools 范围搜错误文字时，每份日志多 1 个命中。
 - **fixture**：`gen_fixtures.py` 新增对话 `aid(0x39)`（`c_retry`）。它照 `0f6c4843` 的三行写：`USER_INPUT` 是 `Reply with exactly: pong`，接着是 `ERROR_MESSAGE` `API error (attempt 1): request failed: EOF`，最后是只有 `content = "pong"` 的 `PLANNER_RESPONSE`。重新生成后只有 `agy_conv/` 变了。因为多了一份日志，两处计数由 6 改成 7：`agy_conversation.rs` 的整读次数，app `search.rs` 的日志数。
 - **测试（先红后绿）**：
   - 红（`$R/red.txt`、`$R/red-search.txt`）：
@@ -227,3 +227,19 @@ Claude-only（agy 根和 Codex 根都不存在）：
   - 两者都是一次只跑一个。
 - **交给协调者**：S1 + S4 合成 known-issues 那一条时，S1 的范围要按上面缩小：只剩「卡片停在一个没被重试的 API 错误上」这一种，冻结副本里没有。
 - **清理**：克隆、空 Claude 目录、导览索引与账本、`compare.sh` 两遍的输出目录（只留 export 日志）、和本次无关的 4 张导览截图与 state 文件都删了。留下的是测试输出、日志、两张截图和估算脚本，共 1.2 MB，都在 `$R/`。没有我启动的 app 进程。
+
+## 返工 r3（只改测试：命中真的画出来了）
+
+证据在 `tmp/2026-11-25-agy-integration/agy-p2-search/r3/`。来源是 `agy-p2-review/review-search-r2.md` 摘要的最后一条。
+
+- **改了什么**：app `search.rs` 的 `an_agy_conversation_s_cards_have_a_place_for_every_hit_its_row_counts` 原来只数 `view.hits`。现在它比对的每个日志、每组查询，都经 `agy_places` 走一遍新的 `assert_drawn`。做法是把每张卡片都展开（跳到命中时本来就会展开所在的卡），对每个命中位置用 `row_of` 找到它落在哪一行，再看那一行上确实带标记：
+  - 落在提示上：`prompt.hits` 非空；
+  - 落在步骤上：调用按 `tool_part` 看停的那一个输入字段，或者输出（`input.len()`）；进度文字和 thinking 看正文；
+  - 落在回复上：`Tail::Reply` 的 `text.hits` 非空；
+  - 落到别的行（比如回复位置落到了错误框），就算失败。
+- **只改了测试，行为没动**。`cargo test -p agent-session-manager agy`：43 过，0 败（`green-final.txt`）。
+- **变异核对**：每次只改一处，只跑这一个测试，跑完原样改回。最后确认 `git diff` 里的代码改动只剩 `search.rs`。
+  - M1：撤掉 r2 的修复，判断以错误结尾挪回摘回复之后。新断言抓到了：`a1000039` 的 `pong`，位置 `Reply` 落到 `Tail(0)`，那里没有标记（`m1-undo-r2-fix.txt`）。同一变异下临时关掉新断言，测试照样通过（`m1-without-new-assertion.txt`），说明只数位置确实抓不到这个缺陷。
+  - M2：让 `tail` 丢掉回复，`(_, Some(reply))` 改成 `Tail::Empty`。抓到了：rich 日志的 `parser`，`Reply` 落到 `Tail(1)`，那里没有标记（`m2-tail-drops-reply.txt`）。
+  - M3：让调用的输入行丢掉标记，`input_line` 的 `hits` 清空。抓到了：`cargo` 加 `tool_use:run_command`，位置 `Step(3)` 的第 1 个字段没有标记（`m3-input-loses-marks.txt`）。
+- **措辞更正**（审阅的 nit）：r2 一节说 S1 是「错误之后再没有任何记录」，不准确，应为「本卡里错误之后再没有记录」，用户随后直接发新提示也算（fixture 的 `quota exceeded`）。上面已改。交给协调者：`kb/docs/agy-session-data-format.md` §6.4 也写着「错误之后再没有记录」，应改成「本卡里错误之后再没有记录」。这次只许提交两个文件，所以那里没改。
