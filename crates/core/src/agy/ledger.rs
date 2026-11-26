@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use super::transcript::MAX_COUNT;
 use crate::model::{AgyCall, AgySession, AgySource, HourlyUsage, LedgerSession, SessionId, SessionUsage, Tokens, UNKNOWN_PROJECT};
 
 pub const AGY_LEDGER_VERSION: i32 = 2;
@@ -369,13 +370,22 @@ impl AgyLedger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The responses of `conversations`, each conversation's by step.
+    /// The responses of `conversations`, each conversation's by step, as a read of the log would
+    /// count them now: a count past `transcript::MAX_COUNT` (an index of version 27 recorded them as
+    /// read) is 0, the field missing. A response with every count past it stays a call: the ledger
+    /// counts it, and an index with fewer calls than the ledger would be given them every scan.
     pub fn calls(&self, conversations: &[String]) -> Result<Vec<AgyCall>> {
         let mut stmt = self.conn.prepare_cached(&format!("SELECT {CALL_COLUMNS} FROM responses WHERE conversation_id = ?1 ORDER BY step_index"))?;
         let mut out = Vec::new();
         for conversation in conversations {
             for call in stmt.query_map([conversation], |r| call_at(r, 0))? {
-                out.push(call?);
+                let mut call = call?;
+                for n in [&mut call.input, &mut call.cache_read, &mut call.output] {
+                    if *n > MAX_COUNT {
+                        *n = 0;
+                    }
+                }
+                out.push(call);
             }
         }
         Ok(out)

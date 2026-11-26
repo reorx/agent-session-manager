@@ -14,9 +14,10 @@ tags:
 
 - **结果**：agy 用量进了索引和持久库：持久库 v1→v2 在事务里迁移（不删表），`agy/usage.rs` 与 P2 的消息索引同一遍读日志，索引新增 `agy_calls` / `agy_original_marks`，用量列只由 `Db::refresh_agy_usage` 写；归属按决定 25；收藏原件改为增量读（R2）；补回、写入顺序、遇锁、损坏照 Codex。
 - **返工 r1**（第七节）：I1 token 数超过 `1 << 40` 当作没有这个字段（`Line::parse`），超大值不再卡住所有来源的扫描；I2 agy 根不在、但持久库在时也从持久库补回；I6 agy 已没有的会话先按持久库 `owners` 归属；I3 搬了审阅的 3 条探针，另补了钉住 M13、M4 的两条；I5 文档补一句。`SCHEMA_VERSION` 27 → 28，因为解析结果变了。
+- **返工 r2**（第八节）：I11 从持久库补回时也按 `1 << 40` 过滤；I8 搬了审阅探针（索引整库新建后只靠持久库 `owners`）；I9 补了 M2 那条路径的测试；I7 照决定 30 写进文档，行为不变；I10 写进文档。`SCHEMA_VERSION` 不再提升，理由见第八节。
 - **提交**：本总结所在的提交（`git log -1 -- kb/sessions/2026-11-26-agy-p3-ingest.md`）。
-- **测试**：`tests/agy_usage.rs` 23 个行为测试，6 个单元测试。r1 的修复都先红后绿；审阅的存活变异 M1、M3、M4、M11、M13 和 r1 的 4 个回退变异都被抓到，M2、M8、M10 不补（理由在第七节）。`make test` 36 组 1248 个用例通过。
-- **对账**（冻结副本，r1 后）：ref r1（12fecb4）的 `--ledger --index` 8 项全部 0 差异；`agy-base/compare.sh` 两遍 0 差异；审阅的复现脚本在 release `asm` 上三次 `index` 都 exit 0，新 Claude 会话写进了索引。
+- **测试**：`tests/agy_usage.rs` 26 个行为测试，6 个单元测试。r1、r2 的修复都先红后绿；审阅的存活变异 M1、M2、M3、M4、M11、M13、Ro、Rg、Rl，以及 r1、r2 的 5 个回退变异都被抓到；M8、M10 不补（理由在第七节）。`make test` 36 组 1251 个用例通过。
+- **对账**（冻结副本，r1 后）：ref r1（12fecb4）的 `--ledger --index` 8 项全部 0 差异；`agy-base/compare.sh` 两遍 0 差异（r2 后又跑一遍，0 差异）；审阅的复现脚本在 release `asm` 上三次 `index` 都 exit 0，新 Claude 会话写进了索引。
 - **Python parity**：首轮两次没全过，差异在 Claude 数据上（正在写入、mtime 并列排序）。审阅已核实并列排序是既有问题（92e8312 同样）。r1 没改 Claude 代码，没再跑。
 - **自己的决定**（第三节、第七节）：调用只增改不删；账本存 `turn`、键不含 `source_root`；收藏取副本 ∪ 原件；写过的行重算后只发一次事件；app 暂显示 `—`。r1 新增两条：上限放在 `Line::parse`，消息和回合卡也看不到超大值；已知会话加上「用量记在它名下的」。
 - **未验证**：界面没实机看（agy-p3-app）；可选的 N2–N5 没补；耗时没量。
@@ -161,7 +162,7 @@ tags:
 | I6 | `a_subagent_agy_cleaned_up_counts_under_its_parent_after_the_ledger_lost_their_metadata`：子会话和父会话都被 agy 清理，持久库损坏后重建，连扫两次。分两支：子会话是收藏，或者只剩 `history.jsonl` 里的一条后续提示 | 收藏一支：`left: (None, (850, 600, 110, 0)) right: (Some(agy:…0052), (550, 600, 80, 0))`，子会话改归自己，还把孙会话的调用算了进来。history 一支是修后补的，回退变异 R3a 让它失败 |
 
 - I2 的断言修后从 `restored = 7` 改为 `CALLS + 1 = 15`，并加了父会话行的断言。原因：根不在时重建，索引留下的其他行（不是收藏的已删除行）也一起拿回了调用。审阅在 I2「影响」第 3 条提到，这些行的 `agy_calls` 原本是空的，修后也补回了。
-- 收藏一支没用上「先读 `owners`」：包里存了父会话，修前失败是因为父会话不再算已知。history 一支的行没有记下父会话，只能靠 `owners`。
+- 收藏一支没用上「先读 `owners`」：包里存了父会话，修前失败是因为父会话不再算已知。~~history 一支的行没有记下父会话，只能靠 `owners`。~~ r2 更正：这个测试接着用同一份索引，索引自己存的 `usage_owner` 就够保住归属，所以变异 Ro、Rg、Rl 都没被抓到。只有索引整个新建（版本号不符、新的 `ASM_DB`）时才非靠持久库 `owners` 不可，这由 r2 搬进来的审阅探针钉住（第八节）。
 
 ### I3：探针搬进仓库，加变异
 
@@ -189,7 +190,7 @@ tags:
 | M10 flush 时发现持久库坏了、重建后不对账 | 存活，不补 |
 
 不补的理由：
-- **M2**：旧 owner 只在两种情况下变成别人。一是链上更高处出现了父会话，这时旧 owner 自己也改了归属，已经在重算的集合里。二是旧 owner 的行没了，也就没有行要重算。要测到它，得让 agy 给一个会话换父会话，agy 不会这样做。
+- **M2**：旧 owner 只在两种情况下变成别人。一是链上更高处出现了父会话，这时旧 owner 自己也改了归属，已经在重算的集合里。二是旧 owner 的行没了，也就没有行要重算。要测到它，得让 agy 给一个会话换父会话，agy 不会这样做。（r2 更正：r1 新增了第三种。agy 已没有的会话先用持久库的 owner，持久库和索引的 owner 不同时，旧 owner 自己不变也要重算。r2 补了测试，见第八节。）
 - **M8**：agy 行只在 agy、持久库元数据、`history.jsonl` 都没有它时才会被删，也就是持久库损坏后的已知问题（第五节第 2 条）。在这条路径上钉住现在的行为，等于把那个问题的现状固定下来。
 - **M10**：要在同一次扫描的 prepare 和 flush 之间损坏持久库，而这时扫描自己的连接还开着它。SQLite 这时从缓存和 WAL 读，发不发现损坏不确定，写出来的测试不可靠。打开时就发现损坏的情况由 test 10 钉住。
 - M5、M6、M9、M15：审阅判断不必补，我同意，没跑。
@@ -246,6 +247,84 @@ tags:
 - `make-test.log`。
 
 索引、持久库、fixture 的副本，以及 `compare-*` 的命令输出目录，都按字面路径删掉了。
+
+## 八、返工 r2
+
+复核 r1 可签收（`agy-p3-review/review-ingest.md`「复核 r1」），r2 做它的建议 I7–I11。任务：`tasks/agy-p3-ingest-r2.md`；口径：brief 决定 30。证据在 `$E/r2/`。
+
+### 改了什么
+
+| 位置 | 内容 |
+|---|---|
+| `agy/ledger.rs` | I11：`AgyLedger::calls`（只用于补回）把超过 `MAX_COUNT` 的计数记为 0，和现在读日志的结果相同 |
+| `agy/transcript.rs` | `MAX_COUNT` 改为 `pub(crate)`，供上面使用 |
+| `tests/agy_usage.rs` | 新增 3 个行为测试；第一个测试加了 step 8 的断言（I7） |
+| `kb/docs/agy-session-data-format.md` | §7.1 写明 I7 的口径；§7.2 加 I10 一句，补回一段加 I11 |
+| 本总结 | 第七节两处更正（I8 的说法、M2 的理由） |
+
+### 逐条
+
+- **I7**：行为不改，只把决定 30 的口径写进 §7.1：三个 token 字段都没有的 `PLANNER_RESPONSE`（包括三个都超过上限的）不算调用、不入账，只计入 `CallCounts.without_usage`。钉住它的测试已经有：
+  - `agy::usage` 的两个单元测试：`a_response_without_usage_or_a_step_is_no_call_and_is_counted`、`a_count_past_two_to_the_forty_is_the_field_missing`。
+  - 第一个行为测试列出了 u_main 的全部调用，其中没有 step 8，账本也是 `CALLS` 条。
+  - 这次又加了一句显式断言：step 8 不在 `agy_calls`，也不在账本的 `responses`。
+- **I8**：审阅探针搬进来，改名为 `a_subagent_only_history_names_keeps_its_owner_after_a_damaged_ledger_and_a_new_index`。
+  - 步骤：子会话、父会话被 agy 清理 → 持久库损坏后重建 → 把索引版本号改小，让它整库新建 → 连扫两次。
+  - 新索引里子会话那行的 `parent_id` 是空的，归属只能靠持久库的 `owners`。
+  - 这个测试在修改前的代码上就通过，抓的是变异：Ro、Rg、Rl 都被它抓到（见下表）。
+  - 第七节「history 一支只能靠 owners」的说法已更正。
+- **I9**：补了测试 `the_owner_the_index_had_sums_again_when_a_cleaned_up_conversation_counts_under_the_ledger_s`。
+  - 做法：把持久库里孙会话的 owner 改成 u_main，再让 agy 清理孙会话。改 owner 是用来代替「放回了旧账本」或「另一个索引的账本」。
+  - 结果：孙会话改归 u_main。父会话自己什么都没变，也照样重算，合计里去掉了孙会话的 `(300, 0, 30)`。
+  - M2 被它抓到。
+  - 测试只断言索引的行和账本的 `owners`，不看账本的 `usage_hourly`。原因：直接改 `owners` 绕过了持久库自己的重算，父会话的小时行还停在改之前。真的放回一份旧账本时，它的小时行和 `owners` 是一致的。
+- **I10**：§7.2「已知会话」后加了一句：持久库 `owners` 不带根，一份持久库见过两个根时，另一个根的会话也算已知，这个根的子会话可能归到它名下；ref 只认本根会建行的会话，单根时两边相同。
+- **I11**：补回时按上限过滤。测试 `a_count_past_two_to_the_forty_the_ledger_kept_is_none_when_it_gives_the_call_back` 先红后绿：
+  - 做法：u_main 被 agy 清理后，把持久库里 step 11 的 input 改成 `2^50`，step 9 的三个计数都改成 `2^50`（模拟 27 版照原值记下的），然后 `rebuild`。
+  - 修前失败的一行：`left: (6, [(9, Some(2), None, 1125899906842624, 1125899906842624, 1125899906842624), (11, Some(3), Some("gemini-3.8-flash-low"), 1125899906842624, 0, 40)])`，超大值原样回到了索引。
+  - 修后：step 11 记为 `(0, 0, 40)`，step 9 记为 `(0, 0, 0)`，行合计 `(1550, 5200, 290)`。再扫一次，`restored` 和 `refreshed` 都是 0。
+  - 自己的决定：三个计数都超过上限的响应补回后仍是一次调用，记为 `(0, 0, 0)`，没有按 I7 丢掉。持久库算它是一次响应；索引要是少这一条，每次扫描都会发现索引比持久库少、再补一遍（一直重算、一直发事件）。持久库里的原值不改（见「交给协调者」）。
+
+### 变异
+
+在主工作区跑（`$E/r2/mutants.py`，写回原文，跑完逐字节核对文件和原来相同，日志 `$E/r2/mutants.log`）：
+
+| 变异 | 结果 |
+|---|---|
+| Ro `ledger_plan` 不读 `owners` | 被 I8、I9 的测试抓到 |
+| Rg 已没有的会话不看持久库的 owner | 被 I8、I9 的测试抓到 |
+| Rl 已知会话不含持久库的 owners | 被 I8 的测试抓到 |
+| M2 换 owner 时旧 owner 不重算 | 被 I9 的测试抓到 |
+| R4 补回不按上限过滤（I11 回退） | 被 I11 的测试抓到 |
+
+审阅列出、仍然存活的 Rh、Ri、Rj、Rm，都只在持久库和索引的 owner 不一致、而且两者的组合恰好有区别时才可达，r2 没有为它们补测试。M8、M10 的理由不变（第七节）。
+
+### `SCHEMA_VERSION`：不提升（仍是 28）
+
+- 补回的结果只在一种数据上变：27 版开发版照原值写进持久库的、超过 `2^40` 的计数，而且对应的日志后来没了。28 版在 `Line::parse` 就去掉了这种值，自己写不出来。
+- 冻结副本里没有这种数据，现实里没见过。28 版是今天（35b9fa3）才有的开发版。
+- 一份 28 版索引要带着这种值，得先从这样的持久库补回过一次。下一次 `SCHEMA_VERSION` 提升时（agy-p3-price 改价格就要提升，见文末接口）会整库重建，补回经过上限，这种值就消失了。
+- 为一种实际上不存在的数据，让所有开发中的索引再整库重建一次，不划算。
+
+### 验证
+
+- 覆盖改动的测试（`$E/r2/covering-tests.log`）全部通过：`agy_usage` 26 个、`agy_favorites` 16 个、`agy_sessions` 29 个、`agy_conversation` 16 个、`agy_search` 13 个、lib agy 28 个。
+- `agy-base/compare.sh` 一遍（`$E/r2/compare-105226.log`）：a、b 两轮各 378 个文件，0 差异，退出码 0。release `asm` 是 r2 的代码。
+- `make test`：在最终代码上跑一次，退出码 0。36 组全部 ok，共 1251 个用例，比 r1 多的 3 个就是 r2 新增的测试（`$E/r2/make-test.log`）。
+
+### 交给协调者（r2）
+
+- 持久库自己不过滤：27 版写进去的超大值仍留在 `responses` 和 `usage_hourly` 里，Usage 视图读持久库（agy-p3-app）时会照原值显示。只有开发版的数据才会这样，没有处理。要清的话，在持久库加一次迁移。
+
+### 临时文件（r2）
+
+`$E/r2/` 只留文字：
+- `mutants.py`、`mutants.log`；
+- `red.log`、`green.log`、`covering-tests.log`；
+- `compare-105226.log`；
+- `make-test.log`。
+
+`compare-105226/` 的命令输出目录（含索引副本）已按字面路径删掉。
 
 ## 给 agy-p3-price / cache / app 的接口
 

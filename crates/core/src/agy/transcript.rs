@@ -82,8 +82,9 @@ where
 
 /// The largest token count read; a larger one is the field missing. No response comes near it, and
 /// the sums of millions of counts this large still fit SQLite's integers (`sum()` fails on an
-/// overflow, which would fail every scan after): Codex's `MAX_COUNT`.
-const MAX_COUNT: u64 = 1 << 40;
+/// overflow, which would fail every scan after): Codex's `MAX_COUNT`. The ledger's calls given
+/// back to the index go through it too (`AgyLedger::calls`).
+pub(crate) const MAX_COUNT: u64 = 1 << 40;
 
 #[derive(Deserialize)]
 struct Raw<'a> {

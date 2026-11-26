@@ -191,7 +191,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 ### 7.1 一次调用
 
 - 一条带用量的 `PLANNER_RESPONSE` 是一次调用（`agy/usage.rs`，`model::AgyCall`）：`input_tokens` 是没读缓存的输入，`cache_read_tokens` 是缓存读，`output_tokens` 是输出；agy 不报缓存写，恒为 0。总输入 = 两种输入之和（冻结副本 423 对相邻调用里 280 对满足「下一次的缓存读 = 上一次的总输入」，见 `../sessions/2026-11-26-agy-p3-ref.md` §二）。
-- 三个字段都没有的响应不是调用；没有 `step_index` 的也不是（没有键，没法去重）。两种各自计数，记在读取位置的 `carry.calls` 里。缺一个字段按 0。
+- 三个 token 字段都没有的 `PLANNER_RESPONSE`（包括三个都超过下面的上限的）不是调用：不进 `agy_calls`、持久库和任何合计，只计入 `CallCounts.without_usage`，照 Codex「只按用量记录入账」（决定 30，ref 同一口径）。没有 `step_index` 的也不是调用（没有键，没法去重），计入 `unkeyed`。两种计数都记在读取位置的 `carry.calls` 里。有字段、缺一个字段的按 0。测试：`agy::usage` 的单元测试，以及 `tests/agy_usage.rs` 第一个测试里 u_main 的 step 8。
 - token 数的上限照 Codex（`codex/usage.rs::count`）：超过 `1 << 40` 的当作没有这个字段（不截到上限），在 `agy/transcript.rs::Line::parse` 读入时就去掉，所以 `messages` 的 token 列和回合卡也看不到它；三个都超过的响应不是调用。没有上限时，一条接近 i64 上限的数会让持久库小时表的 `sum()` 溢出，之后每次扫描都失败，连 Claude、Codex 的新会话也写不进索引（agy-p3-review I1）。
 - `model` 为 null 或没有这个键：token 照记，模型未知（表里存 NULL，账本的小时表和分组存 `''`）。
 - `turn` 是这次调用之前日志里 `USER_INPUT` 的条数，第一条输入之前为空（与参考脚本相同）。
@@ -207,9 +207,9 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
   - 行被写过（`upsert_session` 会覆盖 context 列）就重算一次，事件在重算后只发一次。
 - 归属（决定 25，照 Codex）：从行的父会话往上走，下一个是已知会话而且还没走过才继续，停下的那个就是 owner，写进 `sessions.usage_owner`（自己时为空）。
   - 父会话：agy 还有的会话用行的 `parent_id`（状态库的列、`conversation_parents`、`raw_summary` 17.5；收藏行是包里的）。agy 已经没有的会话（已删除的行、原件被清理的收藏）先用持久库 `owners` 记下的 owner，没有再用索引里存的 owner，都没有（或是自己）才用行记的 `parent_id`（持久库的元数据、收藏包）。所以持久库损坏、会话元数据丢了之后，它们仍归原来的 owner，不会被下一次扫描改归自己、再用 `Record::Read` 覆盖 `owners`（agy-p3-review I6）。
-  - 已知会话：索引里有行，agy 持久库这个根下有它，或者持久库的 `owners`、索引的 `usage_owner` 把用量记在它名下。
+  - 已知会话：索引里有行，agy 持久库这个根下有它，或者持久库的 `owners`、索引的 `usage_owner` 把用量记在它名下。持久库的 `owners` 不带根，所以一份持久库见过两个根时（换过 `ASM_AGY_DIR`、测试根没换 `ASM_DB`），另一个根的会话也算已知，这个根的子会话可能归到它名下。ref 只认这个根下会建行的会话，单根时两边相同（agy-p3-review I10）。
   - 父会话不认识的是孤儿，算自己；之后 agy 有了这个父会话，下次扫描就改归它（`AgyUsageScan::regrouped`）。两个会话互指时互为 owner，每次调用在账本里仍只算一次；表里两行各显示自己加对方的。
-- 恢复：一行的调用比 agy 持久库少（agy 清理了会话、索引重建、另一个索引读得更多），扫描前就从持久库取出这行的全部调用，写事务里先写它们、再写这次日志读到的（日志为准），报告 `restored`。读了 agy 根的扫描这样做；没读到根（agy 被卸载，只剩收藏）时，持久库已经存在也这样做（agy-p3-review I2），没有就不新建。
+- 恢复：一行的调用比 agy 持久库少（agy 清理了会话、索引重建、另一个索引读得更多），扫描前就从持久库取出这行的全部调用，写事务里先写它们、再写这次日志读到的（日志为准），报告 `restored`。读了 agy 根的扫描这样做；没读到根（agy 被卸载，只剩收藏）时，持久库已经存在也这样做（agy-p3-review I2），没有就不新建。补回的 token 也按上限过滤（`AgyLedger::calls`）：27 版开发版照原值记进持久库的超大数，日志没了以后补回时记为 0，和现在读日志的结果相同。三个都超过的响应仍是一次调用，因为持久库算它，索引的调用数要和持久库一样，不然每次扫描都会再补一次（agy-p3-review I11）。持久库里的原值不改。
 - 索引重建（版本不符、`clear_index`）前先把 `agy_calls` 抢救进持久库（`salvage_agy_usage`，同 Codex）。
 
 ### 7.3 持久库的用量（版本 2）

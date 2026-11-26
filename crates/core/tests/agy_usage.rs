@@ -248,6 +248,8 @@ fn a_conversation_s_usage_is_its_calls_with_uncached_input_and_cache_reads_apart
     let at = |hms: &str| chrono::DateTime::parse_from_rfc3339(&format!("2026-11-20T{hms}Z")).unwrap().timestamp_millis();
     assert_eq!(main_steps, [(1, at("03:41:00")), (3, at("03:59:30")), (5, at("04:10:30")), (7, at("04:20:00")), (9, at("05:00:00")), (11, at("05:31:00"))]);
     assert_eq!(ledger.len(), CALLS);
+    // step 8 has none of the token fields: no call in the index or the ledger (decision 30)
+    assert!(!ledger.contains_key(&(u_main(), 8)) && calls(&db, &u_main()).iter().all(|c| c.0 != 8));
 }
 
 /// The usage day starts at 04:00: calls at 03:41 and 03:59:30 count on the day before, those from
@@ -647,6 +649,90 @@ fn a_subagent_agy_cleaned_up_counts_under_its_parent_after_the_ledger_lost_their
             assert_eq!(sum(&usage[&agy_key(&u_parent())].hours), (5, t(1950, 120_600, 270)), "{at}");
         }
     }
+}
+
+/// The ledger's owners first: the ledger is damaged (made again: the owners come back from the
+/// index, the conversations' metadata does not), then the index is made anew (another version's,
+/// a new `ASM_DB`: no agy row, no owner of its own; `rebuild` would keep both). A subagent agy
+/// cleaned up that only `history.jsonl` names (its row names no parent) keeps its parent as owner,
+/// and its grandchild, which agy still has, keeps counting under that parent in the ledger.
+#[test]
+fn a_subagent_only_history_names_keeps_its_owner_after_a_damaged_ledger_and_a_new_index() {
+    let h = Home::new();
+    let follow_up = serde_json::json!({ "display": "go on", "timestamp": 1_795_251_800_000_i64, "workspace": "/Users/me/Code/alpha", "conversationId": u_child() });
+    std::fs::write(h.agy.root().join("history.jsonl"), format!("{follow_up}\n")).unwrap();
+    let mut db = h.open();
+    h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    h.clean_up(&u_child());
+    h.clean_up(&u_parent());
+    h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(row(&db, &u_child()).usage_owner, Some(SessionId::agy(u_parent())));
+    drop(db);
+    let path = agy_ledger_path(&h.index_path());
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}{suffix}", path.display())));
+    }
+    std::fs::write(&path, b"this is not an SQLite database, only bytes long enough to look like one").unwrap();
+    let mut db = h.open();
+    h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(owners(&h.ledger())[&u_child()], u_parent(), "the ledger made again");
+    db.set_user_version_for_test(SCHEMA_VERSION - 1);
+    drop(db);
+    let mut db = h.open();
+    assert!(db.session(&SessionId::agy(u_child())).unwrap().is_none(), "the index was made anew");
+    h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    assert_eq!(row(&db, &u_child()).agy.and_then(|a| a.parent_id), None, "nothing but the ledger's owners names the parent");
+    for scan in ["the new index's first scan", "the scan after"] {
+        let ledger = owners(&h.ledger());
+        assert_eq!((ledger[&u_child()].as_str(), ledger[&u_grand()].as_str()), (u_parent().as_str(), u_parent().as_str()), "{scan}: the ledger's owners");
+        assert_eq!(sum(&ledger_usage(&db, None)[&agy_key(&u_parent())].hours).0, 5, "{scan}: the parent's calls in the ledger");
+        assert_eq!(row(&db, &u_child()).usage_owner, Some(SessionId::agy(u_parent())), "{scan}: the child's row");
+        assert_eq!(row(&db, &u_grand()).usage_owner, Some(SessionId::agy(u_parent())), "{scan}: the grandchild's row");
+        h.fav_indexer().scan(&mut db, &mut |_| {}).unwrap();
+    }
+}
+
+/// A conversation agy cleaned up counts under the owner the ledger recorded when the index has
+/// another (an older ledger put back, another index's ledger: set here in the ledger itself). The
+/// owner the index had sums again without its calls although nothing else of it changed.
+#[test]
+fn the_owner_the_index_had_sums_again_when_a_cleaned_up_conversation_counts_under_the_ledger_s() {
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    assert_eq!(row(&db, &u_grand()).usage_owner, Some(SessionId::agy(u_parent())));
+    h.ledger().execute("UPDATE owners SET owner_id = ?1 WHERE conversation_id = ?2", [u_main(), u_grand()]).unwrap();
+    h.clean_up(&u_grand());
+    let report = h.scan(&mut db);
+    assert_eq!(report.usage.regrouped, 1, "{report:?}");
+    assert_eq!(row(&db, &u_grand()).usage_owner, Some(SessionId::agy(u_main())));
+    assert_eq!(tokens(&row(&db, &u_main())), (2020 + 300, 5200, 297 + 30, 0), "the ledger's owner counts it");
+    assert_eq!(tokens(&row(&db, &u_parent())), (1950 - 300, 120_600, 270 - 30, 0), "the index's owner no longer does");
+    assert_eq!(owners(&h.ledger())[&u_grand()], u_main());
+}
+
+/// A count past 2^40 an index of version 27 recorded in the ledger is none when the ledger gives
+/// the call back (the log is gone): the index has what a read of the log would have now; a
+/// response with every count past it stays a call, as the ledger counts it, with none of them.
+#[test]
+fn a_count_past_two_to_the_forty_the_ledger_kept_is_none_when_it_gives_the_call_back() {
+    const HUGE: i64 = 1 << 50;
+    let h = Home::new();
+    let mut db = h.open();
+    h.scan(&mut db);
+    h.clean_up(&u_main());
+    h.scan(&mut db);
+    let ledger = h.ledger();
+    ledger.execute("UPDATE responses SET input = ?1 WHERE conversation_id = ?2 AND step_index = 11", rusqlite::params![HUGE, u_main()]).unwrap();
+    ledger.execute("UPDATE responses SET input = ?1, cache_read = ?1, output = ?1 WHERE conversation_id = ?2 AND step_index = 9", rusqlite::params![HUGE, u_main()]).unwrap();
+    let report = h.indexer().rebuild(&mut db, &mut |_| {}).unwrap().agy.unwrap();
+    assert_eq!(report.usage.restored, CALLS, "{report:?}");
+    let s = |m: &str| Some(m.to_string());
+    let restored = calls(&db, &u_main());
+    assert_eq!((restored.len(), &restored[4..]), (6, &[(9, Some(2), None, 0, 0, 0), (11, Some(3), s(FLASH), 0, 0, 40)][..]));
+    assert_eq!(tokens(&row(&db, &u_main())), (2020 - 70 - 400, 5200, 297 - 7, 0));
+    let again = h.scan(&mut db);
+    assert_eq!((again.usage.restored, again.usage.refreshed), (0, 0), "{again:?}");
 }
 
 /// A version 1 agy ledger (P1, P2) gets the usage tables in place: its conversations stay (a
