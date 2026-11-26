@@ -5581,6 +5581,23 @@ fn agy_usage_shows_in_the_table_and_the_usage_view_priced_and_unpriced(cx: &mut 
     let mut neon = [agy_key(&aid(0x61)), agy_key(&aid(0x66))];
     neon.sort();
     assert_eq!(h.app.read_with(cx, listed), neon, "the rows whose main model is Neon");
+
+    // D3 (agy-p3-app r1): the Active set under a Model filter compares agy's calls by base name,
+    // so Neon-high, -low and -medium are Neon and agy's `claude-opus-5-5-high` is Opus 5.5
+    let (first, last) = agy_pricing_days();
+    h.app.read_with(cx, |app, _| {
+        use crate::model::{ActiveRange, Source};
+        use agent_session_core::model::Provider;
+        let range = ActiveRange { first, last };
+        let ids = |model: &str| {
+            let mut ids: Vec<String> = app.active_ids_in(range, Some(model), Some(Provider::Agy), Source::Agy).iter().map(|id| id.to_string()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids("gemini-4-neon"), neon, "0x61 ran Neon-high and -low, 0x66 Neon-medium");
+        assert_eq!(ids("claude-opus-5-5"), [agy_key(&aid(0x62))]);
+        assert!(ids("gemini-4-neon-high").is_empty(), "a name as agy wrote it is no base name");
+    });
 }
 
 /// U2 / U4 on core's `agy_usage` (0x51 calls across 04:00 UTC; 0x52 the parent of 0x53, whose

@@ -1842,6 +1842,25 @@ pub mod tests {
     /// The usage columns of an agy row are dashes until P3 reads its usage; its counts are the
     /// prompts core counted, its other columns as for Codex: tools and messages not read.
     #[test]
+    fn an_agy_row_s_main_model_of_a_tied_cost_is_the_one_with_more_calls() {
+        // M2 (agy-p3-app r1): two base names of the same known cost, whichever comes first; a base
+        // name's effort levels count together
+        let usage = |model: &str, responses: u64, usd: f64| ModelUsage { model: model.into(), responses, cost_usd: Some(usd), ..Default::default() };
+        let main = |groups: Vec<ModelUsage>| {
+            let mut s = agy_summary("a1000002-a999-4000-8000-000000000002", Some("/Users/me/Code/alpha"), 10_000);
+            s.model_usage = groups;
+            builtin_row(&s).primary_model.map(|m| m.to_string())
+        };
+        let (carbon, argon) = (usage("gemini-4-carbon-medium", 2, 0.08), usage("gemini-4-argon-high", 1, 0.08));
+        assert_eq!(main(vec![carbon.clone(), argon.clone()]).as_deref(), Some("gemini-4-carbon"));
+        assert_eq!(main(vec![argon, carbon]).as_deref(), Some("gemini-4-carbon"));
+        let one_carbon = usage("gemini-4-carbon-medium", 1, 0.08);
+        let argon_levels = [usage("gemini-4-argon-high", 1, 0.04), usage("gemini-4-argon-low", 1, 0.04)];
+        assert_eq!(main(vec![argon_levels[0].clone(), one_carbon.clone(), argon_levels[1].clone()]).as_deref(), Some("gemini-4-argon"));
+        assert_eq!(main(vec![one_carbon, argon_levels[0].clone(), argon_levels[1].clone()]).as_deref(), Some("gemini-4-argon"));
+    }
+
+    #[test]
     fn an_agy_row_shows_its_usage_and_its_own_metadata() {
         let mut s = agy_summary("a1000001-a999-4000-8000-000000000001", Some("/Users/me/Code/alpha"), 10_000);
         s.user_msg_count = 3;

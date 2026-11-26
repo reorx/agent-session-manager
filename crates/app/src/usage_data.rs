@@ -28,6 +28,20 @@ pub struct UsageTotals {
     pub agy: Totals,
 }
 
+/// What the shares of a range's cost are of (decision 32, agy-p3-app r1), the same rule for the
+/// three sources.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shares {
+    /// every call priced: of the whole cost
+    #[default]
+    Whole,
+    /// some calls have no price at all and none has a part of one: of the priced subtotal, an
+    /// item without a priced call has none
+    Priced,
+    /// a call priced in part (Codex's without its input split): none is known
+    Unknown,
+}
+
 /// What a source's calls of `Totals` cover: those priced complete, the rest unknown.
 fn totals_coverage(t: &Totals) -> CostCoverage {
     let complete = t.responses.saturating_sub(t.unpriced_responses);
@@ -98,8 +112,17 @@ impl UsageTotals {
         }
     }
 
-    pub fn cost_shares_known(self) -> bool {
-        !self.estimated() || self.coverage().complete_usd().is_some()
+    /// What its cost's shares are of: a call priced in part leaves none known, calls without any
+    /// price leave the priced subtotal.
+    pub fn shares(self) -> Shares {
+        let coverage = self.coverage();
+        if coverage.partial > 0 {
+            Shares::Unknown
+        } else if coverage.unknown > 0 {
+            Shares::Priced
+        } else {
+            Shares::Whole
+        }
     }
 }
 
@@ -135,11 +158,21 @@ pub fn cache_bucket_tokens(known: u64, unsplit: u64) -> String {
     if decimal == 0 { format!("≥{whole}{suffix}") } else { format!("≥{whole}.{decimal}{suffix}") }
 }
 
+/// `call` for one, else `calls`.
+pub fn calls_word(n: u64) -> &'static str {
+    if n == 1 { "call" } else { "calls" }
+}
+
+/// `1 call`, `1,200 calls`.
+pub fn count_calls(n: u64) -> String {
+    format!("{} {}", thousands(n), calls_word(n))
+}
+
 pub fn codex_tokens_line(responses: u64, input: u64, output: u64, cache_read: u64, unsplit: u64) -> String {
     let read = cache_bucket_tokens(cache_read, unsplit);
-    let mut line = format!("{responses} calls · In {} · Cache read {read} · Out {}", fmt_tokens(input), fmt_tokens(output));
+    let mut line = format!("{responses} {} · In {} · Cache read {read} · Out {}", calls_word(responses), fmt_tokens(input), fmt_tokens(output));
     if unsplit > 0 {
-        line.push_str(&format!(" · {} calls missing input split", thousands(unsplit)));
+        line.push_str(&format!(" · {} missing input split", count_calls(unsplit)));
     }
     line
 }
@@ -150,10 +183,10 @@ pub fn coverage_note(coverage: CostCoverage) -> String {
         notes.push("estimated subtotal".into());
     }
     if coverage.partial > 0 {
-        notes.push(format!("{} calls partly priced", thousands(coverage.partial)));
+        notes.push(format!("{} partly priced", count_calls(coverage.partial)));
     }
     if coverage.unknown > 0 {
-        notes.push(format!("{} calls unpriced", thousands(coverage.unknown)));
+        notes.push(format!("{} unpriced", count_calls(coverage.unknown)));
     }
     notes.join(" · ")
 }
@@ -462,5 +495,25 @@ impl UsageScope<'_> {
         let mut models: Vec<_> = models.into_iter().map(|((source, model), count)| ModelEntry::new(source, &model, count as usize)).collect();
         ModelEntry::sort(&mut models);
         (projects.into_values().collect(), models, kinds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    /// Decision 33 (agy-p3-app r1): one call is `1 call`, in the notes of Codex's and agy's
+    /// estimates and in their token lines.
+    #[test]
+    fn one_call_is_one_call() {
+        let note = |partial, unknown| coverage_note(CostCoverage { estimated_usd: Some(1.0), complete: 1, partial, unknown });
+        assert_eq!(note(1, 1), "estimated subtotal · 1 call partly priced · 1 call unpriced");
+        assert_eq!(note(2, 1_200), "estimated subtotal · 2 calls partly priced · 1,200 calls unpriced");
+        assert_eq!(coverage_note(CostCoverage { unknown: 1, ..Default::default() }), "1 call unpriced");
+        assert_eq!(codex_tokens_line(1, 110_000, 1_000, 100_000, 0), "1 call · In 110k · Cache read 100k · Out 1k");
+        assert_eq!(codex_tokens_line(74, 22_900_000, 200_000, 22_400_000, 1), "74 calls · In 22.9M · Cache read ≥22.4M · Out 200k · 1 call missing input split");
+        assert_eq!(codex_tokens_line(3, 1_000, 10, 0, 2).rsplit(" · ").next(), Some("2 calls missing input split"));
     }
 }

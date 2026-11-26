@@ -34,7 +34,7 @@ use crate::settings::ViewState;
 use crate::style::{self, FluentBuilder};
 use crate::toolbar::{segment, segmented};
 use crate::usage_chart::UsageChart;
-use crate::usage_data::{ProjectTotal, SessionTotal, SlotTotals, Summary, UsageModel, UsageScope, UsageTotals, cache_bucket_tokens, coverage_note, partial_cost};
+use crate::usage_data::{ProjectTotal, SessionTotal, Shares, SlotTotals, Summary, UsageModel, UsageScope, UsageTotals, cache_bucket_tokens, count_calls, coverage_note, partial_cost};
 use crate::usage_drawer::{CONTENT_MIN_W, DRAWER_MAX_W, DRAWER_MIN_W};
 
 /// The key context of the view: `escape` leaves a day clicked on the chart there.
@@ -375,6 +375,8 @@ pub struct UsageSnapshot {
     pub sessions: Vec<SessionLine>,
     /// The raw totals of the range (tests compare them with the cards).
     pub totals: UsageTotals,
+    /// What the shares are of (decision 32).
+    pub shares: Shares,
 }
 
 /// `UsageFilter` from the filters the session table shares: project, CLI / SDK / BG, model.
@@ -508,6 +510,12 @@ pub fn fmt_day_in(day: NaiveDate, year: i32) -> String {
 }
 
 impl UsageSnapshot {
+    /// What the panels with a Share column say of it: only that it leaves out the calls without
+    /// a price, when some have none.
+    pub fn shares_note(&self) -> &'static str {
+        if self.shares == Shares::Priced { "shares of priced calls" } else { "" }
+    }
+
     /// Everything the view shows for `q`, at `now_ms` on the usage day `today` in `tz`.
     /// `available`: `None` until the store said whether this run has a ledger.
     #[cfg(test)]
@@ -556,6 +564,7 @@ impl UsageSnapshot {
             projects: projects(&summary.by_project, t, q.filter.project.as_deref()),
             sessions: summary.by_session.iter().take(TOP_SESSIONS).map(session_line).collect(),
             totals: t,
+            shares: t.shares(),
         }
     }
 }
@@ -580,11 +589,19 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>) -> Vec<C
     let gap = coverage.partial + coverage.unknown;
     // Codex or agy in it: its cost is an estimate with a coverage
     let has_codex = t.estimated();
+    // decision 32: a call priced in part, now or before, leaves the change unknown; calls without
+    // any price leave the change of the priced subtotals
+    let shares = t.shares();
     let mut cost_sub = match earlier {
-        Some((label, before)) if (has_codex || before.estimated())
-            && (gap > 0 || before.coverage().complete_usd().is_none()) =>
-        {
+        Some((label, before)) if shares == Shares::Unknown || before.shares() == Shares::Unknown => {
             vec![(format!("{label} {}", range_cost(*before)).into(), Tone::Plain)]
+        }
+        Some((label, before)) if shares == Shares::Priced || before.shares() == Shares::Priced => {
+            let mut sub = vec![(format!("{label} {}", range_cost(*before)).into(), Tone::Plain)];
+            if let Some((delta, tone)) = fmt_delta(t.known_cost(), before.known_cost()) {
+                sub.extend([(" · ".into(), Tone::Plain), (delta.into(), tone), (" on priced calls".into(), Tone::Plain)]);
+            }
+            sub
         }
         _ => compare(t.known_cost(), &|b| b.known_cost(), &fmt_money),
     };
@@ -592,7 +609,7 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>) -> Vec<C
         let text = if has_codex {
             coverage_note(coverage)
         } else {
-            format!("{} calls unpriced", thousands(gap))
+            format!("{} unpriced", count_calls(gap))
         };
         cost_sub.push((format!(" · {text}").into(), Tone::Warn));
     } else if has_codex {
@@ -605,12 +622,14 @@ fn cards(summary: &Summary, comparison: Option<&(String, UsageTotals)>) -> Vec<C
             fmt_tokens(t.cache_write()),
             fmt_tokens(t.uncached())
         ),
-        None if t.codex.unsplit > 0 => format!("{} calls missing input split", thousands(t.codex.unsplit)),
+        None if t.codex.unsplit > 0 => format!("{} missing input split", count_calls(t.codex.unsplit)),
         None => String::new(),
     };
-    let per_call = if t.responses > 0 && (gap == 0 || !has_codex) {
-        format!("{} per call", fmt_money(t.known_cost() / t.responses as f64))
-    } else { String::new() };
+    let per_call = match shares {
+        Shares::Whole if t.responses > 0 => format!("{} per call", fmt_money(t.known_cost() / t.responses as f64)),
+        Shares::Priced if coverage.complete > 0 => format!("{} per priced call", fmt_money(t.known_cost() / coverage.complete as f64)),
+        _ => String::new(),
+    };
     let projects = match summary.by_project.len() {
         1 => "1 project".to_string(),
         n => format!("{n} projects"),
@@ -633,7 +652,7 @@ fn parts(t: &UsageTotals) -> Vec<PartRow> {
     c.add(&t.agy.cost);
     let (d, k) = (t.codex_breakdown, t.claude.tokens);
     let total = t.known_cost();
-    let shares_known = t.cost_shares_known();
+    let shares = t.shares();
     let claude_gaps = if t.estimated() { t.claude.unpriced_responses } else { 0 };
     // an unpriced agy call hides what its input, cache reads and output cost; agy writes no cache
     let agy_gaps = t.agy.unpriced_responses;
@@ -654,7 +673,7 @@ fn parts(t: &UsageTotals) -> Vec<PartRow> {
             PartRow {
                 part, name: name.into(), tokens: tokens.into(), missing_prices,
                 cost: if missing_prices == 0 { fmt_money(usd) } else { partial_cost(usd, 0.01, fmt_money) }.into(),
-                share: if shares_known { share(usd, total) } else { "—".into() }.into(),
+                share: if shares == Shares::Unknown { "—".into() } else { share(usd, total) }.into(),
                 fraction: if total > 0.0 { (usd / total) as f32 } else { 0.0 },
             }
         })
@@ -665,13 +684,23 @@ fn share(part: f64, total: f64) -> String {
     if total > 0.0 { fmt_pct(part / total) } else { "—".into() }
 }
 
+/// An item's share of the range's cost (decision 32): none known when a call is priced in part;
+/// of the priced subtotal when some calls have no price, then none for an item with calls and
+/// not one of them priced.
+fn share_in(item: &UsageTotals, total: &UsageTotals, shares: Shares) -> String {
+    match shares {
+        Shares::Unknown => "—".into(),
+        Shares::Priced if item.responses > 0 && item.coverage().complete == 0 => "—".into(),
+        _ => share(item.known_cost(), total.known_cost()),
+    }
+}
+
 /// One row per model by cost (fast and long prompts are in their model's row), then the total.
 fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &ModelGroups) -> Vec<ModelRow> {
     if by_model.is_empty() {
         return Vec::new();
     }
-    let cost = total.known_cost();
-    let shares_known = total.cost_shares_known();
+    let shares = total.shares();
     let row = |slot: Option<usize>, name: String, t: &UsageTotals| ModelRow {
         slot,
         name: name.into(),
@@ -683,9 +712,7 @@ fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &
         cost: if !t.estimated() && t.responses > 0 && t.claude.unpriced_responses == t.responses {
             "—".into()
         } else { range_cost(*t).into() },
-        share: if slot.is_none() { "".into() } else if !shares_known {
-            "—".into()
-        } else { share(t.known_cost(), cost).into() },
+        share: if slot.is_none() { "".into() } else { share_in(t, total, shares).into() },
     };
     let mut rows: Vec<ModelRow> = by_model.iter().map(|(model, t)| row(groups.slot(model.0, &model.1), model.label(), t)).collect();
     rows.push(row(None, "Total".into(), total));
@@ -695,8 +722,8 @@ fn models(by_model: &[(UsageModel, UsageTotals)], total: &UsageTotals, groups: &
 /// The `TOP_PROJECTS` most expensive projects, then `N other projects` for the rest.
 fn projects(by_project: &[ProjectTotal], total: UsageTotals, picked: Option<&str>) -> Vec<ProjectRow> {
     let top = by_project.first().map_or(0.0, |p| p.totals.known_cost());
-    let shares_known = total.cost_shares_known();
-    let share_of = |cost| if shares_known { share(cost, total.known_cost()) } else { "—".into() };
+    let shares = total.shares();
+    let share_of = |item: &UsageTotals| share_in(item, &total, shares);
     let mut rows: Vec<ProjectRow> = by_project
         .iter()
         .take(TOP_PROJECTS)
@@ -707,7 +734,7 @@ fn projects(by_project: &[ProjectTotal], total: UsageTotals, picked: Option<&str
                 name: p.entry.name.clone().into(),
                 fraction: if top > 0.0 { (cost / top) as f32 } else { 0.0 },
                 cost: range_cost(p.totals).into(),
-                share: share_of(cost).into(),
+                share: share_of(&p.totals).into(),
                 sessions: thousands(p.entry.sessions as u64).into(),
                 selected: picked.is_some_and(|picked| p.entry.covers(picked)),
             }
@@ -725,7 +752,7 @@ fn projects(by_project: &[ProjectTotal], total: UsageTotals, picked: Option<&str
             name: format!("{} other projects", rest.len()).into(),
             fraction: 0.0,
             cost: range_cost(totals).into(),
-            share: share_of(totals.known_cost()).into(),
+            share: share_of(&totals).into(),
             sessions: thousands(sessions as u64).into(),
             selected: false,
         });
@@ -1237,12 +1264,12 @@ impl AppRoot {
                 .child(num_cell(r.share.clone(), cx))
         });
         panel()
-            .child(panel_head("Where the money goes", ""))
+            .child(panel_head("Where the money goes", snap.shares_note()))
             .when(!has_gaps && !snap.parts.is_empty() && snap.totals.known_cost() > 0.0, |el| el.child(bar))
             .child(head)
             .children(rows)
             .when(has_gaps, |el| el.child(div().pt(px(6.)).text_size(px(11.)).text_color(style::warn())
-                .child("* Estimated subtotal. — Amount unavailable or share incomplete.")))
+                .child(parts_footnote(snap.shares))))
             .when(snap.parts.is_empty() || snap.totals.responses == 0, |el| el.child(empty_note(snap.empty)))
     }
 
@@ -1266,7 +1293,7 @@ impl AppRoot {
                 .child(num_cell(r.share.clone(), cx))
         });
         panel()
-            .child(panel_head("By model", ""))
+            .child(panel_head("By model", snap.shares_note()))
             .child(header_row_with_cost("Model", &["Calls", "In", "Hit", "Out", "Cost", "Share"], cost_width))
             .children(rows)
             .when(snap.models.is_empty(), |el| el.child(empty_note(snap.empty)))
@@ -1319,7 +1346,7 @@ impl AppRoot {
         panel()
             .border_t_1()
             .border_color(style::hairline())
-            .child(panel_head("By project", "click a project to filter by it, ↗ for its sessions"))
+            .child(panel_head("By project", projects_subtitle(snap.shares_note())))
             .child(header_row("Project", &["", "Cost", "Share", "Sessions"]).child(div().w(px(JUMP_W)).flex_none()))
             .children(rows)
             .when(snap.projects.is_empty(), |el| el.child(empty_note(snap.empty)))
@@ -1458,6 +1485,23 @@ fn panel() -> Div {
 
 fn panel_title(title: impl Into<SharedString>) -> Div {
     div().flex_none().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(title.into())
+}
+
+/// The project panel's subtitle, the shares note (`UsageSnapshot::shares_note`) after it.
+fn projects_subtitle(shares_note: &str) -> &'static str {
+    if shares_note.is_empty() {
+        "click a project to filter by it, ↗ for its sessions"
+    } else {
+        "click a project to filter by it, ↗ for its sessions · shares of priced calls"
+    }
+}
+
+/// What `*` (and `—`) say under "Where the money goes" when some calls have no price.
+fn parts_footnote(shares: Shares) -> &'static str {
+    match shares {
+        Shares::Priced => "* Estimated subtotal: the calls without a price are left out.",
+        _ => "* Estimated subtotal. — Amount unavailable or share incomplete.",
+    }
 }
 
 fn panel_head(title: &'static str, sub: &'static str) -> Div {
@@ -2212,7 +2256,8 @@ pub(crate) mod tests {
         assert_eq!(t.coverage().unknown, 1);
         let menu = ResidentView::new(Some(&t), &ScanRecord::default(), false);
         assert_eq!(menu.title, "$3*");
-        assert_eq!(menu.today, format!("Today  {}* (estimated subtotal · 1 calls unpriced)", agent_session_core::format::fmt_usd(cost(OPUS, 1) + 3.0)));
+        // decision 33: one call is `1 call` (was `1 calls`)
+        assert_eq!(menu.today, format!("Today  {}* (estimated subtotal · 1 call unpriced)", agent_session_core::format::fmt_usd(cost(OPUS, 1) + 3.0)));
         assert_eq!(menu.tokens, "In 56k · Out 2k");
     }
 
@@ -2258,6 +2303,11 @@ pub(crate) mod tests {
         assert_eq!((unknown.slot, unknown.cost.as_ref(), unknown.calls.as_ref()), (Some(4), "—", "3"));
         let slot = snap.chart.slots.iter().find(|slot| slot.totals.responses == 3).unwrap();
         assert_eq!(slot.value(Metric::Cost), Some(0.0));
+        // decision 32 (agy-p3-app r1), Claude's as the others': shares of the priced subtotal, the
+        // unpriced model `—`, the cost a priced call
+        assert_eq!((snap.shares, snap.shares_note()), (Shares::Priced, "shares of priced calls"));
+        assert_eq!((unknown.share.as_ref(), snap.models[0].share.as_ref()), ("—", "100.0%"));
+        assert_eq!(snap.cards[3].sub_text(), format!("{} per priced call", fmt_money(cost(OPUS, 1))));
     }
 
     #[test]
@@ -2300,7 +2350,8 @@ pub(crate) mod tests {
         assert_eq!(model_totals, ["$0.00", "$0.00", "—"]);
         for snap in &snapshots[..2] {
             assert_eq!(snap.cards[0].value, "$0.00");
-            assert_eq!(snap.cards[3].sub_text(), "$0.00 per call");
+            // decision 32: the cost of a priced call (was `$0.00 per call`, over both)
+            assert_eq!(snap.cards[3].sub_text(), "$0.00 per priced call");
             assert!(snap.parts.iter().all(|part| part.cost == "$0.00" && part.missing_prices == 0));
             let ix = snap.chart.slots.iter().position(|slot| slot.totals.responses == 2).unwrap();
             let tip = crate::usage_chart::tip(&snap.chart, ix, &tz()).unwrap();
@@ -2373,14 +2424,19 @@ pub(crate) mod tests {
             let c = t.coverage();
             assert_eq!((c.complete, c.unknown, c.complete_usd()), (4, 1, None));
             assert_eq!(snap.cards[0].value, "$0.24*");
-            assert!(snap.cards[0].sub_text().ends_with(" · estimated subtotal · 1 calls unpriced"), "{}", snap.cards[0].sub_text());
+            assert!(snap.cards[0].sub_text().ends_with(" · estimated subtotal · 1 call unpriced"), "{}", snap.cards[0].sub_text());
             assert_eq!(snap.cards[3].value, "5");
             assert_eq!(snap.cards[4].value, "2");
             // yesterday by 16:00: one Flash call, $0.0375, compared as an estimate
             assert!(snap.cards[0].sub_text().starts_with("yesterday by 16:00 "), "{}", snap.cards[0].sub_text());
             let models: Vec<(&str, &str, &str)> = snap.models.iter().map(|m| (m.name.as_ref(), m.calls.as_ref(), m.cost.as_ref())).collect();
             assert_eq!(models, [("gemini-4-neon", "3", "$0.20"), ("gemini-3.8-flash", "1", "$0.04"), ("gpt-oss-120b", "1", "—"), ("Total", "5", "$0.24*")]);
-            assert!(snap.models.iter().take(3).all(|m| m.share == "—"), "the shares of an estimated subtotal are unknown");
+            // decision 32: the one unpriced call has no price at all, so the shares are of the
+            // priced subtotal, GPT-OSS's `—`
+            let known = t.known_cost();
+            let shares: Vec<String> = snap.models.iter().map(|m| m.share.to_string()).collect();
+            assert_eq!(shares, [fmt_pct((0.147 + 0.0564) / known), fmt_pct(0.0375 / known), "—".into(), String::new()]);
+            assert_eq!(snap.shares, Shares::Priced);
             let legend: Vec<&str> = snap.chart.legend.iter().filter_map(|l| match l { Legend::Model(_, name) => Some(name.as_ref()), _ => None }).collect();
             assert_eq!(legend, ["gemini-4-neon", "gemini-3.8-flash", "gpt-oss-120b"], "the models agy ran, not Claude's families");
             let nine = snap.chart.slots.iter().find(|s| s.label == "09").unwrap();
@@ -2390,10 +2446,79 @@ pub(crate) mod tests {
             let projects: Vec<(&str, &str)> = snap.projects.iter().map(|p| (p.name.as_ref(), p.cost.as_ref())).collect();
             assert_eq!(projects, [("alpha", "$0.20*"), ("beta", "$0.04")]);
             let read = snap.parts.iter().find(|p| p.part == Part::CacheRead).unwrap();
-            assert!((read.cost.ends_with('*'), read.share.as_ref()) == (true, "—"), "{read:?}");
+            // Neon's 376,000 and Flash's 100,000 read, both at $0.15 a million: $0.0714
+            assert!((read.cost.ends_with('*'), read.share.to_string()) == (true, fmt_pct(0.0714 / known)), "{read:?}");
             let write = snap.parts.iter().find(|p| p.part == Part::CacheWrite).unwrap();
             assert_eq!((write.tokens.as_ref(), write.cost.as_ref()), ("0", "$0.00"), "agy writes no cache: none of it is missing");
         }
+    }
+
+    /// Decision 32 (agy-p3-app r1): when the calls without a price have none at all (no call priced
+    /// in part), the shares are of the priced subtotal (models, kinds of cost, projects), an item
+    /// without a priced call `—`; the cost card compares the priced subtotals and the calls card
+    /// divides by the priced calls, each saying so. Without a gap nothing changes.
+    #[test]
+    fn calls_without_any_price_leave_the_shares_to_the_priced_subtotal() {
+        let whole = build_agy(&two_days(), &UsageData::default(), &query(UsageRange::Today));
+        assert_eq!((whole.shares, whole.shares_note()), (Shares::Whole, ""), "every call priced: as before");
+
+        // agy_ledger's GPT-OSS call, and a3 in gamma with 2 GPT-OSS calls only
+        let mut agy = agy_ledger();
+        agy.apply(vec![SessionUsage {
+            session: LedgerSession { id: SessionId::agy("a3").row_key().to_string(), project_key: "/p/gamma".into(), project_path: Some("/p/gamma".into()), title: "Agy three".into(), ..Default::default() },
+            hours: vec![agy_hour("2026-11-16T11:00:00+08:00", "gpt-oss-120b-medium", 2, (1_000, 0, 100))],
+        }]);
+        let snap = build_agy(&two_days(), &agy, &query(UsageRange::Today));
+        let t = snap.totals;
+        let c = t.coverage();
+        assert_eq!((t.responses, c.complete, c.partial, c.unknown), (11, 8, 0, 3));
+        assert_eq!((snap.shares, snap.shares_note()), (Shares::Priced, "shares of priced calls"));
+        let known = t.known_cost();
+        assert!(close(known, cost(OPUS, 3) + cost(SONNET, 1) + 0.2409), "{known}");
+        let model = |name: &str| snap.models.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("{name}")).share.to_string();
+        assert_eq!(model(&agent_session_core::pricing::display_name(OPUS)), fmt_pct(cost(OPUS, 3) / known));
+        assert_eq!(model("gemini-4-neon"), fmt_pct(0.2034 / known));
+        assert_eq!(model("gpt-oss-120b"), "—", "no priced call");
+        assert_eq!(model("Total"), "");
+        assert!(snap.parts.iter().all(|p| p.share != "—"), "{:?}", snap.parts);
+        let parts: f64 = snap.parts.iter().map(|p| p.share.trim_end_matches('%').parse::<f64>().unwrap()).sum();
+        assert!((parts - 100.0).abs() < 0.3, "the kinds add up to the priced subtotal: {parts}");
+        // yesterday by 16:00: s0's 2 Opus calls at 10:00 and a2's Flash, all priced
+        let before = cost(OPUS, 2) + 0.0375;
+        let delta = fmt_delta(known, before).unwrap().0;
+        assert_eq!(snap.cards[0].sub_text(), format!("yesterday by 16:00 {} · {delta} on priced calls · estimated subtotal · 3 calls unpriced", fmt_money(before)));
+        assert_eq!(snap.cards[3].sub_text(), format!("{} per priced call", fmt_money(known / 8.0)));
+
+        let mut q = query(UsageRange::Today);
+        q.source = Source::Agy;
+        let agy_only = build_agy(&two_days(), &agy, &q);
+        let projects: Vec<(&str, String)> = agy_only.projects.iter().map(|p| (p.name.as_ref(), p.share.to_string())).collect();
+        assert_eq!(projects, [("alpha", fmt_pct(0.2034 / 0.2409)), ("beta", fmt_pct(0.0375 / 0.2409)), ("gamma", "—".into())]);
+    }
+
+    /// Decision 32: a call priced in part (Codex without its input split) leaves no share known:
+    /// every share `—`, no change on the cost card, no cost per call.
+    #[test]
+    fn a_call_priced_in_part_leaves_no_share_known() {
+        use agent_session_core::model::{CodexHourly, CodexTotals, CostCoverage};
+        use agent_session_core::usage::CodexSessionUsage;
+        let mut codex = CodexUsageData::default();
+        codex.replace_all(vec![CodexSessionUsage {
+            id: "cx".into(),
+            hours: vec![CodexHourly { hour: ms("2026-11-16T09:00:00+08:00").div_euclid(3_600_000), model: "gpt-6-astra".into(), totals: CodexTotals {
+                responses: 2, input: 1_000, output: 100, cost: CostCoverage { estimated_usd: Some(1.0), complete: 1, partial: 1, unknown: 0 }, ..Default::default()
+            }, ..Default::default() }],
+            ..Default::default()
+        }]);
+        // agy's unpriced GPT-OSS call beside it changes nothing
+        let snap = UsageSnapshot::build_all(&two_days(), &codex, &agy_ledger(), Some(true), &query(UsageRange::Today), now(), day("2026-11-16"), &tz());
+        assert_eq!(snap.totals.coverage().partial, 1);
+        assert_eq!((snap.shares, snap.shares_note()), (Shares::Unknown, ""));
+        assert!(snap.models.iter().all(|m| m.share == if m.slot.is_some() { "—" } else { "" }), "{:?}", snap.models);
+        assert!(snap.parts.iter().all(|p| p.share == "—") && snap.projects.iter().all(|p| p.share == "—"));
+        let sub = snap.cards[0].sub_text();
+        assert!(sub.starts_with("yesterday by 16:00 ") && !sub.contains('▲') && !sub.contains('▼'), "{sub}");
+        assert_eq!(snap.cards[3].sub_text(), "");
     }
 
     /// U4: All mixes the three sources; Claude stays Claude, and a Model filter of an agy base
@@ -2406,7 +2531,7 @@ pub(crate) mod tests {
         let claude_only = build(&claude, &q);
         assert_eq!((mixed.totals.claude.responses, mixed.totals.agy.responses), (4, 5));
         assert!(close(mixed.totals.known_cost(), claude_only.totals.known_cost() + 0.2409));
-        assert!(mixed.cards[0].value.ends_with('*') && mixed.cards[0].sub_text().contains("1 calls unpriced"));
+        assert!(mixed.cards[0].value.ends_with('*') && mixed.cards[0].sub_text().contains("1 call unpriced"));
         let legend: Vec<&str> = mixed.chart.legend.iter().filter_map(|l| match l { Legend::Model(_, name) => Some(name.as_ref()), _ => None }).collect();
         assert!(legend.contains(&"Opus 5.5") && legend.contains(&"gemini-4-neon"), "{legend:?}");
         assert_eq!(mixed.sessions.len(), 4);
@@ -2449,7 +2574,7 @@ pub(crate) mod tests {
         assert!(close(t.known_cost(), 0.2409));
         let menu = ResidentView::new(Some(&t), &ScanRecord::default(), false);
         assert_eq!(menu.title, "<$1*");
-        assert_eq!(menu.today, "Today  $0.24* (estimated subtotal · 1 calls unpriced)");
+        assert_eq!(menu.today, "Today  $0.24* (estimated subtotal · 1 call unpriced)");
         assert_eq!(menu.tokens, "In 512k · Out 7k");
         // just before 04:00 the day is still yesterday's: the 03:00 call and yesterday's
         let early = today_totals(&UsageData::default(), &none, &agy_ledger(), day("2026-11-15"), ms("2026-11-16T03:59:00+08:00"), &tz());

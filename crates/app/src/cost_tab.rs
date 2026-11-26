@@ -21,6 +21,8 @@ use crate::model::{MainView, SessionRow};
 use crate::store::{ReadLane, StoreRequest};
 use crate::style::{self, FluentBuilder};
 use crate::toolbar::{menu_item, trigger};
+use crate::resident::thousands;
+use crate::usage_data::{calls_word, count_calls};
 
 /// What a session is compared with until another model is picked.
 pub const DEFAULT_COMPARE_MODEL: &str = "claude-fable-5-2";
@@ -502,7 +504,7 @@ impl AppRoot {
         let others = data.calls.iter().filter(|c| c.conversation_id != native).count();
         body = body.child(section_label("API-equivalent estimate"))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(codex_cost_label(total)))
-            .when(others > 0, |body| body.child(note(format!("Includes {} of its subagents.", count_calls(others)))))
+            .when(others > 0, |body| body.child(note(format!("Includes {} of its subagents.", count_calls(others as u64)))))
             .when_some(agy_counted_under(row), |body, text| body.child(note(text)))
             .children(models.iter().map(|m| {
                 v_flex().gap(px(2.)).border_t_1().border_color(style::hairline()).pt(px(5.))
@@ -525,14 +527,9 @@ impl AppRoot {
     }
 }
 
-fn count_calls(n: usize) -> String {
-    if n == 1 { "1 call".into() } else { format!("{n} calls") }
-}
-
 /// `Reprices 1 gemini-4-argon call as gemini-3.8-flash.`, one call or more.
 fn agy_reprices(n: u64, source: &str, target: &str) -> String {
-    let calls = if n == 1 { "call" } else { "calls" };
-    format!("Reprices {n} {source} {calls} as {}. Other models retain their estimates.", display_name(target))
+    format!("Reprices {} {source} {} as {}. Other models retain their estimates.", thousands(n), calls_word(n), display_name(target))
 }
 
 /// A subagent's row: its calls are in its parent's cost too.

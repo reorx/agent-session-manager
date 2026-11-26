@@ -343,13 +343,22 @@ impl SessionTableDelegate {
 
     /// An agy row whose calls are in another shown row's cost (`usage_owner`, its parent's), so
     /// the total leaves it out. Two that count under each other (decision 25: each has the
-    /// other's calls) would both be left out: the one with the smaller key stays.
+    /// other's calls) would both be left out: the one counting more calls stays (a subagent
+    /// under the cycle counts in one of them only), the smaller key when they count as many
+    /// (decision 33).
     fn agy_counted_elsewhere(&self, row: &SessionRow, summary: &agent_session_core::model::SessionSummary) -> bool {
         let Some(owner) = summary.usage_owner.as_ref().filter(|id| **id != row.session_id).and_then(|id| self.row_by_id(id.row_key())) else {
             return false;
         };
-        let mutual = owner.agy.as_deref().and_then(|o| o.usage_owner.as_ref()) == Some(&row.session_id);
-        self.shows(owner) && !(mutual && row.id < owner.id)
+        if !self.shows(owner) {
+            return false;
+        }
+        let calls = |s: &agent_session_core::model::SessionSummary| s.model_usage.iter().map(|m| m.responses).sum::<u64>();
+        match owner.agy.as_deref().filter(|o| o.usage_owner.as_ref() == Some(&row.session_id)) {
+            // in a cycle: stays when it counts more, or as many with the smaller key
+            Some(other) => (calls(other), &row.id) > (calls(summary), &owner.id),
+            None => true,
+        }
     }
 
     fn recompute(&mut self) {
@@ -1063,10 +1072,15 @@ mod tests {
     /// An agy row with `own` priced calls of $1 each and `unpriced` ones, counting under `owner`
     /// (`usage_owner`): a parent's cost is its own and its subagents' (`refresh_agy_usage`).
     fn agy_counted(n: &str, owner: Option<&str>, usd: f64, unpriced: u64) -> Arc<SessionRow> {
+        agy_counting(n, owner, usd, 1, unpriced)
+    }
+
+    /// An agy row counting `calls` priced calls worth `usd`, and `unpriced` without a price.
+    fn agy_counting(n: &str, owner: Option<&str>, usd: f64, calls: u64, unpriced: u64) -> Arc<SessionRow> {
         use agent_session_core::model::{ModelUsage, SessionId};
         let mut s = crate::model::tests::agy_summary(n, Some("/p/x"), 100);
         s.usage_owner = owner.map(SessionId::agy);
-        s.model_usage = vec![ModelUsage { model: "gemini-4-neon-high".into(), responses: 1, cost_usd: Some(usd), ..Default::default() }];
+        s.model_usage = vec![ModelUsage { model: "gemini-4-neon-high".into(), responses: calls, cost_usd: Some(usd), ..Default::default() }];
         if unpriced > 0 {
             s.model_usage.push(ModelUsage { model: "gpt-oss-120b-medium".into(), responses: unpriced, cost_usd: None, ..Default::default() });
             s.unpriced_models = ["gpt-oss-120b-medium".to_string()].into();
@@ -1107,6 +1121,27 @@ mod tests {
         assert!(!d.shown_cost_incomplete, "Claude alone: as before");
         d.set_rows(vec![parent, Arc::new(builtin_row(&claude))]);
         assert!(d.shown_cost_incomplete);
+    }
+
+    /// A1 (agy-p3-app r1, decision 33): of two rows naming each other, the one counting more calls
+    /// stays, the smaller key when they count as many. A cycle with a tail (core's `owner_of`:
+    /// a↔b, c under a is owned by b): b counts a's, b's and c's calls, a only a's and b's, so b
+    /// stays whichever key is smaller. Each call $1: the total is $3 (the review's probe found
+    /// $2 when a's key was the smaller).
+    #[test]
+    fn a_cycle_keeps_the_row_that_counts_more_calls() {
+        let mut d = delegate();
+        for (a, b) in [("a", "b"), ("b", "a")] {
+            d.set_rows(vec![agy_counting(a, Some(b), 2.0, 2, 0), agy_counting(b, Some(a), 3.0, 3, 0), agy_counting("c", Some(b), 1.0, 1, 0)]);
+            assert_eq!(d.shown_cost, 3.0, "{a}↔{b}, c under {b}");
+        }
+        // as many calls: the smaller key stays (the amounts differ only to tell which one)
+        d.set_rows(vec![agy_counting("b", Some("a"), 2.5, 2, 0), agy_counting("a", Some("b"), 2.0, 2, 0)]);
+        assert_eq!(d.shown_cost, 2.0);
+        // unpriced calls are calls too
+        d.set_rows(vec![agy_counting("a", Some("b"), 2.0, 2, 0), agy_counting("b", Some("a"), 2.0, 2, 1)]);
+        assert_eq!(d.shown_cost, 2.0);
+        assert!(d.shown_cost_incomplete, "b stays, with its unpriced call");
     }
 
     // ---- the Active filter (a jump from Usage) ---------------------------------------------
