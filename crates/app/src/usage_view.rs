@@ -2521,6 +2521,47 @@ pub(crate) mod tests {
         assert_eq!(snap.cards[3].sub_text(), "");
     }
 
+    /// B1 (agy-p3-app r2): the cost card when only the period before has a gap (today all priced,
+    /// say a GPT-OSS call yesterday and none today). Calls without any price before: the change
+    /// of the priced subtotals, `on priced calls`, the amount before with its `*`; a call priced
+    /// in part before: no change. Today is Claude's alone: 3 Opus and 1 Sonnet calls.
+    #[test]
+    fn the_cost_card_minds_a_gap_in_the_period_before_only() {
+        use agent_session_core::model::{CodexHourly, CodexTotals, CostCoverage};
+        use agent_session_core::usage::CodexSessionUsage;
+        let today = cost(OPUS, 3) + cost(SONNET, 1);
+        let ask = |codex: &CodexUsageData, agy: &UsageData| {
+            let snap = UsageSnapshot::build_all(&two_days(), codex, agy, Some(true), &query(UsageRange::Today), now(), day("2026-11-16"), &tz());
+            assert_eq!((snap.shares, snap.cards[3].sub_text()), (Shares::Whole, format!("{} per call", fmt_money(today / 4.0))), "today is all priced");
+            snap.cards[0].sub_text()
+        };
+
+        // yesterday by 16:00: s0's 2 Opus calls, an agy Flash call ($0.0375) and a GPT-OSS one
+        // without a price
+        let mut agy = UsageData::default();
+        agy.replace_all(vec![SessionUsage {
+            session: LedgerSession { id: SessionId::agy("a9").row_key().to_string(), project_key: "/p/beta".into(), project_path: Some("/p/beta".into()), title: "Agy nine".into(), ..Default::default() },
+            hours: vec![
+                agy_hour("2026-11-15T10:00:00+08:00", "gemini-3.8-flash-low", 1, (10_000, 100_000, 1_000)),
+                agy_hour("2026-11-15T11:00:00+08:00", "gpt-oss-120b-medium", 1, (2_000, 0, 500)),
+            ],
+        }]);
+        let before = cost(OPUS, 2) + 0.0375;
+        let delta = fmt_delta(today, before).unwrap().0;
+        assert_eq!(ask(&CodexUsageData::default(), &agy), format!("yesterday by 16:00 {}* · {delta} on priced calls", fmt_money(before)));
+
+        // yesterday by 16:00: s0's 2 Opus calls and 2 Codex calls, one priced in part ($1 known)
+        let mut codex = CodexUsageData::default();
+        codex.replace_all(vec![CodexSessionUsage {
+            id: "cx".into(),
+            hours: vec![CodexHourly { hour: ms("2026-11-15T10:00:00+08:00").div_euclid(3_600_000), model: "gpt-6-astra".into(), totals: CodexTotals {
+                responses: 2, input: 1_000, output: 100, cost: CostCoverage { estimated_usd: Some(1.0), complete: 1, partial: 1, unknown: 0 }, ..Default::default()
+            }, ..Default::default() }],
+            ..Default::default()
+        }]);
+        assert_eq!(ask(&codex, &UsageData::default()), format!("yesterday by 16:00 {}*", fmt_money(cost(OPUS, 2) + 1.0)), "no change against a subtotal priced in part");
+    }
+
     /// U4: All mixes the three sources; Claude stays Claude, and a Model filter of an agy base
     /// name picks all its effort levels, agy's calls only.
     #[test]
