@@ -11,8 +11,33 @@
 ## 测试：一条 Claude 键盘测试跑全量时偶尔失败
 
 - 记录：2026-11-25（agy P1 app 审阅 A4，`tmp/2026-11-25-agy-integration/agy-p1-review/review-app.md`）
-- `keyboard_tests.rs` 的 `a_saved_directory_name_covers_both_paths_whether_their_sessions_come_together_or_apart` 在 `make test` 全量里偶发失败：7d8d2e4 上 16 遍挂 4 遍，4f15c7b 上 24 遍挂 3 遍，它测的是 Claude 目录名归并，app 改动之前的 7d8d2e4 上同样会挂，审阅判断不是 P1 app 引入的；原因没有查。
+- `keyboard_tests.rs` 的 `a_saved_directory_name_covers_both_paths_whether_their_sessions_come_together_or_apart` 在 `make test` 全量里偶发失败：7d8d2e4 上 16 遍挂 4 遍，4f15c7b 上 24 遍挂 3 遍，它测的是 Claude 目录名归并，app 改动之前的 7d8d2e4 上同样会挂，审阅判断不是 P1 app 引入的；原因没有查。 agy P2 期间（2026-11-26）又挂过 5 次，都在重新编译后的第一遍全量、机器 load 高（14–17）时，单跑和未改动的树上连跑都没复现。
 - 处理方向：先抓一次失败的输出，看是等待时间不够还是和别的测试共用了状态。
+
+## 搜索：卡尾的 API 错误文字，三种来源处理不一
+
+- 记录：2026-11-26（agy P2 search 审阅 S1、S4，`tmp/2026-11-25-agy-integration/agy-p2-review/review-search.md`；返工 r2 缩小了 agy 的范围）
+- Claude 行：回合以 API 错误结束时，错误文字能被文本和正则搜到、算一次命中，回合卡却不标。只有这一处命中的会话出现在结果里，打开后没有高亮，`n` 无处可去。
+- Codex、agy 行：停在卡尾、没有被重试的 API 错误不进搜索（agy 被重试过的错误是卡内步骤，照常可搜）。冻结副本里 agy 没有这种卡。
+- 处理方向：让三来源共用的 `TurnEnd::ApiError` 带命中标记，卡片能标、搜索都算；改的是 core 模型，Claude、Codex、agy 一起改。
+
+## 详情：搜索开着时扫描不刷新已打开的 Claude 详情
+
+- 记录：2026-11-26（agy P2 app 审阅 P1，`tmp/2026-11-25-agy-integration/agy-p2-review/review-app.md`）
+- 搜索开着时，扫描让选中的 Claude 会话多了命中：行上的计数变了，详情仍是旧内容，新回合看不到，`n` 走不到新命中，要重新选中或改搜索才对齐。Codex 和 agy 会重读（agy 在 ee5d13a 修了，`toolbar.rs::on_refresh_events`）。
+- 处理方向：照 agy 的做法，计数与详情的位置数不同时重读，按序号停回当前命中；Claude 记录也只追加，旧位置有效。
+
+## 界面：Project / Model / Kind 菜单在矮窗口里伸出窗口
+
+- 记录：2026-11-26（agy P2 app「交给协调者」第 4 条，`kb/sessions/2026-11-25-agy-p2-app.md`）
+- 这几个下拉菜单用固定的 `max_h(420)`，窗口内容高度低于约 490pt 时会伸出窗口。Labels 菜单已改为按窗口高度限高。
+- 处理方向：按 Labels 的做法统一限高。
+
+## 收藏：Codex 状态库被锁或读不到时取消收藏，原件那一行会暂时消失
+
+- 记录：2026-11-26（agy P2 fav 返工 r1「交给协调者」，`kb/sessions/2026-11-26-agy-p2-fav.md` 第六节第 7 条）
+- agy 在 71a604e 修了同类问题（降级、被锁、不可达时取消收藏保留原件的行）。Codex 只处理了降级扫描，被锁和不可达时这次扫描会删掉原件那一行，下一次正常扫描才回来，不丢数据。
+- 处理方向：照 agy 的 `index/agy.rs` 做法补上被锁和不可达两种情况。
 
 ## 缓存失效：会话开头读到的缓存时长未知，按 5 分钟算，5–60 分钟的间隔可能被误判为空闲超时
 

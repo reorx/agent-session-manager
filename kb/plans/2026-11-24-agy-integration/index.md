@@ -94,7 +94,7 @@ SELECT conversation_id, parent_id FROM conversation_parents;
 本计划在 [Codex 接入计划](../2026-11-23-codex-integration/index.md) P3、P4 合并落地之后依次实施：
 
 - [x] [P1 发现与恢复](sessions.md)（2026-11-25，`kb/sessions/2026-11-25-agy-p1-*.md`）：新增 `Provider::Agy`、`AgyDir`、`agy_sessions`、`usage-ledger-agy.sqlite` v1、Source `Antigravity` / 徽章 `AGY`、Metadata 与 `agy --resume`。同步新增 `kb/docs/agy-session-data-format.md`（参照 `kb/docs/codex-session-data-format.md`）。
-- [ ] [P2 搜索与阅读](conversation-search.md)：接入 `transcript_full.jsonl` 解析、增量消息索引、mmap 正则扫描、回合卡、TXT 导出与 `favorites/agy/<id>/` 自包含快照。更新搜索与导出说明。
+- [x] [P2 搜索与阅读](conversation-search.md)（2026-11-26，`kb/sessions/2026-11-2*-agy-p2-*.md`）：接入 `transcript_full.jsonl` 解析、增量消息索引、正则扫描（读进内存，不 mmap：agy 是否只追加没核实）、回合卡、TXT 导出与 `favorites/agy/<id>/` 自包含快照。更新搜索与导出说明。
 - [ ] [P3 用量与缓存](usage-cache.md)：`usage-ledger-agy.sqlite` 迁至 v2、接入 `agy_calls` 与父子归属、扩展模型标准化/价格/窗口、打通 Today / Usage / 抽屉下钻与缓存读取骤降观察。更新费用与缓存口径文档。
 - [ ] [P4 CLI 与整体验收](cli-parity.md)：先改 `skills/asm/references/cli.md`，再扩展 `asm`（`--agy-dir`、`--provider agy`、`ANTIGRAVITY_CONVERSATION_ID` 排除、直接路径阅读）、更新 `skills/asm/` 与 `README.md`，完成三来源混合数据与性能回归验收。每期完成后更新 `kb/docs/product-prd.md` 与 `AGENTS.md`。
 

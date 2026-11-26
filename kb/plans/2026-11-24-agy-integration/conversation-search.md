@@ -54,7 +54,7 @@ tags:
 
 | 记录 `type` | 可读字段 | 映射到 `Conversation` / `messages` |
 |---|---|---|
-| `USER_INPUT` | `step_index`、`created_at`、`content`、`source` | 剥离 `<USER_REQUEST>…</USER_REQUEST>` 外层标签并丢弃尾随 `<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>` 等系统包装；若无标签则按原文清理。每条非空记录开启一个编号回合（`TURN n`），进 `messages` 为 `role = 'user', kind = 'prompt'` |
+| `USER_INPUT` | `step_index`、`created_at`、`content`、`source` | 剥离 `<USER_REQUEST>…</USER_REQUEST>` 外层标签并丢弃尾随 `<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>` 等系统包装；若无标签则按原文清理。每条记录（包括剥离后为空的输入，与 Claude / Codex 的回合口径一致）开启一个编号回合（`TURN n`），进 `messages` 为 `role = 'user', kind = 'prompt'` |
 | `PLANNER_RESPONSE` | `step_index`、`created_at`、`model`、`thinking`、`content`、`tool_calls`（`[{name, args}]`）、`status` | 若有 `thinking`：生成 thinking 步骤，进 `messages` 为 `role = 'assistant', kind = 'thinking'`；若有 `content` 且后面还有工具调用：作为中间进展文本（`Step`），若为回合末尾回复：作为 `Reply`，两者均进 `messages` 为 `role = 'assistant', kind = 'reply'`；`tool_calls` 与紧随的 `GENERIC` 配对成工具调用步骤（见下文） |
 | `GENERIC` | `step_index`、`created_at`、`content`、`error`、`media`（`[{mime_type, uri}]`）、`status`（`DONE`/`ERROR`/`RUNNING`） | 按顺序与前一条 `PLANNER_RESPONSE.tool_calls` 一一配对为工具输出；`status == "ERROR"` 或 `error` 非空标为错误步骤；`status == "RUNNING"` 标为进行中；`media` 渲染为图片/媒体附件标签。若出现孤立的 `GENERIC`（无前置 `tool_call`），降级为通用工具步骤不丢弃。工具输入/输出不进 `messages`，只在正则 Tools 模式与详情读取 |
 | `SYSTEM_MESSAGE` | `step_index`、`created_at`、`content` | 剥离标准前缀 `The following is a <SYSTEM_MESSAGE>…` 与外层标签；若出现在两回合之间或首条 `USER_INPUT` 之前，生成不编号 AUTO 卡；若出现在回合执行中途（如工作流提醒），作为步骤提示保留，不增加用户回合数；进 `messages` 为 `role = 'user', kind = 'other'` |
@@ -85,7 +85,7 @@ tags:
 - **导出 TXT**：`ExportSource` 新增 `Agy(PathBuf)`；`transcript::read_transcript` 分发到 `agy::conversation::read_transcript`，产出相同 `TranscriptExport`（用户输入 + 最终回复 + 工具计数，不含思考、中间进展文本与工具输出）。
 - **收藏快照 `favorites/agy/<conversation_id>/`**：
   - 沿用 `codex/snapshot.rs` 的 staging + 原子发布模式（`favorites/agy/.staging/<generation>` → `rename` 至 `favorites/agy/<id>`）；
-  - 包内包含：`manifest.json`（`version = 1`、`generation`、`summary: SessionSummary`、`transcript_file` 相对名、`media_files` 列表）、`transcript_full.jsonl` 副本（拷贝时调用 `favorites::truncate_partial_line` 保证末行完整，同时服务 P2 阅读与 P3 用量）、`media/` 下引用的本地图片（拒绝符号链接，跳过已消失的媒体文件并记入 manifest）；
+  - 包内包含：`manifest.json`（`version = 1`、`generation`、`summary: SessionSummary`、`log` 相对名、`media` 列表、`media_missing`；字段名以实现为准，2026-11-26 按 agy-p2-fav 更正）、`transcript_full.jsonl` 副本（拷贝时用 `favorites::copy_file` 截到最后一个换行，保证末行完整，同时服务 P2 阅读与 P3 用量）、`media/` 下引用的本地图片（拒绝符号链接，跳过已消失的媒体文件并记入 manifest）；
   - `favorites::migrate_with_commit` 纳入 `Provider::Agy`，支持重复检查、跨卷回退与事务性回滚；
   - 取消收藏：走 `favorites::trash_paths`，若本机原 `transcript_full.jsonl` 已不在（最后一份副本），弹确认框（将 `StoreEvent::ConfirmCodexUnfavorite` 泛化为 `StoreEvent::ConfirmUnfavorite { id, generation }`）。
 
@@ -112,10 +112,10 @@ tags:
 
 ### 实施步骤
 
-- [ ] 扩展 fixture 生成器，构造含多轮 `USER_INPUT`（含 `<USER_REQUEST>` + `<ADDITIONAL_METADATA>`）、`PLANNER_RESPONSE`（thinking + 中间进展 + 并行 `tool_calls` + 最终回复）、`GENERIC`（成功 / ERROR / RUNNING / media）、`SYSTEM_MESSAGE`、`ERROR_MESSAGE`、未返回尾步工具调用及未知 `type` 的 `transcript_full.jsonl`，先写行为测试断言回合数、首末预览、阅读、搜索命中与导出逐项一致（R1、R2）。
-- [ ] 实现 `agy/{transcript,conversation}.rs` 与 `index/agy_transcript.rs`，打通 `messages` / FTS 增量索引与 `asm-reader` 双通道读取。
-- [ ] 实现 `search/agy.rs` 并接入 `search/regex.rs` 与 `app/src/search.rs`（含 `LABELS` 更新）；在冻结副本上测量文本、正则（含/不含 Tools）及最大样本首帧耗时，并对比 Claude-only / Codex 回归（R4）。
-- [ ] 实现 `agy/snapshot.rs` 并接入 `favorites.rs`、`store.rs`、`actions.rs`；先写收藏失败回滚、跨卷迁移、同 ID 三来源不串扰、删原件后仅用快照搜索/阅读/导出及最后副本确认测试（R3）。
+- [x] 扩展 fixture 生成器，构造含多轮 `USER_INPUT`（含 `<USER_REQUEST>` + `<ADDITIONAL_METADATA>`）、`PLANNER_RESPONSE`（thinking + 中间进展 + 并行 `tool_calls` + 最终回复）、`GENERIC`（成功 / ERROR / RUNNING / media）、`SYSTEM_MESSAGE`、`ERROR_MESSAGE`、未返回尾步工具调用及未知 `type` 的 `transcript_full.jsonl`，先写行为测试断言回合数、首末预览、阅读、搜索命中与导出逐项一致（R1、R2）。
+- [x] 实现 `agy/{transcript,conversation}.rs` 与 `index/agy_transcript.rs`，打通 `messages` / FTS 增量索引与 `asm-reader` 双通道读取。
+- [x] 实现 `search/agy.rs` 并接入 `search/regex.rs` 与 `app/src/search.rs`（含 `LABELS` 更新）；在冻结副本上测量文本、正则（含/不含 Tools）及最大样本首帧耗时，并对比 Claude-only / Codex 回归（R4）。
+- [x] 实现 `agy/snapshot.rs` 并接入 `favorites.rs`、`store.rs`、`actions.rs`；先写收藏失败回滚、跨卷迁移、同 ID 三来源不串扰、删原件后仅用快照搜索/阅读/导出及最后副本确认测试（R3）。
 
 ### 测试与验证
 
