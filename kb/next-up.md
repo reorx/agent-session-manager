@@ -8,6 +8,11 @@
 - 发版前要做：新版建好 `index-multi.sqlite` / `index-cli-multi.sqlite`、旧索引的用量抢救成功之后（`meta` 里待抢救的 `legacy_salvage` 行被删掉、没有报错），删掉同目录对应的旧索引（含 `-wal`、`-shm`），写行为测试；`make test-release` 加一个从 1.0 升级的用例（1.0 的索引和账本在，升级后用量不丢、旧文件被删、Codex 持久库新建）。如果到时 agy 接入也已完成，用例里带上三种来源
 - 同时决定 app 和 `asm` 的索引是否在这一版合并（2026-11-25 用户决定：开发期不合并，`asm` 随 app 发布时再合并）
 
+## agy 接入 P4 签收后：撤掉 dev-space 对冻结副本的 protect
+
+- 来源：2026-11-26 用户决定（agy 协调记录决定 27）。每日 06:00 的 `mac-dev-cleanup` 会按 `tmp-db-copies` 规则删 `tmp/` 下的 `.db` / `.sqlite`，冻结副本被删过一次，所以在 `~/Code/scripts/skills/systools/config/dev-space.toml` 的 `[projects.agent-session-manager]` 加了 `protect`（`~/Code/scripts` 提交 `34ec09b`），保护 `tmp/2026-11-25-agy-integration/agy-base/fz`、`tmp/2026-11-23-codex-integration/cdx-p0-base/frozen`、`tmp/2026-11-23-codex-integration/cdx-p1-verify/codex-fz`
+- 代价：这几个任务目录也不会被 `tmp-evidence-archive` 归档到 LaCie。agy P4 签收、冻结副本不再用作对比基准后，删掉这一项 `protect`（提交到 `~/Code/scripts`），删掉本条
+
 ## 下一次发版时：验证每日自动检查的真实升级
 
 - 来源：2026-10-28 发布 1.0.0（`kb/docs/release.md`「发布后验收」）

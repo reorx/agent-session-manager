@@ -39,6 +39,30 @@
 - agy 在 71a604e 修了同类问题（降级、被锁、不可达时取消收藏保留原件的行）。Codex 只处理了降级扫描，被锁和不可达时这次扫描会删掉原件那一行，下一次正常扫描才回来，不丢数据。
 - 处理方向：照 agy 的 `index/agy.rs` 做法补上被锁和不可达两种情况。
 
+## 费用：agy 的 Carbon / Argon、Gemini 3.8 Flash 调用在涨价日之前估高一倍
+
+- 记录：2026-11-26（agy P3 价格调研须定 1，用户决定只用新价；协调记录决定 26，`kb/refs/gemini-api-pricing.md`）
+- Carbon / Argon 从 2026-12-01 起、3.8 Flash 从 2027-01-01 起单价翻倍。`pricing.rs` 没有按日期选价，只登记了翻倍后的价，所以这之前的调用在会话表、Cost tab、Usage、Today 上都按两倍算。冻结副本里 28 次 3.8 Flash 调用（2026-11-18）估 $0.365，按当时的价是一半。
+- 有意的简化，前提是这些调用以涨价之后的为主。处理方向：价格表支持生效日期，按每次调用的时间选价（Claude、Codex 只有一段价，结果不变）；改价要提升 `SCHEMA_VERSION`。
+
+## 费用：Codex 数据目录整个不在时重建索引，收藏线程在收藏之后的调用不回到会话表
+
+- 记录：2026-11-26（agy P3 ingest 审阅 I2，`tmp/2026-11-25-agy-integration/agy-p3-review/review-ingest.md`；agy 在 35b9fa3 修了同类问题）
+- Codex 根不存在时（换了 `CODEX_HOME`、目录被删），`index/codex.rs` 的准备阶段直接返回 `NoRoot`，不从 Codex 持久库补回调用。这时重建索引，收藏的 Codex 线程只剩快照包里的调用，会话表上的 token 和费用偏低；持久库里的响应还在，Usage 视图不受影响。
+- 处理方向：照 agy 的 `index/agy.rs::prepare`，根不在、持久库在时也走补回。
+
+## 用量：agy 持久库损坏后，已被 agy 清理的会话从会话表消失
+
+- 记录：2026-11-26（agy P3 ingest「交给协调者」，`kb/sessions/2026-11-26-agy-p3-ingest.md` 第五节；P1 起就是这样）
+- `usage-ledger-agy.sqlite` 损坏时会被隔离并重建，用量从索引补回，还在 agy 状态库里的会话下次扫描就补回元数据。已经被 agy 清理的会话，项目、标题只存在于旧持久库里，补不回来，这些行从会话表里消失（它们的用量仍从索引补回）。
+- 处理方向：重建持久库时，从索引里的 agy 行把已删除会话的元数据也写回去。
+
+## 命中率：回合卡四舍五入，会话表和 Metadata 向下取整，同一会话差 0.1 个百分点
+
+- 记录：2026-11-26（agy P3 实机验收，`kb/sessions/2026-11-26-agy-p3-verify.md`「交给协调者」第 1 条）
+- agy 和 Codex 的回合卡命中率（`conversation.rs::agy_cache_stats`、`codex_cache_stats`）四舍五入，会话表和 Metadata 向下取整。单回合的 agy 会话 `0f6c4843` 卡上 84.1%，Metadata 84.0%，冻结副本里另有 3 条差 0.1。
+- 处理方向：统一用一种取整，放进一个共用的格式化函数。
+
 ## 缓存失效：会话开头读到的缓存时长未知，按 5 分钟算，5–60 分钟的间隔可能被误判为空闲超时
 
 - 记录：2026-11-18（asm P2-3 发现，`kb/sessions/2026-11-17-asm-p2-skill.md`「交给协调者」②；P2-4 验收第 6 条量了 60 天，`kb/sessions/2026-11-17-asm-p2-accept.md`）

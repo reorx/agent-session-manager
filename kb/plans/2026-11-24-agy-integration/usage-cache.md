@@ -114,11 +114,11 @@ tags:
 
 ### 实施步骤
 
-- [ ] 核实当前 `agy` 模型列表（Claude 5.5、Gemini 4 / 3.8、GPT-OSS 120B）的公开 API 定价与上下文窗口，把可核实项写入 `pricing.rs`（附出处与核实日期），无公开价项保持返回 `None`。
-- [ ] 先写 U1–U3 行为测试：手算未缓存 + 缓存读混合样本、已计价与未计价模型混用、跨 04:00 边界、父子会话去重、连续扫描/续写去重、删原件重建索引恢复、缓存读取骤降 ≥ 10k（换模型 vs 未知原因）。
-- [ ] 实现 `agy/ledger_usage.sql`（v1 → v2 迁移）、`agy/usage.rs`、`index/agy_usage.rs` 与 `Db::refresh_agy_usage`，并与 `index/agy_transcript.rs` 串接（单次读盘同时提取对话与用量）。
-- [ ] 接入 `index/cache_query.rs`、`usage.rs` 及桌面端 Usage / Today / 菜单栏 / Cost tab / 抽屉下钻 / 回合卡骤降显示。
-- [ ] 用独立 Python 只读脚本对冻结的本机 `transcript_full.jsonl` 全量核对每条会话的总输入、缓存命中、输出、模型分布及骤降点，并在隔离账本上完成 Usage 视图与抽屉截图验收（U1–U4）。
+- [x] 核实当前 `agy` 模型列表（Claude 5.5、Gemini 4 / 3.8、GPT-OSS 120B）的公开 API 定价与上下文窗口，把可核实项写入 `pricing.rs`（附出处与核实日期），无公开价项保持返回 `None`。实施时：价格按日期变的模型（Carbon / Argon 2026-12-01 起、3.8 Flash 2027-01-01 起翻倍）只登记新价，之前的调用估高；Neon 窗口 512,000、3.8 Flash 256,000，取 agy 自己记的上限，不用 API 窗口（`kb/refs/gemini-api-pricing.md`）。
+- [x] 先写 U1–U3 行为测试：手算未缓存 + 缓存读混合样本、已计价与未计价模型混用、跨 04:00 边界、父子会话去重、连续扫描/续写去重、删原件重建索引恢复、缓存读取骤降 ≥ 10k（换模型 vs 未知原因）。
+- [x] 实现 `agy/ledger_usage.sql`（v1 → v2 迁移）、`agy/usage.rs`、`index/agy_usage.rs` 与 `Db::refresh_agy_usage`，并与 `index/agy_transcript.rs` 串接（单次读盘同时提取对话与用量）。
+- [x] 接入 `index/cache_query.rs`、`usage.rs` 及桌面端 Usage / Today / 菜单栏 / Cost tab / 抽屉下钻 / 回合卡骤降显示。
+- [x] 用独立 Python 只读脚本对冻结的本机 `transcript_full.jsonl` 全量核对每条会话的总输入、缓存命中、输出、模型分布及骤降点，并在隔离账本上完成 Usage 视图与抽屉截图验收（U1–U4）。
 
 ### 测试与验证
 
