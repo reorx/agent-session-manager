@@ -678,6 +678,9 @@ fn asm_stats_in(cwd: &std::path::Path, sb: &Sandbox, db: &std::path::Path) -> st
         .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .output()
         .unwrap()
 }

@@ -512,6 +512,82 @@ fn agy_version(db: &Db) -> Result<i64> {
     Ok(db.meta(AGY_VERSION)?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// Resolve a native agy conversation ID or prefix using the agy data directory and published
+/// favorites, without opening or creating an ASM index or ledger. Also reports whether any agy
+/// identity exists (even off-prefix) so `asm transcript` keeps Claude-only diagnostics when no
+/// agy data exists.
+pub fn agy_transcript_candidates(dir: &AgyDir, favorites: &Path, prefix: &str) -> Result<(bool, Vec<SessionSummary>)> {
+    let mut matches: HashMap<String, SessionSummary> = HashMap::new();
+    let snapshots = snapshot::discover_legacy_compatible(favorites)?;
+    let has_snapshots = !snapshots.is_empty();
+    for (id, path) in snapshots {
+        if id.starts_with(prefix) {
+            let row = match snapshot::row_at(&path, &id) {
+                Ok(row) => row,
+                // Keep the identity for ambiguity checks; selecting it reports the damaged snapshot.
+                Err(_) => SessionSummary::agy(
+                    &id,
+                    None,
+                    AgySession {
+                        snapshot: Some(crate::model::SnapshotRef { path, generation: String::new() }),
+                        ..Default::default()
+                    },
+                ),
+            };
+            matches.insert(id, row);
+        }
+    }
+    if matches.contains_key(prefix) {
+        return Ok((true, matches.into_values().collect()));
+    }
+    if !dir.root().is_dir() {
+        return Ok((has_snapshots, matches.into_values().collect()));
+    }
+    let summary = read_summary_db(&dir.summary_db()).ok();
+    let brain: HashMap<String, PathBuf> = dir.brain_transcripts().into_iter().collect();
+    let prompts = read_history(&dir.history_file()).ok().flatten();
+    let annotations = read_annotations(&dir.annotations_dir()).ok().flatten();
+    let empty_stored = HashMap::new();
+    let empty_ledger = HashMap::new();
+    let inputs = Inputs {
+        dir,
+        prompts,
+        annotations,
+        known: HashMap::new(),
+        stored: &empty_stored,
+        ledger: &empty_ledger,
+    };
+    let by_summary: HashMap<&str, &SummaryRow> = summary
+        .as_ref()
+        .map(|s| s.conversations.iter().map(|c| (c.id.as_str(), c)).collect())
+        .unwrap_or_default();
+    let empty_parents = HashMap::new();
+    let parents = summary.as_ref().map(|s| &s.parents).unwrap_or(&empty_parents);
+    let mut known_ids = by_summary
+        .keys()
+        .copied()
+        .chain(brain.keys().map(String::as_str))
+        .chain(inputs.prompts.iter().flat_map(|p| p.keys().map(String::as_str)))
+        .peekable();
+    let has_agy = has_snapshots || known_ids.peek().is_some();
+    let ids: BTreeSet<&str> = known_ids.filter(|id| id.starts_with(prefix)).collect();
+    let exact = ids.contains(prefix);
+    for id in ids.into_iter().filter(|id| !exact || *id == prefix) {
+        if matches.contains_key(id) {
+            continue;
+        }
+        let row = if let Some(c) = by_summary.get(id) {
+            summary_row(c, parents, &inputs)
+        } else if let Some(path) = brain.get(id) {
+            transcript_row(id, path.clone(), &inputs)
+        } else {
+            deleted_row(id, inputs.prompt_facts(id), None, dir.locate_transcript(id))
+        };
+        matches.insert(id.to_string(), row);
+    }
+    Ok((has_agy, matches.into_values().collect()))
+}
+
 fn read_summary_db(path: &Path) -> Result<SummaryRead> {
     if !path.is_file() {
         return Err(anyhow!("no summary database at {}", path.display()));

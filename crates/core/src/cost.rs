@@ -273,6 +273,21 @@ pub fn compare_codex(calls: &[CodexCall], target: &str) -> Option<CodexCompariso
     })
 }
 
+/// An agy row's main model: the base name (`pricing::agy_base_model`, its effort levels
+/// together) with the largest known cost, more calls breaking a tie (`compare_agy`'s rule).
+pub fn agy_primary_model(usage: &[ModelUsage]) -> Option<&str> {
+    let mut by_model: Vec<(&str, f64, u64)> = Vec::new();
+    for group in usage.iter().filter(|g| !g.model.is_empty()) {
+        let base = agy_base_model(&group.model);
+        let usd = group.cost_usd.unwrap_or(0.0);
+        match by_model.iter_mut().find(|(m, ..)| *m == base) {
+            Some((_, total, n)) => (*total, *n) = (*total + usd, *n + group.responses),
+            None => by_model.push((base, usd, group.responses)),
+        }
+    }
+    by_model.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2))).map(|(model, ..)| model)
+}
+
 /// The model shown for a session, using the best available facts for its provider.
 pub fn session_model(s: &SessionSummary) -> Option<&str> {
     match s.id.provider() {
@@ -280,6 +295,7 @@ pub fn session_model(s: &SessionSummary) -> Option<&str> {
         Provider::Codex => s.codex_usage.as_deref().and_then(CodexSessionCost::display_model)
             .and_then(|model| model.model.as_deref())
             .or_else(|| s.models.iter().next().map(String::as_str)),
-        Provider::Agy => s.models.iter().next().map(String::as_str),
+        Provider::Agy => agy_primary_model(&s.model_usage)
+            .or_else(|| s.models.iter().find(|m| !m.is_empty()).map(|m| agy_base_model(m))),
     }
 }

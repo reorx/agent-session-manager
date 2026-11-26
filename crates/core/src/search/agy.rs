@@ -84,7 +84,7 @@ impl LogScan {
 /// card (`foo<…>…</…>bar` shows `foobar`) that the raw bytes do not hold. One side of the block
 /// being the string's start or end, or an escaped character, is enough to keep them apart. Every
 /// block of the frozen copy has one (81 blocks, agy-p2-search).
-fn joining_wrapper(bytes: &[u8]) -> bool {
+pub(crate) fn joining_wrapper(bytes: &[u8]) -> bool {
     use memchr::memmem;
     for (open, close) in [(&b"<ADDITIONAL_METADATA>"[..], &b"</ADDITIONAL_METADATA>"[..]), (b"<USER_SETTINGS_CHANGE>", b"</USER_SETTINGS_CHANGE>")] {
         let mut at = 0;
@@ -111,7 +111,7 @@ fn ends_escape(bytes: &[u8], i: usize) -> bool {
 
 /// The bytes have an escape the prefilter's needles do not allow for: `\uXXXX` of anything but a
 /// control character, or `\/` (a backslash escaped as `\\` is none).
-fn unusual_escape(bytes: &[u8]) -> bool {
+pub(crate) fn unusual_escape(bytes: &[u8]) -> bool {
     let mut at = 0;
     while let Some(found) = memchr::memchr(b'\\', &bytes[at..]) {
         let start = at + found;

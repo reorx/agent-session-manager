@@ -69,7 +69,7 @@ pub struct SearchArgs {
     /// Only favorite sessions
     #[arg(long)]
     favorites: bool,
-    /// Include the active Claude and Codex sessions
+    /// Include the active Claude, Codex and Antigravity CLI sessions
     #[arg(long)]
     include_self: bool,
     /// recent: last activity first; hits: most hits first
@@ -134,8 +134,7 @@ impl App {
             favorites: args.favorites,
             exclude: excluded.clone(),
         };
-        let mut selected = select_sessions(&db, &filter)?;
-        selected.retain(|s| s.id.provider() != Provider::Agy);
+        let selected = select_sessions(&db, &filter)?;
         let sort = match args.sort {
             SortArg::Recent => SortBy::Recent,
             SortArg::Hits => SortBy::Hits,
@@ -144,9 +143,7 @@ impl App {
         let outcome = search(&db, &selected, &query, &kinds, &opts)?;
         let no_such_project = outcome.total == 0
             && !filter.projects.is_empty()
-            && !select_sessions(&db, &SessionFilter { provider: scope.provider, projects: filter.projects.clone(), ..SessionFilter::default() })?
-                .into_iter()
-                .any(|s| s.id.provider() != Provider::Agy);
+            && select_sessions(&db, &SessionFilter { provider: scope.provider, projects: filter.projects.clone(), ..SessionFilter::default() })?.is_empty();
         let sessions = selected.iter().map(|s| (s.id.row_key(), s)).collect();
         let found = Found {
             args,
@@ -248,6 +245,10 @@ impl App {
                 counts["codex_threads"] = json!(s.codex_threads);
                 counts["skipped_codex_threads"] = json!(s.skipped_codex_threads);
             }
+            if f.scope.show_agy {
+                counts["agy_files"] = json!(s.agy_files);
+                counts["skipped_agy_files"] = json!(s.skipped_agy_files);
+            }
             counts
         });
         let mut meta = json!({
@@ -325,8 +326,15 @@ impl App {
             "snippets": snippets,
         });
         scope.json_provider(&mut value, &s.id);
-        if s.id.provider() == Provider::Codex {
-            value["cost_coverage"] = json!(s.codex_usage.as_ref().map(|u| u.cost));
+        match s.id.provider() {
+            Provider::Codex => {
+                value["cost_coverage"] = json!(s.codex_usage.as_ref().map(|u| u.cost));
+            }
+            Provider::Agy => {
+                let coverage = (!s.model_usage.is_empty()).then(|| agent_session_core::cost::agy_coverage(&s.model_usage));
+                value["cost_coverage"] = json!(coverage);
+            }
+            Provider::Claude => {}
         }
         value
     }

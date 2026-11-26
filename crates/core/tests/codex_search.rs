@@ -1110,7 +1110,10 @@ fn asm_with(sb: &Sandbox, codex: &Path, db: &Path) -> assert_cmd::Command {
         .env_remove("ASM_FAVORITES_DIR")
         .env("ASM_TRASH_DIR", sb.tmp.path().join("trash"))
         .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CLAUDE_CODE_SESSION_ID");
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR");
     cmd
 }
 

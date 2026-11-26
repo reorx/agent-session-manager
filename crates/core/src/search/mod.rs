@@ -6,6 +6,7 @@
 //! (`regex::scan_targets` scans both with Claude's transcripts).
 
 pub mod agy;
+mod agy_sessions;
 pub mod codex;
 mod codex_sessions;
 pub mod fts;

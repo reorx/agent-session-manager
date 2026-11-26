@@ -516,7 +516,10 @@ fn asm_on(sb: &Sandbox) -> assert_cmd::Command {
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
         .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CLAUDE_CODE_SESSION_ID");
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR");
     cmd
 }
 
@@ -619,7 +622,8 @@ fn a_session_in_the_root_directory_is_named_by_its_directory_name() {
         cmd.env("ASM_CLAUDE_DIR", tree.claude().root()).env("ASM_CODEX_DIR", NO_CODEX).env("ASM_AGY_DIR", NO_AGY).env_remove("CODEX_SQLITE_HOME")
             .env("ASM_DB", tree.tmp.path().join("cli.sqlite")).env("TZ", "UTC").env("NO_COLOR", "1")
             .env_remove("ASM_FAVORITES_DIR").env("ASM_TRASH_DIR", tree.tmp.path().join("trash"))
-            .env_remove("CLAUDE_CONFIG_DIR").env_remove("CLAUDE_CODE_SESSION_ID");
+            .env_remove("CLAUDE_CONFIG_DIR").env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID").env_remove("ANTIGRAVITY_CONVERSATION_ID").env_remove("ANTIGRAVITY_APP_DATA_DIR");
         cmd
     };
     let out = asm().args(["session", "rooted", "--json"]).output().unwrap();

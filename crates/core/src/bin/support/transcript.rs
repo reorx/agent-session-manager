@@ -2,10 +2,11 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use agent_session_core::agy::{conversation as agy_conv, snapshot as agy_snapshot, transcript as agy_transcript};
 use agent_session_core::claude::paths::{ClaudeDir, expand_user};
 use agent_session_core::codex::{conversation, rollout::transcript_header, snapshot};
-use agent_session_core::index::codex_transcript_candidates;
-use agent_session_core::model::{HistoryView, Provider, SessionSummary, TranscriptExport};
+use agent_session_core::index::{agy_transcript_candidates, codex_transcript_candidates};
+use agent_session_core::model::{HistoryView, Provider, Reader, SessionSummary, TranscriptExport, Unreadable};
 use agent_session_core::search::query::Query;
 use agent_session_core::transcript::{TranscriptOptions, TurnRange, claude_transcript_candidates, read_transcript_with, resolve_transcript};
 use anyhow::{Context, Result, bail};
@@ -16,7 +17,7 @@ use crate::agent::{ProviderArgs, resolve_id, usage};
 
 #[derive(Args)]
 pub struct ReaderArgs {
-    /// Claude file, Codex rollout or snapshot path, raw session ID or unique prefix (before --grep)
+    /// Claude file, Codex rollout, agy log or favorite snapshot path, raw session ID or unique prefix (before --grep)
     pub input: String,
     #[command(flatten)]
     source: ProviderArgs,
@@ -96,12 +97,21 @@ impl App {
             check_source(provider, Provider::Codex)?;
             return self.codex_export(&row, opts);
         }
+        if let Some(row) = agy_snapshot::transcript_at(&path)? {
+            check_source(provider, Provider::Agy)?;
+            return self.agy_export(&row, opts);
+        }
         if path.is_file() {
             if let Some((form, meta)) = transcript_header(&path)? {
                 check_source(provider, Provider::Codex)?;
                 let id = meta.id.clone().filter(|s| !s.is_empty()).context("Codex rollout header has no thread ID")?;
                 let (_, rows) = codex_transcript_candidates(&self.codex, favorites, &id, Some((&path, form, meta)))?;
-                return self.codex_export(&resolve_id(&id, rows, true)?, opts);
+                return self.codex_export(&resolve_id(&id, rows, true, false)?, opts);
+            }
+            if agy_transcript::is_agy_log(&path)? {
+                check_source(provider, Provider::Agy)?;
+                let id = agy_transcript::id_from_path(&path);
+                return agy_export_path(&path, &id, opts);
             }
             check_source(provider, Provider::Claude)?;
             return claude_export(&path, opts);
@@ -113,19 +123,25 @@ impl App {
         if input.is_empty() {
             bail!("transcript ID must not be empty");
         }
-        let (has_codex, mut rows) = if provider != Some(Provider::Claude) {
+        let (has_codex, mut rows) = if provider.is_none_or(|p| p == Provider::Codex) {
             codex_transcript_candidates(&self.codex, favorites, input, None)?
         } else {
             (false, Vec::new())
         };
-        if provider.is_none() && !has_codex {
+        let (has_agy, agy_rows) = if provider.is_none_or(|p| p == Provider::Agy) {
+            agy_transcript_candidates(&self.agy, favorites, input)?
+        } else {
+            (false, Vec::new())
+        };
+        rows.extend(agy_rows);
+        if provider.is_none() && !has_codex && !has_agy {
             // The Claude-only ID lookup keeps its original errors and discovery order.
             return claude_export(&resolve_transcript(&self.claude, Some(&claude_favorites), input)?, opts);
         }
-        if provider != Some(Provider::Codex) {
+        if provider.is_none_or(|p| p == Provider::Claude) {
             rows.extend(claude_transcript_candidates(&self.claude, &claude_favorites, input)?);
         }
-        let row = resolve_id(input, rows, true)?;
+        let row = resolve_id(input, rows, true, has_agy)?;
         match row.id.provider() {
             Provider::Claude => {
                 let path = row.file_path.as_deref().with_context(|| {
@@ -134,8 +150,24 @@ impl App {
                 claude_export(path, opts)
             }
             Provider::Codex => self.codex_export(&row, opts),
-            Provider::Agy => bail!("Antigravity transcript export is not supported yet"),
+            Provider::Agy => self.agy_export(&row, opts),
         }
+    }
+
+    fn agy_export(&self, row: &SessionSummary, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+        if let Some(snap) = row.locator().snapshot() {
+            let log = agy_snapshot::log_path(&snap.path, row.id.native())
+                .map_err(|e| anyhow::anyhow!("{}", Unreadable::Snapshot(format!("{e:#}")).reason_for(Provider::Agy)))?;
+            return agy_export_path(&log, row.id.native(), opts);
+        }
+        let Some(path) = row.locator().agy_log() else {
+            let why = row.locator().unreadable_reason().unwrap_or_else(|| "no transcript log".into());
+            if row.locator().reader() == Reader::AgyHistory {
+                bail!("Antigravity conversation '{}' cannot be exported ({why}; only follow-up prompts exist in history.jsonl)", row.id.native());
+            }
+            bail!("Antigravity conversation '{}' cannot be exported ({why})", row.id.native());
+        };
+        agy_export_path(path, row.id.native(), opts)
     }
 
     fn codex_export(&self, row: &SessionSummary, opts: &TranscriptOptions) -> Result<TranscriptExport> {
@@ -160,6 +192,14 @@ fn check_source(requested: Option<Provider>, actual: Provider) -> Result<()> {
 
 fn claude_export(path: &Path, opts: &TranscriptOptions) -> Result<TranscriptExport> {
     let export = read_transcript_with(path, opts)?;
+    if export.skipped_lines > 0 {
+        eprintln!("warning: skipped {} malformed/incomplete JSONL records in {}", export.skipped_lines, path.display());
+    }
+    Ok(export)
+}
+
+fn agy_export_path(path: &Path, id: &str, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+    let export = agy_conv::read_transcript_with(path, id, opts)?;
     if export.skipped_lines > 0 {
         eprintln!("warning: skipped {} malformed/incomplete JSONL records in {}", export.skipped_lines, path.display());
     }

@@ -11,10 +11,10 @@ use agent_session_core::favorites::{self, Trash};
 use anyhow::{Result, anyhow, bail};
 
 use crate::App;
-use crate::agent::{ProviderArgs, resolve_id, usage};
+use crate::agent::{ClaudeCodexProviderArgs, resolve_id, usage};
 
 impl App {
-    pub(crate) fn favorite(&mut self, id: &str, source: ProviderArgs, remove: bool, yes: bool) -> Result<()> {
+    pub(crate) fn favorite(&mut self, id: &str, source: ClaudeCodexProviderArgs, remove: bool, yes: bool) -> Result<()> {
         use agent_session_core::config;
         let mut db = self.open_db(true)?;
         let scope = source.scope(&db)?;
@@ -23,7 +23,7 @@ impl App {
         if !scope.show_provider && found.len() != 1 {
             bail!("session ID must match exactly one session");
         }
-        let s = resolve_id(id, found, scope.show_provider)?;
+        let s = resolve_id(id, found, scope.show_provider, false)?;
         let root = config::favorites_dir(&self.db_path)?;
         match s.id.provider() {
             Provider::Claude => self.favorite_claude(&root, &s, remove, yes)?,
@@ -136,7 +136,7 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn stats(&mut self, source: ProviderArgs) -> Result<()> {
+    pub(crate) fn stats(&mut self, source: ClaudeCodexProviderArgs) -> Result<()> {
         let db = self.open_index()?;
         let _snapshot = db.conn().unchecked_transaction()?;
         let scope = source.scope(&db)?;

@@ -1,7 +1,7 @@
 //! SQLite index.
 pub mod db;
 pub mod indexer;
-pub use agy::{AgyScanReport, AgyState};
+pub use agy::{AgyScanReport, AgyState, agy_transcript_candidates};
 pub use agy_usage::AgyUsageScan;
 pub use codex::{CodexScanReport, CodexState, codex_transcript_candidates};
 pub use codex_history::HistoryScan;

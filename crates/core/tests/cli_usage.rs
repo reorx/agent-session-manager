@@ -33,7 +33,8 @@ impl Data {
         cmd.env("ASM_CLAUDE_DIR", self.sb.root()).env("ASM_CODEX_DIR", &self.codex).env("ASM_AGY_DIR", NO_AGY)
             .env("ASM_DB", self.sb.db_path()).env("ASM_TRASH_DIR", self.sb.tmp.path().join("trash"))
             .env("TZ", "UTC").env_remove("ASM_FAVORITES_DIR").env_remove("CODEX_SQLITE_HOME")
-            .env_remove("CLAUDE_CODE_SESSION_ID").env_remove("CODEX_THREAD_ID");
+            .env_remove("CLAUDE_CODE_SESSION_ID").env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID").env_remove("ANTIGRAVITY_APP_DATA_DIR");
         cmd
     }
 

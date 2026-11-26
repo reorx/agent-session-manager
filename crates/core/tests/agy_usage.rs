@@ -944,9 +944,6 @@ fn asm_output_is_the_same_with_or_without_agy_s_usage() {
         &["cost", "--compare", "--no-scan"],
         &["cache", "-d", "0", "--no-scan"],
         &["cache", "-d", "0", "--json", "--no-scan"],
-        &["projects", "-d", "0", "--json", "--no-scan"],
-        &["search", "files", "-d", "0", "--json", "--no-scan"],
-        &["session", &u_main(), "--no-scan"],
     ] {
         assert_eq!(run(&a, Path::new(NO_AGY), args), run(&b, agy.root(), args), "asm {args:?}");
     }

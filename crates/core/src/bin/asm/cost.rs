@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
 
 use crate::App;
-use crate::agent::{ProviderArgs, resolve_id, usage};
+use crate::agent::{ClaudeCodexProviderArgs, resolve_id, usage};
 
 #[path = "cost_sources.rs"]
 mod sources;
@@ -30,7 +30,7 @@ pub struct CostArgs {
     #[arg(value_name = "ID")]
     id: Option<String>,
     #[command(flatten)]
-    source: ProviderArgs,
+    source: ClaudeCodexProviderArgs,
     /// Project directory, or a substring of project directory names (default: all projects)
     #[arg(short = 'p', long)]
     project: Option<String>,

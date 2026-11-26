@@ -37,7 +37,11 @@ impl Data {
             .env("ASM_DB", self.tmp.path().join("index.sqlite"))
             .env("ASM_STATE", self.tmp.path().join("state.json"))
             .env("ASM_FAVORITES_DIR", self.tmp.path().join("favorites"))
-            .env_remove("CLAUDE_CODE_SESSION_ID").env("TZ", "UTC");
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env("TZ", "UTC");
         c
     }
     fn json(&self, args: &[&str]) -> Value {

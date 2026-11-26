@@ -32,11 +32,13 @@ use super::AgyDir;
 use super::transcript::{Line, LineKind, Pending, ToolCallRecord, complete_lines, tool_arg, written_file};
 use crate::claude::conversation::{ENTRY_CHARS, INPUT_FIELD_CHARS, RESULT_CHARS};
 use crate::model::{
-    AgyReading, ConvItem, Conversation, HistoryPrompt, HitPlace, Marked, Part, Reply, Step, StepKind, ToolCall, ToolResult, TranscriptExport, Turn,
-    TurnEnd, Unreadable,
+    AgyReading, ConvItem, Conversation, HistoryPrompt, HitPlace, Marked, Part, Provider, Reply, Step, StepKind, ToolCall, ToolResult,
+    TranscriptExport, Turn, TurnEnd, Unreadable,
 };
 use crate::search::regex::{MatchRole, ToolLine, ToolLineKind, stringify};
+use crate::search::sessions::Kind;
 use crate::search::{Highlighted, Matcher};
+use crate::transcript::{TranscriptOptions, reading::Reader};
 
 /// The step of a `SYSTEM_MESSAGE` that came while the agent worked.
 pub const SYSTEM_STEP: &str = "system message";
@@ -71,6 +73,152 @@ pub fn read_conversation_scoped(
 pub fn read_transcript(path: &Path, id: &str) -> Result<TranscriptExport, Unreadable> {
     let bytes = read_log(path)?;
     Ok(render_transcript(id, &assemble(&bytes)))
+}
+
+/// The same numbered conversation as the details and search, with the CLI's reading options.
+pub fn read_transcript_with(path: &Path, id: &str, opts: &TranscriptOptions) -> anyhow::Result<TranscriptExport> {
+    if opts.is_full() {
+        return read_transcript(path, id).map_err(|e| anyhow::anyhow!("{}", e.reason_for(Provider::Agy)));
+    }
+    let bytes = read_log(path).map_err(|e| anyhow::anyhow!("{}", e.reason_for(Provider::Agy)))?;
+    let assembled = assemble(&bytes);
+    let mut reader = Reader::new(opts);
+    for card in assembled.cards {
+        reader.observe_time(card.last_ts.or(card.ts));
+        let answered = card.answered();
+        if card.number.is_some() {
+            reader.start(card.ts, card.prompt, Vec::new());
+        } else {
+            if !card.prompt.is_empty() || !card.steps.is_empty() || card.reply.is_some() {
+                reader.start_automatic(card.ts);
+            }
+            if !card.prompt.is_empty() {
+                reader.push_other(card.prompt);
+            }
+        }
+        for step in card.steps {
+            match step.kind {
+                CardStepKind::Text(text) => reader.codex_text(text, false),
+                CardStepKind::Thinking(text) => reader.codex_text(text, true),
+                CardStepKind::Tool(tool) => {
+                    if !tool.call && tool.role == MatchRole::User {
+                        if let Some(output) = tool.output {
+                            reader.push_other(output);
+                        }
+                    } else {
+                        let input = tool_input_text(&tool.input);
+                        let output = tool.output.map(|text| (text, tool.failed));
+                        reader.push_tool(tool.name, (!input.is_empty()).then_some(input), output, tool.call);
+                    }
+                }
+            }
+        }
+        if let Some((_, _, text)) = card.reply {
+            reader.codex_reply(Some(text));
+        } else if answered {
+            reader.codex_reply(None);
+        }
+    }
+    reader.export(id, assembled.skipped)
+}
+
+/// One searchable item of an agy log for `asm search` (`search::agy_sessions`), in reading order.
+pub(crate) struct SessionItem<'a> {
+    pub kind: Kind,
+    pub tool: Option<&'a str>,
+    pub turn: Option<u32>,
+    pub ts: Option<i64>,
+    pub offset: u64,
+    pub sub: u32,
+    pub text: Cow<'a, str>,
+}
+
+/// Walk the same card assembly as `read_conversation` and `search_pieces`, emitting every
+/// searchable CLI item (`prompt`, `reply`, `thinking`, `tool-input`, `tool-output`, `other`)
+/// with its turn number, byte offset, and text. Returns the total number of numbered turns.
+pub(crate) fn session_items(bytes: &[u8], each: &mut dyn FnMut(SessionItem<'_>)) -> u32 {
+    let assembled = assemble(bytes);
+    let mut current_turn: Option<u32> = None;
+    let mut turns = 0u32;
+    for card in &assembled.cards {
+        if let Some(n) = card.number {
+            current_turn = Some(n);
+            turns = n;
+        }
+        if !card.prompt.is_empty() {
+            let kind = if card.number.is_some() { Kind::Prompt } else { Kind::Other };
+            each(SessionItem { kind, tool: None, turn: current_turn, ts: card.ts, offset: card.offset, sub: 0, text: Cow::Borrowed(&card.prompt) });
+        }
+        let mut last_offset = None;
+        let mut sub_at_offset = 0u32;
+        for step in &card.steps {
+            if last_offset == Some(step.offset) {
+                sub_at_offset += 1;
+            } else {
+                last_offset = Some(step.offset);
+                sub_at_offset = 0;
+            }
+            match &step.kind {
+                CardStepKind::Text(t) if !t.is_empty() => {
+                    each(SessionItem { kind: Kind::Reply, tool: None, turn: current_turn, ts: step.ts, offset: step.offset, sub: 0, text: Cow::Borrowed(t) });
+                }
+                CardStepKind::Thinking(t) if !t.is_empty() => {
+                    each(SessionItem { kind: Kind::Thinking, tool: None, turn: current_turn, ts: step.ts, offset: step.offset, sub: 0, text: Cow::Borrowed(t) });
+                }
+                CardStepKind::Tool(tool) => {
+                    if !tool.call && tool.role == MatchRole::User {
+                        if let Some(output) = &tool.output && !output.is_empty() {
+                            each(SessionItem { kind: Kind::Other, tool: None, turn: current_turn, ts: step.ts, offset: step.offset, sub: 0, text: Cow::Borrowed(output) });
+                        }
+                    } else {
+                        let input = tool_input_text(&tool.input);
+                        if !input.is_empty() {
+                            each(SessionItem {
+                                kind: Kind::ToolInput,
+                                tool: Some(&tool.name),
+                                turn: current_turn,
+                                ts: step.ts,
+                                offset: step.offset,
+                                sub: sub_at_offset,
+                                text: Cow::Owned(input),
+                            });
+                        }
+                        if let Some(output) = &tool.output && !output.is_empty() {
+                            each(SessionItem {
+                                kind: Kind::ToolOutput,
+                                tool: Some(&tool.name),
+                                turn: current_turn,
+                                ts: step.ts,
+                                offset: tool.output_offset.unwrap_or(step.offset),
+                                sub: sub_at_offset,
+                                text: Cow::Borrowed(output),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((ts, offset, reply)) = &card.reply && !reply.is_empty() {
+            each(SessionItem { kind: Kind::Reply, tool: None, turn: current_turn, ts: *ts, offset: *offset, sub: 0, text: Cow::Borrowed(reply) });
+        }
+    }
+    turns
+}
+
+/// Format an agy tool call's input fields the same way Claude and Codex format `tool-input`
+/// for CLI search and selective transcript export (`# summary`, `$ command`, `key: value`).
+pub(crate) fn tool_input_text(fields: &[(ToolLineKind, String)]) -> String {
+    fields
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(kind, text)| match kind {
+            ToolLineKind::Description => format!("# {text}"),
+            ToolLineKind::Command => format!("$ {text}"),
+            ToolLineKind::Field(name) => format!("{name}: {text}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A conversation of which only the prompts in agy's `history.jsonl` are left: a card for each
@@ -135,7 +283,7 @@ pub fn search_pieces(bytes: &[u8], each: &mut dyn FnMut(SearchPiece<'_>)) {
                 }
             }
         }
-        if let Some((ts, reply)) = &card.reply {
+        if let Some((ts, _, reply)) = &card.reply {
             text(each, MatchRole::Assistant, "", *ts, reply);
         }
     }
@@ -227,9 +375,10 @@ struct Card {
     number: Option<u32>,
     origin: Option<&'static str>,
     ts: Option<i64>,
+    offset: u64,
     prompt: String,
     steps: Vec<CardStep>,
-    reply: Option<(Option<i64>, String)>,
+    reply: Option<(Option<i64>, u64, String)>,
     end: TurnEnd,
     last_ts: Option<i64>,
     /// The step that is the reply if nothing follows it.
@@ -253,6 +402,7 @@ impl Card {
 
 struct CardStep {
     ts: Option<i64>,
+    offset: u64,
     kind: CardStepKind,
 }
 
@@ -267,6 +417,7 @@ struct ToolStep {
     arg: String,
     input: Vec<(ToolLineKind, String)>,
     output: Option<String>,
+    output_offset: Option<u64>,
     failed: bool,
     /// A call of a `PLANNER_RESPONSE`, which the export counts; not a record shown as a step.
     call: bool,
@@ -282,9 +433,9 @@ struct ToolStep {
 }
 
 impl ToolStep {
-    fn record(name: &str, text: String, failed: bool, role: MatchRole) -> ToolStep {
+    fn record(name: &str, text: String, offset: u64, failed: bool, role: MatchRole) -> ToolStep {
         let arg = text.lines().next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-        ToolStep { name: name.to_string(), arg, input: Vec::new(), output: Some(text), failed, call: false, role, writes: None, background: false }
+        ToolStep { name: name.to_string(), arg, input: Vec::new(), output: Some(text), output_offset: Some(offset), failed, call: false, role, writes: None, background: false }
     }
 }
 
@@ -305,9 +456,9 @@ fn assemble(bytes: &[u8]) -> Assembled {
         pending: Pending::default(),
     };
     let (lines, _rest) = complete_lines(bytes);
-    for (_, line) in lines {
+    for (at, line) in lines {
         match Line::parse(line) {
-            Some(line) => b.line(&line),
+            Some(line) => b.line(&line, at as u64),
             None => b.out.skipped += 1,
         }
     }
@@ -316,25 +467,25 @@ fn assemble(bytes: &[u8]) -> Assembled {
 }
 
 impl Builder {
-    fn line(&mut self, line: &Line) {
+    fn line(&mut self, line: &Line, offset: u64) {
         let ts = line.ts;
         match &line.kind {
             LineKind::UserInput => {
                 self.close();
                 self.number += 1;
-                self.start(Some(self.number), None, ts, line.prompt());
+                self.start(Some(self.number), None, ts, offset, line.prompt());
             }
             LineKind::Planner => {
-                self.ensure(ts);
+                self.ensure(ts, offset);
                 if let Some(step) = line.step {
                     self.out.responses.insert(step, self.out.cards.len() - 1);
                 }
                 if let Some(thought) = line.thought() {
-                    self.push(ts, CardStepKind::Thinking(thought.to_string()));
+                    self.push(ts, offset, CardStepKind::Thinking(thought.to_string()));
                 }
                 let calls = &line.tool_calls;
                 if let Some(text) = line.reply() {
-                    let at = self.push(ts, CardStepKind::Text(text.to_string()));
+                    let at = self.push(ts, offset, CardStepKind::Text(text.to_string()));
                     if calls.is_empty() {
                         self.card().candidate = Some(at);
                     }
@@ -347,13 +498,14 @@ impl Builder {
                         arg: tool_arg(call),
                         input: tool_input(call),
                         output: None,
+                        output_offset: None,
                         failed: false,
                         call: true,
                         role: MatchRole::Tool,
                         writes: written_file(call),
                         background: false,
                     };
-                    waiting.push((card, self.push(ts, CardStepKind::Tool(step))));
+                    waiting.push((card, self.push(ts, offset, CardStepKind::Tool(step))));
                 }
                 self.pending.planner(waiting);
                 self.card().running = !calls.is_empty();
@@ -363,6 +515,7 @@ impl Builder {
                     let card = &mut self.out.cards[card];
                     if let CardStepKind::Tool(tool) = &mut card.steps[step].kind {
                         tool.output = Some(line.result_text());
+                        tool.output_offset = Some(offset);
                         tool.failed = line.failed();
                         tool.background = line.running();
                     }
@@ -371,31 +524,31 @@ impl Builder {
                     }
                 }
                 None => {
-                    self.ensure(ts);
-                    self.push(ts, CardStepKind::Tool(ToolStep::record(RESULT_STEP, line.result_text(), line.failed(), MatchRole::Tool)));
+                    self.ensure(ts, offset);
+                    self.push(ts, offset, CardStepKind::Tool(ToolStep::record(RESULT_STEP, line.result_text(), offset, line.failed(), MatchRole::Tool)));
                 }
             },
             LineKind::System => {
                 let text = line.system_text();
                 if self.working() {
-                    self.push(ts, CardStepKind::Tool(ToolStep::record(SYSTEM_STEP, text, false, MatchRole::User)));
+                    self.push(ts, offset, CardStepKind::Tool(ToolStep::record(SYSTEM_STEP, text, offset, false, MatchRole::User)));
                 } else {
                     self.close();
-                    self.start(None, Some(SYSTEM_ORIGIN), ts, text);
+                    self.start(None, Some(SYSTEM_ORIGIN), ts, offset, text);
                 }
             }
             LineKind::Error => {
                 // between turns: a card of its own, which the retry goes on in
                 if !self.working() {
                     self.close();
-                    self.start(None, Some(AUTO_ORIGIN), ts, String::new());
+                    self.start(None, Some(AUTO_ORIGIN), ts, offset, String::new());
                 }
-                self.push(ts, CardStepKind::Tool(ToolStep::record(ERROR_STEP, line.other_text(), true, MatchRole::Tool)));
+                self.push(ts, offset, CardStepKind::Tool(ToolStep::record(ERROR_STEP, line.other_text(), offset, true, MatchRole::Tool)));
             }
             LineKind::Other(kind) => {
-                self.ensure(ts);
+                self.ensure(ts, offset);
                 let name = if kind.is_empty() { "unknown record" } else { kind.as_str() };
-                self.push(ts, CardStepKind::Tool(ToolStep::record(name, line.other_text(), false, MatchRole::Tool)));
+                self.push(ts, offset, CardStepKind::Tool(ToolStep::record(name, line.other_text(), offset, false, MatchRole::Tool)));
             }
         }
     }
@@ -405,11 +558,12 @@ impl Builder {
         self.open && self.out.cards.last().is_some_and(|c| c.running)
     }
 
-    fn start(&mut self, number: Option<u32>, origin: Option<&'static str>, ts: Option<i64>, prompt: String) {
+    fn start(&mut self, number: Option<u32>, origin: Option<&'static str>, ts: Option<i64>, offset: u64, prompt: String) {
         self.out.cards.push(Card {
             number,
             origin,
             ts,
+            offset,
             prompt,
             steps: Vec::new(),
             reply: None,
@@ -422,9 +576,9 @@ impl Builder {
     }
 
     /// An automatic card for a record outside any card.
-    fn ensure(&mut self, ts: Option<i64>) {
+    fn ensure(&mut self, ts: Option<i64>, offset: u64) {
         if !self.open {
-            self.start(None, Some(AUTO_ORIGIN), ts, String::new());
+            self.start(None, Some(AUTO_ORIGIN), ts, offset, String::new());
         }
     }
 
@@ -433,9 +587,9 @@ impl Builder {
     }
 
     /// Add a step to the open card; its index. A step after the reply candidate makes it progress.
-    fn push(&mut self, ts: Option<i64>, kind: CardStepKind) -> usize {
+    fn push(&mut self, ts: Option<i64>, offset: u64, kind: CardStepKind) -> usize {
         let card = self.card();
-        card.steps.push(CardStep { ts, kind });
+        card.steps.push(CardStep { ts, offset, kind });
         card.candidate = None;
         if ts.is_some() {
             card.last_ts = ts.max(card.last_ts);
@@ -454,7 +608,7 @@ impl Builder {
         if let Some(at) = card.candidate.take() {
             let step = card.steps.remove(at);
             let CardStepKind::Text(text) = step.kind else { unreachable!("a candidate is a response's text") };
-            card.reply = Some((step.ts, text));
+            card.reply = Some((step.ts, step.offset, text));
         }
         card.end = if ends_on_error {
             let step = card.steps.pop().unwrap();
@@ -531,7 +685,7 @@ fn card_item(card: &Card, marks: Marks<'_>) -> ConvItem {
         prompt: marks.text(&card.prompt, ENTRY_CHARS, MatchRole::User, ""),
         attachments: Vec::new(),
         steps,
-        reply: card.reply.as_ref().map(|(ts, text)| Reply { ts: *ts, text: marks.text(text, ENTRY_CHARS, MatchRole::Assistant, "") }),
+        reply: card.reply.as_ref().map(|(ts, _, text)| Reply { ts: *ts, text: marks.text(text, ENTRY_CHARS, MatchRole::Assistant, "") }),
         end,
         duration_ms: None,
         last_ts: card.last_ts,
@@ -575,7 +729,7 @@ fn render_transcript(id: &str, a: &Assembled) -> TranscriptExport {
                 *tools.entry(tool.name.as_str()).or_default() += 1;
             }
         }
-        let reply = card.reply.as_ref().map_or("", |(_, r)| r.as_str());
+        let reply = card.reply.as_ref().map_or("", |(_, _, r)| r.as_str());
         crate::transcript::write_turn_end(&mut text, tools.into_iter(), reply);
     }
     text.push_str("</transcript>\n");
@@ -632,7 +786,7 @@ pub(crate) fn card_facts(bytes: &[u8]) -> CardFacts {
             }
         }
         // a reply is the card's last response: it comes after every step
-        if let Some((_, text)) = &card.reply {
+        if let Some((_, _, text)) = &card.reply {
             f.replies += 1;
             f.last_message = Some(text.clone());
         }

@@ -10,8 +10,8 @@ use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::codex::conversation;
 use agent_session_core::cost::session_model;
 use agent_session_core::format::{fmt_datetime, fmt_tokens, fmt_usd};
-use agent_session_core::model::{CodexCall, CodexTokens, Provider, SessionSummary};
-use agent_session_core::pricing::context_window;
+use agent_session_core::model::{CodexCall, CodexTokens, Provider, Reader, SessionSummary};
+use agent_session_core::pricing::{agy_window, context_window};
 use agent_session_core::search::sessions::{last_prompt, turn_count};
 use agent_session_core::session::{SessionKind, files_touched};
 use anyhow::Result;
@@ -70,22 +70,32 @@ impl App {
         }
         let (db, refresh) = self.open_db_refreshed(!args.no_scan)?;
         let scope = args.source.scope(&db)?;
-        let candidates: Vec<_> = db.find_by_prefix_in(scope.provider, &args.id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
-        let s = resolve_id(&args.id, candidates, scope.show_provider)?;
+        let candidates = db.find_by_prefix_in(scope.provider, &args.id)?;
+        let s = resolve_id(&args.id, candidates, scope.show_provider, scope.show_agy)?;
         let codex = s.id.provider() == Provider::Codex;
         let card = Card {
             turns: turn_count(&db, &s.id)?,
-            last_prompt: if s.history_only() { s.last_prompt.clone() } else { last_prompt(&db, &s.id)? },
-            window: if codex { s.codex_context_window } else {
-                let catalog = ModelCatalog::load(&self.claude);
-                s.context_model.as_deref().and_then(|m| context_window(&catalog, m))
+            last_prompt: match s.id.provider() {
+                Provider::Agy => last_prompt(&db, &s.id)?.or_else(|| s.last_prompt.clone()),
+                _ if s.history_only() => s.last_prompt.clone(),
+                _ => last_prompt(&db, &s.id)?,
             },
-            favorite_copy: if codex {
-                s.locator().snapshot().is_some() && s.history_view().is_some_and(|view| {
+            window: match s.id.provider() {
+                Provider::Codex => s.codex_context_window,
+                Provider::Agy => s.context_model.as_deref().and_then(agy_window),
+                Provider::Claude => {
+                    let catalog = ModelCatalog::load(&self.claude);
+                    s.context_model.as_deref().and_then(|m| context_window(&catalog, m))
+                }
+            },
+            favorite_copy: match s.id.provider() {
+                Provider::Codex => s.locator().snapshot().is_some() && s.history_view().is_some_and(|view| {
                     !agent_session_core::codex::snapshot::original_exists(&self.codex, &view)
-                })
-            } else {
-                favorite_copy_only(&s, &self.claude)
+                }),
+                Provider::Agy => s.locator().snapshot().is_some_and(|snap| {
+                    !agent_session_core::agy::snapshot::original_exists(&self.agy, snap, &s.id)
+                }),
+                Provider::Claude => favorite_copy_only(&s, &self.claude),
             },
             codex_tokens: if codex { Some(CodexCardTokens::from_calls(&db.codex_counted_calls(&s.id)?)) } else { None },
             codex_tools: s.history_view().and_then(|view| conversation::tool_counts(&self.codex, &view).ok()),
@@ -131,7 +141,11 @@ impl App {
                 format!("{}{size}{copy}", path.display())
             }
             None if s.history_view().is_some() => "Codex history database".into(),
-            None if let Some(why) = s.locator().unreadable() => format!("none ({})", why.reason()),
+            None if s.locator().reader() == Reader::AgyHistory => {
+                let why = s.locator().unreadable_reason().unwrap_or_else(|| "no transcript log".into());
+                format!("none ({why}; only follow-up prompts in history.jsonl)")
+            }
+            None if let Some(why) = s.locator().unreadable_reason() => format!("none ({why})"),
             None => "none (history only)".into(),
         };
         rows.push(("transcript", transcript));
@@ -177,16 +191,23 @@ impl App {
             "resume": self.resume(s).ok(),
         });
         scope.json_provider(&mut value, &s.id);
-        if s.id.provider() == Provider::Codex {
-            value["cost_coverage"] = json!(s.codex_usage.as_ref().map(|u| u.cost));
-            value["client_total_tokens"] = json!(s.codex.as_ref().and_then(|thread| thread.tokens_used));
+        match s.id.provider() {
+            Provider::Codex => {
+                value["cost_coverage"] = json!(s.codex_usage.as_ref().map(|u| u.cost));
+                value["client_total_tokens"] = json!(s.codex.as_ref().and_then(|thread| thread.tokens_used));
+            }
+            Provider::Agy => {
+                let coverage = (!s.model_usage.is_empty()).then(|| agent_session_core::cost::agy_coverage(&s.model_usage));
+                value["cost_coverage"] = json!(coverage);
+            }
+            Provider::Claude => {}
         }
         value
     }
 }
 
 fn transcript_bytes(s: &SessionSummary) -> Option<u64> {
-    s.file_size.filter(|_| !s.history_only() && s.locator().snapshot().is_none())
+    s.file_size.filter(|_| (!s.history_only() || s.locator().agy_log().is_some()) && s.locator().snapshot().is_none())
 }
 
 fn updated_at(s: &SessionSummary) -> Option<i64> {
@@ -194,6 +215,15 @@ fn updated_at(s: &SessionSummary) -> Option<i64> {
 }
 
 fn tokens_json(s: &SessionSummary) -> Value {
+    if s.id.provider() == Provider::Agy && s.model_usage.is_empty() && s.input_tokens_total() == 0 && s.tokens_out == 0 {
+        return json!({
+            "input": Value::Null,
+            "output": Value::Null,
+            "cache_read": Value::Null,
+            "cache_write": Value::Null,
+            "hit_rate": Value::Null,
+        });
+    }
     json!({
         "input": s.tokens_in,
         "output": s.tokens_out,
@@ -262,6 +292,7 @@ fn tools_by_use<'a>(s: &'a SessionSummary, card: &'a Card) -> Option<Vec<(&'a st
     let counts = match s.id.provider() {
         Provider::Claude => &s.tool_counts,
         Provider::Codex => card.codex_tools.as_ref()?,
+        Provider::Agy if s.locator().agy_log().is_some() => &s.tool_counts,
         Provider::Agy => return None,
     };
     let mut tools: Vec<_> = counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
@@ -272,7 +303,7 @@ fn tools_by_use<'a>(s: &'a SessionSummary, card: &'a Card) -> Option<Vec<(&'a st
 fn tools_text(s: &SessionSummary, card: &Card) -> String {
     let Some(tools) = tools_by_use(s, card) else { return NONE.into() };
     if tools.is_empty() {
-        return if s.id.provider() == Provider::Codex { "0 calls" } else { NONE }.into();
+        return if matches!(s.id.provider(), Provider::Codex | Provider::Agy) { "0 calls" } else { NONE }.into();
     }
     let named: Vec<String> = tools.iter().take(TOOLS_SHOWN).map(|(name, n)| format!("{name} {n}")).collect();
     let mut text = named.join(" · ");
@@ -309,13 +340,17 @@ fn tokens_text(s: &SessionSummary) -> String {
         return NONE.into();
     }
     let t = fmt_tokens;
-    let mut text = format!(
-        "in {} · out {} · cache read {} · cache write {}",
-        t(s.tokens_in),
-        t(s.tokens_out),
-        t(s.tokens_cache_read),
-        t(s.tokens_cache_write)
-    );
+    let mut text = if s.id.provider() == Provider::Agy {
+        format!("in {} · out {} · cache read {}", t(s.tokens_in), t(s.tokens_out), t(s.tokens_cache_read))
+    } else {
+        format!(
+            "in {} · out {} · cache read {} · cache write {}",
+            t(s.tokens_in),
+            t(s.tokens_out),
+            t(s.tokens_cache_read),
+            t(s.tokens_cache_write)
+        )
+    };
     if total > 0 {
         let pm = s.tokens_cache_read * 1000 / total;
         text.push_str(&format!(" · hit {}", crate::agent::percent_text(pm)));
@@ -345,6 +380,7 @@ fn models(s: &SessionSummary) -> Vec<String> {
     if let Some(usage) = &s.codex_usage {
         models.extend(usage.models.iter().filter_map(|u| u.model.clone()));
     }
+    models.retain(|m| !m.is_empty());
     models.sort();
     models.dedup();
     models

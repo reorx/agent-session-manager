@@ -169,6 +169,46 @@ pub(crate) fn row_at(path: &Path, id: &str) -> Result<SessionSummary> {
     Ok(manifest.into_row(path.to_path_buf()))
 }
 
+/// Validate the published package at `path` for conversation `id` and return its log file path.
+pub fn log_path(path: &Path, id: &str) -> Result<PathBuf> {
+    let manifest = manifest(path, id)?;
+    let log = path.join(&manifest.log);
+    check_regular_file(&log)?;
+    Ok(log)
+}
+
+/// A published agy favorite package or one of its public files, recognized by its manifest.
+pub fn transcript_at(path: &Path) -> Result<Option<SessionSummary>> {
+    let package = if path.is_dir() {
+        path
+    } else if path.is_file() && matches!(path.file_name().and_then(|n| n.to_str()), Some(MANIFEST | "transcript_full.jsonl" | "transcript.jsonl")) {
+        path.parent().unwrap_or(Path::new(""))
+    } else {
+        return Ok(None);
+    };
+    let file = package.join(MANIFEST);
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(None) };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(content) else {
+        return Ok(None);
+    };
+    if map.contains_key("view") || !["summary", "log", "generation"].iter().all(|key| map.contains_key(*key)) {
+        return Ok(None);
+    }
+    let manifest: Manifest = serde_json::from_str(content).with_context(|| format!("read {}", file.display()))?;
+    ensure!(manifest.version == VERSION, "unsupported Antigravity favorite version {}", manifest.version);
+    ensure!(
+        manifest.summary.id.provider() == Provider::Agy && !manifest.summary.id.native().is_empty(),
+        "Antigravity favorite manifest has no valid conversation identity"
+    );
+    ensure!(LOG_NAMES.contains(&manifest.log.as_str()), "unknown Antigravity favorite log {}", manifest.log);
+    check_regular_file(&package.join(&manifest.log))?;
+    Ok(Some(manifest.into_row(package.to_path_buf())))
+}
+
 /// The packages under `root`, excluding staging and entries without a manifest.
 pub(crate) fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut packages = Vec::new();

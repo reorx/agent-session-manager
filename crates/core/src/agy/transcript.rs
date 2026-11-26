@@ -14,12 +14,83 @@
 //!   one (`Pending`); `SYSTEM_MESSAGE` / `ERROR_MESSAGE` in between do not break the pairing.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::format::parse_ts;
 use crate::model::{MessageAt, MessageRow, Role, TextKind};
+
+/// True when `path` is an Antigravity CLI conversation log (`transcript_full.jsonl` /
+/// `transcript.jsonl`), identified by its record types (`USER_INPUT`, `PLANNER_RESPONSE`,
+/// `GENERIC`, `SYSTEM_MESSAGE`, `ERROR_MESSAGE`) or, when empty / without recognized records,
+/// by agy's `.system_generated/logs/transcript[_full].jsonl` path layout.
+pub fn is_agy_log(path: &Path) -> Result<bool> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut seen = 0;
+    while seen < 32 {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        seen += 1;
+        if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            continue;
+        }
+        #[derive(Deserialize)]
+        struct Probe {
+            #[serde(rename = "type", default, deserialize_with = "lenient")]
+            kind: Option<String>,
+        }
+        if let Ok(p) = serde_json::from_slice::<Probe>(&line)
+            && let Some(kind) = p.kind.as_deref()
+        {
+            if matches!(kind, "USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC" | "SYSTEM_MESSAGE" | "ERROR_MESSAGE") {
+                return Ok(true);
+            }
+            if matches!(
+                kind,
+                "user" | "assistant" | "system" | "summary" | "progress" | "file-history-snapshot" | "queue-operation"
+            ) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(has_agy_log_layout(path))
+}
+
+/// Conversation ID for a direct agy log path: the `<id>` segment of
+/// `…/<id>/.system_generated/logs/transcript[_full].jsonl`, else the file stem.
+pub fn id_from_path(path: &Path) -> String {
+    if has_agy_log_layout(path)
+        && let Some(id) = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .filter(|id| !id.is_empty())
+    {
+        return id.to_string();
+    }
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn has_agy_log_layout(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let logs = path.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+    let sys = path.parent().and_then(Path::parent).and_then(Path::file_name).and_then(|n| n.to_str());
+    matches!(name, Some("transcript_full.jsonl" | "transcript.jsonl")) && logs == Some("logs") && sys == Some(".system_generated")
+}
 
 /// What a record is (`type`).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -409,20 +409,34 @@ impl<'o> Reader<'o> {
         turn.parts.push(if thinking { Part::Thinking(text) } else { Part::Agent(text) });
     }
 
-    pub(crate) fn codex_tool(&mut self, tool: crate::codex::items::Tool) {
+    pub(crate) fn push_other(&mut self, text: String) {
         let Some(turn) = &mut self.turn else { return };
-        turn.answered = true;
-        *turn.tool_counts.entry(tool.name.clone()).or_default() += 1;
+        if !text.trim().is_empty() {
+            turn.parts.push(Part::Other(text));
+        }
+    }
+
+    pub(crate) fn push_tool(&mut self, name: String, input: Option<String>, output: Option<(String, bool)>, count_in_summary: bool) {
+        let Some(turn) = &mut self.turn else { return };
+        if count_in_summary {
+            turn.answered = true;
+            *turn.tool_counts.entry(name.clone()).or_default() += 1;
+        }
         if self.opts.tools || self.opts.grep.is_some() {
-            let input = tool.input_text();
-            let output = tool.output.map(|text| Output { text, error: tool.failed });
-            let part = Part::Tool { name: tool.name, input: (!input.is_empty()).then_some(input), output };
+            let output = output.map(|(text, error)| Output { text, error });
+            let part = Part::Tool { name, input, output };
             if self.opts.tools {
                 turn.parts.push(part);
             } else if let Some(query) = &self.opts.grep {
                 turn.tool_hit_hidden |= part.has_hit(query);
             }
         }
+    }
+
+    pub(crate) fn codex_tool(&mut self, tool: crate::codex::items::Tool) {
+        let input = tool.input_text();
+        let output = tool.output.map(|text| (text, tool.failed));
+        self.push_tool(tool.name, (!input.is_empty()).then_some(input), output, true);
     }
 
     pub(crate) fn codex_reply(&mut self, reply: Option<String>) {

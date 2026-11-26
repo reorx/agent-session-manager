@@ -40,7 +40,7 @@ const BUSY_NOTICE: &str = "index busy, results may miss the last few minutes";
 pub(crate) const CLI_PROVIDER: Option<agent_session_core::model::Provider> = Some(agent_session_core::model::Provider::Claude);
 
 #[derive(Parser)]
-#[command(name = "asm", version, about = "Find and read Claude Code and Codex sessions")]
+#[command(name = "asm", version, about = "Find and read Claude Code, Codex and Antigravity CLI sessions")]
 struct Cli {
     /// Claude data directory (default: $CLAUDE_CONFIG_DIR or ~/.claude)
     #[arg(long, env = "ASM_CLAUDE_DIR", global = true)]
@@ -48,6 +48,9 @@ struct Cli {
     /// Codex home (default: $ASM_CODEX_DIR, $CODEX_HOME or ~/.codex)
     #[arg(long, global = true, value_name = "DIR")]
     codex_dir: Option<PathBuf>,
+    /// Antigravity CLI data directory (default: $ASM_AGY_DIR, $ANTIGRAVITY_APP_DATA_DIR or ~/.gemini/antigravity-cli)
+    #[arg(long, global = true, value_name = "DIR")]
+    agy_dir: Option<PathBuf>,
     /// SQLite index file (default: index-cli-multi.sqlite in ~/Library/Application Support/dev.reorx.AgentSessionManager,
     /// next to the app's index-multi.sqlite)
     #[arg(long, env = "ASM_DB", global = true)]
@@ -79,8 +82,8 @@ enum Cmd {
     Projects(projects::ProjectsArgs),
     /// Inspect input cache hits, Claude rebuilds and Codex read drops
     Cache(cache::CacheArgs),
-    Favorite { id: String, #[command(flatten)] source: agent::ProviderArgs },
-    Unfavorite { id: String, #[arg(long)] yes: bool, #[command(flatten)] source: agent::ProviderArgs },
+    Favorite { id: String, #[command(flatten)] source: agent::ClaudeCodexProviderArgs },
+    Unfavorite { id: String, #[arg(long)] yes: bool, #[command(flatten)] source: agent::ClaudeCodexProviderArgs },
     FavoritesDir { path: Option<PathBuf>, #[arg(long, conflicts_with = "path")] reset: bool },
     /// Export a transcript as compact text with XML-style tags for agent handoffs
     Transcript(transcript::ReaderArgs),
@@ -101,7 +104,7 @@ enum Cmd {
     /// What sessions cost (priced from token usage, subagents included) and how full their context got
     Cost(cost::CostArgs),
     /// Index statistics
-    Stats { #[command(flatten)] source: agent::ProviderArgs },
+    Stats { #[command(flatten)] source: agent::ClaudeCodexProviderArgs },
 }
 
 /// `--no-color` is `--color never` and wins over any `--color`, wherever each is written (clap
@@ -171,7 +174,10 @@ fn main() -> ExitCode {
     if let Some(dir) = cli.codex_dir {
         codex = codex.with_root(dir);
     }
-    let agy = AgyDir::from_env();
+    let mut agy = AgyDir::from_env();
+    if let Some(dir) = cli.agy_dir {
+        agy = agy.with_root(dir);
+    }
     let mut app = App { claude, codex, agy, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()) };
     let result = match cli.cmd {
         Cmd::Search(args) => app.find_sessions(args),

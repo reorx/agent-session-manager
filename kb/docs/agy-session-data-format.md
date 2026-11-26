@@ -262,3 +262,13 @@ agy 的日志只记缓存读（没有缓存写、TTL、请求设置、压缩、�
 - **缓存报告**（`Db::query_cache`）：Claude 的调用和重建照旧在 `totals` / `sessions` / `groups`，agy 的读取下降另放在 `CacheReport.agy`（`ReadDropReport`：调用数、总输入、缓存读、命中率、可比对数、下降数、换模型的下降数；没有可比对时下降数为空，表示「没有数据」而不是 0）。每行只算自己的调用，按调用时间过滤（没有时间的调用只在不限时间时算），`--model` 按基础名比，按天 / 项目 / 基础名分组。Codex 的读取下降仍由 `asm cache` 自己汇总（`bin/asm/cache_codex.rs`）。`asm cache` 在 P4 前把 agy 行挡在外面，输出与有没有 agy 数据无关（决定 8，`tests/agy_cache.rs::asm_cache_is_the_same_with_or_without_agy_s_drops`）。
 - **验证**：行为测试 `tests/agy_cache.rs`（fixture `agy_cache/`，`gen_fixtures.py::agy_cache_main`，带固定种子的性质测试）和 app 的 `conversation.rs` / `store.rs` 测试。冻结副本上与 `expected_usage.py` 的 `drops.tsv` 逐条相同（2 次，都是 unknown），38 行的可比对数和下降数也相同（共 423 对），用 ignored 测试 `real_index_drops` 导出比对（`../sessions/2026-11-26-agy-p3-cache.md`）。冻结副本没有换模型的会话，换模型只在 fixture 上验证。
 - **已知差异**：Rust 的 `AgyCall` 分不出缺字段和 0（缺的按 0，7.1），ref 遇到缓存读未知的一对就不比。agy 实际总是写齐三个字段，冻结副本上两边相同。
+
+## 9. CLI 查找与阅读（P4，agy-p4-find）
+
+`asm` 的 `search`、`projects`、`session`、`transcript` 跨三来源工作（契约在 `skills/asm/references/cli.md`）：
+
+- **全局参数与排除**：`--agy-dir DIR` 覆盖 `AgyDir::from_env()` 的根；`--provider claude|codex|agy` 在 ID 查找、计数、截断之前过滤；`ANTIGRAVITY_CONVERSATION_ID` 在 `search` 和 `projects` 中自动排除当前 agy 会话（多个环境变量同时存在时各自按来源排除，`--include-self` 恢复，显式 `session` / `transcript` 忽略）。
+- **搜索**：文本模式走索引（与界面同源）；含工具类或 `--regex` 时由 `search/agy_sessions.rs` 并行把可用日志整份读入内存（不 mmap，决定 20 S3），使用 `Prefilter::for_agy_cli` 预过滤并走 `agy::conversation::session_items`（与回合卡、详情 `hit_places` 共用组装），行上命中数与界面详情一致。
+- **会话卡与项目**：`projects` 按真实路径归并三来源；`session` 给出 agy 的 `agy --resume` 或置灰原因、按基础名取的主模型（`cost::agy_primary_model`）、不含空名的模型列表、agy 窗口、工具计数（无日志为 `null` / `—`，有日志无调用为 `{}` / `0 calls`）、估算费用覆盖与 `*` 标记、以及无日志 / 仅 `history.jsonl` 后续提示的说明。
+- **无索引导出与阅读**：`transcript` 按内容识别 agy 日志（`agy::transcript::is_agy_log`）和收藏包（`agy::snapshot::transcript_at`），不建 ASM 索引；ID / 前缀解析由 `index::agy_transcript_candidates` 合并收藏包、状态库、`brain/` 与 `history.jsonl`，跨来源碰撞时报歧义；候选跨来源且有 agy 数据时，文本末行提示 `--provider`（`LookupError::Ambiguous.source_hint`，`session` 按 `SourceScope.show_agy`，`transcript` 按有没有 agy 身份；只有 Claude + Codex 时报错文字与 `92e8312` 相同）；完整导出与界面「导出 TXT」逐字相同，`--outline` / `--turns` / `--grep` / `--thinking` / `--tools` 由 `agy::conversation::read_transcript_with` 复用 `transcript::reading::Reader`（首个编号回合之前的自动内容进 `<automatic>`）。
+- **兼容**：不含 agy 数据且未指定 `--provider agy` 时，不输出 agy 拆分字段（`sessions_by_provider.agy`、`meta.scan.agy_files`），与 `92e8312` 保持逐字一致。`cost` / `cache` / 收藏 / `index` / `stats` 的 agy 接入归下一任务（`agy-p4-usage`）。

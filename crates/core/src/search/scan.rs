@@ -40,6 +40,8 @@ pub struct ScanStats {
     pub skipped_bytes: u64,
     pub codex_threads: usize,
     pub skipped_codex_threads: usize,
+    pub agy_files: usize,
+    pub skipped_agy_files: usize,
 }
 
 /// Default `SearchOptions::read_budget`: 256 MiB. Without it, the threads each read one of the

@@ -12,7 +12,7 @@ use agent_session_core::index::Db;
 use agent_session_core::model::{Provider, Reader, Resumable, SessionId, SessionSummary};
 use agent_session_core::search::Highlighted;
 use agent_session_core::search::sessions::ProjectMatcher;
-use agent_session_core::session::{codex_resume_command, resume_command};
+use agent_session_core::session::{agy_resume_command, codex_resume_command, resume_command};
 use anyhow::Result;
 use chrono::{Local, NaiveDate, SecondsFormat, TimeZone};
 use clap::Args;
@@ -165,7 +165,7 @@ pub fn excluded_session(include_self: bool) -> Option<SessionId> {
 #[derive(Args)]
 pub struct ProviderArgs {
     /// Only sessions from this source
-    #[arg(long, value_parser = ["claude", "codex"])]
+    #[arg(long, value_parser = ["claude", "codex", "agy"])]
     provider: Option<String>,
 }
 
@@ -176,8 +176,31 @@ impl ProviderArgs {
 
     pub fn scope(&self, db: &Db) -> Result<SourceScope> {
         let provider = self.provider();
+        let has_agy = db.has_sessions_for(Provider::Agy)?;
+        let show_provider = provider.is_some() || db.has_sessions_for(Provider::Codex)? || has_agy;
+        let show_agy = provider == Some(Provider::Agy) || has_agy;
+        Ok(SourceScope { provider, show_provider, show_agy })
+    }
+}
+
+/// `--provider` for commands whose agy integration comes in the next P4 task (`cost`, `cache`,
+/// `favorite`, `unfavorite`, `stats`).
+#[derive(Args)]
+pub struct ClaudeCodexProviderArgs {
+    /// Only sessions from this source
+    #[arg(long, value_parser = ["claude", "codex"])]
+    provider: Option<String>,
+}
+
+impl ClaudeCodexProviderArgs {
+    pub fn provider(&self) -> Option<Provider> {
+        self.provider.as_deref().and_then(Provider::parse)
+    }
+
+    pub fn scope(&self, db: &Db) -> Result<SourceScope> {
+        let provider = self.provider();
         let show_provider = provider.is_some() || db.has_sessions_for(Provider::Codex)?;
-        Ok(SourceScope { provider, show_provider })
+        Ok(SourceScope { provider, show_provider, show_agy: false })
     }
 }
 
@@ -185,6 +208,7 @@ impl ProviderArgs {
 pub struct SourceScope {
     pub provider: Option<Provider>,
     pub show_provider: bool,
+    pub show_agy: bool,
 }
 
 impl SourceScope {
@@ -192,7 +216,9 @@ impl SourceScope {
         let claude = excluded_session(include_self);
         let codex = (!include_self).then(|| std::env::var("CODEX_THREAD_ID").ok()).flatten()
             .filter(|id| !id.trim().is_empty()).map(SessionId::codex);
-        claude.into_iter().chain(codex)
+        let agy = (!include_self).then(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok()).flatten()
+            .filter(|id| !id.trim().is_empty()).map(SessionId::agy);
+        claude.into_iter().chain(codex).chain(agy)
             .filter(|id| self.provider.is_none_or(|p| p == id.provider())).collect()
     }
 
@@ -272,7 +298,10 @@ impl App {
                 let exists = s.cwd.as_deref().is_some_and(|p| Path::new(p).is_dir());
                 codex_resume_command(s, exists, &self.codex).map_err(|why| why.reason())
             }
-            Provider::Agy => Err("not supported for this source yet".into()),
+            Provider::Agy => {
+                let exists = s.cwd.as_deref().is_some_and(|p| Path::new(p).is_dir());
+                agy_resume_command(s, exists, &self.agy).map_err(|why| why.reason_for(Provider::Agy))
+            }
         }
     }
 
@@ -321,12 +350,14 @@ pub fn marked(h: &Highlighted, pal: &Palette) -> String {
 #[derive(Debug)]
 pub enum LookupError {
     NotFound(String),
-    /// Most recently updated first.
-    Ambiguous { prefix: String, candidates: Vec<SessionSummary>, show_provider: bool },
+    /// Most recently updated first. `source_hint`: end the text with a `--provider` line when
+    /// the candidates come from different sources; only with agy data, so that output on Claude
+    /// and Codex data alone stays as it was before agy.
+    Ambiguous { prefix: String, candidates: Vec<SessionSummary>, show_provider: bool, source_hint: bool },
 }
 
 /// Resolve native IDs from either index or direct discovery after narrowing by source.
-pub fn resolve_id(prefix: &str, mut candidates: Vec<SessionSummary>, show_provider: bool) -> Result<SessionSummary> {
+pub fn resolve_id(prefix: &str, mut candidates: Vec<SessionSummary>, show_provider: bool, source_hint: bool) -> Result<SessionSummary> {
     if show_provider && candidates.iter().any(|s| s.id.native() == prefix) {
         candidates.retain(|s| s.id.native() == prefix);
     }
@@ -336,13 +367,24 @@ pub fn resolve_id(prefix: &str, mut candidates: Vec<SessionSummary>, show_provid
         _ => {
             candidates.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id))
                 .then_with(|| project_dir(a).cmp(&project_dir(b))));
-            Err(LookupError::Ambiguous { prefix: prefix.into(), candidates, show_provider }.into())
+            Err(LookupError::Ambiguous { prefix: prefix.into(), candidates, show_provider, source_hint }.into())
         }
     }
 }
 
-/// A partial Codex estimate uses the same marker as the session table.
+/// A partial Codex or agy estimate uses the same marker as the session table.
 pub fn session_cost_text(s: &SessionSummary) -> Option<String> {
+    if s.id.provider() == Provider::Agy {
+        let coverage = agent_session_core::cost::agy_coverage(&s.model_usage);
+        return match coverage.complete_usd() {
+            Some(usd) => Some(agent_session_core::format::fmt_usd(usd)),
+            None if coverage.partial + coverage.unknown > 0 => {
+                let usd = coverage.estimated_usd.unwrap_or_default();
+                (usd > 0.0).then(|| agent_session_core::format::partial_cost(usd, 0.01, agent_session_core::format::fmt_usd))
+            }
+            None => None,
+        };
+    }
     s.cost_usd.map(|usd| {
         let partial = usd > 0.0 && s.codex_usage.as_ref().is_some_and(|usage| usage.cost.complete_usd().is_none());
         format!("{}{}", agent_session_core::format::fmt_usd(usd), if partial { "*" } else { "" })
@@ -366,7 +408,7 @@ impl LookupError {
 impl std::fmt::Display for LookupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.message())?;
-        if let LookupError::Ambiguous { candidates, show_provider, .. } = self {
+        if let LookupError::Ambiguous { candidates, show_provider, source_hint, .. } = self {
             for s in candidates.iter().take(CANDIDATES_SHOWN) {
                 let title = title(s).unwrap_or_else(|| NO_PROMPT.into());
                 if *show_provider {
@@ -378,6 +420,15 @@ impl std::fmt::Display for LookupError {
             }
             if candidates.len() > CANDIDATES_SHOWN {
                 write!(f, "\n  … {} more", candidates.len() - CANDIDATES_SHOWN)?;
+            }
+            if *show_provider && *source_hint {
+                let mut providers: Vec<Provider> = candidates.iter().map(|s| s.id.provider()).collect();
+                providers.sort();
+                providers.dedup();
+                if providers.len() > 1 {
+                    let list: Vec<&str> = providers.into_iter().map(Provider::as_str).collect();
+                    write!(f, "\nuse --provider {} to select a source", list.join("|"))?;
+                }
             }
         }
         Ok(())

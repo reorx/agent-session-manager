@@ -5,7 +5,7 @@ use agent_session_core::{claude::paths::home_dir, format::{fmt_usd, fmt_datetime
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
-use crate::{App, agent::{ProviderArgs, RangeArgs, SourceScope, now_ms, project_name, resolve_id, rfc3339, title, usage}};
+use crate::{App, agent::{ClaudeCodexProviderArgs, RangeArgs, SourceScope, now_ms, project_name, resolve_id, rfc3339, title, usage}};
 
 #[path = "cache_codex.rs"]
 mod codex;
@@ -27,7 +27,7 @@ pub struct CacheArgs {
     #[arg(value_name = "ID", conflicts_with_all = ["days", "since", "until", "projects", "model", "include_self", "by", "sort", "limit"])]
     id: Option<String>,
     #[command(flatten)]
-    source: ProviderArgs,
+    source: ClaudeCodexProviderArgs,
     #[command(flatten)]
     range: RangeArgs,
     /// Project directory or substring (repeatable)
@@ -76,7 +76,7 @@ impl App {
         let excluded_claude = excluded.iter().find(|id| id.provider() == Provider::Claude);
         let sessions = if let Some(id) = &a.id {
             let candidates: Vec<_> = db.find_by_prefix_in(scope.provider, id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
-            vec![resolve_id(id, candidates, scope.show_provider)?]
+            vec![resolve_id(id, candidates, scope.show_provider, false)?]
         } else {
             let cwd = crate::agent::current_dir_for(&a.projects)?;
             select_sessions(&db, &SessionFilter {

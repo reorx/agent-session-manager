@@ -43,8 +43,10 @@ pub(crate) struct Prefilter {
 
 /// Where Claude's tool input text has characters its raw line does not (see the module doc).
 const TOOL_INPUT: &[char] = &[':', ',', '$', '#'];
-/// Where agy's tool texts do.
+/// Where agy's tool texts do (GUI regex search: raw field values + media lines).
 const AGY_TOOLS: &[char] = &[':', ',', '[', ']'];
+/// Where agy's CLI tool texts do (`# summary`, `$ cmd`, `key: value`, plus media lines).
+const AGY_CLI_TOOLS: &[char] = &[':', ',', '$', '#', '[', ']'];
 
 impl Prefilter {
     pub(crate) fn new(query: &Query, tool_input: bool) -> Prefilter {
@@ -54,6 +56,11 @@ impl Prefilter {
     /// For an agy log, its tools' texts searched too with `tools`.
     pub(crate) fn for_agy(query: &Query, tools: bool) -> Prefilter {
         Prefilter::cut_at(query, if tools { AGY_TOOLS } else { &[] })
+    }
+
+    /// For an agy log in CLI session search (`# summary`, `$ command`, `key: value`, media lines).
+    pub(crate) fn for_agy_cli(query: &Query, tools: bool) -> Prefilter {
+        Prefilter::cut_at(query, if tools { AGY_CLI_TOOLS } else { &[] })
     }
 
     /// Needles cut at `separators` too (and their leading spaces dropped) besides what JSON

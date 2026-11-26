@@ -1255,18 +1255,14 @@ fn cli_output_is_identical_with_or_without_agy_data() {
     let opened_b = Db::open_read_only(&db_b).unwrap();
     assert_eq!(rows_of(&opened_b, Provider::Agy).len(), SUMMARY_ROWS + 1);
 
-    // Compare CLI outputs across agent commands
+    // Compare CLI outputs: Claude-scoped find commands and the not-yet-migrated usage/stats
+    // commands stay identical with or without agy data in the index (P4 agy-p4-find migrated
+    // search/projects/session; cost/cache/stats come in agy-p4-usage).
     for args in [
-        &["projects", "-d", "0", "--no-scan"][..],
-        &["projects", "-d", "0", "--json", "--no-scan"],
-        &["search", "parser", "-d", "0", "--no-scan"],
-        &["search", "parser", "-d", "0", "--json", "--no-scan"],
-        // the scan path too, and agy's tool texts, which the app searches since P2
-        // (agy-p2-search): still none of them in `asm` (P4)
-        &["search", "pars.r", "--regex", "-d", "0", "--no-scan"],
-        &["search", "parser", "--in", "all", "-d", "0", "--json", "--no-scan"],
+        &["search", "parser", "--provider", "claude", "-d", "0", "--no-scan"][..],
+        &["search", "parser", "--provider", "claude", "-d", "0", "--json", "--no-scan"],
+        &["search", "pars.r", "--regex", "--provider", "claude", "-d", "0", "--no-scan"],
         &["session", S1, "--provider", "claude", "--no-scan"],
-        &["session", &a_plain(), "--no-scan"],
         &["cost", "--no-scan"],
         &["cost", "--json", "--no-scan"],
         &["cache", "-d", "0", "--no-scan"],

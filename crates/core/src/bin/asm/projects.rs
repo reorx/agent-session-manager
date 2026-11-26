@@ -25,7 +25,7 @@ pub struct ProjectsArgs {
     /// At most N projects; 0 for no limit
     #[arg(short = 'n', long, value_name = "N", default_value_t = 50)]
     limit: usize,
-    /// Count the active Claude and Codex sessions too
+    /// Count the active Claude, Codex and Antigravity CLI sessions too
     #[arg(long)]
     include_self: bool,
     /// JSON output
@@ -42,6 +42,7 @@ struct Project {
     path: Option<String>,
     sessions: usize,
     codex_sessions: usize,
+    agy_sessions: usize,
     updated_at: i64,
 }
 
@@ -79,7 +80,7 @@ impl App {
         };
         let mut by_key: BTreeMap<String, Project> = BTreeMap::new();
         let mut real_paths = BTreeMap::new();
-        for s in select_sessions(&db, &filter)?.into_iter().filter(|s| s.id.provider() != Provider::Agy) {
+        for s in select_sessions(&db, &filter)? {
             let mut path = s.project_path;
             let key = match (&path, scope.show_provider) {
                 (Some(project), true) if !project.is_empty() => {
@@ -91,9 +92,10 @@ impl App {
                 }
                 _ => s.encoded_dir.unwrap_or(s.project_key),
             };
-            let p = by_key.entry(key.clone()).or_insert_with(|| Project { key, path: None, sessions: 0, codex_sessions: 0, updated_at: i64::MIN });
+            let p = by_key.entry(key.clone()).or_insert_with(|| Project { key, path: None, sessions: 0, codex_sessions: 0, agy_sessions: 0, updated_at: i64::MIN });
             p.sessions += 1;
             p.codex_sessions += usize::from(s.id.provider() == Provider::Codex);
+            p.agy_sessions += usize::from(s.id.provider() == Provider::Agy);
             p.updated_at = p.updated_at.max(s.updated_at);
             if p.path.is_none() {
                 p.path = path;
@@ -130,7 +132,12 @@ impl App {
                         "updated_at": rfc3339(p.updated_at),
                     });
                     if scope.show_provider {
-                        value["sessions_by_provider"] = json!({ "claude": p.sessions - p.codex_sessions, "codex": p.codex_sessions });
+                        let claude = p.sessions - p.codex_sessions - p.agy_sessions;
+                        value["sessions_by_provider"] = if scope.show_agy {
+                            json!({ "claude": claude, "codex": p.codex_sessions, "agy": p.agy_sessions })
+                        } else {
+                            json!({ "claude": claude, "codex": p.codex_sessions })
+                        };
                     }
                     value
                 })
@@ -146,7 +153,12 @@ impl App {
         for p in &projects {
             let noun = if p.sessions == 1 { "session" } else { "sessions" };
             let sources = if scope.show_provider {
-                format!("  (claude {}, codex {})", p.sessions - p.codex_sessions, p.codex_sessions)
+                let claude = p.sessions - p.codex_sessions - p.agy_sessions;
+                if scope.show_agy {
+                    format!("  (claude {claude}, codex {}, agy {})", p.codex_sessions, p.agy_sessions)
+                } else {
+                    format!("  (claude {claude}, codex {})", p.codex_sessions)
+                }
             } else {
                 String::new()
             };

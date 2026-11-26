@@ -82,7 +82,7 @@ impl App {
         let project = args.project.as_deref();
         let mut sessions = if let Some(id) = &args.id {
             let candidates: Vec<_> = db.find_by_prefix_in(scope.provider, id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
-            vec![resolve_id(id, candidates, scope.show_provider)?]
+            vec![resolve_id(id, candidates, scope.show_provider, false)?]
         } else {
             db.list_sessions(&ListFilter { provider: scope.provider, since_ms: since, until_ms: until, ..Default::default() })?
                 .into_iter()

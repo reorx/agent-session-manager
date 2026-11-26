@@ -35,7 +35,9 @@ impl Fixture {
             .env("ASM_FAVORITES_DIR", self.sb.fav_root())
             .env_remove("CODEX_SQLITE_HOME")
             .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env_remove("CODEX_THREAD_ID");
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR");
         cmd
     }
 
@@ -206,6 +208,9 @@ fn session_resolves_exact_ids_and_reports_cross_source_prefix_and_id_ambiguity()
         assert!(identities(candidates).contains(&("claude", THREAD)));
         assert!(identities(candidates).contains(&("codex", THREAD)));
         assert!(candidates.as_array().unwrap().iter().any(|c| c["project_path"] == "/claude/project"));
+        // Without agy data the text keeps the 92e8312 wording: candidates only, no `--provider` line.
+        let (out, err) = checked(f.run(&["session", id]), 1);
+        assert!(out.is_empty() && err.contains(&format!("codex  {THREAD}")) && !err.contains("--provider"), "{err}");
     }
     let mut cmd = f.asm();
     let card = result(cmd.env("CODEX_THREAD_ID", THREAD).args(["session", THREAD, "--provider", "codex", "--json"]).output().unwrap(), 0);
@@ -235,6 +240,7 @@ fn transcript_counts_history_only_claude_in_exact_and_prefix_ambiguities() {
         assert!(out.is_empty() && !target.exists());
         assert!(err.contains(&format!("claude  {claude_id}  {project}")), "{err}");
         assert!(err.contains(&format!("codex  {THREAD}")), "{err}");
+        assert!(!err.contains("--provider"), "no agy data: no source hint, as in 92e8312: {err}");
         let (out, err) = checked(f.run(&["transcript", id, "--provider", "claude"]), 1);
         assert!(out.is_empty() && err.contains("history-only") && err.contains("cannot be exported"), "{err}");
         assert!(checked(f.run(&["transcript", id, "--provider", "codex", "--turns", "1"]), 0).0.contains("Fix the 解析器 bug"));

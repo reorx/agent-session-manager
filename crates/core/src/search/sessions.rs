@@ -345,7 +345,8 @@ pub fn select_sessions(db: &Db, filter: &SessionFilter) -> Result<Vec<SessionSum
     sessions.retain(|s| {
         let model = match s.id.provider() {
             crate::model::Provider::Claude => claude_model.as_deref(),
-            crate::model::Provider::Codex | crate::model::Provider::Agy => filter.model.as_deref().map(normalize),
+            crate::model::Provider::Codex => filter.model.as_deref().map(normalize),
+            crate::model::Provider::Agy => filter.model.as_deref().map(|m| normalize(crate::pricing::agy_base_model(m))),
         };
         filter.in_range(s)
             && !filter.exclude.contains(&s.id)
@@ -499,6 +500,10 @@ pub fn search(db: &Db, sessions: &[SessionSummary], query: &Query, kinds: &KindS
                 stats.skipped_codex_threads = skipped;
                 results.extend(codex);
             }
+            let (agy, agy_files, skipped_agy_files) = super::agy_sessions::scan(sessions, query, kinds, opts);
+            stats.agy_files = agy_files;
+            stats.skipped_agy_files = skipped_agy_files;
+            results.extend(agy);
             results.sort_by(|a, b| opts.sort.order(a, b));
             let total = results.len();
             results.truncate(shown(opts.limit, total));
