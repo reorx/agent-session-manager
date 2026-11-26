@@ -134,8 +134,8 @@ pub(crate) fn trash_paths(id: &str, paths: Vec<PathBuf>, trash: &Trash) -> Resul
     }
     Ok(())
 }
-/// What a migration did: every source's favorites together, and agy's apart (`asm` does not
-/// count agy's packages until P4 of the agy plan, decision 8).
+/// What a migration did: every source's favorites together (what `asm favorites-dir` prints),
+/// and agy's apart.
 #[derive(Default, Debug)]
 pub struct Migration { pub moved: usize, pub skipped: usize, pub agy_moved: usize, pub agy_skipped: usize }
 pub fn validate_migration(old: &Path, new: &Path, claude: &ClaudeDir) -> Result<()> {
@@ -255,12 +255,13 @@ pub(crate) fn path_exists(path: &Path) -> Result<bool> {
     }
 }
 
-/// Whose packages these are, as errors name them: "Codex" (as before agy shared these helpers) or
-/// "Antigravity".
+/// Whose packages these are, as errors name them: "Codex" (as before agy shared these helpers),
+/// "Antigravity", or "Claude" (whose favorites are no packages: no error names it so far).
 pub(crate) fn package_owner(provider: Provider) -> &'static str {
     match provider {
         Provider::Agy => "Antigravity",
-        Provider::Codex | Provider::Claude => "Codex",
+        Provider::Codex => "Codex",
+        Provider::Claude => "Claude",
     }
 }
 
@@ -409,6 +410,8 @@ mod tests {
         assert_eq!(format!("{error}"), "no Codex favorites directory");
         let error = move_package(&from, Path::new("/"), package_owner(Provider::Agy)).unwrap_err();
         assert_eq!(format!("{error}"), "no Antigravity favorites directory");
+        // R3 (agy-p2-review): a Claude package is not called Codex's
+        assert_eq!(package_owner(Provider::Claude), "Claude");
         assert!(from.join("manifest.json").is_file());
         // a copy published across volumes whose old package cannot be retired, and that cannot be
         // withdrawn either (its folder is closed)

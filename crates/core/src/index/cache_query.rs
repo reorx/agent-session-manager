@@ -63,13 +63,15 @@ impl Db {
 }
 
 /// An agy call counts when its time is in the range (a pair: its later call's) and its base model
-/// is the one asked for, every effort of it (`pricing::agy_base_model`, then Claude's rule).
+/// is the one asked for, every effort of it (`pricing::agy_base_model` on both sides, then
+/// Claude's rule).
 fn visit_agy(out: &mut ReadDropReport, q: &CacheQuery, s: &SessionSummary, c: &CacheCall) {
     let ts = (c.call.ts != 0).then_some(c.call.ts);
     let model = c.call.model.as_deref().map(agy_base_model);
+    let same = |want: &str, m: &str| normalize(agy_base_model(want)).trim_start_matches("claude-") == normalize(m).trim_start_matches("claude-");
     if !q.since_ms.is_none_or(|since| ts.is_some_and(|ts| ts >= since))
         || !q.until_ms.is_none_or(|until| ts.is_some_and(|ts| ts < until))
-        || q.model.is_some() && !model.is_some_and(|m| matches_model(q, m))
+        || q.model.as_deref().is_some_and(|want| !model.is_some_and(|m| same(want, m)))
     {
         return;
     }

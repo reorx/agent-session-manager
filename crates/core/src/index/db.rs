@@ -1378,6 +1378,12 @@ impl Db {
         Ok(self.conn.query_row("SELECT count(*) FROM codex_threads WHERE json_extract(data, '$.rollout') IS NOT NULL", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
+    /// agy conversation logs the index has read (`agy_transcripts`: an original's or a favorite
+    /// package's copy, one per row).
+    pub fn agy_log_count(&self) -> Result<usize> {
+        Ok(self.conn.query_row("SELECT count(*) FROM agy_transcripts", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
     // ---- Codex ------------------------------------------------------------------------------
 
     /// What the index has of every Codex row besides its session columns, by thread id.

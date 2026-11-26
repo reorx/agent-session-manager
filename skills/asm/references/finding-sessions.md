@@ -65,9 +65,13 @@ instead of the index: slower, and the last 30 days by default.
 
 ## 3. Search, then adjust
 
-Start with both sources when you only have a topic. Add `--provider claude` or
-`--provider codex` when the source is known. For example, to find a Codex conversation
-from Claude Code, use `asm search --provider codex 'ECONNRESET' -d 30`.
+Start with every source when you only have a topic. Add `--provider claude`,
+`--provider codex` or `--provider agy` (Antigravity CLI) when the source is known. For
+example, to find a Codex conversation from Claude Code, use
+`asm search --provider codex 'ECONNRESET' -d 30`; for an agy one,
+`asm search --provider agy 'ECONNRESET' -d 30`. agy's records are read from
+`~/.gemini/antigravity-cli` unless `--agy-dir DIR` or `ASM_AGY_DIR` names another copy (inside
+agy, the `ANTIGRAVITY_APP_DATA_DIR` it sets is used when neither is given).
 
 ```sh
 asm search '<concept A>' ['<concept B>'] -d 30
@@ -136,7 +140,9 @@ For a known source, add the same `--provider` to `asm session` and both transcri
 commands, before `--grep`. If an ID or prefix is ambiguous, read the candidates and
 retry with the matching provider and full ID. If the project and dates still leave several
 matches, show the candidates to the user. A Codex session can have metadata and a resume
-command while its conversation is unavailable. Report the reason shown by `asm`.
+command while its conversation is unavailable, and an agy conversation can be known only by
+its follow-up prompts in agy's `history.jsonl`, or after agy deleted it, with no log to read.
+Report the reason shown by `asm`.
 
 - `--outline` lists every turn's first line: often enough to see where the problem was raised
   and whether a later turn reports it fixed.
@@ -166,7 +172,7 @@ Answer in the user's language. Best match first, at most about five:
 
 ```
 **<one-line conclusion: what the problem was and how it ended>**
-- Session: <Claude Code or Codex> · `<full ID>` · <project> · <started> → <last update> · <N> turns
+- Session: <Claude Code, Codex or agy> · `<full ID>` · <project> · <started> → <last update> · <N> turns
 - Where: turn N (<date>): <what happened there>
 - Resume: `<the resume command exactly as asm printed it>`
 ```
@@ -344,8 +350,10 @@ Report the session, turn 3 for the fix and turn 1 for the summary, and the resum
 
 ## Pitfalls
 
-- **Search excludes the active session** using `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`
-  for the corresponding source.
+- **Search excludes the active session** using `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or
+  `ANTIGRAVITY_CONVERSATION_ID` for the corresponding source. Inside an agy subagent the
+  variable names the subagent's own conversation: the parent conversation that started it is
+  not excluded and can show up in the results.
 - **Project names are rarely in the text**: use `-p`, not a TERM.
 - **Thinking is mostly empty**: about nine blocks in ten kept only a signature.
 - **`other` repeats**: compact summaries restate earlier turns, so the same fact can hit twice.
@@ -355,8 +363,10 @@ Report the session, turn 3 for the fix and turn 1 for the summary, and the resum
 - **Sessions still being written** (including other agents' running now) can change between two
   commands. A range keeps every session active in it, so a long session that started earlier
   and is still written today is in every `--until`; get past it with `-p` or `--sort hits`.
-- **Subagent conversations are not searched.** What a subagent was asked and what it answered
-  are in the parent's tool call: `--tool Agent --tool Task` (`Task` in older sessions).
+- **Claude Code's subagent conversations are not searched.** What a subagent was asked and
+  what it answered are in the parent's tool call: `--tool Agent --tool Task` (`Task` in older
+  sessions). An agy subagent is a conversation of its own and is searched like any other; its
+  instructions are an `other` item (`--in other`), since it has no prompt of its own.
 - **Text in `<user>` is not always typed by the user**: `<command-name>` (a slash command),
   `<system-reminder>` and similar tags come from Claude Code, `<pasted_content>` from a paste,
   and in orchestrated work a coordinator writes the worker's prompts.

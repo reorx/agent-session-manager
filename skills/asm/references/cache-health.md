@@ -1,7 +1,7 @@
 # Checking prompt cache health
 
-Start with `asm cache` for the last seven days across Claude Code and Codex, or pass
-`--provider` when the user specifies a source. Report each source's hit rate and use the
+Start with `asm cache` for the last seven days across Claude Code, Codex and Antigravity CLI
+(agy), or pass `--provider` when the user specifies a source. Report each source's hit rate and use the
 diagnostics that source provides. The date range includes calls made by older sessions,
 and `--by day` groups calls from local midnight.
 
@@ -30,6 +30,43 @@ It adds the conversation where the question was asked to the statistics.
 - Report the date range, hit rate where available, read drops and comparable pairs.
   For a specific drop give its session and call (and the turn if known), with how many
   fewer cached tokens it read.
+
+## Antigravity CLI (agy)
+
+```sh
+asm cache --provider agy -d 7 --by model --sort hit
+asm cache ID --provider agy --calls
+asm cost ID --provider agy
+```
+
+- agy records, for each model response, the uncached input, the tokens read from the cache and
+  the output; input is uncached plus read. It records no cache writes, TTL or request settings,
+  so there are no agy rebuilds, rebuild costs or rebuild causes. Never call a read drop a
+  rebuild.
+- A **read drop** means a call of a main conversation read at least 10,000 fewer cached tokens
+  than the call before it in step order, dated by the later call. The only cause shown is
+  `after a model change from M`: the two calls name different base models (an effort level such
+  as `-high` or `-low` is the same model). Everything else is `cause unknown`; do not guess idle
+  time or expiry from the timestamps, agy keeps no cache lifetime to compare them with.
+- `before conversation call M · model changed from A to B` under a drop is a model change one
+  call away from it; `--calls` lists every call with `model changed from … before this call`
+  and `cache read drop` where they apply. `conversation call N` counts the calls of the whole
+  conversation. The app's turn cards number calls within each turn card instead: match them by
+  turn and step.
+- A subagent conversation (`agy · subagent conversation, not compared`) is listed with its own
+  calls and hit rate, but never compared: `read drops —`. Its calls count under its own row in
+  `asm cache` and under its parent in `asm cost`.
+- `read drops 0 (N comparable pairs)` means the pairs were compared and none dropped; `—` means
+  there was nothing to compare (one call, or a subagent). A conversation's first call reads
+  nothing from the cache, so a short one has a low hit rate without anything going wrong.
+- Cost: agy calls are priced at the public API price of the model they name (Gemini or Claude).
+  Models without a public price are listed with their call counts (`unpriced: MODEL (N calls)`,
+  `agy not priced: …`); such a row's estimate is partial (`*`) or `—`. Report the unpriced
+  models and their share of calls; never count them as $0. agy records no cost of its own, so
+  `asm cost --compare` has nothing to compare for it.
+- Report the date range, hit rate, read drops with their comparable pairs and how many followed
+  a model change. For a specific drop give the session, conversation call, turn and step, and how
+  many fewer cached tokens it read.
 
 ## Claude Code
 

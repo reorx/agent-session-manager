@@ -902,8 +902,8 @@ fn claude_s_and_codex_s_ledgers_are_the_same_with_agy_s_usage_or_without() {
     assert_eq!((with.3, without.3), ((true, true, true), (true, true, false)));
 }
 
-/// `asm` answers no agy usage before P4 (decision 8): its output is the same with or without
-/// agy's calls in the index.
+/// `asm` scoped to Claude answers as before agy (decision 8; P4 agy-p4-usage added agy's usage to
+/// the unscoped output, `cli_usage_agy.rs`): the same with or without agy's calls in the index.
 #[test]
 fn asm_output_is_the_same_with_or_without_agy_s_usage() {
     let sb = sandbox();
@@ -939,11 +939,11 @@ fn asm_output_is_the_same_with_or_without_agy_s_usage() {
     assert_eq!(run(&b, agy.root(), &["index"]).0, 0);
     assert!(!Db::open_read_only(&b).unwrap().agy_calls(&SessionId::agy(u_main())).unwrap().is_empty(), "b has agy's calls");
     for args in [
-        &["cost", "--no-scan"][..],
-        &["cost", "--json", "--no-scan"],
-        &["cost", "--compare", "--no-scan"],
-        &["cache", "-d", "0", "--no-scan"],
-        &["cache", "-d", "0", "--json", "--no-scan"],
+        &["cost", "--provider", "claude", "--no-scan"][..],
+        &["cost", "--provider", "claude", "--json", "--no-scan"],
+        &["cost", "--provider", "claude", "--compare", "--no-scan"],
+        &["cache", "--provider", "claude", "-d", "0", "--no-scan"],
+        &["cache", "--provider", "claude", "-d", "0", "--json", "--no-scan"],
     ] {
         assert_eq!(run(&a, Path::new(NO_AGY), args), run(&b, agy.root(), args), "asm {args:?}");
     }

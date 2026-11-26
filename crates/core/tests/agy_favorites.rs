@@ -545,10 +545,10 @@ fn an_unreadable_favorites_folder_keeps_the_agy_favorites() {
     assert_eq!(fs::read(legacy.join("agy")).unwrap(), b"someone's notes");
 }
 
-/// `asm favorites-dir` moves agy's packages with the rest and, until P4 (decision 8), counts
-/// only Claude's and Codex's.
+/// `asm favorites-dir` moves agy's packages with the rest and counts them (P4 agy-p4-usage; before
+/// it, decision 8 kept agy's out of the counts).
 #[test]
-fn asm_moves_agy_packages_but_counts_only_claude_and_codex() {
+fn asm_moves_agy_packages_and_counts_them() {
     let h = Home::new();
     let db = h.index("index.sqlite", &h.root());
     h.save(&db, &rich()).unwrap();
@@ -561,7 +561,7 @@ fn asm_moves_agy_packages_but_counts_only_claude_and_codex() {
         .env_remove("CLAUDE_CODE_SESSION_ID").env_remove("CODEX_THREAD_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID").env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .args(["favorites-dir", new.to_str().unwrap()]).assert().success().get_output().stdout.clone();
-    assert_eq!(String::from_utf8(out).unwrap(), format!("{} (moved 1, skipped 0)\n", new.canonicalize().unwrap().display()));
+    assert_eq!(String::from_utf8(out).unwrap(), format!("{} (moved 2, skipped 0)\n", new.canonicalize().unwrap().display()));
     assert!(new.join("agy").join(rich()).join("manifest.json").is_file());
 }
 

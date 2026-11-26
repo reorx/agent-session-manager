@@ -3,32 +3,33 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use agent_session_core::agy::snapshot as agy_snapshot;
 use agent_session_core::codex::snapshot;
 use agent_session_core::format::human_size;
-use agent_session_core::index::{Db, ListFilter, Progress};
+use agent_session_core::index::{AgyState, Db, ListFilter, Progress, ScanReport};
 use agent_session_core::model::{Provider, Reader, SessionSummary};
 use agent_session_core::favorites::{self, Trash};
 use anyhow::{Result, anyhow, bail};
 
 use crate::App;
-use crate::agent::{ClaudeCodexProviderArgs, resolve_id, usage};
+use crate::agent::{ProviderArgs, resolve_id, usage};
 
 impl App {
-    pub(crate) fn favorite(&mut self, id: &str, source: ClaudeCodexProviderArgs, remove: bool, yes: bool) -> Result<()> {
+    pub(crate) fn favorite(&mut self, id: &str, source: ProviderArgs, remove: bool, yes: bool) -> Result<()> {
         use agent_session_core::config;
         let mut db = self.open_db(true)?;
         let scope = source.scope(&db)?;
         if scope.show_provider && id.trim().is_empty() { return Err(usage("ID is empty")); }
-        let found: Vec<_> = db.find_by_prefix_in(scope.provider, id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
+        let found = db.find_by_prefix_in(scope.provider, id)?;
         if !scope.show_provider && found.len() != 1 {
             bail!("session ID must match exactly one session");
         }
-        let s = resolve_id(id, found, scope.show_provider, false)?;
+        let s = resolve_id(id, found, scope.show_provider, scope.show_agy)?;
         let root = config::favorites_dir(&self.db_path)?;
         match s.id.provider() {
             Provider::Claude => self.favorite_claude(&root, &s, remove, yes)?,
             Provider::Codex => self.favorite_codex(&db, &root, &s, remove, yes)?,
-            Provider::Agy => bail!("favorites of agy sessions are not supported yet"),
+            Provider::Agy => self.favorite_agy(&root, &s, remove, yes)?,
         }
         self.refresh_with(&self.indexer_with_favorites(root), &mut db)?;
         writeln!(self.out, "{} {}", if remove { "Unfavorited" } else { "Favorited" }, scope.id_line(&s.id))?;
@@ -64,6 +65,20 @@ impl App {
         snapshot::remove_generation(root, &s.id, &favorite.generation, &Trash::from_env())
     }
 
+    /// An agy conversation's package: its log and the media the log names (`agy::snapshot`, as
+    /// the app saves it). The last copy is the package once agy no longer has the log it was
+    /// saved from.
+    fn favorite_agy(&self, root: &Path, s: &SessionSummary, remove: bool, yes: bool) -> Result<()> {
+        if !remove {
+            return agy_snapshot::save(root, &self.agy, s);
+        }
+        let saved = s.locator().snapshot().cloned().ok_or_else(|| anyhow!("not an agy favorite"))?;
+        if !yes && !agy_snapshot::original_exists(&self.agy, &saved, &s.id) {
+            bail!("original is gone; use --yes to trash the last copy");
+        }
+        agy_snapshot::remove_generation(root, &s.id, &saved.generation, &Trash::from_env())
+    }
+
     pub(crate) fn favorites_dir(&mut self, path: Option<PathBuf>, reset: bool) -> Result<()> {
         use agent_session_core::{config, favorites};
         let old = config::favorites_dir(&self.db_path)?;
@@ -76,9 +91,7 @@ impl App {
             config::set_favorites_dir(&self.db_path, if reset { None } else { Some(&new) })
         }))?;
         self.refresh_with(&self.indexer_with_favorites(new.clone()), &mut db)?;
-        // agy's packages move with the folder; until P4 the CLI counts no agy (decision 8)
-        let (moved, skipped) = (report.moved - report.agy_moved, report.skipped - report.agy_skipped);
-        writeln!(self.out, "{} (moved {moved}, skipped {skipped})", new.display())?; Ok(())
+        writeln!(self.out, "{} (moved {}, skipped {})", new.display(), report.moved, report.skipped)?; Ok(())
     }
 
     /// Unlike the other commands, `index` fails when the app holds the write lock: writing the
@@ -101,11 +114,15 @@ impl App {
             false => crate::scan_after_any_build(&indexer, &mut db, &self.db_path, crate::BUILD_TIMEOUT, &mut progress)?,
         };
         let _snapshot = db.conn().unchecked_transaction()?;
-        let mixed = db.has_sessions_for(Provider::Codex)?;
-        let stats = if mixed {
-            db.stats_for_providers(&[Provider::Claude, Provider::Codex])?
-        } else {
-            db.stats_for(crate::CLI_PROVIDER)?
+        let has_codex = db.has_sessions_for(Provider::Codex)?;
+        let has_agy = db.has_sessions_for(Provider::Agy)?;
+        let agy_note = agy_state_note(&report, has_agy);
+        let show_agy = has_agy || agy_note.is_some();
+        let mixed = has_codex || show_agy;
+        let stats = match (has_codex, show_agy) {
+            (_, true) => db.stats_for_providers(&[Provider::Claude, Provider::Codex, Provider::Agy])?,
+            (true, false) => db.stats_for_providers(&[Provider::Claude, Provider::Codex])?,
+            (false, false) => db.stats_for(crate::CLI_PROVIDER)?,
         };
         let stale = match report.files_stale {
             0 => String::new(),
@@ -130,18 +147,30 @@ impl App {
         )?;
         writeln!(self.out, "index: {} sessions, {} messages, {} projects, {} ({})", stats.sessions, stats.messages, stats.projects, human_size(stats.db_bytes), self.db_path.display())?;
         if mixed {
-            self.provider_stats(&db, Provider::Claude)?;
-            self.provider_stats(&db, Provider::Codex)?;
+            self.provider_stats(&db, Provider::Claude, None)?;
+            if has_codex {
+                self.provider_stats(&db, Provider::Codex, None)?;
+            }
+            if show_agy {
+                self.provider_stats(&db, Provider::Agy, agy_note.as_deref())?;
+            }
         }
         Ok(())
     }
 
-    pub(crate) fn stats(&mut self, source: ClaudeCodexProviderArgs) -> Result<()> {
+    pub(crate) fn stats(&mut self, source: ProviderArgs) -> Result<()> {
         let db = self.open_index()?;
         let _snapshot = db.conn().unchecked_transaction()?;
         let scope = source.scope(&db)?;
+        let mut providers = vec![Provider::Claude];
+        if scope.show_codex {
+            providers.push(Provider::Codex);
+        }
+        if scope.show_agy {
+            providers.push(Provider::Agy);
+        }
         let s = match (scope.show_provider, scope.provider) {
-            (true, None) => db.stats_for_providers(&[Provider::Claude, Provider::Codex])?,
+            (true, None) => db.stats_for_providers(&providers)?,
             (true, Some(p)) => db.stats_for(Some(p))?,
             (false, _) => db.stats_for(crate::CLI_PROVIDER)?,
         };
@@ -151,34 +180,58 @@ impl App {
         writeln!(self.out, "messages: {}", s.messages)?;
         writeln!(self.out, "projects: {}", s.projects)?;
         let files = match scope.provider {
-            Some(Provider::Claude) => s.files,
-            Some(Provider::Codex) => db.codex_rollout_count()?,
-            Some(Provider::Agy) => 0,
-            None if scope.show_provider => s.files + db.codex_rollout_count()?,
+            Some(provider) => provider_files(&db, provider, s.files)?,
+            None if scope.show_provider => {
+                let mut files = s.files;
+                for provider in providers.iter().filter(|p| **p != Provider::Claude) {
+                    files += provider_files(&db, *provider, 0)?;
+                }
+                files
+            }
             None => s.files,
         };
         writeln!(self.out, "files: {files}")?;
         writeln!(self.out, "size: {}", human_size(s.db_bytes))?;
         if scope.show_provider {
-            for provider in [Provider::Claude, Provider::Codex] {
+            for provider in providers {
                 if scope.provider.is_none_or(|selected| selected == provider) {
-                    self.provider_stats(&db, provider)?;
+                    self.provider_stats(&db, provider, None)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn provider_stats(&mut self, db: &Db, provider: Provider) -> Result<()> {
+    /// One source's counts; `note`: how this refresh read agy's records, when not in full.
+    fn provider_stats(&mut self, db: &Db, provider: Provider, note: Option<&str>) -> Result<()> {
         let s = db.stats_for(Some(provider))?;
         let missing = db.missing_records(provider)?;
-        let files = match provider {
-            Provider::Claude => s.files,
-            Provider::Codex => db.codex_rollout_count()?,
-            Provider::Agy => 0,
-        };
-        writeln!(self.out, "{}: {} sessions, {} history only, {} missing records, {} messages, {} projects, {} files",
+        let files = provider_files(db, provider, s.files)?;
+        let note = note.map(|n| format!(" · {n}")).unwrap_or_default();
+        writeln!(self.out, "{}: {} sessions, {} history only, {} missing records, {} messages, {} projects, {} files{note}",
             provider.as_str(), s.sessions, s.history_only, missing, s.messages, s.projects, files)?;
         Ok(())
+    }
+}
+
+/// A source's indexed record files: Claude's transcripts (`claude_files`, `IndexStats::files`),
+/// Codex's rollouts, agy's conversation logs.
+fn provider_files(db: &Db, provider: Provider, claude_files: usize) -> Result<usize> {
+    match provider {
+        Provider::Claude => Ok(claude_files),
+        Provider::Codex => db.codex_rollout_count(),
+        Provider::Agy => db.agy_log_count(),
+    }
+}
+
+/// What `asm index` says on agy's line when this refresh could not read agy's records in full
+/// (the app's status bar words, `agy_notice`); its folder gone only matters with agy rows.
+fn agy_state_note(report: &ScanReport, has_agy: bool) -> Option<String> {
+    match &report.agy.as_ref()?.state {
+        AgyState::Read => None,
+        AgyState::NoRoot => has_agy.then(|| "its folder is missing; agy rows kept as they were".into()),
+        AgyState::Locked => Some("not fully read (its database or the agy ledger is locked); agy rows kept as they were".into()),
+        AgyState::Unreachable(why) => Some(format!("not fully read (its folder cannot be read: {why}); agy rows kept as they were")),
+        AgyState::Degraded(why) => Some(format!("not fully read (read from transcript logs only: {why}); rows kept, new conversations added from brain/")),
     }
 }

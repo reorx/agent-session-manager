@@ -458,8 +458,9 @@ fn json(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v).unwrap()
 }
 
-/// `asm` prints nothing of agy before P4 (decision 8): `asm cache` is the same with this root's
-/// drops in the index as without agy.
+/// `asm cache` scoped to Claude prints nothing of agy (decision 8; P4 agy-p4-usage shows agy's
+/// drops unscoped and with `--provider agy`, `cli_usage_agy.rs`): the same with this root's drops
+/// in the index as without agy.
 #[test]
 fn asm_cache_is_the_same_with_or_without_agy_s_drops() {
     let sb = sandbox();
@@ -494,13 +495,13 @@ fn asm_cache_is_the_same_with_or_without_agy_s_drops() {
     assert_eq!(run(&b, agy.root(), &["index"]).0, 0);
     assert_eq!(Db::open_read_only(&b).unwrap().agy_cache(&SessionId::agy(c_main())).unwrap().drops(), 3, "b has agy's drops");
     for args in [
-        &["cache", "-d", "0", "--no-scan"][..],
-        &["cache", "-d", "0", "--json", "--no-scan"],
-        &["cache", "-d", "0", "--by", "model", "--no-scan"],
-        &["cache", "-d", "0", "--by", "day", "--json", "--no-scan"],
-        &["cache", "-d", "0", "--sort", "hit", "-n", "0", "--no-scan"],
-        &["cache", &c_main(), "--no-scan"],
-        &["cache", S1, "--calls", "--json", "--no-scan"],
+        &["cache", "--provider", "claude", "-d", "0", "--no-scan"][..],
+        &["cache", "--provider", "claude", "-d", "0", "--json", "--no-scan"],
+        &["cache", "--provider", "claude", "-d", "0", "--by", "model", "--no-scan"],
+        &["cache", "--provider", "claude", "-d", "0", "--by", "day", "--json", "--no-scan"],
+        &["cache", "--provider", "claude", "-d", "0", "--sort", "hit", "-n", "0", "--no-scan"],
+        &["cache", "--provider", "claude", &c_main(), "--no-scan"],
+        &["cache", "--provider", "claude", S1, "--calls", "--json", "--no-scan"],
     ] {
         assert_eq!(run(&a, std::path::Path::new(NO_AGY), args), run(&b, agy.root(), args), "asm {args:?}");
     }

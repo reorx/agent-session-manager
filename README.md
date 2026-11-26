@@ -18,8 +18,8 @@ The app checks for updates once a day and asks before installing; you can also c
 
 ## `asm` CLI and agent skill
 
-`asm` finds, reads and checks usage for local Claude Code and Codex sessions. Build the CLI
-from a checkout of this repository (see Requirements):
+`asm` finds, reads and checks usage for local Claude Code, Codex and Antigravity CLI (`agy`)
+sessions. Build the CLI from a checkout of this repository (see Requirements):
 
 ```sh
 make install-cli    # release build, copied to ~/.local/bin/asm; run it again after pulling updates
@@ -32,28 +32,33 @@ asm session 3c7e91a2 --provider claude  # session details and resume command
 asm projects -d 30                      # projects active in the last 30 days
 asm transcript 3c7e91a2 --outline       # one line per turn
 asm transcript 3c7e91a2 --turns 4 --grep healthz   # only the parts of turn 4 around the hits
-asm cache                               # last 7 days: Claude rebuilds and Codex read drops
+asm cache                               # last 7 days: Claude rebuilds, Codex and agy read drops
 asm cache 019a --provider codex --calls # one Codex session's read drops and calls
+asm cache 7e6e --provider agy --calls   # one agy conversation's read drops and calls
 asm cost 019a --provider codex --json   # API estimate and pricing coverage
-asm stats --provider codex              # indexed Codex sessions and missing records
+asm cost --provider agy                 # agy estimates, naming the models without a public price
+asm stats --provider agy                # indexed agy sessions and missing records
 ```
 
 - The first command builds the CLI's own index (`index-cli-multi.sqlite` in the app's data directory,
   under a minute). The app and CLI share favorites.
-- `search`, `session`, `projects`, `transcript`, `cache`, `cost` and `stats` query both sources by
-  default. Use `--provider claude` or `--provider codex` to filter results or resolve an ambiguous
-  ID. `search`, `session`, `projects`, `cache` and `cost` take `--json`.
-- The session you run `asm` from is left out of `search`, `projects` and the `cache` overview
+- `search`, `session`, `projects`, `transcript`, `cache`, `cost`, `stats` and the favorite commands
+  query all three sources by default. Use `--provider claude`, `--provider codex` or
+  `--provider agy` to filter results or resolve an ambiguous ID. `search`, `session`, `projects`,
+  `cache` and `cost` take `--json`.
+- The session you run `asm` from (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or
+  `ANTIGRAVITY_CONVERSATION_ID`) is left out of `search`, `projects` and the `cache` overview
   unless you add `--include-self`.
-- `list`, `search-old` and `session-old` query Claude Code only. `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR`
-  and `ASM_DB` override the sources and index. `asm --help` also lists the index and favorites commands, and
+- `list`, `search-old` and `session-old` query Claude Code only. `ASM_CLAUDE_DIR`, `ASM_CODEX_DIR`,
+  `ASM_AGY_DIR` (or `--agy-dir`; default `~/.gemini/antigravity-cli`) and `ASM_DB` override the
+  sources and index. `asm --help` also lists the index and favorites commands, and
   [`skills/asm/references/cli.md`](skills/asm/references/cli.md) describes every option.
 
-Claude Code and Codex sessions started in this repository can discover the
-[`asm` skill](skills/asm/SKILL.md). Ask “where did we fix the flaky ECONNRESET?” to
-find the conversation across both sources, read the relevant turns and get a resume
-command when available. Ask “看看最近 7 天缓存命中得好不好” for each source's hit rate,
-Claude rebuild costs and Codex cache read drops.
+Claude Code, Codex and agy sessions started in this repository can discover the
+[`asm` skill](skills/asm/SKILL.md) (`.claude/skills/asm` and `.agents/skills/asm` link to it).
+Ask “where did we fix the flaky ECONNRESET?” to find the conversation across all sources, read
+the relevant turns and get a resume command when available. Ask “看看最近 7 天缓存命中得好不好”
+for each source's hit rate, Claude rebuild costs and Codex and agy cache read drops.
 
 ## Transcript Reader
 

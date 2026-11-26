@@ -1255,18 +1255,22 @@ fn cli_output_is_identical_with_or_without_agy_data() {
     let opened_b = Db::open_read_only(&db_b).unwrap();
     assert_eq!(rows_of(&opened_b, Provider::Agy).len(), SUMMARY_ROWS + 1);
 
-    // Compare CLI outputs: Claude-scoped find commands and the not-yet-migrated usage/stats
-    // commands stay identical with or without agy data in the index (P4 agy-p4-find migrated
-    // search/projects/session; cost/cache/stats come in agy-p4-usage).
+    // Compare CLI outputs: every command scoped to Claude or Codex stays identical with or without
+    // agy data in the index (P4: agy-p4-find migrated search/projects/session/transcript,
+    // agy-p4-usage cost/cache/stats; their agy parts are in `cli_find_agy.rs` and
+    // `cli_usage_agy.rs`).
     for args in [
         &["search", "parser", "--provider", "claude", "-d", "0", "--no-scan"][..],
         &["search", "parser", "--provider", "claude", "-d", "0", "--json", "--no-scan"],
         &["search", "pars.r", "--regex", "--provider", "claude", "-d", "0", "--no-scan"],
         &["session", S1, "--provider", "claude", "--no-scan"],
-        &["cost", "--no-scan"],
-        &["cost", "--json", "--no-scan"],
-        &["cache", "-d", "0", "--no-scan"],
-        &["stats"],
+        &["cost", "--provider", "claude", "--no-scan"],
+        &["cost", "--provider", "claude", "--json", "--no-scan"],
+        &["cost", "--provider", "codex", "--json", "--no-scan"],
+        &["cache", "--provider", "claude", "-d", "0", "--no-scan"],
+        &["cache", "--provider", "codex", "-d", "0", "--json", "--no-scan"],
+        &["stats", "--provider", "claude"],
+        &["stats", "--provider", "codex"],
     ] {
         let a = run(&db_a, Path::new(NO_AGY), &fav_a, args);
         let b = run(&db_b, &t.agy_root(), &fav_b, args);

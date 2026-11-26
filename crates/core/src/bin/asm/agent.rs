@@ -176,31 +176,12 @@ impl ProviderArgs {
 
     pub fn scope(&self, db: &Db) -> Result<SourceScope> {
         let provider = self.provider();
+        let has_codex = db.has_sessions_for(Provider::Codex)?;
         let has_agy = db.has_sessions_for(Provider::Agy)?;
-        let show_provider = provider.is_some() || db.has_sessions_for(Provider::Codex)? || has_agy;
+        let show_provider = provider.is_some() || has_codex || has_agy;
+        let show_codex = provider == Some(Provider::Codex) || has_codex;
         let show_agy = provider == Some(Provider::Agy) || has_agy;
-        Ok(SourceScope { provider, show_provider, show_agy })
-    }
-}
-
-/// `--provider` for commands whose agy integration comes in the next P4 task (`cost`, `cache`,
-/// `favorite`, `unfavorite`, `stats`).
-#[derive(Args)]
-pub struct ClaudeCodexProviderArgs {
-    /// Only sessions from this source
-    #[arg(long, value_parser = ["claude", "codex"])]
-    provider: Option<String>,
-}
-
-impl ClaudeCodexProviderArgs {
-    pub fn provider(&self) -> Option<Provider> {
-        self.provider.as_deref().and_then(Provider::parse)
-    }
-
-    pub fn scope(&self, db: &Db) -> Result<SourceScope> {
-        let provider = self.provider();
-        let show_provider = provider.is_some() || db.has_sessions_for(Provider::Codex)?;
-        Ok(SourceScope { provider, show_provider, show_agy: false })
+        Ok(SourceScope { provider, show_provider, show_codex, show_agy })
     }
 }
 
@@ -208,10 +189,20 @@ impl ClaudeCodexProviderArgs {
 pub struct SourceScope {
     pub provider: Option<Provider>,
     pub show_provider: bool,
+    /// The index has Codex sessions or `--provider codex`: Codex's own parts (`cache`'s
+    /// statistics, `stats`' line) are printed when no other source was chosen.
+    pub show_codex: bool,
     pub show_agy: bool,
 }
 
 impl SourceScope {
+    /// agy's sessions are among the answers and agy's own parts are printed: the index has agy
+    /// sessions (or `--provider agy`) and no other source was chosen. Scoped to Claude or Codex,
+    /// the output is the same with or without agy's sessions in the index.
+    pub fn agy_in_scope(self) -> bool {
+        self.show_agy && self.provider.is_none_or(|p| p == Provider::Agy)
+    }
+
     pub fn excluded(self, include_self: bool) -> Vec<SessionId> {
         let claude = excluded_session(include_self);
         let codex = (!include_self).then(|| std::env::var("CODEX_THREAD_ID").ok()).flatten()

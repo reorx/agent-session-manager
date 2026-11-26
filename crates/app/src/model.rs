@@ -196,6 +196,8 @@ pub struct SessionRow {
     pub cache_hit_fmt: SharedString,
     /// The model that cost the most (`cost::primary_model`), without its date or `[1m]`
     /// (`pricing::normalize`, as the usage ledger names models); `None` without any API call.
+    /// Codex's and agy's: core's `cost::session_model` facts (agy: a base name, the first model
+    /// the log named when no call was counted).
     pub primary_model: Option<SharedString>,
     /// API calls grouped by what decides their price, for the Cost tab and the projected total.
     pub model_usage: Vec<ModelUsage>,
@@ -337,21 +339,6 @@ fn agy_tokens(s: &SessionSummary) -> SharedString {
         text.push_str(&format!(" · hit {}.{}%", pm / 10, pm % 10));
     }
     text.into()
-}
-
-/// An agy row's main model: the base name (`pricing::agy_base_model`, its effort levels
-/// together) with the largest known cost, more calls breaking a tie (`cost::compare_agy`'s).
-fn agy_primary_model(s: &SessionSummary) -> Option<&str> {
-    let mut by_model: Vec<(&str, f64, u64)> = Vec::new();
-    for group in s.model_usage.iter().filter(|g| !g.model.is_empty()) {
-        let base = agent_session_core::pricing::agy_base_model(&group.model);
-        let usd = group.cost_usd.unwrap_or(0.0);
-        match by_model.iter_mut().find(|(m, ..)| *m == base) {
-            Some((_, total, n)) => (*total, *n) = (*total + usd, *n + group.responses),
-            None => by_model.push((base, usd, group.responses)),
-        }
-    }
-    by_model.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2))).map(|(model, ..)| model)
 }
 
 /// The models of a row without a price, an unknown one (agy's `""`) named so.
@@ -637,7 +624,8 @@ impl SessionRow {
             usage.and_then(|u| u.display_model()).and_then(|m| m.model.as_deref())
                 .or_else(|| s.models.iter().next().map(String::as_str))
         } else if agy {
-            agy_primary_model(s)
+            // core's, as `asm` has it: without usage, the base name of the first model its log named
+            agent_session_core::cost::session_model(s)
         } else {
             primary_model(&s.model_usage).map(normalize)
         };
@@ -1858,6 +1846,20 @@ pub mod tests {
         let argon_levels = [usage("gemini-4-argon-high", 1, 0.04), usage("gemini-4-argon-low", 1, 0.04)];
         assert_eq!(main(vec![argon_levels[0].clone(), one_carbon.clone(), argon_levels[1].clone()]).as_deref(), Some("gemini-4-argon"));
         assert_eq!(main(vec![one_carbon, argon_levels[0].clone(), argon_levels[1].clone()]).as_deref(), Some("gemini-4-argon"));
+    }
+
+    /// D4 (agy-p4-review): the main model is core's `cost::session_model`, as `asm` has it: a row
+    /// without usage whose log named a model shows that model's base name, not `—`; a row whose
+    /// log named none, none.
+    #[test]
+    fn an_agy_row_without_usage_shows_the_base_name_of_the_model_its_log_named() {
+        let mut s = agy_summary("a1000003-a999-4000-8000-000000000003", Some("/Users/me/Code/alpha"), 10_000);
+        s.models = ["gemini-4-neon-high".to_string()].into();
+        let r = builtin_row(&s);
+        assert_eq!((r.cost, r.cost_fmt.as_ref(), r.primary_model.as_deref()), (None, NONE, Some("gemini-4-neon")));
+        assert_eq!(r.primary_model.as_deref(), agent_session_core::cost::session_model(&s));
+        s.models.clear();
+        assert_eq!(builtin_row(&s).primary_model, None);
     }
 
     #[test]

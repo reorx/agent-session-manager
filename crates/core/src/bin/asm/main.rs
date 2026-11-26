@@ -80,10 +80,10 @@ enum Cmd {
     Session(session::SessionArgs),
     /// Projects that have sessions, most recently active first (for agents)
     Projects(projects::ProjectsArgs),
-    /// Inspect input cache hits, Claude rebuilds and Codex read drops
+    /// Inspect input cache hits, Claude rebuilds and Codex and agy read drops
     Cache(cache::CacheArgs),
-    Favorite { id: String, #[command(flatten)] source: agent::ClaudeCodexProviderArgs },
-    Unfavorite { id: String, #[arg(long)] yes: bool, #[command(flatten)] source: agent::ClaudeCodexProviderArgs },
+    Favorite { id: String, #[command(flatten)] source: agent::ProviderArgs },
+    Unfavorite { id: String, #[arg(long)] yes: bool, #[command(flatten)] source: agent::ProviderArgs },
     FavoritesDir { path: Option<PathBuf>, #[arg(long, conflicts_with = "path")] reset: bool },
     /// Export a transcript as compact text with XML-style tags for agent handoffs
     Transcript(transcript::ReaderArgs),
@@ -104,7 +104,7 @@ enum Cmd {
     /// What sessions cost (priced from token usage, subagents included) and how full their context got
     Cost(cost::CostArgs),
     /// Index statistics
-    Stats { #[command(flatten)] source: agent::ClaudeCodexProviderArgs },
+    Stats { #[command(flatten)] source: agent::ProviderArgs },
 }
 
 /// `--no-color` is `--color never` and wins over any `--color`, wherever each is written (clap

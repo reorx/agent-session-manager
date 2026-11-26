@@ -316,6 +316,33 @@ fn a_comparison_reprices_the_main_model_s_calls_and_says_what_it_covers() {
     assert_eq!(compare_agy(&[], "claude-opus-5-5"), None);
 }
 
+/// D4 (agy-p4-review): the main model `asm` and the app show for an agy row
+/// (`cost::session_model`) is the Cost tab's comparison source (`compare_agy`) whenever a call is
+/// priced: a priced model beats an unpriced one at the same known $0, more calls breaking a tie
+/// only after that; nothing priced, the one with the most calls; no usage, the base name of the
+/// first model its log named.
+#[test]
+fn an_agy_row_s_main_model_is_its_comparison_s_source() {
+    use agent_session_core::cost::{agy_primary_model, session_model};
+    let group = |model: &str, responses, cost_usd| ModelUsage { model: model.into(), responses, cost_usd, ..Default::default() };
+    let calls = [call(Some("gemini-4-neon-high"), 0, 0, 0), call(Some("gpt-oss-120b-medium"), 10, 0, 1), call(Some("gpt-oss-120b-medium"), 10, 0, 1)];
+    assert_eq!(compare_agy(&calls, "claude-opus-5-5").unwrap().source, "gemini-4-neon");
+    for usage in [
+        [group("gemini-4-neon-high", 1, Some(0.0)), group("gpt-oss-120b-medium", 2, None)],
+        [group("gpt-oss-120b-medium", 2, None), group("gemini-4-neon-high", 1, Some(0.0))],
+    ] {
+        assert_eq!(agy_primary_model(&usage), Some("gemini-4-neon"), "{usage:?}");
+    }
+    assert_eq!(agy_primary_model(&[group("gpt-oss-120b-medium", 2, None), group("gemini-pro-orchestrator", 1, None), group("", 3, None)]), Some("gpt-oss-120b"));
+    assert_eq!(agy_primary_model(&[group("", 3, None)]), None, "an unknown model is no main model");
+    let mut s = SessionSummary::agy("a1", None, Default::default());
+    assert_eq!(session_model(&s), None);
+    s.models = ["gemini-4-neon-high".to_string(), "gpt-oss-120b-medium".to_string()].into();
+    assert_eq!(session_model(&s), Some("gemini-4-neon"), "no usage: the first named model's base name");
+    s.model_usage = vec![group("gpt-oss-120b-medium", 1, None)];
+    assert_eq!(session_model(&s), Some("gpt-oss-120b"), "usage first");
+}
+
 /// Two base models that cost the same: the main one is the one with more calls (as Claude's and
 /// Codex's `primary_model`), whichever came first. Neon's one call of 2,000 output tokens and
 /// Opus 5.5's two of 750 each are $0.03 either way.

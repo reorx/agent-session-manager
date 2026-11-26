@@ -38,7 +38,9 @@ Output piped to another program or captured by an agent is never colored unless
 ### Checking the CLI
 
 Check that `asm search --help` and `asm cache --help` list `--provider`. This flag is a
-capability check for both clients' sessions. In a checkout of the repository,
+capability check for both clients' sessions; `agy` among its possible values in both helps
+means the build also answers Antigravity CLI (`agy`) sessions in every command for agents,
+`cost`, `stats` and the favorites commands. In a checkout of the repository,
 `make install-cli` builds `asm` and copies it to `~/.local/bin/asm`; the copy stays as it is
 until `make install-cli` runs again.
 
@@ -110,9 +112,9 @@ above it nobody may enter) fails no command: the refresh leaves that source's ro
 
 ### Sources and session IDs
 
-`search`, `projects`, `session` and `transcript` accept `--provider claude|codex|agy` after
-the command name (omit to query all three sources); `cost`, `cache`, `favorite`, `unfavorite`
-and `stats` accept `--provider claude|codex`. `--provider` applies before matching IDs and
+`search`, `projects`, `session`, `transcript`, `cost`, `cache`, `favorite`, `unfavorite`
+and `stats` accept `--provider claude|codex|agy` after the command name (omit to query all
+three sources). `--provider` applies before matching IDs and
 computing results, totals or limits. The index is still refreshed from all configured homes.
 An invalid provider or a provider that conflicts with an explicit transcript path exits 2.
 
@@ -179,8 +181,10 @@ The first line of the output names the range actually used:
 
 ### The current session
 
-`search` and `projects` leave out the Claude ID in `CLAUDE_CODE_SESSION_ID`, the Codex
+`search`, `projects` and the `cache` overview leave out the Claude ID in `CLAUDE_CODE_SESSION_ID`, the Codex
 ID in `CODEX_THREAD_ID`, and the Antigravity CLI conversation ID in `ANTIGRAVITY_CONVERSATION_ID`.
+Inside an agy subagent the variable names the subagent's own conversation, so that one is left
+out, not its parent.
 If multiple variables are set, each excludes only its own source, even
 when the native IDs coincide. Empty or unset variables supply no ID. `--include-self`
 restores all of them. Explicit `session ID` and `transcript ID` lookups ignore these variables.
@@ -793,24 +797,25 @@ Exit codes: 0; 1 on an index error; 2 for invalid arguments.
 
 ### asm cache
 
-Inspect cached input, Claude cache rebuilds and Codex cache read drops from the index. Examples:
+Inspect cached input, Claude cache rebuilds and Codex and agy cache read drops from the index. Examples:
 
 ```sh
 asm cache --project fieldcam --by day --json
 asm cache 3c7e91a2 --calls
 asm cache --provider codex --by day
+asm cache --provider agy a100 --calls
 ```
 
 | Option | Meaning |
 |---|---|
 | `ID` | Optional session ID or unique prefix; inspect its entire lifetime. |
-| `--provider` | Only this source's calls, or resolve ID in this source. |
+| `--provider` | `claude`, `codex` or `agy`: only this source's calls, or resolve ID in this source. |
 | `-d, --days N` | Rolling N × 24 hours; decimals allowed, 0 means all time. Default 7. |
 | `--since DATE` | Include calls from local midnight on DATE. |
 | `--until DATE` | Include DATE in full; exclusive upper bound is the following local midnight. |
 | `-p, --project P` | Repeatable project directory or substring, same matching as search. |
 | `--model M` | Normalized model of each call, including subagents; not the session's main model. |
-| `--include-self` | Include the current Claude and Codex sessions, otherwise excluded in overview. |
+| `--include-self` | Include the current Claude, Codex and agy sessions, otherwise excluded in overview. |
 | `--by GROUP` | Add groups: day, project, model. |
 | `--sort ORDER` | Session ranking: rebuild-cost (default, descending), hit (ascending), tokens (descending). |
 | `-n, --limit N` | Show at most N sessions; default 10, 0 means unlimited. |
@@ -894,7 +899,8 @@ model, prompt_tokens, prompt_cache_read, tokens, rebuild}`; rebuild is boolean.
 Times use the common RFC3339 convention; all named fields are present.
 
 The legacy `totals`, `groups`, `rebuilds` and `calls` describe Claude. Source-aware results
-label each session and put Codex metrics in its `stats`. When Codex is in scope,
+label each session and put Codex metrics in its `stats`. When Codex is in scope (the index
+contains Codex sessions or `--provider codex` is given, and no other provider is chosen),
 `codex` contains `totals`, `groups`, `read_drops` and `calls`. In a Codex-only query the
 top-level Claude totals are null and its arrays are empty. The two sources share the ranking
 and its limit. Codex has no rebuild cost, so it sorts after known amounts under the default
@@ -921,6 +927,48 @@ Text gives both call numbers. Each entry in `read_drops` has `nearby_observation
 call and its context, including distant boundaries. Group membership and bounded ranges use the
 time of the later call in a compared pair, including when its predecessor is outside the range.
 
+Antigravity CLI (`agy`) is in scope when the index contains agy sessions or `--provider agy` is
+given, and no other provider is chosen; in ID mode, when the session is agy's. Then the JSON has
+`agy` with `totals`, `groups`, `main`, `read_drops` and `calls`, and text gives an `agy · …` line
+for the totals and each group; without agy in scope there is no `agy` key and no such line. agy
+logs only cache reads (no cache writes, TTL or request settings), so there are no agy rebuilds,
+rebuild costs or causes beyond a model change: agy sorts after known amounts under the default
+ranking, as Codex does. A call is a `PLANNER_RESPONSE` with usage. In step order, each call of a
+main conversation is compared with the one before it; reading 10,000 or more fewer tokens from the
+cache is a read drop, never called a rebuild. Its `cause` is `model_switch` when both calls name a
+model and their base names differ (an effort level such as `-high` is the same model), else
+`unknown`; nothing is guessed from the time between calls. A subagent's conversation (it names a
+parent, an orphan's too, or is nested, or its usage counts under another conversation) is never
+compared: its calls are listed and counted, and its `read_drops` is null. The overview counts each
+agy conversation's own calls once, under its own row (a subagent's calls are not added to its
+parent's statistics, unlike `cost`), and ID mode the chosen conversation's own calls; `main` is
+null in the overview, and in ID mode true when the conversation was compared.
+
+agy statistics have `calls`, `input_tokens` (the whole input: uncached plus read from the cache),
+`cache_read_tokens`, `hit_rate` (cache read / input, null without input), `comparable_pairs`,
+`read_drops` (null without a comparable pair, 0 when pairs were compared with no drop) and
+`model_switch_drops`. The time range, `--by day` (local calendar day) and unknown times (0) follow
+the rules above, by each call's own time (a pair by its later call); `--model` matches a call's base
+model, every effort level of it, with or without `claude-` for Claude models; `--by model` groups by
+base model, null for a call without a model. In ID mode, each agy entry of `calls` (with
+`--calls`) and `read_drops` has `conversation_id`, `step_index`, one-based `conversation_call` (its
+place among the conversation's calls in step order), `turn` (the numbered turn it follows, null
+before the first prompt), `time`, `model` (as agy named it; null when not known), `tokens`
+(`input` uncached, `cache_read`, `output`), `comparable`, `dropped`, `cause` (null unless a drop)
+and `model_changed_from` (the model of the call before, when this call's base model differs). Each
+read drop also has `nearby_observations`, the model changes before the preceding or following call
+(one call away): `[{conversation_call, model_changed_from, model}]`.
+
+agy text: totals and groups print `agy · hit … · R read / I input · N calls · read drops D (P
+comparable pairs)`, adding `· K after a model change` when some drops followed one. ID mode prints
+`agy · main conversation · …` or `agy · subagent conversation, not compared · …`, then each drop as
+`conversation call N · turn T · step S · TIME · MODEL · cache read drop · X fewer tokens · cause
+unknown` (or `· after a model change from M`), its nearby observations as `  before conversation
+call M · model changed from A to B`, and with `--calls` one line per call (`conversation call N ·
+TIME · turn T · step S · MODEL · uncached U · read R · output O`, then `· model changed from M
+before this call` and `· cache read drop` where they apply). A ranked agy session's line carries
+the same statistics as the totals line.
+
 Exit/error behavior matches session: 0 success (including empty), 1 runtime or
 lookup error, 2 invalid arguments; JSON runtime errors carry `error.code` of
 not_found, ambiguous (with candidates), or failed. Lock fallback warns on stderr
@@ -942,7 +990,9 @@ comes from the log or a saved snapshot. A saved favorite takes precedence over i
 whether the ID is exact or a prefix. If a session's history or log cannot be read (or an agy
 conversation has no log, only follow-up prompts in `history.jsonl`, or was deleted by agy), the
 command exits 1 and reports why. The command needs no ASM index, including for prefix resolution;
-it reads the agy ledger beside the index when one exists, and never creates or changes it.
+it reads the agy ledger beside the index when one exists, never creates the file and never
+changes what it holds (closing the read-only connection may still fold a leftover `-wal` into the
+main file, as any SQLite reader does).
 The default treats an existing file without a Codex header, agy log content/path, or package manifest
 as a Claude transcript. Source-aware ID lookup includes identities that only
 have input history (Claude, Codex and agy), and agy conversations that agy deleted but the agy
@@ -1224,7 +1274,7 @@ What sessions cost (priced from token usage, subagents included) and how full th
 most expensive first.
 
 ```
-asm cost [ID] [--provider claude|codex] [-p PROJECT] [--since DATE] [--until DATE]
+asm cost [ID] [--provider claude|codex|agy] [-p PROJECT] [--since DATE] [--until DATE]
          [--sort cost|context] [-n N] [--model M] [--as MODEL | --compare | --windows]
          [--json] [--no-scan]
 ```
@@ -1232,13 +1282,13 @@ asm cost [ID] [--provider claude|codex] [-p PROJECT] [--since DATE] [--until DAT
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `ID` | original ID or unique prefix | all | Report one session |
-| `--provider` | `claude`, `codex` | both | Filter sessions before ID resolution, filtering and totals |
-| `-p, --project PROJECT` | directory or text | all | Claude uses `asm list`'s PATH matching, Codex uses `asm search`'s |
+| `--provider` | `claude`, `codex`, `agy` | all three | Filter sessions before ID resolution, filtering and totals |
+| `-p, --project PROJECT` | directory or text | all | Claude uses `asm list`'s PATH matching, Codex and agy use `asm search`'s |
 | `--since DATE`, `--until DATE` | `YYYY-MM-DD` | open | Sessions last updated on or after / on or before these local dates |
 | `--sort` | `cost`, `context` | `cost` | Order |
 | `-n, --limit N` | number | `30` | Rows shown (totals cover every session) |
-| `--model M` | e.g. `opus-5-5` | all | Only sessions whose main model (the one that cost the most) is M |
-| `--as MODEL` | e.g. `fable-5-2` | — | Also price each session with MODEL as its main model; other models keep their price |
+| `--model M` | e.g. `opus-5-5`, `gemini-4-neon` | all | Only sessions whose main model (the one that cost the most) is M; for agy an effort suffix such as `-high` is ignored on both sides |
+| `--as MODEL` | e.g. `fable-5-2`, `gemini-3.8-flash` | — | Also price each session with MODEL as its main model; other models keep their price |
 | `--compare` | — | off | Compare with the cost Claude Code recorded itself (`cost-state`) |
 | `--windows` | — | off | Compare catalog and built-in context windows and list sessions whose context share changes |
 | `--json` | — | off | Structured estimates or recorded-cost comparison |
@@ -1257,13 +1307,30 @@ with an unavailable estimate says `no priceable calls`. A complete zero estimate
 A selected Codex child can be inspected by ID. Overview totals count attributed
 calls on their owner only, even if a filter excludes the owner.
 
+agy sessions are priced as the app prices them: each call (a `PLANNER_RESPONSE` with usage, its
+own and its subagents' under the owner, as for Codex) at its model's public API price by base
+name (Gemini at the prices in effect from their announced increase; Claude models agy runs at
+Claude's prices), never $0 for a model without a price. A call is priced whole or not at all, so
+agy coverage counts `complete` (priced) and `unknown` (unpriced) calls, and `partial` is always 0.
+The amount is the priced calls' subtotal, marked `*` when some calls are unpriced and `—` when
+none is priced (`no priceable calls`). Each agy row names its unpriced models with their call
+counts (`unknown model` for a call that names none). The main model of an agy session is the base
+model with the largest known cost, more calls breaking a tie; without any usage, its first
+recorded model's base name.
+
 Repricing switches only the main model and applies the target's pricing rules. Codex calls
 can use either catalog; Claude calls support Claude targets. A recognized OpenAI target
-leaves hypothetical Claude amounts unavailable. `--windows` compares Claude catalogs only
-and reports how many Codex rows were skipped. Codex context use in the regular report is based
-on its recorded/effective window. `--compare` in source-aware mode compares only rows with an
+leaves hypothetical Claude amounts unavailable. agy calls can be repriced as a Claude model or a
+Gemini model with a price (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`,
+`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`; an effort suffix comes off),
+each switched call at the target's own long-prompt tier; a Gemini target is accepted when agy is
+in scope (the index contains agy sessions or `--provider agy`) and leaves hypothetical Claude and
+Codex amounts unavailable, as an OpenAI target leaves agy's. An agy session without a priced call
+has no main model to switch: its calls stay unknown on both sides. `--windows` compares Claude catalogs only
+and reports how many Codex rows were skipped (and agy rows, when agy is in scope). Codex context use in the regular report is based
+on its recorded/effective window, agy's on its model's window. `--compare` in source-aware mode compares only rows with an
 estimate and a positive client-recorded amount, with missing estimates and records counted
-separately. An explicit client-recorded zero has its own count and is excluded from the
+separately. agy records no cost of its own, so its sessions count as missing records. An explicit client-recorded zero has its own count and is excluded from the
 comparison pairs. Default Claude-only text preserves the legacy comparison and formatting.
 
 JSON estimate output has `meta` (command, query, provider, total, shown, target_model),
@@ -1275,7 +1342,16 @@ partial, as_partial, sessions_without_estimate, as_sessions_without_estimate) an
 `included_in_totals`. The partial flags mark incomplete pricing coverage in a row or in any
 included row for totals. A coverage object is
 `{estimated_usd, complete, partial, unknown}`. Fields for unavailable amounts or inapplicable
-coverage are null. Comparison JSON has `meta`, `comparison` (matched, missing_recorded, zero_recorded,
+coverage are null. When agy is in scope, agy rows also have `agy_coverage`, `as_agy_coverage`
+(null without `--as`) and `unpriced_models`, an array of `{model, calls}` (`model` null for calls
+without one), and `totals` also has `agy_coverage`, `as_agy_coverage` and `agy_unpriced_models`
+over the included agy rows; an agy row without calls has null coverage. Text adds `· calls N
+priced / M unpriced` to an agy row (`· no calls` without any), `· unpriced: MODEL (N calls), …`
+when some are, `· no priceable calls` when none is priced, an `agy calls: N priced / M unpriced`
+part to the totals line (and to the `as MODEL:` line) and a last `agy not priced: MODEL (N calls),
+…` line, before the `* Partial estimate` footnote. With agy in scope, `--windows` starts with `N
+Codex sessions and M agy sessions skipped (window comparison is available for Claude)`.
+Comparison JSON has `meta`, `comparison` (matched, missing_recorded, zero_recorded,
 missing_estimate, estimated_usd, recorded_usd over the matched rows), and `results` for
 the largest differences. Lookup errors use the same JSON contract as `session`.
 
@@ -1289,17 +1365,21 @@ without refreshing it. `messages` counts the records with prompt, reply or other
 text included; thinking and images pasted without text are not counted.
 
 ```
-asm stats [--provider claude|codex]
+asm stats [--provider claude|codex|agy]
 ```
 
 | Option | Meaning |
 |---|---|
-| `--provider` | Report only this source; the index's file size still covers both sources |
+| `--provider` | Report only this source; the index's file size still covers every source |
 
 Source-aware output gives session, history-only, missing-record, message, project and file
-counts by source. The missing-record count covers indexed rows without a Claude transcript
-or without Codex history and without an applicable favorite copy. The Codex file count is
-indexed rollout files. Stats describe the index as of the last refresh. No JSON option.
+counts by source. The missing-record count covers indexed rows without a Claude transcript,
+without Codex history or without an agy conversation log, and without an applicable favorite
+copy (for agy this includes the history-only rows and the conversations agy deleted). The Codex
+file count is indexed rollout files, agy's indexed conversation logs. A `codex:` line appears when
+the index contains Codex sessions or `--provider codex` is given, an `agy:` line when it contains
+agy sessions or `--provider agy` is given; without `--provider`, the totals above them cover the
+sources that have a line. Stats describe the index as of the last refresh. No JSON option.
 
 Exit codes: 0; 1 when the index cannot be opened.
 
@@ -1316,28 +1396,40 @@ asm index [--rebuild]
 | `--rebuild` | — | off | Drop everything and index all files again (Codex threads it cannot read this time stay as they were, unless the Codex home changed) |
 
 Output: one line of Claude scan counts and timings, one line of combined index totals and,
-when Codex rows are present, a line of counts per source. The command refreshes both configured
-roots. No provider filter or JSON option. Fails (exit 1) when the
+when Codex or agy rows are present, a line of counts per source (as `asm stats` gives them: the
+`codex:` line when Codex rows are present, the `agy:` line when agy rows are). The command
+refreshes every configured root. When this refresh could not read agy's records in full, the
+`agy:` line ends with what happened (the app's status bar says the same), and the line appears
+even before any agy row: `· not fully read (its database or the agy ledger is locked); agy rows
+kept as they were`, `· not fully read (read from transcript logs only: WHY); rows kept, new
+conversations added from brain/` (`conversation_summaries.db` missing or unreadable), `· not
+fully read (its folder cannot be read: WHY); agy rows kept as they were`, or, with agy rows,
+`· its folder is missing; agy rows kept as they were`. No provider filter
+or JSON option. Fails (exit 1) when the
 app or another `asm` holds the write lock (on an index no scan has gone through yet, it first waits up to 60
 seconds for the process building it, unless `--rebuild` is given; see "The index and the write
-lock"), or when the Claude directory or Codex home differs from the one the index was built from
+lock"), or when the Claude directory, Codex home or agy data directory differs from the one the index was built from
 (run `asm index --rebuild`). A change confined to the favorites root triggers an automatic rebuild.
 
 ### asm favorite
 
-Keep a Claude transcript copy or a self-contained Codex history snapshot in the favorites directory.
+Keep a Claude transcript copy, a self-contained Codex history snapshot or an agy conversation
+package (its log and the media the log names) in the favorites directory.
 
 ```
-asm favorite ID [--provider claude|codex]
+asm favorite ID [--provider claude|codex|agy]
 ```
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `ID` | session ID prefix matching one session | required | — |
-| `--provider` | `claude`, `codex` | both | Resolve the ID in one source |
+| `--provider` | `claude`, `codex`, `agy` | all three | Resolve the ID in one source |
 
 Prints `Favorited ID` with a source label in source-aware mode. For example,
-`asm favorite 019a --provider codex`. Exit codes are 0 on success, 1 for missing or ambiguous
+`asm favorite 019a --provider codex` or `asm favorite a100 --provider agy`. IDs resolve as in
+`session` (an exact or prefix match in several sources is ambiguous and lists the candidates).
+An agy conversation without a log (history only, deleted by agy, or never logged) cannot be
+favorited. Exit codes are 0 on success, 1 for missing or ambiguous
 IDs and unavailable conversation content, and 2 for invalid arguments. No JSON option.
 
 ### asm unfavorite
@@ -1345,16 +1437,18 @@ IDs and unavailable conversation content, and 2 for invalid arguments. No JSON o
 Move a session's favorite copy to the trash and unmark it.
 
 ```
-asm unfavorite ID [--provider claude|codex] [--yes]
+asm unfavorite ID [--provider claude|codex|agy] [--yes]
 ```
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `ID` | session ID prefix matching one session | required | — |
-| `--provider` | `claude`, `codex` | both | Resolve the ID in one source |
+| `--provider` | `claude`, `codex`, `agy` | all three | Resolve the ID in one source |
 | `--yes` | — | off | Go ahead even when the copy is the last one left (the original is gone) |
 
-Prints `Unfavorited ID` with a source label in source-aware mode. Exit codes are 0 on success,
+Prints `Unfavorited ID` with a source label in source-aware mode. An agy package is the last
+copy when agy no longer has the log it was saved from (`transcript_full.jsonl`; a
+`transcript.jsonl` alone is no copy of it) or the package cannot be read. Exit codes are 0 on success,
 1 if lookup or removal fails or the last copy needs `--yes`, and 2 for invalid arguments.
 No JSON option.
 
@@ -1373,7 +1467,8 @@ asm favorites-dir [PATH | --reset]
 
 Prints the directory, and after a move `(moved N, skipped M)`. Exit codes: 0; 1 when
 `ASM_FAVORITES_DIR` controls the directory or the move fails; 2 when PATH and `--reset` are both
-given. Both namespaces move together. Duplicate Claude IDs are skipped within Claude. An
-existing Codex snapshot is skipped when it validates as a duplicate for that thread. A
-conflicting Codex destination or a failed move or configuration update fails the migration
-and rolls back completed moves. Counts cover both sources. No provider filter or JSON option.
+given. The `claude/`, `codex/` and `agy/` namespaces move together. Duplicate Claude IDs are
+skipped within Claude. An existing Codex snapshot or agy package is skipped when it validates as
+a duplicate for that thread or conversation. A conflicting Codex or agy destination or a failed
+move or configuration update fails the migration and rolls back completed moves. Counts cover
+all three sources. No provider filter or JSON option.

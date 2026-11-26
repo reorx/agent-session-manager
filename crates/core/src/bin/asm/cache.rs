@@ -5,10 +5,12 @@ use agent_session_core::{claude::paths::home_dir, format::{fmt_usd, fmt_datetime
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
-use crate::{App, agent::{ClaudeCodexProviderArgs, RangeArgs, SourceScope, now_ms, project_name, resolve_id, rfc3339, title, usage}};
+use crate::{App, agent::{ProviderArgs, RangeArgs, SourceScope, now_ms, project_name, resolve_id, rfc3339, title, usage}};
 
 #[path = "cache_codex.rs"]
 mod codex;
+#[path = "cache_agy.rs"]
+mod agy;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Group { Day, Project, Model }
@@ -27,7 +29,7 @@ pub struct CacheArgs {
     #[arg(value_name = "ID", conflicts_with_all = ["days", "since", "until", "projects", "model", "include_self", "by", "sort", "limit"])]
     id: Option<String>,
     #[command(flatten)]
-    source: ClaudeCodexProviderArgs,
+    source: ProviderArgs,
     #[command(flatten)]
     range: RangeArgs,
     /// Project directory or substring (repeatable)
@@ -36,7 +38,7 @@ pub struct CacheArgs {
     /// Normalized model of each call, including subagents
     #[arg(long, value_name = "M")]
     model: Option<String>,
-    /// Include the current Claude and Codex sessions in the overview
+    /// Include the current Claude, Codex and agy sessions in the overview
     #[arg(long)]
     include_self: bool,
     /// Add a group table
@@ -75,8 +77,7 @@ impl App {
         let excluded = scope.excluded(a.include_self || a.id.is_some());
         let excluded_claude = excluded.iter().find(|id| id.provider() == Provider::Claude);
         let sessions = if let Some(id) = &a.id {
-            let candidates: Vec<_> = db.find_by_prefix_in(scope.provider, id)?.into_iter().filter(|s| s.id.provider() != Provider::Agy).collect();
-            vec![resolve_id(id, candidates, scope.show_provider, false)?]
+            vec![resolve_id(id, db.find_by_prefix_in(scope.provider, id)?, scope.show_provider, scope.show_agy)?]
         } else {
             let cwd = crate::agent::current_dir_for(&a.projects)?;
             select_sessions(&db, &SessionFilter {
@@ -84,17 +85,20 @@ impl App {
                 projects: a.projects.iter().map(|p| ProjectMatcher::parse(p, &cwd, &home_dir())).collect(),
                 exclude: excluded.clone(), ..Default::default()
             })?
-            .into_iter()
-            .filter(|s| s.id.provider() != Provider::Agy)
-            .collect()
         };
         let provider = a.id.as_ref().map(|_| sessions[0].id.provider()).or(scope.provider);
-        let show_claude = provider != Some(Provider::Codex);
-        let show_codex = scope.show_provider && provider != Some(Provider::Claude);
+        let show_claude = provider.is_none_or(|p| p == Provider::Claude);
+        let show_codex = scope.show_codex && provider.is_none_or(|p| p == Provider::Codex);
+        let show_agy = scope.show_agy && provider.is_none_or(|p| p == Provider::Agy);
         let model = a.model.as_deref().map(|m| normalize(m).to_string());
         let query = CacheQuery { since_ms: range.since_ms, until_ms: range.until_ms, model: model.clone(), group: a.by.map(Group::core) };
-        let claude = if show_claude { db.query_cache(&query, &sessions)? } else { CacheReport::default() };
+        // Claude's statistics and agy's (`CacheReport::agy`) come from the same query
+        let claude = if show_claude || show_agy { db.query_cache(&query, &sessions)? } else { CacheReport::default() };
         let codex = if show_codex { codex::CodexCache::query(&db, &query, &sessions, a.id.is_some())? } else { codex::CodexCache::default() };
+        let agy_detail = match &a.id {
+            Some(_) if show_agy => Some(db.agy_cache(&sessions[0].id)?),
+            _ => None,
+        };
         let sort = a.sort.unwrap_or(Sort::RebuildCost);
         let limit = a.limit.unwrap_or(10);
         let (total, results) = if a.id.is_some() { (1, vec![]) } else {
@@ -121,6 +125,9 @@ impl App {
         if show_codex {
             value["codex"] = codex.json(a.calls);
         }
+        if show_agy {
+            value["agy"] = agy::json(&claude.agy, agy_detail.as_ref(), a.calls);
+        }
         if a.json { self.write_json(&value) } else {
             self.cache_text(&value, show_claude.then_some(&claude.totals), &range.label, &gaps)
         }
@@ -139,6 +146,9 @@ impl App {
         }
         if let Some(codex) = v.get("codex") {
             self.codex_cache_text(codex)?;
+        }
+        if let Some(agy) = v.get("agy") {
+            self.agy_cache_text(agy)?;
         }
         if !v["results"].as_array().unwrap().is_empty() { writeln!(self.out, "top sessions by {}:", string(&v["meta"]["sort"]))?; }
         for r in v["results"].as_array().unwrap() { self.cache_session_line(r, Some(&r["stats"]))?; }
@@ -180,6 +190,7 @@ impl App {
     fn cache_session_line(&mut self, r: &Value, stats: Option<&Value>) -> Result<()> {
         let metrics = match stats {
             Some(s) if r["provider"] == "codex" => format!(" · {}", codex::metrics(s)),
+            Some(s) if r["provider"] == "agy" => format!(" · {}", agy::metrics(s)),
             Some(s) => format!(" · hit {} · rebuilds {} · {}", percent(s["hit_rate"].as_f64()), count(&s["rebuilds"]), money(s["cost_usd"].as_f64())),
             None => String::new(),
         };
@@ -193,13 +204,15 @@ impl App {
 enum RankStats<'a> {
     Claude(&'a CacheStats),
     Codex(&'a codex::CodexStats),
+    /// No rebuild and no rebuild cost: after the known costs, as Codex's.
+    Agy(&'a ReadDropStats),
 }
 
 impl RankStats<'_> {
     fn order(&self, other: &Self, sort: Sort) -> Ordering {
-        let cost = |s: &Self| match s { Self::Claude(s) => s.cost_usd, Self::Codex(_) => None };
-        let hit = |s: &Self| match s { Self::Claude(s) => s.hit_rate, Self::Codex(s) => s.hit_rate() };
-        let tokens = |s: &Self| match s { Self::Claude(s) => Some(s.input_tokens), Self::Codex(s) => s.input };
+        let cost = |s: &Self| match s { Self::Claude(s) => s.cost_usd, Self::Codex(_) | Self::Agy(_) => None };
+        let hit = |s: &Self| match s { Self::Claude(s) => s.hit_rate, Self::Codex(s) => s.hit_rate(), Self::Agy(s) => s.hit_rate };
+        let tokens = |s: &Self| match s { Self::Claude(s) => Some(s.input_tokens), Self::Codex(s) => s.input, Self::Agy(s) => Some(s.input_tokens) };
         match sort {
             Sort::RebuildCost => optional_number(cost(self), cost(other), true),
             Sort::Hit => optional_number(hit(self), hit(other), false),
@@ -211,6 +224,7 @@ impl RankStats<'_> {
         match self {
             Self::Claude(s) => stats_json(s),
             Self::Codex(s) => s.json(),
+            Self::Agy(s) => agy::stats_json(s),
         }
     }
 }
@@ -220,7 +234,7 @@ fn cache_ranking(sessions: &[SessionSummary], claude: &CacheReport, codex: &code
         let stats = match s.id.provider() {
             Provider::Claude => RankStats::Claude(claude.sessions.get(s.id.row_key())?),
             Provider::Codex => RankStats::Codex(codex.sessions.get(&s.id)?),
-            Provider::Agy => return None,
+            Provider::Agy => RankStats::Agy(claude.agy.sessions.get(s.id.row_key())?),
         };
         Some((s, stats))
     }).collect();
