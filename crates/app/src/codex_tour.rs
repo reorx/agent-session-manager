@@ -200,12 +200,12 @@ impl AppRoot {
                     let no_drop = view.notes.iter().find(|note| note.starts_with("No cache read drops"));
                     let target = view.cards.iter().enumerate().find_map(|(ix, card)| {
                         let Card::Turn(turn) = card else { return None };
-                        let stats = turn.codex_cache_stats.as_ref()?;
+                        let stats = turn.cache_read_stats.as_ref()?;
                         let evidence = match name {
-                            "cache-drop" => turn.codex_cache_notes.iter().find(|note| note.starts_with("Cache read drop")),
+                            "cache-drop" => turn.cache_read_notes.iter().find(|note| note.starts_with("Cache read drop")),
                             "cache-hit" if !stats.starts_with("Cache hit 0.0%") && !stats.starts_with("Cache hit —") => no_drop,
                             "cache-partial" if stats.starts_with("Cache hit — · ≥") => {
-                                turn.codex_cache_notes.iter().find(|note| note.contains("thread rolled back"))
+                                turn.cache_read_notes.iter().find(|note| note.contains("thread rolled back"))
                             }
                             _ => None,
                         };

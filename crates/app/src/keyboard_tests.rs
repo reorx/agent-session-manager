@@ -5149,7 +5149,8 @@ fn agy_conversations_without_a_readable_log_say_why_in_the_panel_and_the_drawer(
         (0x34, 0, None, vec![], Some(AGY_EMPTY_LOG)),
         (0x36, 2, Some(true), note(Unreadable::Deleted), None),
         (0x37, 1, Some(true), note(Unreadable::NoTranscript), None),
-        (0x31, 6, Some(false), vec![], None),
+        // its one call has nothing to be compared with
+        (0x31, 6, Some(false), vec!["Cache diagnostics unavailable: no comparable call pairs.".into()], None),
     ];
     for (n, cards, history, notes, empty) in cases {
         let id = agy_key(&conv_aid(n));

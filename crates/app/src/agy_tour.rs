@@ -15,7 +15,8 @@
 //! context menu of each: what is greyed out and why), `usage-agy` (the Usage view with Source =
 //! Antigravity). `ASM_AUTOPLAY_SESSION` / `ASM_AUTOPLAY_BLOCKED` (a native id prefix) pick the
 //! rows of `resumable` / `cannot-resume`. `ASM_AGY_AUTOPLAY=read` is the reading tour
-//! (`agy_read_autoplay`), `ASM_AGY_AUTOPLAY=fav` the favorites one (`agy_favorite_autoplay`).
+//! (`agy_read_autoplay`), `ASM_AGY_AUTOPLAY=fav` the favorites one (`agy_favorite_autoplay`),
+//! `ASM_AGY_AUTOPLAY=cache` the cache one (`agy_cache_autoplay`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -397,6 +398,73 @@ impl AppRoot {
     }
 
     /// Select the first listed agy row `pick` takes, given what it allows; false when none does.
+    /// `ASM_AGY_AUTOPLAY=cache`: agy's cache read drops on its turn cards (agy-p3-cache), under
+    /// Source = Antigravity on the Conversation tab. Steps, each on the agy row whose native id
+    /// starts with its variable (`skipped` when unset): `cache-drop` (`ASM_AUTOPLAY_SESSION`)
+    /// scrolled to the first card with a drop of unknown cause, `cache-switch`
+    /// (`ASM_AUTOPLAY_SWITCH`) to the first card with a model change, `cache-none`
+    /// (`ASM_AUTOPLAY_CACHE_NONE`) at its top, which says no drop across the pairs compared,
+    /// nothing compared, or a subagent's.
+    pub(crate) fn agy_cache_autoplay(&mut self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        let prefix = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let steps = [
+            ("cache-drop", prefix("ASM_AUTOPLAY_SESSION")),
+            ("cache-switch", prefix("ASM_AUTOPLAY_SWITCH")),
+            ("cache-none", prefix("ASM_AUTOPLAY_CACHE_NONE")),
+        ];
+        cx.spawn_in(window, async move |this, cx| {
+            if !autoplay_wait(&this, cx, 6000, |this, _| matches!(this.index_status, IndexStatus::Idle(_)) && !this.scan_in_flight).await {
+                println!("autoplay-agy: failed waiting for the index");
+                return;
+            }
+            this.update(cx, |this, cx| this.set_source(Source::Agy, cx)).ok();
+            cx.background_executor().timer(Duration::from_millis(800)).await;
+            for (name, wanted) in steps {
+                let Some(wanted) = wanted else {
+                    println!("autoplay-agy: {name} skipped");
+                    continue;
+                };
+                let selected = this.update(cx, |this, cx| {
+                    this.set_detail_tab(DetailTab::Conversation, cx);
+                    this.agy_select(|row, _| row.session_id.native().starts_with(&wanted), cx)
+                });
+                if !matches!(selected, Ok(true)) || !autoplay_wait(&this, cx, 600, |this, _| this.detail_settled() && this.detail.has_conversation()).await {
+                    println!("autoplay-agy: failed opening {name} {wanted}");
+                    return;
+                }
+                let shown = this.update(cx, |this, cx| {
+                    let view = this.detail.view.as_ref()?;
+                    let found = view.cards.iter().enumerate().find_map(|(ix, card)| {
+                        let crate::conversation::Card::Turn(turn) = card else { return None };
+                        let note = match name {
+                            "cache-drop" => turn.cache_read_notes.iter().find(|n| n.starts_with("Cache read drop") && n.ends_with("cause unknown")),
+                            "cache-switch" => turn.cache_read_notes.iter().find(|n| n.contains("model changed")),
+                            _ => view.notes.first().filter(|_| turn.cache_read_stats.is_some()),
+                        }?;
+                        Some((ix, turn.cache_read_stats.clone().unwrap_or_default(), note.clone()))
+                    });
+                    let (ix, stats, note) = found?;
+                    println!("agy-tour: {name} {wanted} card={} {stats} | {note}", ix + 1);
+                    if name == "cache-none" {
+                        this.detail.scroll_to_card(0);
+                    } else {
+                        this.detail.scroll_to_card(ix);
+                    }
+                    cx.notify();
+                    Some(())
+                });
+                if !matches!(shown, Ok(Some(()))) {
+                    println!("autoplay-agy: failed finding a card for {name} {wanted}");
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_millis(900)).await;
+                println!("autoplay-agy: {name}");
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+            }
+            println!("autoplay-agy: done");
+        })
+    }
+
     fn agy_select(&mut self, pick: impl Fn(&SessionRow, &actions::SessionActions) -> bool, cx: &mut Context<Self>) -> bool {
         let delegate = self.table.read(cx).delegate();
         let found = (0..delegate.ix.len()).find(|ix| {

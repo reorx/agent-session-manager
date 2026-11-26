@@ -1,9 +1,12 @@
 //! Read independent billing, main-thread and rebuild facts; never join these one-to-many tables.
+//! agy's cache reads and read drops are counted apart (`CacheReport::agy`), from the same
+//! diagnosis its turn cards show (`Db::agy_cache`).
 use std::collections::HashMap;
 use anyhow::Result;
 use chrono::{Local, TimeZone};
 use rusqlite::params;
-use crate::{model::*, pricing::normalize};
+use crate::agy::cache::{CacheCall, DropCause};
+use crate::{model::*, pricing::{agy_base_model, normalize}};
 use super::Db;
 
 impl Db {
@@ -48,7 +51,63 @@ impl Db {
         }
         out.totals.finish();
         for stats in out.sessions.values_mut().chain(out.groups.values_mut()) { stats.finish(); }
+        // agy: each row's own calls once (a subagent's are its own row's), diagnosed as its cards
+        for s in sessions.iter().filter(|s| s.id.provider() == Provider::Agy) {
+            for c in self.agy_cache(&s.id)?.calls {
+                visit_agy(&mut out.agy, query, s, &c);
+            }
+        }
+        out.agy.finish();
         Ok(out)
+    }
+}
+
+/// An agy call counts when its time is in the range (a pair: its later call's) and its base model
+/// is the one asked for, every effort of it (`pricing::agy_base_model`, then Claude's rule).
+fn visit_agy(out: &mut ReadDropReport, q: &CacheQuery, s: &SessionSummary, c: &CacheCall) {
+    let ts = (c.call.ts != 0).then_some(c.call.ts);
+    let model = c.call.model.as_deref().map(agy_base_model);
+    if !q.since_ms.is_none_or(|since| ts.is_some_and(|ts| ts >= since))
+        || !q.until_ms.is_none_or(|until| ts.is_some_and(|ts| ts < until))
+        || q.model.is_some() && !model.is_some_and(|m| matches_model(q, m))
+    {
+        return;
+    }
+    out.totals.add(c);
+    out.sessions.entry(s.id.row_key().to_string()).or_default().add(c);
+    if let Some(by) = q.group {
+        let key = match by {
+            CacheGroup::Day => ts.and_then(|ts| Local.timestamp_millis_opt(ts).single()).map(|t| t.format("%Y-%m-%d").to_string()),
+            CacheGroup::Project => Some(s.project_path.as_deref().unwrap_or(&s.project_key).to_string()),
+            CacheGroup::Model => model.map(str::to_string),
+        };
+        out.groups.entry(key).or_default().add(c);
+    }
+}
+
+impl ReadDropReport {
+    fn finish(&mut self) {
+        self.totals.finish();
+        for stats in self.sessions.values_mut().chain(self.groups.values_mut()) {
+            stats.finish();
+        }
+    }
+}
+
+impl ReadDropStats {
+    fn add(&mut self, c: &CacheCall) {
+        self.calls += 1;
+        self.input_tokens += c.call.input_total();
+        self.cache_read_tokens += c.call.cache_read;
+        self.comparable_pairs += u64::from(c.comparable);
+        self.read_drops = Some(self.read_drops.unwrap_or(0) + u64::from(c.dropped.is_some()));
+        self.model_switch_drops += u64::from(c.drop_cause() == Some(DropCause::ModelSwitch));
+    }
+    fn finish(&mut self) {
+        self.hit_rate = ratio(self.cache_read_tokens, self.input_tokens);
+        if self.comparable_pairs == 0 {
+            self.read_drops = None;
+        }
     }
 }
 

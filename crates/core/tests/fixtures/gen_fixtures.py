@@ -3684,6 +3684,166 @@ def agy_pricing_main():
     print(f'wrote {AGY_PRICING_OUT}')
 
 
+AGY_CACHE_OUT = Path(__file__).parent / 'agy_cache'
+
+
+def agy_cache_main():
+    """`agy_cache/`: an agy root whose cache read drops are worked out by hand (`tests/agy_cache.rs`
+    and the app's agy turn cards, P3 agy-p3-cache): in step order, adjacent calls of a main
+    conversation are compared, a drop is the call before reading 10,000 or more tokens from the
+    cache than this one, its cause `model_switch` when both models are known and their base names
+    (`pricing::agy_base_model`) differ, else unknown. A subagent (a parent, an orphan's too, or
+    `nesting_depth > 0`) is not diagnosed (decision 25); a response without usage is no call
+    (decision 30)."""
+    if AGY_CACHE_OUT.exists():
+        shutil.rmtree(AGY_CACHE_OUT)
+    for sub in ('annotations', 'brain', 'conversations'):
+        (AGY_CACHE_OUT / sub).mkdir(parents=True)
+    c_main, c_child, c_orphan, c_deep, c_steady, c_single, c_nocall = (aid(n) for n in range(0x71, 0x78))
+    c_missing_parent = aid(0x7F)
+
+    def row(id_, preview, created, **kw):
+        sec = int(datetime.fromisoformat(created.replace('Z', '+00:00')).timestamp())
+        stamp = created.replace('T', ' ').replace('Z', '.000000+00:00')
+        r = {
+            'id': id_,
+            'title': '',
+            'preview': preview,
+            'step_count': 4,
+            'last_modified_time': stamp,
+            'last_user_input_time': stamp,
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(created_sec=sec, workspaces=[(f'file://{ALPHA}', 'master')]),
+        }
+        r.update(kw)
+        return r
+
+    rows = [
+        row(c_main, 'Cache drops', '2026-11-23T09:00:00Z'),
+        row(c_child, '', '2026-11-23T09:20:00Z', agent_name='self', parent_conversation_id=c_main, nesting_depth=1),
+        row(c_orphan, 'Orphan', '2026-11-23T10:00:00Z', parent_conversation_id=c_missing_parent, nesting_depth=1),
+        row(c_deep, 'Nested', '2026-11-23T10:30:00Z', nesting_depth=1),
+        row(c_steady, 'Steady', '2026-11-24T09:00:00Z'),
+        row(c_single, 'Single call', '2026-11-24T10:00:00Z'),
+        row(c_nocall, 'No call', '2026-11-24T11:00:00Z'),
+    ]
+    conn = open_agy_summaries(AGY_CACHE_OUT / 'conversation_summaries.db')
+    for r in rows:
+        insert_agy_summary(conn, r)
+        (AGY_CACHE_OUT / 'conversations' / f'{r["id"]}.db').write_bytes(b'placeholder')
+    conn.commit()
+    conn.close()
+
+    def log(id_, lines):
+        write_jsonl(AGY_CACHE_OUT / 'brain' / id_ / '.system_generated' / 'logs' / 'transcript_full.jsonl', lines)
+
+    def system(step, created, text):
+        return {
+            'step_index': step,
+            'source': 'SYSTEM',
+            'type': 'SYSTEM_MESSAGE',
+            'status': 'DONE',
+            'created_at': created,
+            'content': agy_system(text),
+        }
+
+    neon, neon_low, flash = 'gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-3.8-flash-low'
+    run = [('run_command', {'CommandLine': 'ls', 'Cwd': ALPHA})]
+    # c_main, card by card (uncached input, cache read, output), 11 calls, 10 compared pairs:
+    # TURN 1  step 1 (1,000, 0), step 3 (500, 30,000): read 30k of 31.5k, 95.2%; no drop (a gain)
+    # TURN 2  step 5 (2,000, 50,000); step 7 (3,000, 40,000): 10,000 fewer, a drop (the threshold
+    #         itself), cause unknown; step 9 (1,000, 30,001): 9,999 fewer, none; step 11 has no
+    #         usage, no call (as 0 it would be a 30,001 drop); step 13 neon-low (999, 29,000):
+    #         1,001 fewer than step 9, and another effort of the same model is no model change.
+    #         Read 149,001 of 156,000, 95.5%
+    # TURN 3  step 15 flash (20,000, 0): 29,000 fewer, a drop, and the model changed (neon-low to
+    #         flash-low): cause model_switch. 0 of 20k, 0.0%
+    # TURN 4  step 17 neon (25,000, 0): the model changed back, no drop (0 to 0); step 18 neon
+    #         (1,000, 26,000); step 20 `"model": null` (500, 1,000): 25,000 fewer, a drop, cause
+    #         unknown (a model not known is no model change). Read 27,000 of 53,500, 50.5%
+    # AUTO    (a system message between turns) step 22 neon (2,000, 0): turn 4 by its USER_INPUTs,
+    #         on the automatic card; after an unknown model, no change. 0 of 2k, 0.0%
+    log(
+        c_main,
+        [
+            agy_input(0, '2026-11-23T09:00:00Z', 'Look around'),
+            agy_planner(1, '2026-11-23T09:00:10Z', neon, (1_000, 0, 100), tools=run),
+            agy_result(2, '2026-11-23T09:00:15Z', 'a.txt'),
+            agy_planner(3, '2026-11-23T09:00:30Z', neon, (500, 30_000, 50), content='One file'),
+            agy_input(4, '2026-11-23T09:05:00Z', 'Go on'),
+            agy_planner(5, '2026-11-23T09:05:10Z', neon, (2_000, 50_000, 80), tools=run),
+            agy_result(6, '2026-11-23T09:05:15Z', 'b.txt'),
+            agy_planner(7, '2026-11-23T09:10:00Z', neon, (3_000, 40_000, 60), tools=run),
+            agy_result(8, '2026-11-23T09:10:05Z', 'c.txt'),
+            agy_planner(9, '2026-11-23T09:11:00Z', neon, (1_000, 30_001, 40), tools=run),
+            agy_result(10, '2026-11-23T09:11:05Z', 'd.txt'),
+            agy_planner(11, '2026-11-23T09:12:00Z', neon, None, content='No usage on this one'),
+            agy_planner(13, '2026-11-23T09:13:00Z', neon_low, (999, 29_000, 30), content='Done'),
+            agy_input(14, '2026-11-23T09:20:00Z', 'Switch to flash'),
+            agy_planner(15, '2026-11-23T09:20:10Z', flash, (20_000, 0, 30), content='Flash here'),
+            agy_input(16, '2026-11-23T09:30:00Z', 'Back to neon'),
+            agy_planner(17, '2026-11-23T09:30:10Z', neon, (25_000, 0, 40), content='Neon again'),
+            agy_planner(18, '2026-11-23T09:31:00Z', neon, (1_000, 26_000, 40), tools=run),
+            agy_result(19, '2026-11-23T09:31:05Z', 'e.txt'),
+            agy_planner(20, '2026-11-23T09:32:00Z', None, (500, 1_000, 10), content='Model not named'),
+            system(21, '2026-11-23T09:40:00Z', 'A background task finished.'),
+            agy_planner(22, '2026-11-23T09:40:10Z', neon, (2_000, 0, 20), content='Noted'),
+        ],
+    )
+    # subagents: each has a 50,000 drop that is not diagnosed (decision 25)
+    for id_, created in (
+        (c_child, '2026-11-23T09:20:00'),
+        (c_orphan, '2026-11-23T10:00:00'),
+        (c_deep, '2026-11-23T10:30:00'),
+    ):
+        log(
+            id_,
+            [
+                system(0, f'{created}Z', 'You are a subagent. Count the files.'),
+                agy_planner(1, f'{created[:-2]}10Z', flash, (100, 50_000, 10), tools=run),
+                agy_result(2, f'{created[:-2]}15Z', 'counted'),
+                agy_planner(3, f'{created[:-2]}30Z', flash, (100, 0, 10), content='3 files'),
+            ],
+        )
+    # c_steady: reads that only grow, two pairs compared, no drop
+    log(
+        c_steady,
+        [
+            agy_input(0, '2026-11-24T09:00:00Z', 'Steady'),
+            agy_planner(1, '2026-11-24T09:00:10Z', neon, (1_000, 0, 10), tools=run),
+            agy_result(2, '2026-11-24T09:00:15Z', 'x'),
+            agy_planner(3, '2026-11-24T09:00:30Z', neon, (500, 1_000, 10), tools=run),
+            agy_result(4, '2026-11-24T09:00:35Z', 'y'),
+            agy_planner(5, '2026-11-24T09:01:00Z', neon, (500, 1_500, 10), content='Steady done'),
+        ],
+    )
+    # c_single: one call, nothing to compare it with
+    log(
+        c_single,
+        [
+            agy_input(0, '2026-11-24T10:00:00Z', 'Once'),
+            agy_planner(1, '2026-11-24T10:00:10Z', neon, (800, 0, 10), content='Once done'),
+        ],
+    )
+    # c_nocall: a response without usage only
+    log(
+        c_nocall,
+        [
+            agy_input(0, '2026-11-24T11:00:00Z', 'Nothing'),
+            agy_planner(1, '2026-11-24T11:00:10Z', neon, None, content='No usage'),
+        ],
+    )
+    print(f'wrote {AGY_CACHE_OUT}')
+
+
 def keep_empty_dirs(root: Path):
     """Put a `.gitkeep` in every empty directory under `root`: git carries no empty directory, and
     a fresh checkout (the release CI) would lack one a test needs (`agy/brain/<id>` of a
@@ -3709,6 +3869,7 @@ if __name__ == '__main__':
     agy_conv_main()
     agy_usage_main()
     agy_pricing_main()
+    agy_cache_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

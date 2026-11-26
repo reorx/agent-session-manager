@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use agent_session_core::claude::conversation::{ENTRY_CHARS, INPUT_FIELD_CHARS};
 use agent_session_core::claude::paths::home_dir;
+use agent_session_core::agy::cache::{AgyCache, CacheCall as AgyCacheCall, DropCause};
 use agent_session_core::codex::cache::CacheCall;
 use agent_session_core::codex::side::Prompt;
 use agent_session_core::format::{fmt_tokens, fmt_usd};
@@ -158,12 +159,64 @@ impl ConversationView {
         }
         for (item, calls) in by_card {
             if let Some(Card::Turn(card)) = self.cards.get_mut(item) {
-                card.codex_cache_stats = Some(codex_cache_stats(&calls));
-                card.codex_cache_notes = calls.into_iter().flat_map(codex_cache_notes).collect();
+                card.cache_read_stats = Some(codex_cache_stats(&calls));
+                card.cache_read_notes = calls.into_iter().flat_map(codex_cache_notes).collect();
+            }
+        }
+    }
+
+    /// An agy conversation's calls as core diagnosed them (`Db::agy_cache`): each card shows the
+    /// cache reads of the calls of its responses (`AgyReading::card_for_step`), the drops among
+    /// them and a model change before a call; above the cards, what was compared and what agy's
+    /// log cannot tell (no writes, TTL or request settings: unlike Claude's, no rebuild and no
+    /// cause but a model change). Nothing for a conversation no agy log was read for.
+    pub fn add_agy_cache(&mut self, conv: &Conversation, cache: &AgyCache) {
+        let Some(reading) = &conv.agy else { return };
+        if cache.calls.is_empty() {
+            // an empty log's note says it all
+            if !self.cards.is_empty() {
+                self.notes.push("Cache diagnostics unavailable: no indexed calls for this conversation.".into());
+            }
+            return;
+        }
+        let pairs = count(cache.comparable_pairs(), "comparable call pair", "comparable call pairs");
+        self.notes.push(match (cache.main, cache.comparable_pairs(), cache.drops()) {
+            (false, ..) => "Cache read drops are compared in main conversations only: this is a subagent's.".into(),
+            (true, 0, _) => "Cache diagnostics unavailable: no comparable call pairs.".into(),
+            (true, _, 0) => format!("No cache read drops of 10k tokens or more across {pairs}. {AGY_CACHE_SCOPE}: cache causes and lifetimes are unknown.").into(),
+            (true, _, n) => format!(
+                "{} of 10k tokens or more across {pairs}. {AGY_CACHE_SCOPE}: a drop's cause is unknown unless the model changed.",
+                count(n, "cache read drop", "cache read drops")
+            )
+            .into(),
+        });
+        let mut by_card: BTreeMap<usize, Vec<&AgyCacheCall>> = BTreeMap::new();
+        let mut unplaced = 0;
+        for (i, entry) in cache.calls.iter().enumerate() {
+            match reading.card_for_step(entry.call.step_index).filter(|item| matches!(self.cards.get(*item), Some(Card::Turn(_)))) {
+                Some(item) => by_card.entry(item).or_default().push(entry),
+                None => {
+                    unplaced += 1;
+                    let turn = entry.call.turn.map_or_else(|| "—".to_string(), |t| t.to_string());
+                    let position = format!("conversation call {}", i + 1);
+                    self.notes.extend(agy_cache_notes(entry, &position).into_iter().map(|note| format!("Turn {turn} · {note}").into()));
+                }
+            }
+        }
+        if unplaced > 0 {
+            self.notes.push(format!("{} could not be placed on a turn card.", count(unplaced, "indexed call", "indexed calls")).into());
+        }
+        for (item, calls) in by_card {
+            if let Some(Card::Turn(card)) = self.cards.get_mut(item) {
+                card.cache_read_stats = Some(agy_cache_stats(&calls));
+                card.cache_read_notes = calls.iter().enumerate().flat_map(|(i, c)| agy_cache_notes(c, &format!("call {}", i + 1))).collect();
             }
         }
     }
 }
+
+/// What agy's log cannot tell of its cache, above an agy conversation's cards.
+const AGY_CACHE_SCOPE: &str = "agy logs cache reads only (no writes, TTL or request settings)";
 
 #[derive(Debug)]
 pub enum Card {
@@ -217,8 +270,12 @@ pub struct TurnCard {
     /// `cache rebuilt · 135k written · $1.08 · idle 2h 10m, cache lasts 1h`, one per call of the
     /// turn that lost the prompt cache.
     pub cache_notes: Vec<SharedString>,
-    pub codex_cache_stats: Option<SharedString>,
-    pub codex_cache_notes: Vec<SharedString>,
+    /// Codex's and agy's (no rebuilds known): `Cache hit 95.5% · 149k read / 156k input` of the
+    /// card's calls (`add_codex_cache`, `add_agy_cache`).
+    pub cache_read_stats: Option<SharedString>,
+    /// Their read drops and the observations next to them, one line each:
+    /// `Cache read drop · call 2 · 10000 fewer tokens · cause unknown`.
+    pub cache_read_notes: Vec<SharedString>,
 }
 
 #[derive(Debug)]
@@ -632,7 +689,7 @@ pub fn from_codex_prompts(prompts: &[Prompt], matcher: Option<&Matcher>) -> Conv
         attachments: Vec::new(), steps: Vec::new(), reply: None,
         end: TurnEnd::NoReply, duration_ms: None, last_ts: p.ts, cache_breaks: Vec::new(),
     })).collect();
-    Conversation { history_only: true, items, bytes: 0, skipped_lines: 0, codex: None }
+    Conversation { history_only: true, items, bytes: 0, skipped_lines: 0, codex: None, agy: None }
 }
 
 /// The row table: every card's rows in order, open turns with their steps between head and tail.
@@ -819,8 +876,8 @@ fn turn_card(t: &Turn, time: SharedString, day: NaiveDate, hits: usize, paths: &
         hits_fmt: hits_fmt(hits),
         prompt_only: false,
         cache_notes: t.cache_breaks.iter().map(cache_note).collect(),
-        codex_cache_stats: None,
-        codex_cache_notes: Vec::new(),
+        cache_read_stats: None,
+        cache_read_notes: Vec::new(),
     }
 }
 
@@ -845,8 +902,8 @@ fn prompt_card(t: &Turn, time: SharedString, hits: usize) -> TurnCard {
         hits_fmt: hits_fmt(hits),
         prompt_only: true,
         cache_notes: Vec::new(),
-        codex_cache_stats: None,
-        codex_cache_notes: Vec::new(),
+        cache_read_stats: None,
+        cache_read_notes: Vec::new(),
     }
 }
 
@@ -883,6 +940,29 @@ fn codex_cache_notes(entry: &CacheCall) -> impl Iterator<Item = SharedString> {
     ].into_iter().filter_map(|(observed, label)| observed.then_some(label)).collect();
     let context = (!observations.is_empty()).then(|| format!("Before {position} · {}", observations.join(" and ")).into());
     drop.into_iter().chain(context)
+}
+
+/// The cache reads of an agy card's calls: the whole input is known (uncached and read), agy
+/// writes no cache write.
+fn agy_cache_stats(calls: &[&AgyCacheCall]) -> SharedString {
+    let read: u64 = calls.iter().map(|c| c.call.cache_read).sum();
+    let input: u64 = calls.iter().map(|c| c.call.input_total()).sum();
+    let rate = if input == 0 { "—".into() } else { format!("{:.1}%", read as f64 * 100. / input as f64) };
+    format!("Cache hit {rate} · {} read / {} input", fmt_tokens(read), fmt_tokens(input)).into()
+}
+
+/// An agy call's drop (`position`: which call it is), then a model change before it. A drop after
+/// a model change gives no cause: the change is the observation below it.
+fn agy_cache_notes(entry: &AgyCacheCall, position: &str) -> Vec<SharedString> {
+    let drop = entry.dropped.map(|n| match entry.drop_cause() {
+        Some(DropCause::ModelSwitch) => format!("Cache read drop · {position} · {n} fewer tokens"),
+        _ => format!("Cache read drop · {position} · {n} fewer tokens · cause unknown"),
+    });
+    let change = entry
+        .model_changed_from
+        .as_ref()
+        .map(|from| format!("Before {position} · model changed from {from} to {}", entry.call.model.as_deref().unwrap_or_default()));
+    drop.into_iter().chain(change).map(Into::into).collect()
 }
 
 fn cache_note(b: &CacheBreak) -> SharedString {
@@ -1378,6 +1458,156 @@ pub mod tests {
         assert_eq!(codex_cache_stats(&[&complete]).as_ref(), "Cache hit 58.0% · 3k read / 5k input · 0 written");
     }
 
+    // ---- agy cache (agy-p3-cache) ----------------------------------------------------------
+
+    /// The log of conversation `aid(n)` of core's fixture `agy_cache` (gen_fixtures.py,
+    /// agy_cache_main): 0x71 the drops, 0x72 a subagent, 0x75 no drop, 0x76 one call, 0x77 none.
+    fn agy_cache_read(n: u32) -> Conversation {
+        let log = std::path::PathBuf::from(format!(
+            "{}/../core/tests/fixtures/agy_cache/brain/a100{n:04x}-a999-4000-8000-{n:012x}/.system_generated/logs/transcript_full.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        agent_session_core::agy::conversation::read_conversation(&log, None).unwrap()
+    }
+
+    /// Calls as the index has them: (step, turn, model, uncached input, cache read).
+    fn agy_calls(calls: &[(i64, u32, Option<&str>, u64, u64)]) -> Vec<agent_session_core::model::AgyCall> {
+        calls
+            .iter()
+            .map(|&(step_index, turn, model, input, cache_read)| agent_session_core::model::AgyCall {
+                step_index,
+                turn: Some(turn),
+                model: model.map(Into::into),
+                input,
+                cache_read,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// The fixture's 0x71 (its numbers worked out there).
+    fn agy_cache_main_calls() -> Vec<agent_session_core::model::AgyCall> {
+        let (neon, low, flash) = (Some("gemini-4-neon-high"), Some("gemini-4-neon-low"), Some("gemini-3.8-flash-low"));
+        agy_calls(&[
+            (1, 1, neon, 1_000, 0),
+            (3, 1, neon, 500, 30_000),
+            (5, 2, neon, 2_000, 50_000),
+            (7, 2, neon, 3_000, 40_000),
+            (9, 2, neon, 1_000, 30_001),
+            (13, 2, low, 999, 29_000),
+            (15, 3, flash, 20_000, 0),
+            (17, 4, neon, 25_000, 0),
+            (18, 4, neon, 1_000, 26_000),
+            (20, 4, None, 500, 1_000),
+            (22, 4, neon, 2_000, 0),
+        ])
+    }
+
+    /// (label, cache read line, its notes) of each card.
+    fn agy_cache_cards(view: &ConversationView) -> Vec<(String, Option<String>, Vec<String>)> {
+        view.cards
+            .iter()
+            .filter_map(|card| match card {
+                Card::Turn(t) => Some((
+                    t.label.to_string(),
+                    t.cache_read_stats.as_ref().map(|s| s.to_string()),
+                    t.cache_read_notes.iter().map(|n| n.to_string()).collect(),
+                )),
+                Card::Compact(_) => None,
+            })
+            .collect()
+    }
+
+    /// An agy card shows its calls' cache reads, the drops among them (the call of the card it is,
+    /// how many fewer), a model change before a call apart; a drop after one says no cause, the
+    /// others an unknown one. A call is on the card of its response, the automatic card's too.
+    /// Above the cards: how many drops across how many pairs, and what agy's log cannot tell.
+    #[test]
+    fn agy_cache_reads_and_drops_are_on_the_card_of_each_call() {
+        use agent_session_core::agy::cache::diagnose;
+
+        let conv = agy_cache_read(0x71);
+        let mut view = build_agy(&conv, PROJECT, today());
+        view.add_agy_cache(&conv, &diagnose(agy_cache_main_calls(), true));
+        let s = |t: &str| Some(t.to_string());
+        let v = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            agy_cache_cards(&view),
+            vec![
+                ("TURN 1".into(), s("Cache hit 95.2% · 30k read / 32k input"), v(&[])),
+                ("TURN 2".into(), s("Cache hit 95.5% · 149k read / 156k input"), v(&["Cache read drop · call 2 · 10000 fewer tokens · cause unknown"])),
+                (
+                    "TURN 3".into(),
+                    s("Cache hit 0.0% · 0 read / 20k input"),
+                    v(&["Cache read drop · call 1 · 29000 fewer tokens", "Before call 1 · model changed from gemini-4-neon-low to gemini-3.8-flash-low"]),
+                ),
+                (
+                    "TURN 4".into(),
+                    s("Cache hit 50.5% · 27k read / 54k input"),
+                    v(&["Before call 1 · model changed from gemini-3.8-flash-low to gemini-4-neon-high", "Cache read drop · call 3 · 25000 fewer tokens · cause unknown"]),
+                ),
+                ("AUTO".into(), s("Cache hit 0.0% · 0 read / 2k input"), v(&[])),
+            ]
+        );
+        assert_eq!(
+            view.notes,
+            ["3 cache read drops of 10k tokens or more across 10 comparable call pairs. agy logs cache reads only (no writes, TTL or request settings): a drop's cause is unknown unless the model changed."]
+        );
+        assert!(view.cards.iter().all(|c| matches!(c, Card::Turn(t) if t.cache_notes.is_empty())), "no Claude rebuild");
+    }
+
+    /// No drop across compared pairs, nothing to compare, no call and a subagent's conversation
+    /// each say so above the cards; the cards still show their reads. A call no card of the log
+    /// shows (read after a favorite's copy) is told above them, with its turn.
+    #[test]
+    fn agy_cache_tells_no_drop_nothing_compared_no_call_and_a_subagent_apart() {
+        use agent_session_core::agy::cache::{AgyCache, diagnose};
+
+        let neon = Some("gemini-4-neon-high");
+        let shown = |n: u32, cache: &AgyCache| {
+            let conv = agy_cache_read(n);
+            let mut view = build_agy(&conv, PROJECT, today());
+            view.add_agy_cache(&conv, cache);
+            view
+        };
+        let steady = shown(0x75, &diagnose(agy_calls(&[(1, 1, neon, 1_000, 0), (3, 1, neon, 500, 1_000), (5, 1, neon, 500, 1_500)]), true));
+        assert_eq!(steady.notes, ["No cache read drops of 10k tokens or more across 2 comparable call pairs. agy logs cache reads only (no writes, TTL or request settings): cache causes and lifetimes are unknown."]);
+        assert_eq!(agy_cache_cards(&steady), vec![("TURN 1".into(), Some("Cache hit 55.6% · 3k read / 5k input".into()), vec![])]);
+
+        let single = shown(0x76, &diagnose(agy_calls(&[(1, 1, neon, 800, 0)]), true));
+        assert_eq!(single.notes, ["Cache diagnostics unavailable: no comparable call pairs."]);
+        assert_eq!(agy_cache_cards(&single), vec![("TURN 1".into(), Some("Cache hit 0.0% · 0 read / 800 input".into()), vec![])]);
+
+        let none = shown(0x77, &AgyCache { main: true, calls: Vec::new() });
+        assert_eq!(none.notes, ["Cache diagnostics unavailable: no indexed calls for this conversation."]);
+        assert_eq!(agy_cache_cards(&none), vec![("TURN 1".into(), None, vec![])]);
+        // an empty log keeps only its own note
+        let empty = agy_read(0x34, None);
+        let mut view = build_agy(&empty, PROJECT, today());
+        view.add_agy_cache(&empty, &AgyCache { main: true, calls: Vec::new() });
+        assert!(view.notes.is_empty() && view.empty_note.is_some());
+
+        let flash = Some("gemini-3.8-flash-low");
+        let child = shown(0x72, &diagnose(agy_calls(&[(1, 0, flash, 100, 50_000), (3, 0, flash, 100, 0)]), false));
+        assert_eq!(child.notes, ["Cache read drops are compared in main conversations only: this is a subagent's."]);
+        assert_eq!(agy_cache_cards(&child), vec![("AUTO".into(), Some("Cache hit 99.6% · 50k read / 50k input".into()), vec![])]);
+
+        let mut calls = agy_cache_main_calls();
+        calls.extend(agy_calls(&[(99, 4, flash, 10, 0)]));
+        let later = shown(0x71, &diagnose(calls, true));
+        assert_eq!(
+            later.notes[1..],
+            ["Turn 4 · Before conversation call 12 · model changed from gemini-4-neon-high to gemini-3.8-flash-low", "1 indexed call could not be placed on a turn card."]
+        );
+        assert_eq!(agy_cache_cards(&later)[4].1.as_deref(), Some("Cache hit 0.0% · 0 read / 2k input"), "the AUTO card keeps its own");
+
+        // a conversation no agy log was read for (Claude's, Codex's, agy's history) gets nothing
+        let claude = conv(vec![ConvItem::Turn(turn(Some(1), None, "prompt", Vec::new()))]);
+        let mut view = build(&claude, PROJECT, today());
+        view.add_agy_cache(&claude, &diagnose(agy_cache_main_calls(), true));
+        assert!(view.notes.is_empty() && agy_cache_cards(&view).iter().all(|c| c.1.is_none()));
+    }
+
     #[test]
     fn codex_cache_call_without_ordinal_keeps_turn_location_when_it_has_multiple_cards() {
         use agent_session_core::model::{CodexCall, CodexReading};
@@ -1399,7 +1629,7 @@ pub mod tests {
         };
         view.add_codex_cache(&conv, std::slice::from_ref(&call));
         assert!(view.notes.iter().any(|line| line.as_ref() == "Turn turn-a · Cache read drop · call 2 · 10100 fewer tokens · cause unknown"));
-        assert!(view.cards.iter().all(|card| matches!(card, Card::Turn(card) if card.codex_cache_notes.is_empty() && card.codex_cache_stats.is_none())));
+        assert!(view.cards.iter().all(|card| matches!(card, Card::Turn(card) if card.cache_read_notes.is_empty() && card.cache_read_stats.is_none())));
 
         let reading = conv.codex.as_mut().unwrap();
         call.call.ordinal = Some(6);
@@ -1458,7 +1688,7 @@ pub mod tests {
     }
 
     pub fn conv(items: Vec<ConvItem>) -> Conversation {
-        Conversation { history_only: false, items, bytes: 0, skipped_lines: 0, codex: None }
+        Conversation { history_only: false, items, bytes: 0, skipped_lines: 0, codex: None, agy: None }
     }
 
     pub fn view_of(items: Vec<ConvItem>) -> ConversationView {
@@ -2126,6 +2356,7 @@ pub mod tests {
             bytes: 0,
             skipped_lines: 0,
             codex: None,
+            agy: None,
         };
         let view = build(&history, PROJECT, today());
         assert!(view.history);
@@ -2136,7 +2367,7 @@ pub mod tests {
         assert_eq!(card.end_note, "", "a prompt kept in history.jsonl is not a turn without a reply");
         assert_eq!(rows(&view, &HashSet::new()), [Row::Head(0), Row::Head(1)], "a prompt-only card is its head");
 
-        let one = Conversation { history_only: true, items: vec![ConvItem::Turn(prompt(1, None, "x"))], bytes: 0, skipped_lines: 0, codex: None };
+        let one = Conversation { history_only: true, items: vec![ConvItem::Turn(prompt(1, None, "x"))], bytes: 0, skipped_lines: 0, codex: None, agy: None };
         assert_eq!(build(&one, PROJECT, today()).summary, "1 prompt from history.jsonl");
         assert!(!view_of(vec![ConvItem::Turn(prompt(1, None, "x"))]).history, "a transcript's turn without a reply is a normal card");
         assert!(!turn_card(&view_of(vec![ConvItem::Turn(prompt(1, None, "x"))]), 0).prompt_only);

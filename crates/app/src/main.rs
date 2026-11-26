@@ -625,6 +625,7 @@ impl AppRoot {
             Tour::Codex => self.codex_autoplay(window, cx),
             Tour::AgyRead => self.agy_read_autoplay(window, cx),
             Tour::AgyFavorite => self.agy_favorite_autoplay(window, cx),
+            Tour::AgyCache => self.agy_cache_autoplay(window, cx),
             Tour::Agy => self.agy_autoplay(window, cx),
             Tour::Usage(gate) => self.usage_autoplay(gate, window, cx),
             Tour::Resident(gate) => self.resident_autoplay(gate, window, cx),

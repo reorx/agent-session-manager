@@ -408,9 +408,20 @@ fn read(request: ReadRequest, roots: &Roots, index: Option<&std::path::Path>) ->
                     }
                 }
             }
+            Built::Agy => {
+                if let Some(index) = index {
+                    match Db::open_read_only(index).and_then(|db| db.agy_cache(&session_id)) {
+                        Ok(cache) => view.add_agy_cache(&conv, &cache),
+                        Err(error) => {
+                            eprintln!("agy cache: {session_id}: {error:#}");
+                            view.notes.push("Cache diagnostics unavailable: the index could not be read.".into());
+                        }
+                    }
+                }
+            }
             Built::CodexPrompts => view.notes = vec![conversation::CODEX_HISTORY_NOTE.into()],
             Built::AgyPrompts(why) => view.notes = vec![conversation::agy_history_note(why).into()],
-            Built::Plain | Built::Agy => {}
+            Built::Plain => {}
         }
         Arc::new(view)
     }).map_err(|e| format!("{e:#}"));
@@ -1134,13 +1145,13 @@ mod tests {
             }).unwrap();
             let first = by_turn("TURN 1");
             assert!(first.cache_notes.is_empty());
-            assert!(first.codex_cache_stats.as_ref().unwrap().contains("70k read / 100k input"));
-            assert!(first.codex_cache_notes.is_empty());
+            assert!(first.cache_read_stats.as_ref().unwrap().contains("70k read / 100k input"));
+            assert!(first.cache_read_notes.is_empty());
             let second = by_turn("TURN 2");
             assert!(second.cache_notes.is_empty());
-            assert_eq!(second.codex_cache_notes[0].as_ref(), "Cache read drop · call 1 · 10000 fewer tokens · cause unknown");
+            assert_eq!(second.cache_read_notes[0].as_ref(), "Cache read drop · call 1 · 10000 fewer tokens · cause unknown");
             let notes: Vec<_> = got.cards.iter().filter_map(|card| match card {
-                Card::Turn(turn) => Some(turn.codex_cache_notes.iter().map(|note| note.as_ref())),
+                Card::Turn(turn) => Some(turn.cache_read_notes.iter().map(|note| note.as_ref())),
                 _ => None,
             }).flatten().collect();
             assert!(notes.iter().any(|note| note.contains("context compacted")));
@@ -1286,6 +1297,37 @@ mod tests {
         (store, events, AgyDir::new(dir.join("agy")))
     }
 
+    /// An agy conversation's cards show the index's diagnosis of its calls on either lane (core's
+    /// `agy_cache` fixture: 0x71 has three drops, one after a model change; 0x72 is a subagent's):
+    /// the drops on the card of their call, nothing of Claude's rebuilds; a subagent's reads, not
+    /// compared.
+    #[test]
+    fn agy_cache_is_shown_on_the_card_of_each_call_on_both_read_lanes() {
+        use crate::conversation::Card;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::keyboard_tests::copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/agy_cache")), &dir.path().join("agy"));
+        let (store, events) = spawn(fixture_claude(), dir.path().join("index.sqlite"));
+        let rows = last_loaded(&until_settled(&events)).to_vec();
+        let (main, child) = (agy_row(&rows, 0x71), agy_row(&rows, 0x72));
+        for lane in ReadLane::ALL {
+            let seq = store.read_row(lane, &main, None, None);
+            let seen = until_conversation(&events, seq);
+            let got = ok_view(seen.last().unwrap());
+            let turns: Vec<_> = got.cards.iter().filter_map(|card| match card { Card::Turn(t) => Some(t), _ => None }).collect();
+            assert!(turns.iter().all(|t| t.cache_notes.is_empty()), "{lane:?}");
+            assert_eq!(turns[1].cache_read_notes[0].as_ref(), "Cache read drop · call 2 · 10000 fewer tokens · cause unknown", "{lane:?}");
+            assert_eq!(turns[2].cache_read_notes.iter().map(|n| n.as_ref()).collect::<Vec<_>>(), ["Cache read drop · call 1 · 29000 fewer tokens", "Before call 1 · model changed from gemini-4-neon-low to gemini-3.8-flash-low"]);
+            assert_eq!(turns.last().unwrap().label.as_ref(), "AUTO");
+            assert!(turns.last().unwrap().cache_read_stats.is_some(), "the response after a system message is on its card");
+            assert!(got.notes[0].starts_with("3 cache read drops of 10k tokens or more across 10 comparable call pairs."), "{:?}", got.notes);
+
+            let seq = store.read_row(lane, &child, None, None);
+            let got = ok_view(until_conversation(&events, seq).last().unwrap()).notes.clone();
+            assert_eq!(got, ["Cache read drops are compared in main conversations only: this is a subagent's."]);
+        }
+    }
+
     fn agy_row(sessions: &[SessionSummary], n: u32) -> SessionRow {
         let s = sessions.iter().find(|s| s.id == SessionId::agy(aid(n))).unwrap_or_else(|| panic!("conversation {n:#x} is listed"));
         crate::model::tests::builtin_row(s)
@@ -1322,7 +1364,9 @@ mod tests {
             assert_eq!(view.hits.len(), counted, "{lane:?}");
             assert_eq!(view.pattern.as_deref(), opts.matcher("cargo").as_ref().map(|m| m.pattern()));
             assert_eq!(view.summary.as_ref(), "4 turns · 2 auto · 10 tool calls");
-            assert!(view.notes.is_empty() && view.empty_note.is_none() && !view.history);
+            // its one call has nothing to be compared with (agy-p3-cache)
+            assert_eq!(view.notes, ["Cache diagnostics unavailable: no comparable call pairs."], "{lane:?}");
+            assert!(view.empty_note.is_none() && !view.history);
         }
         let seq = store.read_row(ReadLane::Usage, &rich, None, None);
         let seen = until_conversation(&events, seq);

@@ -681,7 +681,7 @@ impl AppRoot {
                     .text_color(style::cache_note())
                     .child(note.clone())
             }))
-            .children(t.codex_cache_stats.iter().chain(&t.codex_cache_notes).map(|note| {
+            .children(t.cache_read_stats.iter().chain(&t.cache_read_notes).map(|note| {
                 div()
                     .mt(px(3.))
                     .font_family(style::mono(cx))

@@ -29,6 +29,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::db::{Db, is_busy};
 use super::indexer::{ScanEvent, emit_session};
+use crate::agy::cache::{self, AgyCache};
 use crate::agy::ledger::{self, INDEX_CALL_COLUMNS, OwnerEdge, Record, UsageBatch, call_at};
 use crate::cost::agy_call_cost;
 use crate::model::{AgyCall, Provider, SessionId, SessionUsage};
@@ -414,6 +415,31 @@ impl Db {
         let mut stmt = self.conn.prepare_cached(&format!("SELECT {INDEX_CALL_COLUMNS} FROM agy_calls WHERE session_id = ?1 ORDER BY step_index"))?;
         let rows = stmt.query_map([id.row_key()], |r| indexed_call(r))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// An agy conversation's own calls, diagnosed for cache read drops (`agy::cache::diagnose`):
+    /// compared when it is a main conversation (no parent named, not nested, its usage counted
+    /// under itself: decision 25), from one snapshot of the index. Nothing for other rows. What
+    /// the detail panel's cards and the cache report show.
+    pub fn agy_cache(&self, id: &SessionId) -> Result<AgyCache> {
+        if id.provider() != Provider::Agy {
+            return Ok(AgyCache::default());
+        }
+        let read = self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
+        let main: Option<bool> = self
+            .conn
+            .prepare_cached(
+                "SELECT s.usage_owner IS NULL AND coalesce(json_extract(a.data, '$.parent_id'), '') = ''
+                    AND coalesce(json_extract(a.data, '$.nesting_depth'), 0) = 0
+                 FROM sessions s JOIN agy_sessions a ON a.session_id = s.id WHERE s.id = ?1",
+            )?
+            .query_row([id.row_key()], |r| r.get(0))
+            .optional()?;
+        let calls = self.agy_calls(id)?;
+        if let Some(read) = read {
+            read.commit()?;
+        }
+        Ok(cache::diagnose(calls, main.unwrap_or(false)))
     }
 
     /// The calls an agy row counts (its own and its subagents'), by time.

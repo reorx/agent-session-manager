@@ -35,6 +35,8 @@ pub(crate) enum Tour {
     AgyRead,
     /// `ASM_AGY_AUTOPLAY=fav`
     AgyFavorite,
+    /// `ASM_AGY_AUTOPLAY=cache`
+    AgyCache,
     /// `ASM_AGY_AUTOPLAY`, any other value
     Agy,
     /// `ASM_USAGE_AUTOPLAY=<gate directory>`
@@ -70,6 +72,7 @@ impl Tour {
             Some(match mode.to_str() {
                 Some("read") => Tour::AgyRead,
                 Some("fav") => Tour::AgyFavorite,
+                Some("cache") => Tour::AgyCache,
                 _ => Tour::Agy,
             })
         } else if let Some(dir) = gate("ASM_USAGE_AUTOPLAY") {
@@ -182,6 +185,7 @@ mod tests {
             (&[("ASM_AGY_AUTOPLAY", "1")][..], Tour::Agy),
             (&[("ASM_AGY_AUTOPLAY", "read")][..], Tour::AgyRead),
             (&[("ASM_AGY_AUTOPLAY", "fav")][..], Tour::AgyFavorite),
+            (&[("ASM_AGY_AUTOPLAY", "cache")][..], Tour::AgyCache),
             (&[("ASM_USAGE_AUTOPLAY", "/tmp/gate")][..], Tour::Usage("/tmp/gate".into())),
             (&[("ASM_USAGE_VIEW_AUTOPLAY", "/tmp/gate")][..], Tour::UsageView("/tmp/gate".into())),
         ] {

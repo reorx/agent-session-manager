@@ -11,7 +11,7 @@ tags:
 
 本文记录 Antigravity CLI（`agy`，cli-1.5.16）在本机保存会话的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 和 Codex 的对应文档分别是 [Claude 数据格式](claude-session-data-format.md) 和 [Codex 数据格式](codex-session-data-format.md)。依据：`agy-p1-probe` 的隔离实测（`../sessions/2026-11-25-agy-p1-probe.md`）、`agy-p1-core` 在冻结副本上的对账（`../sessions/2026-11-25-agy-p1-core.md`）；方案见 `../plans/2026-11-24-agy-integration/sessions.md`。代码在 core `agy/`（读取与持久库；对话日志的逐行规则在 `agy/transcript.rs`，回合卡与导出在 `agy/conversation.rs`）、`index/agy.rs`（建行、增量与降级）、`index/agy_transcript.rs`（对话日志进 `messages` 与行的事实），行为测试是 `crates/core/tests/agy_sessions.rs`（P1）和 `crates/core/tests/agy_conversation.rs`（P2 读取器，fixture `fixtures/agy_conv/`）。
 
-P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏快照已完成，见 §6.6）；P3 接入用量入账与缓存观察（core 入账已完成，见 §7；价格与 Ctx、缓存观察、界面显示另做）；P4 接入 CLI 参数与 skill。
+P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏快照已完成，见 §6.6）；P3 接入用量入账与缓存观察（core 入账已完成，见 §7；价格与 Ctx 见 §7.6；缓存读取下降的判定与回合卡见 §8；会话表、Usage 等界面显示另做）；P4 接入 CLI 参数与 skill。
 
 ## 1. 数据源
 
@@ -239,3 +239,15 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - **窗口**（`pricing::agy_window`，和价格分开）：Neon 512,000、3.8 Flash 256,000，用 agy 自己在 `gen_metadata` 里记的数（决定 24、29），不用 API 的 1,048,576；Hydrogen / Carbon / Argon 1,048,576，GPT-OSS 120B 131,072（有窗口没有价）；Claude 的查 Claude 的表；其他（含有价的 3.5 Flash-Lite）未知。不读 Claude Code 的模型目录：那是 Claude Code 的窗口。窗口在显示时查，改窗口不用重建索引；改单价、模型名映射或长档门槛要提升 `SCHEMA_VERSION`（金额存在索引里）。
 - **覆盖与换模型**：`cost::agy_coverage(&row.model_usage)` 给一行的估价、有价调用数和没有价的调用数（`complete_usd` 只在全部有价时有值，同 Codex 的「部分估价」写法）。`cost::compare_agy(&Db::agy_counted_calls(..), target)` 逐调用换算：主模型是已知金额最高的基础名（同一模型的各努力档算一个），这些调用按目标的价和目标自己的长档重算（Neon 一次 120,100 的 prompt 换成 Haiku 5.5 时按高档），其他调用保持原价或保持未知，两边都带覆盖数；目标没有价时换过去的调用为未知；没有任何有价调用时返回空。不用 Claude 的 `cost::compare`：它把没有价的其他模型当 $0，长档标记也是按原模型而不是目标算的。
 - **对账**：`scripts/agy-usage/expected_usage.py --index` 的 `index.sessions.cost_usd`、`index.sessions.unpriced_models`、`index.session_model_usage.cost_usd` 三项比这里的金额（容差 1e-9）。
+
+## 8. 缓存读取下降（P3，agy-p3-cache）
+
+agy 的日志只记缓存读（没有缓存写、TTL、请求设置、压缩、回滚），所以和 Codex 一样只报「读取下降」这个观察，不说「重建」，也不像 Claude 那样给原因归因。
+
+- **判定**（`agy/cache.rs::diagnose`，详情面板和缓存报告共用这一处）：一个会话自己的调用（`Db::agy_calls`，没有用量的响应不是调用，决定 30）按 `step_index` 排序，每次调用和它前一次比；前一次的缓存读比这一次多 `MIN_DROP`（10,000）或以上就是一次下降，记少读了多少。两次都有模型、基础名（`pricing::agy_base_model`，不是 `normalize`）不同时记「换了模型」：同一模型的不同努力档不算换。下降紧跟换模型时原因是 `model_switch`，其他都是 `unknown`，不按时间间隔猜（agy 没有 TTL 记录）。
+- **子会话不比**（决定 25，同 Codex 只比主线程）：有父会话（父会话不在的孤儿也算）、`nesting_depth > 0`、或用量记在别的行名下（`usage_owner` 不为空）的会话不比，`AgyCache.main = false`；它的调用照样列出、算命中率。
+- **不存表**：结果只由调用决定，每次要用时现算（`Db::agy_cache` 在一个读事务里取主会话标记和调用），`SCHEMA_VERSION` 不变。agy 清理日志后从持久库补回的调用（7.2）也照样判定；参考脚本读不到已删的日志，那部分不比。
+- **回合卡**（app `conversation.rs::add_agy_cache`，读取线程在 `Built::Agy` 后调用，两条读取通道一样）：调用按 step 放到它那条 `PLANNER_RESPONSE` 所在的卡上（`Conversation.agy` = `AgyReading::response_cards`，读日志时记下），不按回合号：系统消息、错误开的 AUTO 卡上的调用回合号是前面的输入数。每张卡一行 `Cache hit 95.5% · 149k read / 156k input`，下降一行 `Cache read drop · call 2 · 10000 fewer tokens · cause unknown`（`call N` 是卡内第几次调用），换模型另起一行 `Before call 1 · model changed from A to B`；换模型后的下降不写原因，下面那行就是观察。卡片上方一条说明：有下降时「N cache read drops … across M comparable call pairs」加 agy 只记缓存读的范围说明；没有下降、没有可比的调用对、没有调用、子会话各有一句；日志为空时不加（空日志的说明已经够了）。日志里找不到卡的调用（收藏副本早于这次调用）列在上方，带回合号和会话内第几次调用。字段 `cache_read_stats` / `cache_read_notes` 与 Codex 共用（原名 `codex_cache_*`）。
+- **缓存报告**（`Db::query_cache`）：Claude 的调用和重建照旧在 `totals` / `sessions` / `groups`，agy 的读取下降另放在 `CacheReport.agy`（`ReadDropReport`：调用数、总输入、缓存读、命中率、可比对数、下降数、换模型的下降数；没有可比对时下降数为空，表示「没有数据」而不是 0）。每行只算自己的调用，按调用时间过滤（没有时间的调用只在不限时间时算），`--model` 按基础名比，按天 / 项目 / 基础名分组。Codex 的读取下降仍由 `asm cache` 自己汇总（`bin/asm/cache_codex.rs`）。`asm cache` 在 P4 前把 agy 行挡在外面，输出与有没有 agy 数据无关（决定 8，`tests/agy_cache.rs::asm_cache_is_the_same_with_or_without_agy_s_drops`）。
+- **验证**：行为测试 `tests/agy_cache.rs`（fixture `agy_cache/`，`gen_fixtures.py::agy_cache_main`，带固定种子的性质测试）和 app 的 `conversation.rs` / `store.rs` 测试。冻结副本上与 `expected_usage.py` 的 `drops.tsv` 逐条相同（2 次，都是 unknown），38 行的可比对数和下降数也相同（共 423 对），用 ignored 测试 `real_index_drops` 导出比对（`../sessions/2026-11-26-agy-p3-cache.md`）。冻结副本没有换模型的会话，换模型只在 fixture 上验证。
+- **已知差异**：Rust 的 `AgyCall` 分不出缺字段和 0（缺的按 0，7.1），ref 遇到缓存读未知的一对就不比。agy 实际总是写齐三个字段，冻结副本上两边相同。

@@ -169,6 +169,7 @@ fn build_conversation(read: &ThreadRead, marks: Marks<'_>) -> Conversation {
         bytes: assembled.bytes,
         skipped_lines: assembled.skipped,
         codex: Some(CodexReading { anchors, own_from: assembled.own_from, turn_cards: assembled.turn_cards, gap: read.gap.clone() }),
+        agy: None,
     }
 }
 

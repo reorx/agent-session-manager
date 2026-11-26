@@ -1249,6 +1249,26 @@ pub struct Conversation {
     pub skipped_lines: usize,
     /// What a Codex thread's reading adds; `None` for Claude's.
     pub codex: Option<CodexReading>,
+    /// What an agy log's reading adds; `None` for the other sources' (and for an agy conversation
+    /// of which only `history.jsonl` is left).
+    pub agy: Option<AgyReading>,
+}
+
+/// An agy log's conversation beyond its cards.
+#[derive(Debug, Default)]
+pub struct AgyReading {
+    /// The card (item index) of each `PLANNER_RESPONSE` with a `step_index`, by step: where a call
+    /// (`AgyCall::step_index`) is shown. A call's `turn` is no card number: a response on an
+    /// automatic card has the turn of the inputs before it.
+    pub response_cards: BTreeMap<i64, usize>,
+}
+
+impl AgyReading {
+    /// The card that shows the response of `step`; `None` when the log read has none (a
+    /// favorite's copy read before the call, a step that is no response).
+    pub fn card_for_step(&self, step: i64) -> Option<usize> {
+        self.response_cards.get(&step).copied()
+    }
 }
 
 /// A Codex thread's conversation beyond its cards.
@@ -1809,9 +1829,41 @@ pub struct CacheStats {
     pub causes: std::collections::BTreeMap<String, CacheRebuildStats>,
 }
 
+/// `Db::query_cache`: Claude's calls and rebuilds (`totals`, `sessions`, `groups`), and agy's
+/// cache reads and read drops apart (`agy`): agy's log tells no rebuild, its writes or causes.
+/// Codex's are read by `asm cache` itself (`bin/asm/cache_codex.rs`).
 #[derive(Clone, Debug, Default)]
 pub struct CacheReport {
     pub totals: CacheStats,
     pub sessions: std::collections::BTreeMap<String, CacheStats>,
     pub groups: std::collections::BTreeMap<Option<String>, CacheStats>,
+    /// The agy rows' own calls (`Db::agy_cache`).
+    pub agy: ReadDropReport,
+}
+
+/// Cache reads and read drops of calls (agy's), as `CacheReport` holds Claude's rebuilds: in all,
+/// by row key, by group (a day, a project, a base model; `None`: a call without a time or model).
+/// Not `Serialize`: JSON has no `None` key (as `CacheReport`, the CLI writes its own JSON).
+#[derive(Clone, Debug, Default)]
+pub struct ReadDropReport {
+    pub totals: ReadDropStats,
+    pub sessions: std::collections::BTreeMap<String, ReadDropStats>,
+    pub groups: std::collections::BTreeMap<Option<String>, ReadDropStats>,
+}
+
+/// What some calls read from the cache, and the drops between them (`agy::cache`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ReadDropStats {
+    pub calls: u64,
+    /// Their whole input: uncached and read from the cache.
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// `cache_read_tokens / input_tokens`; `None` without input.
+    pub hit_rate: Option<f64>,
+    /// Calls compared with the call before them (a pair counts at its later call).
+    pub comparable_pairs: u64,
+    /// Drops among them; `None` when no pair was compared: no data, which is not zero drops.
+    pub read_drops: Option<u64>,
+    /// Drops after a model change (`DropCause::ModelSwitch`); the others' cause is unknown.
+    pub model_switch_drops: u64,
 }

@@ -36,6 +36,10 @@
 # brings the app to the front when that sheet opens: the script lets the app open it only after
 # 25 s without keyboard or mouse input, the app checks that again right before, and the script
 # quits the app right after the capture and says whether any input came in between.
+# AGY_TOUR=cache runs the cache tour (ASM_AGY_AUTOPLAY=cache, agy-p3-cache): under Source =
+# Antigravity, the turn card of a cache read drop of unknown cause (ASM_AUTOPLAY_SESSION), the
+# card of a model change before a call (ASM_AUTOPLAY_SWITCH) and the top of a conversation without
+# drops (ASM_AUTOPLAY_CACHE_NONE), each a native id prefix; a step without its variable is skipped.
 set -euo pipefail
 
 BIN=$1
@@ -48,7 +52,8 @@ case "${AGY_TOUR:-}" in
   "") MODE=1; STEPS=(start agy-only mixed resumable cannot-resume menu-resumable menu-cannot-resume usage-agy) ;;
   read) MODE=read; STEPS=(read-search read-next-hit labels-menu labels-menu-short read-empty read-nolog read-history status-bar) ;;
   fav) MODE=fav; STEPS=(fav-star fav-cleaned fav-hit fav-confirm) ;;
-  *) echo "AGY_TOUR is empty, read or fav, not $AGY_TOUR" >&2; exit 2 ;;
+  cache) MODE=cache; STEPS=(cache-drop cache-switch cache-none) ;;
+  *) echo "AGY_TOUR is empty, read, fav or cache, not $AGY_TOUR" >&2; exit 2 ;;
 esac
 
 # the account's own home, whatever HOME says (a throwaway home is allowed)

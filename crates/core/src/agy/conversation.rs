@@ -32,7 +32,7 @@ use super::AgyDir;
 use super::transcript::{Line, LineKind, Pending, ToolCallRecord, complete_lines, tool_arg, written_file};
 use crate::claude::conversation::{ENTRY_CHARS, INPUT_FIELD_CHARS, RESULT_CHARS};
 use crate::model::{
-    ConvItem, Conversation, HistoryPrompt, HitPlace, Marked, Part, Reply, Step, StepKind, ToolCall, ToolResult, TranscriptExport, Turn,
+    AgyReading, ConvItem, Conversation, HistoryPrompt, HitPlace, Marked, Part, Reply, Step, StepKind, ToolCall, ToolResult, TranscriptExport, Turn,
     TurnEnd, Unreadable,
 };
 use crate::search::regex::{MatchRole, ToolLine, ToolLineKind, stringify};
@@ -219,6 +219,8 @@ struct Assembled {
     cards: Vec<Card>,
     skipped: usize,
     bytes: u64,
+    /// The card of each `PLANNER_RESPONSE` with a step (`AgyReading::response_cards`).
+    responses: BTreeMap<i64, usize>,
 }
 
 struct Card {
@@ -296,7 +298,12 @@ struct Builder {
 }
 
 fn assemble(bytes: &[u8]) -> Assembled {
-    let mut b = Builder { out: Assembled { cards: Vec::new(), skipped: 0, bytes: bytes.len() as u64 }, open: false, number: 0, pending: Pending::default() };
+    let mut b = Builder {
+        out: Assembled { cards: Vec::new(), skipped: 0, bytes: bytes.len() as u64, responses: BTreeMap::new() },
+        open: false,
+        number: 0,
+        pending: Pending::default(),
+    };
     let (lines, _rest) = complete_lines(bytes);
     for (_, line) in lines {
         match Line::parse(line) {
@@ -319,6 +326,9 @@ impl Builder {
             }
             LineKind::Planner => {
                 self.ensure(ts);
+                if let Some(step) = line.step {
+                    self.out.responses.insert(step, self.out.cards.len() - 1);
+                }
                 if let Some(thought) = line.thought() {
                     self.push(ts, CardStepKind::Thinking(thought.to_string()));
                 }
@@ -490,6 +500,7 @@ fn build_conversation(a: &Assembled, marks: Marks<'_>) -> Conversation {
         bytes: a.bytes,
         skipped_lines: a.skipped,
         codex: None,
+        agy: Some(AgyReading { response_cards: a.responses.clone() }),
     }
 }
 

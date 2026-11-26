@@ -9,6 +9,7 @@
 //!   after conversations disappear from `conversation_summaries.db`, and (v2) every response's
 //!   usage with the conversation it counts under
 //! - `usage`: what a log's `PLANNER_RESPONSE` tells of its model call
+//! - `cache`: the cache read drops between a conversation's calls
 //! - `transcript`: one line of a conversation's log (`transcript_full.jsonl`) and the rules every
 //!   reader of it shares (wrappers, pairing calls with results)
 //! - `conversation`: a log's cards and its TXT export, and the cards of a conversation of which
@@ -18,6 +19,7 @@
 //! What a scan makes of them is in `index::agy` (the log's rows: `index::agy_transcript`). Nothing
 //! here writes to the agy data directory.
 
+pub mod cache;
 pub mod conversation;
 pub mod ledger;
 pub mod paths;
