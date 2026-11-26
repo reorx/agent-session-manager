@@ -116,6 +116,17 @@ fn add_other(c: &mut Comparison, group: &ModelUsage) {
     }
 }
 
+/// What one agy call costs at its model's API price; `None` when its model has none or is not
+/// known. The one place agy's usage is priced (`index::agy_usage`): P3 prices no agy model yet
+/// (agy names carry an effort suffix `pricing::price` does not take off), so every agy call is
+/// unpriced until agy-p3-price.
+pub fn agy_call_cost(call: &crate::model::AgyCall) -> Option<f64> {
+    let model = call.model.as_deref()?;
+    let tokens = Tokens { input: call.input, cache_read: call.cache_read, output: call.output, ..Default::default() };
+    let price = price(model)?;
+    Some(price_tokens(&price, &tokens, false, call.input_total() > crate::pricing::LONG_PROMPT).total())
+}
+
 /// The price and tier of one observed Codex call under its own model provider.
 pub fn codex_call_cost(call: &CodexCall) -> (PromptTier, CodexCostLines) {
     let Some(price) = call.model.as_deref().and_then(|model| openai_price(call.model_provider.as_deref(), model)) else {

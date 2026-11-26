@@ -3369,6 +3369,201 @@ def agy_main():
     print(f'wrote {AGY_MINIMAL_OUT}')
 
 
+AGY_USAGE_OUT = Path(__file__).parent / 'agy_usage'
+
+
+def agy_planner(step, created, model, tokens, *, content=None, tools=()):
+    """A `PLANNER_RESPONSE` of the usage fixture. `model`: a name, None for `"model": null`, or
+    `...` (Ellipsis) for no `model` key; `tokens`: (input, cache_read, output), any of them None
+    for a field left out, or None for none of the three."""
+    r = {'step_index': step, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': created}
+    if model is not ...:
+        r['model'] = model
+    if content is not None:
+        r['content'] = content
+    if tools:
+        r['tool_calls'] = [{'name': name, 'args': args} for name, args in tools]
+    if tokens is not None:
+        for key, n in zip(('input_tokens', 'cache_read_tokens', 'output_tokens'), tokens):
+            if n is not None:
+                r[key] = n
+    if step is None:
+        del r['step_index']
+    return r
+
+
+def agy_input(step, created, text):
+    return {
+        'step_index': step,
+        'source': 'USER_EXPLICIT',
+        'type': 'USER_INPUT',
+        'status': 'DONE',
+        'created_at': created,
+        'content': agy_request(text),
+    }
+
+
+def agy_result(step, created, text):
+    return {
+        'step_index': step,
+        'source': 'SYSTEM',
+        'type': 'GENERIC',
+        'status': 'DONE',
+        'created_at': created,
+        'content': text,
+    }
+
+
+def agy_usage_main():
+    """`agy_usage/`: an agy root whose `PLANNER_RESPONSE`s carry usage to work out by hand
+    (`tests/agy_usage.rs`, P3 agy-p3-ingest): uncached input and cache reads mixed, calls either
+    side of 04:00 UTC, Claude models as agy names them, `"model": null` and no `model` key, a
+    response without a step and one without usage, a parent with a child (its summary's
+    `parent_conversation_id`) and a grandchild (`conversation_parents`), a conversation whose parent
+    agy does not have, and two that name each other (one through `raw_summary`)."""
+    if AGY_USAGE_OUT.exists():
+        shutil.rmtree(AGY_USAGE_OUT)
+    for sub in ('annotations', 'brain', 'conversations'):
+        (AGY_USAGE_OUT / sub).mkdir(parents=True)
+    u_main, u_parent, u_child, u_grand, u_orphan, u_cycle_a, u_cycle_b = (aid(n) for n in range(0x51, 0x58))
+    u_missing_parent = aid(0x5F)
+
+    def row(id_, preview, created, **kw):
+        sec = int(datetime.fromisoformat(created.replace('Z', '+00:00')).timestamp())
+        raw_parent = kw.pop('raw_parent', None)
+        r = {
+            'id': id_,
+            'title': '',
+            'preview': preview,
+            'step_count': 4,
+            'last_modified_time': created.replace('T', ' ').replace('Z', '.000000+00:00'),
+            'last_user_input_time': created.replace('T', ' ').replace('Z', '.000000+00:00'),
+            'workspace_uris': json.dumps([f'file://{ALPHA}']),
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'agent_name': '',
+            'project_id': 'default-cli-project',
+            'parent_conversation_id': '',
+            'nesting_depth': 0,
+            'not_fully_idle': 0,
+            'killed': 0,
+            'group_id': '',
+            'raw_summary': pb_raw_summary(
+                created_sec=sec, workspaces=[(f'file://{ALPHA}', 'master')], parent_id=raw_parent
+            ),
+        }
+        r.update(kw)
+        return r
+
+    rows = [
+        row(u_main, 'Mixed usage', '2026-11-20T03:40:00Z'),
+        row(u_parent, 'Parent', '2026-11-21T09:00:00Z'),
+        row(u_child, '', '2026-11-21T09:00:30Z', agent_name='self', parent_conversation_id=u_parent, nesting_depth=1),
+        row(u_grand, '', '2026-11-21T09:02:30Z', agent_name='self', nesting_depth=2),
+        row(u_orphan, 'Orphan', '2026-11-22T10:00:00Z', parent_conversation_id=u_missing_parent, nesting_depth=1),
+        row(u_cycle_a, 'Cycle A', '2026-11-22T11:00:00Z', parent_conversation_id=u_cycle_b),
+        row(u_cycle_b, 'Cycle B', '2026-11-22T11:04:00Z', raw_parent=u_cycle_a),
+    ]
+    conn = open_agy_summaries(AGY_USAGE_OUT / 'conversation_summaries.db')
+    for r in rows:
+        insert_agy_summary(conn, r)
+        (AGY_USAGE_OUT / 'conversations' / f'{r["id"]}.db').write_bytes(b'placeholder')
+    conn.execute('INSERT INTO conversation_parents VALUES (?, ?)', (u_grand, u_child))
+    conn.commit()
+    conn.close()
+
+    def log(id_, lines):
+        write_jsonl(AGY_USAGE_OUT / 'brain' / id_ / '.system_generated' / 'logs' / 'transcript_full.jsonl', lines)
+
+    neon, flash = 'gemini-4-neon-high', 'gemini-3.8-flash-low'
+    run = [('run_command', {'CommandLine': 'ls', 'Cwd': ALPHA})]
+    # u_main, hand-worked: before 04:00 UTC (usage day 2026-11-19) steps 1 and 3; after it
+    # (2026-11-20) steps 5, 7, 9, 11. Step 8 has no usage, the response between 9 and 10 no step:
+    # neither counts.
+    log(
+        u_main,
+        [
+            agy_input(0, '2026-11-20T03:40:00Z', 'List the files'),
+            agy_planner(1, '2026-11-20T03:41:00Z', neon, (1000, 0, 100), tools=run),
+            agy_result(2, '2026-11-20T03:41:05Z', 'a.txt'),
+            agy_planner(3, '2026-11-20T03:59:30Z', neon, (200, 1500, 50), content='One file: a.txt'),
+            agy_input(4, '2026-11-20T04:10:00Z', 'Read it'),
+            agy_planner(5, '2026-11-20T04:10:30Z', 'claude-opus-5-5-high', (300, 1700, 80), tools=run),
+            agy_result(6, '2026-11-20T04:10:35Z', 'hello'),
+            agy_planner(7, '2026-11-20T04:20:00Z', None, (50, 2000, 20), content='It says hello'),
+            agy_planner(8, '2026-11-20T04:30:00Z', neon, None, content='No usage on this one'),
+            agy_planner(9, '2026-11-20T05:00:00Z', ..., (70, 0, 7), content='Model not named'),
+            agy_planner(None, '2026-11-20T05:10:00Z', neon, (999, 999, 999), content='No step'),
+            agy_input(10, '2026-11-20T05:30:00Z', 'Thanks'),
+            agy_planner(11, '2026-11-20T05:31:00Z', flash, (400, None, 40), content='You are welcome'),
+        ],
+    )
+    # the parent's calls, then the child's and the grandchild's (which count under the parent);
+    # step 3's prompt is past pricing::LONG_PROMPT
+    log(
+        u_parent,
+        [
+            agy_input(0, '2026-11-21T09:00:00Z', 'Split the work'),
+            agy_planner(
+                1, '2026-11-21T09:00:10Z', neon, (1000, 0, 100), tools=[('invoke_subagent', {'Task': 'count'})]
+            ),
+            agy_result(2, '2026-11-21T09:04:00Z', 'counted'),
+            agy_planner(3, '2026-11-21T09:05:00Z', neon, (100, 120_000, 60), content='Done'),
+        ],
+    )
+    log(
+        u_child,
+        [
+            {
+                'step_index': 0,
+                'source': 'SYSTEM',
+                'type': 'SYSTEM_MESSAGE',
+                'status': 'DONE',
+                'created_at': '2026-11-21T09:00:30Z',
+                'content': agy_system('You are a subagent. Count the files.'),
+            },
+            agy_planner(1, '2026-11-21T09:01:00Z', flash, (500, 0, 50), tools=[('invoke_subagent', {'Task': 'list'})]),
+            agy_result(2, '2026-11-21T09:02:50Z', 'listed'),
+            agy_planner(3, '2026-11-21T09:03:00Z', flash, (50, 600, 30), content='3 files'),
+        ],
+    )
+    log(
+        u_grand,
+        [
+            {
+                'step_index': 0,
+                'source': 'SYSTEM',
+                'type': 'SYSTEM_MESSAGE',
+                'status': 'DONE',
+                'created_at': '2026-11-21T09:02:30Z',
+                'content': agy_system('You are a subagent. List the files.'),
+            },
+            agy_planner(1, '2026-11-21T09:02:40Z', 'claude-sonnet-5-5-low', (300, 0, 30), content='a b c'),
+        ],
+    )
+    log(
+        u_orphan,
+        [
+            agy_input(0, '2026-11-22T10:00:00Z', 'Alone'),
+            agy_planner(1, '2026-11-22T10:00:10Z', neon, (600, 0, 60), content='ok'),
+        ],
+    )
+    log(
+        u_cycle_a,
+        [
+            agy_input(0, '2026-11-22T11:00:00Z', 'A'),
+            agy_planner(1, '2026-11-22T11:00:10Z', neon, (100, 0, 10), content='a'),
+        ],
+    )
+    log(
+        u_cycle_b,
+        [
+            agy_input(0, '2026-11-22T11:04:00Z', 'B'),
+            agy_planner(1, '2026-11-22T11:05:00Z', neon, (200, 0, 20), content='b'),
+        ],
+    )
+    print(f'wrote {AGY_USAGE_OUT}')
+
+
 def keep_empty_dirs(root: Path):
     """Put a `.gitkeep` in every empty directory under `root`: git carries no empty directory, and
     a fresh checkout (the release CI) would lack one a test needs (`agy/brain/<id>` of a
@@ -3392,6 +3587,7 @@ if __name__ == '__main__':
     codex_cache_fixture()
     agy_main()
     agy_conv_main()
+    agy_usage_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

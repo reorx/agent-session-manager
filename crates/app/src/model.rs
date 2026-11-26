@@ -312,6 +312,23 @@ fn context_detail(s: &SessionSummary, catalog: &ModelCatalog) -> SharedString {
     text.into()
 }
 
+/// `s` as it was before its usage was read: no tokens, cost, context or model groups.
+fn without_usage(s: &SessionSummary) -> SessionSummary {
+    SessionSummary {
+        cost_usd: None,
+        tokens_in: 0,
+        tokens_out: 0,
+        tokens_cache_read: 0,
+        tokens_cache_write: 0,
+        context_tokens: None,
+        context_peak: None,
+        context_model: None,
+        unpriced_models: Default::default(),
+        model_usage: Vec::new(),
+        ..s.clone()
+    }
+}
+
 /// The Hit% column, rounded down so that `100%` means every input token was a cache hit.
 /// Integer math: `0.29 * 100.0` is 28.999….
 fn format_hit(s: &SessionSummary) -> SharedString {
@@ -560,7 +577,16 @@ impl SessionRow {
         let agy = s.agy.is_some();
         // a source whose counts, activity and first prompt come from its own records
         let other = codex || agy;
-        let u = s;
+        // agy's usage is in the index since P3 (agy-p3-ingest); its cells stay dashes until the
+        // table shows it (agy-p3-app): they are formatted from a copy without it
+        let usage_free;
+        let u = match agy {
+            true => {
+                usage_free = without_usage(s);
+                &usage_free
+            }
+            false => s,
+        };
         let usage = s.codex_usage.as_deref();
         let context_pct = u.context_ratio(catalog).map(|r| r as f32);
         let unsplit: u64 = usage.into_iter().flat_map(|u| &u.models).map(|m| m.totals.unsplit).sum();
@@ -1796,6 +1822,11 @@ pub mod tests {
         let mut s = agy_summary("a1000001-a999-4000-8000-000000000001", Some("/Users/me/Code/alpha"), 10_000);
         s.user_msg_count = 3;
         s.git_branch = Some("main".into());
+        // the index has its usage since P3 (agy-p3-ingest); the table shows it from agy-p3-app on
+        (s.tokens_in, s.tokens_cache_read, s.tokens_out) = (2020, 5200, 297);
+        (s.context_tokens, s.context_peak, s.context_model) = (Some(400), Some(2050), Some("gemini-3.8-flash-low".into()));
+        s.unpriced_models = ["gemini-3.8-flash-low".to_string()].into();
+        s.model_usage = vec![ModelUsage { model: "gemini-3.8-flash-low".into(), fast: false, long_prompt: false, responses: 1, tokens: Tokens { input: 2020, cache_read: 5200, output: 297, ..Default::default() }, cost_usd: None }];
         let r = builtin_row(&s);
         assert_eq!(r.kind, Kind::Cli);
         assert_eq!((r.title.as_ref(), r.prompts_fmt.as_ref(), r.size_fmt.as_ref(), r.branch.as_ref()), ("title of a1000001-a999-4000-8000-000000000001", "3", "2 KB", "main"));
@@ -1807,6 +1838,7 @@ pub mod tests {
             assert_eq!(value.as_ref(), NONE, "{name}");
         }
         assert_eq!((r.cost, r.context_pct, r.cache_hit, r.primary_model.clone()), (None, None, None, None));
+        assert!(r.model_usage.is_empty() && r.unpriced.is_empty(), "no Cost tab, no unpriced models yet");
         assert!(r.agy.is_some() && r.codex.is_none() && r.codex_meta.is_empty());
         assert_eq!(r.transcript_path, None, "a regex search does not scan agy's log as Claude's (P2)");
         assert_eq!(r.reader, Reader::AgyTranscript, "the detail panel reads its log");

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::agy::ledger::{AgyLedger, LedgerConversation, NewerAgyLedger};
+use crate::agy::ledger::{AgyLedger, LedgerConversation, NewerAgyLedger, UsageBatch as AgyUsageBatch};
 use crate::ledger::{self, Ledger, LedgerBatch, LedgerFailure, NewerVersion, ProviderBatches};
 use crate::claude::paths::{agy_ledger_path, codex_ledger_path, ledger_path, legacy_index};
 use crate::codex::ledger::{CodexLedger, LedgerThread, NewerCodexLedger, UsageBatch};
@@ -42,7 +42,8 @@ use crate::model::{
 // 25: an agy conversation without a transcript log counts its known first prompt (C11).
 // 26: agy conversation logs read into messages (agy_transcripts); the log's turns, prompts and
 //     tools make the row's facts.
-pub const SCHEMA_VERSION: i32 = 26;
+// 27: agy usage: agy_calls, agy_original_marks, sessions.usage_owner of agy rows (index::agy_usage).
+pub const SCHEMA_VERSION: i32 = 27;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -91,6 +92,10 @@ pub struct Db {
     pub(super) codex_usage: RefCell<UsageBatch>,
     /// The Codex ledger was given what it lacked of the index's Codex calls since it was opened.
     pub(super) codex_reconciled: Cell<bool>,
+    /// agy usage this transaction recorded, for the agy ledger (`index::agy_usage`).
+    pub(super) agy_usage: RefCell<AgyUsageBatch>,
+    /// The agy ledger was given what it lacked of the index's agy calls since it was opened.
+    pub(super) agy_reconciled: Cell<bool>,
     /// How long the Codex/agy ledgers' connections wait for a lock: the index's.
     busy_timeout: Cell<std::time::Duration>,
 }
@@ -284,6 +289,8 @@ impl Db {
             agy_ledger: RefCell::new(AgyLedgerSlot::Off),
             codex_usage: RefCell::default(),
             codex_reconciled: Cell::new(false),
+            agy_usage: RefCell::default(),
+            agy_reconciled: Cell::new(false),
             busy_timeout: Cell::new(std::time::Duration::from_secs(2)),
         })
     }
@@ -300,6 +307,8 @@ impl Db {
             agy_ledger: RefCell::new(AgyLedgerSlot::Unopened),
             codex_usage: RefCell::default(),
             codex_reconciled: Cell::new(false),
+            agy_usage: RefCell::default(),
+            agy_reconciled: Cell::new(false),
             busy_timeout: Cell::new(DEFAULT_BUSY_TIMEOUT),
         };
         db.configure()?;
@@ -320,6 +329,8 @@ impl Db {
             agy_ledger: RefCell::new(AgyLedgerSlot::Unopened),
             codex_usage: RefCell::default(),
             codex_reconciled: Cell::new(false),
+            agy_usage: RefCell::default(),
+            agy_reconciled: Cell::new(false),
             busy_timeout: Cell::new(busy_timeout),
         };
         db.use_wal(busy_timeout).map_err(|e| match is_busy(&e) {
@@ -408,6 +419,7 @@ impl Db {
             };
             self.salvage_into_ledger(&tx)?;
             self.salvage_codex_usage(&tx)?;
+            self.salvage_agy_usage(&tx)?;
             reset_schema(&tx)?;
             if let Some(legacy) = legacy {
                 tx.execute("INSERT INTO meta VALUES (?1, ?2)", params![LEGACY_SALVAGE, legacy])?;
@@ -458,10 +470,12 @@ impl Db {
     /// them. The next scan that reads Codex settles them (`index::codex`): it reads every
     /// rollout's first line again, and the scan of another Codex home starts from none. It counts
     /// as a write of the Codex rows (`CODEX_VERSION`): a scan that read Codex before it writes none.
-    /// The agy rows stay the same way (`AGY_ROOT_BEFORE_REBUILD`, `AGY_VERSION`); their messages
-    /// and log marks go with the rest and their fingerprints are emptied, so the next scan that
-    /// reads agy reads every log from its start and writes every agy row again.
-    /// Preserve the Codex calls in the ledger before clearing them, while holding the write lock.
+    /// The agy rows stay the same way (`AGY_ROOT_BEFORE_REBUILD`, `AGY_VERSION`); their messages,
+    /// log marks and calls go with the rest and their fingerprints are emptied, so the next scan
+    /// that reads agy reads every log from its start, writes every agy row again and gives a row
+    /// whose log is gone its calls back from the agy ledger.
+    /// Preserve the Codex and agy calls in their ledgers before clearing them, while holding the
+    /// write lock.
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         self.clear_index()?;
@@ -472,9 +486,11 @@ impl Db {
     /// Clear inside the caller's write transaction, which may also publish a replacement scan.
     pub(super) fn clear_index(&self) -> Result<()> {
         self.salvage_codex_usage(&self.conn)?;
+        self.salvage_agy_usage(&self.conn)?;
         self.conn.execute_batch(&format!(
             "DELETE FROM messages; DELETE FROM codex_history; DELETE FROM session_files; DELETE FROM session_tool_counts;
-             DELETE FROM agy_transcripts; UPDATE agy_sessions SET fingerprint = '';
+             DELETE FROM agy_transcripts; DELETE FROM agy_original_marks; DELETE FROM agy_calls;
+             UPDATE agy_sessions SET fingerprint = '';
              DELETE FROM sessions WHERE provider NOT IN ('codex', 'agy'); UPDATE codex_threads SET meta_path = NULL;
              DELETE FROM project_aliases; DELETE FROM projects WHERE id NOT IN (SELECT project_id FROM sessions);
              DELETE FROM index_state; DELETE FROM api_usage; DELETE FROM codex_calls;
@@ -540,6 +556,7 @@ impl Db {
         // Clear even on a failed ledger write: the index transaction is about to roll back.
         self.pending.take();
         self.codex_usage.take();
+        self.agy_usage.take();
         let out = result?;
         tx.commit()?;
         Ok(out)
@@ -614,14 +631,16 @@ impl Db {
     }
 
     /// Write what this transaction recorded to the Claude ledger, then Codex's usage to the
-    /// Codex ledger (`index::codex_usage`). `ProviderBatches::codex` (Claude's format) stays
-    /// unused: nothing records Codex usage in it.
+    /// Codex ledger (`index::codex_usage`), then agy's to the agy ledger (`index::agy_usage`).
+    /// `ProviderBatches::codex` / `agy` (Claude's format) stay unused: nothing records their usage
+    /// in them.
     fn flush_ledger(&self) -> Result<()> {
         let ProviderBatches { claude, codex: _, agy: _ } = self.pending.take();
         if !claude.is_empty() {
             self.write_ledger(&claude, &self.conn)?;
         }
-        self.flush_codex_usage()
+        self.flush_codex_usage()?;
+        self.flush_agy_usage()
     }
 
     fn write_ledger(&self, batch: &LedgerBatch, source: &Connection) -> Result<()> {
@@ -1562,7 +1581,10 @@ impl Db {
         Ok(self.with_agy_ledger(|ledger| ledger.write(rows, read_before))?.unwrap_or(false))
     }
 
-    fn with_agy_ledger<T>(&self, f: impl Fn(&AgyLedger) -> Result<T>) -> Result<Option<T>> {
+    /// Run `f` on the agy ledger, opening it first if need be. A ledger found damaged is moved
+    /// aside and made again once (the index's calls go back in at the next record). `None` when
+    /// there is none to use.
+    pub(super) fn with_agy_ledger<T>(&self, f: impl Fn(&AgyLedger) -> Result<T>) -> Result<Option<T>> {
         self.open_agy_ledger()?;
         let result = match &*self.agy_ledger.borrow() {
             AgyLedgerSlot::Open(ledger) => f(ledger),
@@ -1572,6 +1594,7 @@ impl Db {
             Err(e) if ledger::corrupt(&e) && self.path.is_some() => {
                 let path = agy_ledger_path(self.path.as_deref().unwrap());
                 self.agy_ledger.replace(AgyLedgerSlot::Unopened);
+                self.agy_reconciled.set(false);
                 AgyLedger::quarantine(&path).map_err(|e| e.context(LedgerFailure).context("preserve corrupt agy ledger"))?;
                 self.open_agy_ledger()?;
                 match &*self.agy_ledger.borrow() {

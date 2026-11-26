@@ -1425,6 +1425,36 @@ pub struct SessionUsage {
     pub hours: Vec<HourlyUsage>,
 }
 
+// ---- agy usage (plan 2026-11-24-agy-integration, P3) -------------------------------------------
+
+/// One model response of an agy conversation: a `PLANNER_RESPONSE` of its log with usage
+/// (`agy::usage`), keyed by the conversation and its `step_index`. agy's `input_tokens` is the
+/// input not read from the cache, as Claude's; agy writes no cache write.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyCall {
+    /// The conversation whose log has it (native id).
+    pub conversation_id: String,
+    pub step_index: i64,
+    /// The numbered turn it follows: how many `USER_INPUT`s come before it in the log; `None`
+    /// before the first (a subagent's log begins with a system message).
+    pub turn: Option<u32>,
+    /// `created_at`, unix ms; 0 when the record has none.
+    pub ts: i64,
+    /// `None`: `"model": null` or no `model` key (the tokens count all the same).
+    pub model: Option<String>,
+    /// Uncached input, cache read, output; a field the record lacks is 0.
+    pub input: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl AgyCall {
+    /// The whole input of the call: uncached and read from the cache.
+    pub fn input_total(&self) -> u64 {
+        self.input + self.cache_read
+    }
+}
+
 // ---- Codex usage (plan 2026-11-23-codex-integration, P3) --------------------------------------
 
 /// A Codex response's tokens as its `token_usage_record` wrote them (`usage`). `None`: the field

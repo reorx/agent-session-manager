@@ -2,7 +2,8 @@
 -- agy conversation, kept after it disappears from conversation_summaries.db, so its row keeps its
 -- project and title even without follow-up lines in history.jsonl (plan 2026-11-24-agy-integration,
 -- S5 / decision 14). Rows are added or replaced, never deleted. Its own version (PRAGMA user_version,
--- agy::ledger::AGY_LEDGER_VERSION); a change needs a migration. Version 1: conversation metadata.
+-- agy::ledger::AGY_LEDGER_VERSION); a change needs a migration. Version 1: conversation metadata;
+-- version 2 adds the usage (ledger_usage.sql).
 
 CREATE TABLE conversations (
   source_root TEXT NOT NULL,

@@ -5,8 +5,10 @@
 //! - `store`: `conversation_summaries.db` (`conversation_summaries`, `conversation_parents`, `raw_summary`
 //!   protobuf fields) through read-only connections
 //! - `side`: `history.jsonl` (follow-up prompts by conversation) and `annotations/*.pbtxt` (titles)
-//! - `ledger`: ASM's durable record of agy conversations it saw (`usage-ledger-agy.sqlite` v1), kept
-//!   after conversations disappear from `conversation_summaries.db`
+//! - `ledger`: ASM's durable record of agy conversations it saw (`usage-ledger-agy.sqlite`), kept
+//!   after conversations disappear from `conversation_summaries.db`, and (v2) every response's
+//!   usage with the conversation it counts under
+//! - `usage`: what a log's `PLANNER_RESPONSE` tells of its model call
 //! - `transcript`: one line of a conversation's log (`transcript_full.jsonl`) and the rules every
 //!   reader of it shares (wrappers, pairing calls with results)
 //! - `conversation`: a log's cards and its TXT export, and the cards of a conversation of which
@@ -23,6 +25,7 @@ pub mod side;
 pub mod snapshot;
 pub mod store;
 pub mod transcript;
+pub mod usage;
 
 pub use paths::AgyDir;
 

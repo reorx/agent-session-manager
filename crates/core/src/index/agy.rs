@@ -21,8 +21,10 @@
 //!   original can tell (whether agy can resume it, its status) from the original as this scan
 //!   finds it, or from the index's row when agy could not be read; no original at all is a
 //!   conversation agy deleted. Favorites are listed apart from agy's root, so they are there
-//!   without it. The ledger keeps recording a favorite's original as this scan reads it (its log
-//!   read whole each scan, `favorite_originals`, as Codex's), never the copy.
+//!   without it. The ledger keeps recording a favorite's original as this scan reads it
+//!   (`favorite_originals`, as Codex's), never the copy; its log is read on from a mark of its own.
+//! - P3: the calls read from the logs (the rows' and the favorites' originals') and what the agy
+//!   ledger has of rows the index has fewer of are written after the rows (`index::agy_usage`).
 //!   A folder that cannot be listed keeps the favorite rows under it as they are; a package gone
 //!   from a listed folder takes its row back to the original, or out of the index. While agy
 //!   cannot be read (degraded, locked, unreachable) a package gone takes the row back to the
@@ -35,14 +37,15 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 
 use super::agy_transcript::{self, LogMark, LogUpdate};
+use super::agy_usage::{self, AgyUsageScan, UsageInput};
 use super::db::{AGY_ROOT_BEFORE_REBUILD, AGY_VERSION, AgyStored, Db, ListFilter, is_busy};
-use super::indexer::{ScanEvent, emit_session, root_key};
+use super::indexer::{ScanEvent, root_key};
 use crate::agy::{AgyDir, snapshot};
 use crate::agy::ledger::LedgerConversation;
 use crate::agy::side::{Prompt, read_annotations, read_history};
 use crate::agy::store::{self, SummaryRead, SummaryRow};
 use crate::model::{
-    AgySession, AgySource, Origin, Provider, ResumeBlocker, SessionId, SessionSummary, UNKNOWN_PROJECT,
+    AgyCall, AgySession, AgySource, Origin, Provider, ResumeBlocker, SessionId, SessionSummary, UNKNOWN_PROJECT,
     agy_resume_blocker_of,
 };
 
@@ -88,9 +91,14 @@ pub struct AgyScanReport {
     pub transcripts_appended: usize,
     /// Message rows written from the logs read.
     pub transcript_rows: usize,
-    /// Logs of favorites' originals read for agy's ledger. They are read in full every scan: the
-    /// index keeps a mark of the favorite's copy only.
+    /// Logs of favorites' originals read from the start for agy's ledger and the favorite's usage
+    /// (new, or cut short, rewritten or replaced since the last scan).
     pub originals_read: usize,
+    /// Logs of favorites' originals read on from where the last scan stopped
+    /// (`agy_original_marks`).
+    pub originals_appended: usize,
+    /// What the scan did with agy's usage (`index::agy_usage`).
+    pub usage: AgyUsageScan,
     /// Favorite packages read (`<favorites>/agy/`).
     pub favorites: usize,
     /// Why the favorites folder, or some of its packages, could not be read (the rows the index
@@ -109,7 +117,7 @@ pub struct AgyScanReport {
 
 impl AgyScanReport {
     pub fn changed(&self) -> bool {
-        self.written + self.removed > 0
+        self.written + self.removed > 0 || self.usage.changed()
     }
 }
 
@@ -153,6 +161,10 @@ pub(super) struct Prepared {
     /// `favorite_originals`). P3 reads a favorite's usage here, from its original's log while agy
     /// has it (as Codex's favorite rows keep their original's rollout), else from the package's.
     favorite_originals: HashMap<String, SessionSummary>,
+    /// What to write of each favorite original's log (its mark; its calls), by native id.
+    original_logs: HashMap<String, LogUpdate>,
+    /// What the agy ledger has of rows the index has fewer calls of (`agy_usage::restore_plan`).
+    usage_restore: Vec<AgyCall>,
     favorites_scan: FavoritesScan,
 }
 
@@ -170,6 +182,8 @@ impl Prepared {
             only_new: false,
             ledger: HashMap::new(),
             favorite_originals: HashMap::new(),
+            original_logs: HashMap::new(),
+            usage_restore: Vec::new(),
             favorites_scan: FavoritesScan::Unconfigured,
         }
     }
@@ -273,11 +287,22 @@ pub(super) fn prepare(dir: &AgyDir, db: &Db, root: std::result::Result<String, S
         p.logs = logs.updates;
     }
     if !p.favorite_originals.is_empty() {
-        // the index marks only the favorite's copy: the original's log is read whole, for its facts
+        // the row's mark is of the favorite's copy: the original's log is read on from its own
+        let marks = match other_home {
+            true => HashMap::new(),
+            false => agy_transcript::original_marks(db)?,
+        };
         let mut originals: Vec<SessionSummary> = p.favorite_originals.drain().map(|(_, s)| s).collect();
-        let logs = read_logs(&mut originals, &HashMap::new());
-        p.report.originals_read = logs.full + logs.appended;
+        let logs = read_logs(&mut originals, &marks);
+        p.report.originals_read = logs.full;
+        p.report.originals_appended = logs.appended;
+        p.original_logs = logs.updates;
         p.favorite_originals = originals.into_iter().map(|s| (s.id.native().to_string(), s)).collect();
+    }
+    // only a read of agy's root gives calls back from the agy ledger (it was opened for it)
+    if p.counts.is_some_and(|c| c.ledger.is_some()) {
+        let rows: HashSet<String> = p.rows.iter().map(|s| s.id.native().to_string()).chain(db.agy_rows()?.into_keys()).collect();
+        p.usage_restore = agy_usage::restore_plan(db, &rows)?;
     }
     p.read = started.elapsed();
     Ok(p)
@@ -409,6 +434,11 @@ fn prepare_live(dir: &AgyDir, db: &Db, root: std::result::Result<String, String>
         Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), AgyState::Locked, started)),
         result => result?,
     };
+    // what the agy ledger lacks of the index's calls, once per open
+    match db.reconcile_agy_ledger_once() {
+        Err(e) if is_busy(&e) => return Ok(Prepared::nothing_read(Some(root), AgyState::Locked, started)),
+        result => result?,
+    }
     let counts = Counts { index: index_version, ledger: ledger_count };
     let stored = match other_home {
         true => HashMap::new(),
@@ -471,6 +501,8 @@ fn prepare_live(dir: &AgyDir, db: &Db, root: std::result::Result<String, String>
         only_new,
         ledger,
         favorite_originals: HashMap::new(),
+        original_logs: HashMap::new(),
+        usage_restore: Vec::new(),
         favorites_scan: FavoritesScan::Unconfigured,
     })
 }
@@ -746,7 +778,7 @@ fn read_logs(rows: &mut [SessionSummary], marks: &HashMap<String, LogMark>) -> L
             }
             continue;
         };
-        match agy_transcript::read(&path, stored) {
+        match agy_transcript::read(&path, stored, &id) {
             Ok(read) => {
                 read.facts.apply_to(s);
                 s.file_size = Some(read.size);
@@ -818,6 +850,11 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
     let mut ledger_rows = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
     let source_root = p.root.clone().unwrap_or_default();
+    let mut usage = UsageInput {
+        restore: p.usage_restore,
+        ledger_parents: p.ledger.iter().map(|(id, l)| (id.clone(), l.facts.parent_id.clone())).collect(),
+        ..Default::default()
+    };
     for mut s in p.rows {
         let id = s.id.native().to_string();
         listed.insert(id.clone());
@@ -838,11 +875,25 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
             if now.is_none_or(|c| c.fingerprint != fp) {
                 let project_id = db.codex_project(s.project_path.as_deref())?;
                 db.upsert_agy_session(&s, project_id, &fp)?;
-                emit_session(db, &s.id, emit)?;
                 report.written += 1;
+                // its usage columns are summed again (`upsert_session` writes its context), and
+                // the row is sent then, once (`agy_usage::write`)
+                usage.written.insert(id.clone());
             }
             if let Some(update) = p.logs.get(&id) {
                 agy_transcript::apply(db, &s.id, update)?;
+                usage.reads.extend_from_slice(update.calls());
+            }
+            // a favorite's original is read on from its own mark while agy has it
+            if s.favorite {
+                match (p.favorite_originals.contains_key(&id), p.original_logs.get(&id)) {
+                    (true, None) => {}
+                    (true, Some(update)) => {
+                        agy_transcript::set_original_mark(db, &s.id, update.mark())?;
+                        usage.reads.extend_from_slice(update.calls());
+                    }
+                    (false, _) => agy_transcript::set_original_mark(db, &s.id, None)?,
+                }
             }
         }
         // the ledger records what agy has: a favorite's original, as this scan read it (the row is
@@ -876,10 +927,14 @@ fn write_rows(db: &Db, p: Prepared, emit: &mut dyn FnMut(ScanEvent)) -> Result<A
             .map(|(id, _)| id).collect();
         gone.sort();
         for id in gone {
+            // the conversation its calls counted under is summed again without them
+            usage.written.extend(db.agy_usage_owner_of(id)?);
             db.delete_session(&SessionId::agy(id.as_str()))?;
             report.removed += 1;
         }
     }
+    db.drop_agy_original_marks_of_non_favorites()?;
+    report.usage = agy_usage::write(db, usage, emit)?;
     if report.written + report.removed > 0 || reset {
         db.drop_empty_projects()?;
     }

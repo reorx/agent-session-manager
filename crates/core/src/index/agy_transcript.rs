@@ -19,6 +19,10 @@
 //!   oldest waiting call. A rule changed on one side is changed on the other: the differential
 //!   test below compares the two on every fixture log and on random ones, read on from random
 //!   places.
+//! - P3: the same pass reads the log's model calls (`agy::usage`), so their usage costs no second
+//!   read; reading on gives the calls a whole read gives after the mark (test below).
+//! - A favorite's original log is read on from a mark of its own (`agy_original_marks`): the
+//!   row's mark is of the package's copy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
@@ -31,7 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use super::db::Db;
 use crate::agy::transcript::{Line, LineKind, Pending, complete_lines, written_file};
-use crate::model::{MessageRow, SessionId, SessionSummary};
+use crate::agy::usage::CallCounts;
+use crate::model::{AgyCall, MessageRow, SessionId, SessionSummary};
 
 /// How many bytes before the mark must be unchanged for a log to be read on.
 const TAIL: u64 = 4096;
@@ -133,20 +138,40 @@ pub(super) struct Carry {
     /// FNV-1a of the `TAIL` bytes before `offset` (fewer at the start of the file).
     pub tail: u64,
     pub facts: LogFacts,
+    /// The calls read so far, and the responses that are none.
+    #[serde(default)]
+    pub calls: CallCounts,
 }
 
 /// What a scan does to a conversation's rows.
 #[derive(Debug)]
 pub(super) enum LogUpdate {
-    /// All its rows are these.
-    Replace { rows: Vec<MessageRow>, mark: LogMark },
-    /// These follow the rows it has.
-    Append { rows: Vec<MessageRow>, mark: LogMark },
-    /// Its rows stay; the log is read as far as this (it was touched, or got only an unfinished
-    /// line).
+    /// All its rows are these; the calls are the log's.
+    Replace { rows: Vec<MessageRow>, calls: Vec<AgyCall>, mark: LogMark },
+    /// These follow the rows and calls it has.
+    Append { rows: Vec<MessageRow>, calls: Vec<AgyCall>, mark: LogMark },
+    /// Its rows and calls stay; the log is read as far as this (it was touched, or got only an
+    /// unfinished line).
     Mark(LogMark),
     /// It has no log any more: no rows.
     Clear,
+}
+
+impl LogUpdate {
+    /// The calls this read found (after the mark when it read on).
+    pub(super) fn calls(&self) -> &[AgyCall] {
+        match self {
+            LogUpdate::Replace { calls, .. } | LogUpdate::Append { calls, .. } => calls,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn mark(&self) -> Option<&LogMark> {
+        match self {
+            LogUpdate::Replace { mark, .. } | LogUpdate::Append { mark, .. } | LogUpdate::Mark(mark) => Some(mark),
+            LogUpdate::Clear => None,
+        }
+    }
 }
 
 /// A log as one scan read it: the facts and what to write.
@@ -175,8 +200,8 @@ impl LogRead {
     }
 }
 
-/// Read the log at `path` as far as it changed since `stored`.
-pub(super) fn read(path: &Path, stored: Option<&LogMark>) -> Result<LogRead> {
+/// Read the log of `conversation` at `path` as far as it changed since `stored`.
+pub(super) fn read(path: &Path, stored: Option<&LogMark>, conversation: &str) -> Result<LogRead> {
     let meta = std::fs::metadata(path)?;
     let (size, mtime_ns, inode) = (meta.len(), mtime_ns(&meta), inode(&meta));
     let same_file = stored.filter(|m| m.path == path && m.inode == inode && size >= m.offset);
@@ -194,11 +219,11 @@ pub(super) fn read(path: &Path, stored: Option<&LogMark>) -> Result<LogRead> {
         file.read_to_end(&mut bytes)?;
         let kept = (m.offset - base) as usize;
         if bytes.len() >= kept && fnv(&bytes[..kept]) == m.carry.tail {
-            let (rows, mark) = read_lines(path, &bytes, base, kept, m.carry.facts.clone(), (mtime_ns, inode));
+            let (rows, calls, mark) = read_lines(path, conversation, &bytes, base, kept, m.carry.clone(), (mtime_ns, inode));
             let (facts, size) = (mark.carry.facts.clone(), mark.size);
-            let update = match rows.is_empty() {
+            let update = match rows.is_empty() && calls.is_empty() {
                 true => LogUpdate::Mark(mark),
-                false => LogUpdate::Append { rows, mark },
+                false => LogUpdate::Append { rows, calls, mark },
             };
             return Ok(LogRead { facts, size, update: Some(update) });
         }
@@ -206,20 +231,31 @@ pub(super) fn read(path: &Path, stored: Option<&LogMark>) -> Result<LogRead> {
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let (rows, mark) = read_lines(path, &bytes, 0, 0, LogFacts::default(), (mtime_ns, inode));
-    Ok(LogRead { facts: mark.carry.facts.clone(), size: mark.size, update: Some(LogUpdate::Replace { rows, mark }) })
+    let (rows, calls, mark) = read_lines(path, conversation, &bytes, 0, 0, Carry::default(), (mtime_ns, inode));
+    Ok(LogRead { facts: mark.carry.facts.clone(), size: mark.size, update: Some(LogUpdate::Replace { rows, calls, mark }) })
 }
 
-/// The rows of the complete lines of `bytes[from..]` (which start at `base` in the file) and the
-/// mark after them, `facts` carried on.
-fn read_lines(path: &Path, bytes: &[u8], base: u64, from: usize, mut facts: LogFacts, (mtime_ns, inode): (i64, u64)) -> (Vec<MessageRow>, LogMark) {
+/// The rows and calls of the complete lines of `bytes[from..]` (which start at `base` in the
+/// file) and the mark after them, `carry` carried on.
+fn read_lines(
+    path: &Path,
+    conversation: &str,
+    bytes: &[u8],
+    base: u64,
+    from: usize,
+    carry: Carry,
+    (mtime_ns, inode): (i64, u64),
+) -> (Vec<MessageRow>, Vec<AgyCall>, LogMark) {
+    let Carry { mut facts, calls: mut counts, .. } = carry;
     let (lines, rest) = complete_lines(&bytes[from..]);
     let mut rows = Vec::new();
+    let mut calls = Vec::new();
     for (at, line) in lines {
         let offset = base + (from + at) as u64;
         match Line::parse(line) {
             Some(line_read) => {
                 facts.line(&line_read);
+                calls.extend(counts.line(&line_read, conversation, facts.prompts));
                 rows.extend(line_read.message_rows(offset, line.len() as u64));
             }
             None => facts.skipped += 1,
@@ -233,9 +269,9 @@ fn read_lines(path: &Path, bytes: &[u8], base: u64, from: usize, mut facts: LogF
         mtime_ns,
         inode,
         offset: base + end as u64,
-        carry: Carry { tail, facts },
+        carry: Carry { tail, facts, calls: counts },
     };
-    (rows, mark)
+    (rows, calls, mark)
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -268,7 +304,16 @@ fn inode(_meta: &std::fs::Metadata) -> u64 {
 /// Every mark the index has, by conversation id. A mark this version cannot read is none: the
 /// log is read again in full.
 pub(super) fn marks(db: &Db) -> Result<HashMap<String, LogMark>> {
-    let mut stmt = db.conn.prepare_cached("SELECT session_id, path, size, mtime_ns, inode, indexed_offset, carry FROM agy_transcripts")?;
+    marks_in(db, "agy_transcripts")
+}
+
+/// The marks of the favorites' originals (`agy_original_marks`), by conversation id.
+pub(super) fn original_marks(db: &Db) -> Result<HashMap<String, LogMark>> {
+    marks_in(db, "agy_original_marks")
+}
+
+fn marks_in(db: &Db, table: &str) -> Result<HashMap<String, LogMark>> {
+    let mut stmt = db.conn.prepare_cached(&format!("SELECT session_id, path, size, mtime_ns, inode, indexed_offset, carry FROM {table}"))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -292,18 +337,19 @@ pub(super) fn marks(db: &Db) -> Result<HashMap<String, LogMark>> {
 
 /// Write what a scan read of a conversation's log (inside the scan's write transaction, after
 /// its session row).
+/// Its calls are `index::agy_usage`'s to write.
 pub(super) fn apply(db: &Db, id: &SessionId, update: &LogUpdate) -> Result<()> {
     match update {
-        LogUpdate::Replace { rows, mark } => {
+        LogUpdate::Replace { rows, mark, .. } => {
             db.delete_messages(id)?;
             db.insert_messages(id, rows)?;
-            write_mark(db, id, mark)
+            write_mark(db, "agy_transcripts", id, mark)
         }
-        LogUpdate::Append { rows, mark } => {
+        LogUpdate::Append { rows, mark, .. } => {
             db.insert_messages(id, rows)?;
-            write_mark(db, id, mark)
+            write_mark(db, "agy_transcripts", id, mark)
         }
-        LogUpdate::Mark(mark) => write_mark(db, id, mark),
+        LogUpdate::Mark(mark) => write_mark(db, "agy_transcripts", id, mark),
         LogUpdate::Clear => {
             db.delete_messages(id)?;
             db.conn.execute("DELETE FROM agy_transcripts WHERE session_id = ?1", [id.row_key()])?;
@@ -312,13 +358,25 @@ pub(super) fn apply(db: &Db, id: &SessionId, update: &LogUpdate) -> Result<()> {
     }
 }
 
-fn write_mark(db: &Db, id: &SessionId, mark: &LogMark) -> Result<()> {
+/// Write how far a favorite's original log was read (its calls are `index::agy_usage`'s);
+/// `None`: the row has none to read on from (it is no favorite, or its original has no log).
+pub(super) fn set_original_mark(db: &Db, id: &SessionId, mark: Option<&LogMark>) -> Result<()> {
+    match mark {
+        Some(mark) => write_mark(db, "agy_original_marks", id, mark),
+        None => {
+            db.conn.prepare_cached("DELETE FROM agy_original_marks WHERE session_id = ?1")?.execute([id.row_key()])?;
+            Ok(())
+        }
+    }
+}
+
+fn write_mark(db: &Db, table: &str, id: &SessionId, mark: &LogMark) -> Result<()> {
     db.conn
-        .prepare_cached(
-            "INSERT INTO agy_transcripts (session_id, path, size, mtime_ns, inode, indexed_offset, carry) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        .prepare_cached(&format!(
+            "INSERT INTO {table} (session_id, path, size, mtime_ns, inode, indexed_offset, carry) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(session_id) DO UPDATE SET path = excluded.path, size = excluded.size, mtime_ns = excluded.mtime_ns,
-                inode = excluded.inode, indexed_offset = excluded.indexed_offset, carry = excluded.carry",
-        )?
+                inode = excluded.inode, indexed_offset = excluded.indexed_offset, carry = excluded.carry"
+        ))?
         .execute(params![
             id.row_key(),
             mark.path.to_string_lossy(),
@@ -384,17 +442,29 @@ mod tests {
         out
     }
 
+    /// The calls of the complete lines of `bytes` read at once, by step (a step told twice is its
+    /// last telling, as the index's upsert keeps it), and the counts.
+    fn whole_calls(bytes: &[u8]) -> (BTreeMap<i64, AgyCall>, CallCounts) {
+        let (_, calls, mark) = read_lines(Path::new("log"), "c", bytes, 0, 0, Carry::default(), (0, 0));
+        (calls.into_iter().map(|c| (c.step_index, c)).collect(), mark.carry.calls)
+    }
+
     /// `bytes` written in pieces that end at `cuts` (the last one at the end), each piece read on
     /// by `read` from the mark the one before left, the carry stored as JSON the way the index
-    /// stores it. After each piece the facts are the cards' of what the file has so far.
+    /// stores it. After each piece the facts are the cards' of what the file has so far, and the
+    /// calls read so far (upserted by step) are a whole read's.
     fn grow(dir: &Path, what: &str, bytes: &[u8], cuts: &[usize]) {
         let path = dir.join("transcript_full.jsonl");
         std::fs::write(&path, b"").unwrap();
         let (mut mark, mut at): (Option<LogMark>, usize) = (None, 0);
+        let mut calls: BTreeMap<i64, AgyCall> = BTreeMap::new();
         for &cut in cuts {
             std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&bytes[at..cut]).unwrap();
             at = cut;
-            let read = read(&path, mark.as_ref()).unwrap();
+            let read = read(&path, mark.as_ref(), "c").unwrap();
+            if let Some(update) = &read.update {
+                calls.extend(update.calls().iter().map(|c| (c.step_index, c.clone())));
+            }
             match read.update {
                 Some(LogUpdate::Replace { mark: m, .. } | LogUpdate::Append { mark: m, .. } | LogUpdate::Mark(m)) => mark = Some(m),
                 Some(LogUpdate::Clear) => unreachable!("a read never clears"),
@@ -403,8 +473,22 @@ mod tests {
             if let Some(m) = &mut mark {
                 m.carry = serde_json::from_str(&serde_json::to_string(&m.carry).unwrap()).unwrap();
             }
-            assert_eq!(shared(&read.facts), card_facts(&bytes[..cut]), "{what}, read on to {cut} of {} (cuts {cuts:?})", bytes.len());
+            let at = format!("{what}, read on to {cut} of {} (cuts {cuts:?})", bytes.len());
+            assert_eq!(shared(&read.facts), card_facts(&bytes[..cut]), "{at}");
+            let (whole, counts) = whole_calls(&bytes[..cut]);
+            assert_eq!(calls, whole, "{at}");
+            assert_eq!(mark.as_ref().map(|m| m.carry.calls).unwrap_or_default(), counts, "{at}");
         }
+    }
+
+    #[test]
+    fn a_log_s_calls_are_its_responses_with_usage_after_as_many_inputs_as_came_before() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy_usage/brain");
+        let bytes = std::fs::read(fixtures.join("a1000051-a999-4000-8000-000000000051/.system_generated/logs/transcript_full.jsonl")).unwrap();
+        let (calls, counts) = whole_calls(&bytes);
+        let turns: Vec<(i64, Option<u32>)> = calls.values().map(|c| (c.step_index, c.turn)).collect();
+        assert_eq!(turns, [(1, Some(1)), (3, Some(1)), (5, Some(2)), (7, Some(2)), (9, Some(2)), (11, Some(3))]);
+        assert_eq!(counts, CallCounts { calls: 6, unkeyed: 1, without_usage: 1 });
     }
 
     /// Up to `n` random places in `len` bytes, in order, then the end.

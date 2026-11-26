@@ -1,21 +1,55 @@
 //! ASM's Antigravity CLI ledger (`usage-ledger-agy.sqlite` beside the index,
-//! `paths::agy_ledger_path`): what each agy conversation looked like when ASM last saw it.
+//! `paths::agy_ledger_path`): what each agy conversation looked like when ASM last saw it, and
+//! (version 2) every model response its log told, with the conversation its usage counts under.
 //! Conversations that disappear from `conversation_summaries.db` stay visible as deleted History
 //! rows with their original project, title, and timestamps, even when `history.jsonl` has no
-//! follow-up lines for them (decision 14 / S5). Schema in `ledger.sql` (version 1).
+//! follow-up lines for them (decision 14 / S5), and their usage stays counted, through rebuilds
+//! of the index too. Schema in `ledger.sql` (version 1) and `ledger_usage.sql` (version 2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::model::{AgySession, AgySource};
+use crate::model::{AgyCall, AgySession, AgySource, HourlyUsage, LedgerSession, SessionId, SessionUsage, Tokens, UNKNOWN_PROJECT};
 
-pub const AGY_LEDGER_VERSION: i32 = 1;
+pub const AGY_LEDGER_VERSION: i32 = 2;
 const SCHEMA: &str = include_str!("ledger.sql");
+/// Version 2's tables: the second half of a new ledger, and the migration from version 1.
+const USAGE_SCHEMA: &str = include_str!("ledger_usage.sql");
 const OBSERVED: &str = "observed";
+
+/// What a scan hands the ledger of agy's usage, recorded in one transaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsageBatch {
+    pub calls: Vec<AgyCall>,
+    pub owners: Vec<OwnerEdge>,
+}
+
+impl UsageBatch {
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.owners.is_empty()
+    }
+}
+
+/// The conversation a conversation's usage counts under, and the parent agy names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerEdge {
+    pub conversation_id: String,
+    pub owner_id: String,
+    pub parent_id: Option<String>,
+}
+
+/// How `record_usage` treats a response or an owner the ledger has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// Read from a log now: replace what the ledger has of it.
+    Read,
+    /// Copied from an index: add only what the ledger lacks.
+    Missing,
+}
 
 const UPSERT: &str = "INSERT INTO conversations (source_root, id, project_path, cwd, title, first_prompt, started_at, updated_at, model, git_branch, user_msg_count, facts, facts_from, seen_at)
  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
@@ -119,6 +153,9 @@ impl AgyLedger {
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
         }
+        if version < 2 {
+            tx.execute_batch(USAGE_SCHEMA)?;
+        }
         tx.pragma_update(None, "user_version", AGY_LEDGER_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -138,27 +175,8 @@ impl AgyLedger {
 
     /// Every conversation the ledger has for `source_root`, by native id.
     pub fn conversations_for_root(&self, source_root: &str) -> Result<HashMap<String, LedgerConversation>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT source_root, id, project_path, cwd, title, first_prompt, started_at, updated_at, model, git_branch, user_msg_count, facts
-             FROM conversations WHERE source_root = ?1",
-        )?;
-        let rows = stmt.query_map([source_root], |r| {
-            let facts: String = r.get(11)?;
-            Ok(LedgerConversation {
-                source_root: r.get(0)?,
-                id: r.get(1)?,
-                project_path: r.get(2)?,
-                cwd: r.get(3)?,
-                title: r.get(4)?,
-                first_prompt: r.get(5)?,
-                started_at: r.get(6)?,
-                updated_at: r.get(7)?,
-                model: r.get(8)?,
-                git_branch: r.get(9)?,
-                user_msg_count: r.get(10)?,
-                facts: serde_json::from_str(&facts).unwrap_or_default(),
-            })
-        })?;
+        let mut stmt = self.conn.prepare(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE source_root = ?1"))?;
+        let rows = stmt.query_map([source_root], conversation_at)?;
         let mut out = HashMap::new();
         for row in rows {
             let row = row?;
@@ -214,6 +232,288 @@ impl AgyLedger {
         tx.commit()?;
         Ok(true)
     }
+
+    /// Record `batch` in one transaction: the owners, the responses (keyed by conversation and
+    /// step, so a response told again counts once, whichever index or log tells it); then the
+    /// hourly rows of every owner whose responses or conversations changed, rewritten from the
+    /// responses. A conversation with no owner yet counts under itself. Two scans recording the
+    /// same responses at once, or one again after its index did not commit, leave what one leaves.
+    pub fn record_usage(&self, batch: &UsageBatch, mode: Record) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut current = tx.prepare_cached("SELECT owner_id FROM owners WHERE conversation_id = ?1")?;
+            let mut upsert = tx.prepare_cached(match mode {
+                Record::Read => {
+                    "INSERT INTO owners (conversation_id, owner_id, parent_id) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (conversation_id) DO UPDATE SET owner_id = excluded.owner_id, parent_id = excluded.parent_id"
+                }
+                Record::Missing => "INSERT OR IGNORE INTO owners (conversation_id, owner_id, parent_id) VALUES (?1, ?2, ?3)",
+            })?;
+            for e in &batch.owners {
+                if let Some(owner) = current.query_row([&e.conversation_id], |r| r.get::<_, String>(0)).optional()? {
+                    affected.insert(owner);
+                }
+                upsert.execute(params![e.conversation_id, e.owner_id, e.parent_id])?;
+                affected.insert(e.owner_id.clone());
+            }
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut conversations: HashSet<&str> = HashSet::new();
+        {
+            let mut upsert = tx.prepare_cached(match mode {
+                Record::Read => UPSERT_RESPONSE,
+                Record::Missing => SALVAGE_RESPONSE,
+            })?;
+            for c in &batch.calls {
+                upsert.execute(params![
+                    c.conversation_id,
+                    c.step_index,
+                    c.turn,
+                    c.ts,
+                    c.model,
+                    c.input as i64,
+                    c.cache_read as i64,
+                    c.output as i64,
+                    now
+                ])?;
+                conversations.insert(&c.conversation_id);
+            }
+        }
+        {
+            let mut own = tx.prepare_cached("INSERT OR IGNORE INTO owners (conversation_id, owner_id) VALUES (?1, ?1)")?;
+            let mut owner = tx.prepare_cached("SELECT owner_id FROM owners WHERE conversation_id = ?1")?;
+            for &conversation in &conversations {
+                own.execute([conversation])?;
+                affected.insert(owner.query_row([conversation], |r| r.get(0))?);
+            }
+        }
+        for owner in &affected {
+            tx.prepare_cached("DELETE FROM usage_hourly WHERE owner_id = ?1")?.execute([owner])?;
+            tx.prepare_cached(REFRESH_HOURLY)?.execute([owner])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The usage of owners `ids` (`None`: of every one) in Claude's format, by UTC hour, model,
+    /// whether a subagent's and whether the prompt is past `pricing::LONG_PROMPT` (worked out from
+    /// each response, not from `usage_hourly`, so a later price rule needs no migration), with
+    /// what the ledger last saw of the owner. An owner is named by its row key (`agy:<id>`), so it
+    /// sits beside Claude's sessions in one `UsageData`. An explicit list includes an empty entry
+    /// for an owner with no usage, so an incremental consumer can drop it.
+    pub fn usage(&self, ids: Option<&[String]>) -> Result<Vec<SessionUsage>> {
+        let selected = ids.map(serde_json::to_string).transpose()?;
+        let sql = format!(
+            "SELECT o.owner_id, {CALL_COLUMNS_R} FROM {owners} JOIN responses r ON r.conversation_id = o.conversation_id",
+            owners = match selected {
+                Some(_) => "(SELECT DISTINCT value FROM json_each(?1)) requested JOIN owners o ON o.owner_id = requested.value",
+                None => "owners o",
+            },
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let bindings: &[&dyn rusqlite::ToSql] = match &selected {
+            Some(selected) => &[selected],
+            None => &[],
+        };
+        let mut hours: BTreeMap<(String, i64, String, bool, bool), HourlyUsage> = BTreeMap::new();
+        for row in stmt.query_map(bindings, |r| Ok((r.get::<_, String>(0)?, call_at(r, 1)?)))? {
+            let (owner, call) = row?;
+            let hour = call.ts.div_euclid(3_600_000);
+            let model = call.model.clone().unwrap_or_default();
+            let sub = owner != call.conversation_id;
+            let long = call.input_total() > crate::pricing::LONG_PROMPT;
+            let h = hours.entry((owner, hour, model.clone(), sub, long)).or_insert_with(|| HourlyUsage {
+                hour,
+                model,
+                fast: false,
+                long_prompt: long,
+                sub,
+                ..Default::default()
+            });
+            h.responses += 1;
+            h.tokens.add(&Tokens { input: call.input, cache_read: call.cache_read, output: call.output, ..Default::default() });
+        }
+        let mut out: BTreeMap<String, Vec<HourlyUsage>> = BTreeMap::new();
+        for ((owner, ..), hour) in hours {
+            out.entry(owner).or_default().push(hour);
+        }
+        for id in ids.into_iter().flatten() {
+            out.entry(id.clone()).or_default();
+        }
+        let sessions = self.latest_conversations()?;
+        Ok(out
+            .into_iter()
+            .map(|(id, hours)| SessionUsage { session: ledger_session(&id, sessions.get(&id)), hours })
+            .collect())
+    }
+
+    /// The latest record of each conversation, whichever agy root it was seen under.
+    fn latest_conversations(&self) -> Result<HashMap<String, LedgerConversation>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations ORDER BY seen_at, source_root"))?;
+        let mut out = HashMap::new();
+        for row in stmt.query_map([], conversation_at)? {
+            let row = row?;
+            out.insert(row.id.clone(), row);
+        }
+        Ok(out)
+    }
+
+    /// How many responses the ledger has of each conversation.
+    pub fn response_counts(&self) -> Result<HashMap<String, u64>> {
+        let mut stmt = self.conn.prepare("SELECT conversation_id, count(*) FROM responses GROUP BY conversation_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The responses of `conversations`, each conversation's by step.
+    pub fn calls(&self, conversations: &[String]) -> Result<Vec<AgyCall>> {
+        let mut stmt = self.conn.prepare_cached(&format!("SELECT {CALL_COLUMNS} FROM responses WHERE conversation_id = ?1 ORDER BY step_index"))?;
+        let mut out = Vec::new();
+        for conversation in conversations {
+            for call in stmt.query_map([conversation], |r| call_at(r, 0))? {
+                out.push(call?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The owner of each conversation the ledger has one of.
+    pub fn owners(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT conversation_id, owner_id FROM owners")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Add what an index (`source`: an index of any schema, an older version's, a read-only
+    /// backup) has of agy's usage and the ledger lacks. An index without it gives nothing; the
+    /// source is only read.
+    pub fn salvage_from(&self, source: &Connection) -> Result<()> {
+        self.record_usage(&index_recovery_batch(source, None)?, Record::Missing)
+    }
+}
+
+/// What the ledger keeps of owner `id` (a native id) for the Usage view, keyed by its row key.
+fn ledger_session(id: &str, c: Option<&LedgerConversation>) -> LedgerSession {
+    let project_path = c.and_then(|c| c.project_path.clone()).filter(|p| !p.is_empty());
+    LedgerSession {
+        id: SessionId::agy(id).row_key().to_string(),
+        project_key: project_path.clone().unwrap_or_else(|| UNKNOWN_PROJECT.to_string()),
+        project_path,
+        title: c
+            .and_then(|c| c.title.clone().filter(|t| !t.trim().is_empty()))
+            .or_else(|| c.map(|c| c.first_prompt.clone()))
+            .unwrap_or_default(),
+        entrypoint: None,
+        is_background: false,
+        started_at: c.and_then(|c| c.started_at),
+        updated_at: c.map(|c| c.updated_at).unwrap_or(0),
+    }
+}
+
+/// The index's agy usage as a batch for the ledger: the calls of `agy_calls` (of the conversations
+/// `only`, or all) and the owners its agy rows name (`sessions.usage_owner`). None from an index
+/// without them.
+pub(crate) fn index_recovery_batch(source: &Connection, only: Option<&BTreeSet<String>>) -> Result<UsageBatch> {
+    let mut batch = UsageBatch::default();
+    if only.is_some_and(BTreeSet::is_empty) || !has_index_table(source, "agy_calls")? {
+        return Ok(batch);
+    }
+    let mut stmt = source.prepare(&format!("SELECT {INDEX_CALL_COLUMNS} FROM agy_calls ORDER BY session_id, step_index"))?;
+    for row in stmt.query_map([], |r| call_at(r, 0))? {
+        let mut call = row?;
+        call.conversation_id = SessionId::from_row_key(&call.conversation_id).native().to_string();
+        if only.is_none_or(|o| o.contains(&call.conversation_id)) {
+            batch.calls.push(call);
+        }
+    }
+    if batch.calls.is_empty() {
+        return Ok(batch);
+    }
+    let parent = match has_index_table(source, "agy_sessions")? {
+        true => "(SELECT json_extract(a.data, '$.parent_id') FROM agy_sessions a WHERE a.session_id = s.id)",
+        false => "NULL",
+    };
+    let mut stmt = source.prepare(&format!(
+        "SELECT s.native_id, s.usage_owner, {parent} FROM sessions s WHERE s.provider = 'agy' AND s.usage_owner IS NOT NULL"
+    ))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
+    for row in rows {
+        let (conversation_id, owner, parent_id) = row?;
+        if only.is_none_or(|o| o.contains(&conversation_id)) {
+            let owner_id = SessionId::from_row_key(&owner).native().to_string();
+            batch.owners.push(OwnerEdge { conversation_id, owner_id, parent_id });
+        }
+    }
+    Ok(batch)
+}
+
+fn has_index_table(source: &Connection, table: &str) -> Result<bool> {
+    Ok(source.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(())).optional()?.is_some())
+}
+
+/// `responses` columns `call_at` reads, in its order.
+const CALL_COLUMNS: &str = "conversation_id, step_index, turn, ts, model, input, cache_read, output";
+const CALL_COLUMNS_R: &str = "r.conversation_id, r.step_index, r.turn, r.ts, r.model, r.input, r.cache_read, r.output";
+/// The index's `agy_calls` columns in `CALL_COLUMNS`' order (the conversation is its row key).
+pub(crate) const INDEX_CALL_COLUMNS: &str = "session_id, step_index, turn, ts, model, input, cache_read, output";
+
+/// A call from `CALL_COLUMNS` (or `INDEX_CALL_COLUMNS`) starting at column `at`.
+pub(crate) fn call_at(r: &Row, at: usize) -> rusqlite::Result<AgyCall> {
+    let n = |ix: usize| -> rusqlite::Result<u64> { Ok(r.get::<_, i64>(at + ix)?.max(0) as u64) };
+    Ok(AgyCall {
+        conversation_id: r.get(at)?,
+        step_index: r.get(at + 1)?,
+        turn: r.get(at + 2)?,
+        ts: r.get(at + 3)?,
+        model: r.get(at + 4)?,
+        input: n(5)?,
+        cache_read: n(6)?,
+        output: n(7)?,
+    })
+}
+
+/// A log read now replaces what the ledger has of the response (a time it lacks keeps the one known).
+const UPSERT_RESPONSE: &str = "INSERT INTO responses (conversation_id, step_index, turn, ts, model, input, cache_read, output, seen_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ON CONFLICT (conversation_id, step_index) DO UPDATE SET turn = excluded.turn, ts = coalesce(nullif(excluded.ts, 0), ts),
+        model = excluded.model, input = excluded.input, cache_read = excluded.cache_read, output = excluded.output,
+        seen_at = excluded.seen_at";
+
+/// A copy from an index only adds what the ledger lacks.
+const SALVAGE_RESPONSE: &str = "INSERT INTO responses (conversation_id, step_index, turn, ts, model, input, cache_read, output, seen_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ON CONFLICT (conversation_id, step_index) DO NOTHING";
+
+/// One owner's hourly rows from its conversations' responses.
+const REFRESH_HOURLY: &str = "INSERT INTO usage_hourly (owner_id, hour, model, sub, responses, input, cache_read, output)
+    SELECT o.owner_id, r.ts / 3600000, coalesce(r.model, ''), r.conversation_id <> o.owner_id, count(*), sum(r.input),
+        sum(r.cache_read), sum(r.output)
+    FROM responses r JOIN owners o ON o.conversation_id = r.conversation_id WHERE o.owner_id = ?1
+    GROUP BY 2, 3, 4";
+
+const CONVERSATION_COLUMNS: &str =
+    "source_root, id, project_path, cwd, title, first_prompt, started_at, updated_at, model, git_branch, user_msg_count, facts";
+
+fn conversation_at(r: &Row) -> rusqlite::Result<LedgerConversation> {
+    let facts: String = r.get(11)?;
+    Ok(LedgerConversation {
+        source_root: r.get(0)?,
+        id: r.get(1)?,
+        project_path: r.get(2)?,
+        cwd: r.get(3)?,
+        title: r.get(4)?,
+        first_prompt: r.get(5)?,
+        started_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        model: r.get(8)?,
+        git_branch: r.get(9)?,
+        user_msg_count: r.get(10)?,
+        facts: serde_json::from_str(&facts).unwrap_or_default(),
+    })
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {

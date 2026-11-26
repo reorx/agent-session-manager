@@ -1,0 +1,2 @@
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-22T10:00:00Z","content":"<USER_REQUEST>\nAlone\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-20T10:00:00+00:00.\n</ADDITIONAL_METADATA>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-22T10:00:10Z","model":"gemini-4-neon-high","content":"ok","input_tokens":600,"cache_read_tokens":0,"output_tokens":60}

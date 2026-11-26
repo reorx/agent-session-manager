@@ -112,6 +112,37 @@ CREATE TABLE agy_transcripts (
   carry TEXT NOT NULL DEFAULT '{}'
 ) WITHOUT ROWID;
 
+-- The same mark of a favorite's original log (index::agy_usage): the row's own mark
+-- (agy_transcripts) is of the package's copy, and the original is read on from here for agy's
+-- ledger and the favorite's usage. No message rows come from it.
+CREATE TABLE agy_original_marks (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  inode INTEGER NOT NULL,
+  indexed_offset INTEGER NOT NULL,
+  carry TEXT NOT NULL DEFAULT '{}'
+) WITHOUT ROWID;
+
+-- An agy conversation's model responses as its logs told them (model::AgyCall), the index's copy
+-- of what ASM's agy ledger keeps (responses there): an agy row's token columns are summed from
+-- these by Db::refresh_agy_usage alone. Calls are added or replaced, never taken out while the
+-- row is there: a log cut short or rewritten, a favorite's copy read instead of its original, a
+-- conversation agy cleaned up keep the calls read before, and a row with fewer calls than the
+-- ledger gets the ledger's back (index::agy_usage).
+CREATE TABLE agy_calls (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,  -- the conversation that made it
+  step_index INTEGER NOT NULL,
+  turn INTEGER,                         -- the USER_INPUTs before it in the log; NULL before the first
+  ts INTEGER NOT NULL,                  -- unix ms; 0 when it had none
+  model TEXT,                           -- NULL when not known
+  input INTEGER NOT NULL,               -- not read from the cache
+  cache_read INTEGER NOT NULL,
+  output INTEGER NOT NULL,
+  PRIMARY KEY (session_id, step_index)
+) WITHOUT ROWID;
+
 -- A Codex thread's calls as its rollout's token_usage_record lines told them (model::CodexCall),
 -- the index's copy of what ASM's Codex ledger keeps (responses there): a Codex row's token
 -- columns are summed from these by Db::refresh_codex_usage alone. A full read of the rollout

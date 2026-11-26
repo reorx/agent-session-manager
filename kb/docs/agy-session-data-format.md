@@ -11,7 +11,7 @@ tags:
 
 本文记录 Antigravity CLI（`agy`，cli-1.5.16）在本机保存会话的位置、ASM 读哪些字段、怎么把它们变成会话表的一行。Claude 和 Codex 的对应文档分别是 [Claude 数据格式](claude-session-data-format.md) 和 [Codex 数据格式](codex-session-data-format.md)。依据：`agy-p1-probe` 的隔离实测（`../sessions/2026-11-25-agy-p1-probe.md`）、`agy-p1-core` 在冻结副本上的对账（`../sessions/2026-11-25-agy-p1-core.md`）；方案见 `../plans/2026-11-24-agy-integration/sessions.md`。代码在 core `agy/`（读取与持久库；对话日志的逐行规则在 `agy/transcript.rs`，回合卡与导出在 `agy/conversation.rs`）、`index/agy.rs`（建行、增量与降级）、`index/agy_transcript.rs`（对话日志进 `messages` 与行的事实），行为测试是 `crates/core/tests/agy_sessions.rs`（P1）和 `crates/core/tests/agy_conversation.rs`（P2 读取器，fixture `fixtures/agy_conv/`）。
 
-P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏快照已完成，见 §6.6）；P3 接入用量入账与缓存观察；P4 接入 CLI 参数与 skill。
+P1 接入会话发现、元数据与恢复命令。P2 接入 `transcript_full.jsonl` 对话阅读、搜索、导出与收藏快照（core 的读取器、导出与增量消息索引已完成，见 §6；界面的文本与正则搜索已完成，见 §6.4；界面的阅读、命中跳转与导出已完成，见 §6.5；收藏快照已完成，见 §6.6）；P3 接入用量入账与缓存观察（core 入账已完成，见 §7；价格与 Ctx、缓存观察、界面显示另做）；P4 接入 CLI 参数与 skill。
 
 ## 1. 数据源
 
@@ -94,7 +94,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 
 ## 5. ASM 的 agy 持久库
 
-`usage-ledger-agy.sqlite` 位于索引同目录（`claude::paths::agy_ledger_path`），app 与 `asm` 的索引共用，结构在 `crates/core/src/agy/ledger.sql`（`PRAGMA user_version = 1`，`AGY_LEDGER_VERSION = 1`）。
+`usage-ledger-agy.sqlite` 位于索引同目录（`claude::paths::agy_ledger_path`），app 与 `asm` 的索引共用，结构在 `crates/core/src/agy/ledger.sql`（版本 1：会话元数据）和 `ledger_usage.sql`（版本 2 加的用量，§7.3），`PRAGMA user_version = 2`，`AGY_LEDGER_VERSION = 2`。版本 1 的持久库在一个事务里补建用量的三张表，`conversations` 和 `meta` 原样保留，不删表重建。
 
 - `conversations` 表主键为 `(source_root, id)`（规范化 agy 根 + 原始 ID，防止多根共用持久库时互相覆盖），存：`project_path`、`cwd`、`title`、`first_prompt`、`started_at`、`updated_at`、`model`、`git_branch`、`user_msg_count`（上次记下的 Prompts 数）、`facts`（`AgySession` JSON）、`facts_from`（`summary_db` / `transcript`）、`seen_at`。
 - 写入规则：`summary_db` 覆盖已有行，`transcript` 仅在缺失时插入，只增改不删。被收藏的会话照样记原件（这次扫描读到的原件，不是收藏包里的副本，§6.6）。遇到比本版本更高的 `user_version` 时不打开也不修改（`NewerAgyLedger`）；文件损坏时隔离改名为 `usage-ledger-agy.corrupt-<时间>.sqlite` 并重建。
@@ -130,6 +130,7 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
 - 回合数 = `USER_INPUT` 条数；首末 prompt = 第一条 / 最后一条有文字的输入；工具计数 = 调用按名字计；`files_touched` = 成功的 `edit_file` / `write_file` 的 `args.Path`（失败、还在后台跑、没等到结果的不算，不从命令文本猜路径）；`models` = `PLANNER_RESPONSE` 的 `model`。
 - `last_message` = 最后一条有文字的 `PLANNER_RESPONSE` 的 `content`，**包括带调用的进度文字**；`assistant_msg_count` = 有文字的 `PLANNER_RESPONSE` 条数（回复和进度文字都算）。回合卡里这段文字是回合的回复还是一个进度步骤，要看它带不带调用、之后还有没有别的步骤；`last_message` 不分这两种。所以一个停在「进度文字 + 调用」的回合（agent 还在干活，或日志到此为止），`last_message` 是那段进度文字，回合卡却没有回复。这和 Claude 的 `last_message`（最后一条 assistant 文字）口径一致。冻结副本 31 份日志里两者都相同。
 - 行的事实由 `LogFacts::line` 逐条累加，不从回合卡推出：回合卡不在两次扫描之间保存，而行的事实要能从读取位置接着读。两边按同样的规则各算一遍，由差分测试保证一致（`index/agy_transcript.rs` 的测试）：每份 fixture 日志，以及用固定种子从 fixture 记录随机拼成的日志，在随机位置（含行中间）切开、接着读。每读一段，回合数、首末 prompt、`last_message`、`assistant_msg_count`、工具计数、`files_touched` 都要等于这一刻文件内容读成的回合卡算出的值。改其中一边的规则，另一边要一起改。
+- 用量在同一遍读取里取出（§7.1）：读取位置的 `carry` 还带着已读出的调用数和不算调用的响应数，接着读得到的调用等于整份读时读取位置之后的那些（同一个差分测试）。
 - 读取位置存在 `agy_transcripts`（`session_id`、`path`、`size`、`mtime_ns`、`inode`、`indexed_offset`、`carry`）。`carry` 是读取位置前 4 KB 的 FNV-1a 和到此为止的事实（含还在等结果的调用及其要写的文件），所以分几次读完与一次读完得到同样的行和事实（测试在每个行尾与每行中间切开比较）。
 - 大小和修改时间都没变的日志不打开。变了：同一个文件（inode 相同）、不短于读取位置、读取位置前 4 KB 也没变，就从读取位置接着读、追加行；否则（被截短、改写、换成另一个文件）从头读、整份替换。没有新的完整行时只更新读取位置。
 - 行的事实在指纹之前写入，日志变了的行才重写；`messages` 行在同一写事务里、会话行之后写。行没有日志了（被删除）就清掉它的 `messages` 行和读取位置。
@@ -177,10 +178,51 @@ agy 根的解析顺序：`ASM_AGY_DIR` > `ANTIGRAVITY_APP_DATA_DIR` > `~/.gemini
   - `index::agy::prepare` 先列 `favorites/agy/`。这一步不依赖 agy 根，根不在也会列。
   - 收藏包替换同 ID 的原件行。行数据来自 manifest；日志读收藏包里的副本（`transcript_path` / `file_path` 指向它），消息行和 FTS 跟着副本增量。从原件换到副本时整份重写一次，内容相同。
   - 能不能恢复、状态、有没有会话库，取原件这次扫描时的样子；agy 读不了时取索引里的旧值。没有原件就当作 agy 删掉了（`ResumeBlocker::Deleted`）。
-  - agy 持久库照常记原件（与 Codex 相同）：被收藏的会话，持久库记的是这次扫描读到的原件（`favorite_originals`），不是副本；行显示的仍是副本。原件的日志每次扫描整份读一遍（索引只给副本记读取位置），扫描报告 `originals_read`。降级扫描和别的行一样，只记索引里还没有的会话。agy 清理原件后，持久库留着原件最后的标题、提示数和时间。
-  - P3 读收藏的用量时从 `favorite_originals` 取：agy 还有原件时读原件的日志（同 Codex 收藏行沿用原件 rollout），没有原件时读收藏包里的副本。
+  - agy 持久库照常记原件（与 Codex 相同）：被收藏的会话，持久库记的是这次扫描读到的原件（`favorite_originals`），不是副本；行显示的仍是副本。原件的日志有自己的读取位置（`agy_original_marks`，行自己的读取位置记的是副本），从那里接着读，扫描报告 `originals_read`（从头读）和 `originals_appended`（接着读）。降级扫描和别的行一样，只记索引里还没有的会话。agy 清理原件后，持久库留着原件最后的标题、提示数和时间。
+  - 收藏的用量（§7.4）：agy 还有原件时读原件的日志（同 Codex 收藏行沿用原件 rollout），没有原件时读收藏包里的副本。
   - 收藏目录列不出来时，收藏行和消息原样保留，扫描报告 `favorites_unread`。能列出来时，包没了的行回到原件，原件也没了就回到持久库里的已删除行；两样都没有就从索引删掉。
   - agy 读不了时取消收藏，原件还在的行不会在这次扫描里被删（与 Codex 降级扫描的规则相同）：降级（状态库坏了）时从日志读回原件；被锁或根不可达时，行用索引里的那一行改回原件（不再是收藏、没有包，日志是这次找得到的 agy 日志，根不可达时为空），等 agy 读得了再按 agy 的样子更新。没有 agy 根时（`NoRoot`）没有原件，行照删。Codex 被锁和不可达时仍会删掉这样的行，已交给协调者。
 - **取消收藏**：只动选中那一行的来源，原始 ID 相同的 Claude 会话和 Codex 线程不受影响。agy 还有收藏时那份日志时直接移到废纸篓（`original_exists`：要同名文件，`transcript.jsonl` 不能顶替 `transcript_full.jsonl`）。没有那份日志时，store 发 `ConfirmUnfavorite`，确认框写 `Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。`，确认绑定 `generation`。
 - **迁移**：换收藏目录时，`favorites::migrate_with_commit` 一并移动 `agy/` 下的包；跨卷时先复制、整包发布，再撤下旧包。目标已有同 ID 的完整包就跳过；包不完整时整个迁移失败，什么都不动。旧根里名为 `agy` 的普通文件原样留下。`asm favorites-dir` 也移动 agy 的包，但输出的计数不含 agy（决定 8）。
 - **测试**：core 在 `tests/agy_favorites.rs`，跨卷实测是其中 ignored 的 `migrating_to_another_volume_moves_the_packages_whole`（设 `ASM_XVOL_DIR`），注入 EXDEV 的单元测试在 `favorites.rs`；app 在 `store.rs`、`actions.rs` 和 `keyboard_tests.rs::command_d_keeps_an_agy_favorite_readable_after_agy_cleans_it_up_and_confirms_trashing_it`。
+
+## 7. 用量（P3，agy-p3-ingest）
+
+### 7.1 一次调用
+
+- 一条带用量的 `PLANNER_RESPONSE` 是一次调用（`agy/usage.rs`，`model::AgyCall`）：`input_tokens` 是没读缓存的输入，`cache_read_tokens` 是缓存读，`output_tokens` 是输出；agy 不报缓存写，恒为 0。总输入 = 两种输入之和（冻结副本 423 对相邻调用里 280 对满足「下一次的缓存读 = 上一次的总输入」，见 `../sessions/2026-11-26-agy-p3-ref.md` §二）。
+- 三个字段都没有的响应不是调用；没有 `step_index` 的也不是（没有键，没法去重）。两种各自计数，记在读取位置的 `carry.calls` 里。缺一个字段按 0。
+- `model` 为 null 或没有这个键：token 照记，模型未知（表里存 NULL，账本的小时表和分组存 `''`）。
+- `turn` 是这次调用之前日志里 `USER_INPUT` 的条数，第一条输入之前为空（与参考脚本相同）。
+- 调用与 `messages` 行在同一遍读取里得到（`index/agy_transcript.rs::read_lines`），不为用量再读一次日志。
+
+### 7.2 索引
+
+- `agy_calls` 一次调用一行，主键 `(session_id, step_index)`，按这个键增改、**不删**（与 Codex 的 `codex_calls` 不同）：日志被截短、改写、换成收藏副本、会话被 agy 清理，之前读到的调用都留着；同一 step 再读到时以这次为准，没时间的不抹掉已知时间。
+- 行的用量列（`tokens_*`、`cost_usd`、`unpriced_models`、`context_*`）和 `session_model_usage` 只由 `Db::refresh_agy_usage` 写（`index/agy_usage.rs`），算的是这行计入的调用：自己的，加上 `usage_owner` 指向它的行的。
+  - 分组用 Claude 的格式：一个模型一组（未知为 `''`），`fast` 恒为 0，总输入超过 `pricing::LONG_PROMPT` 的单独一组。
+  - 价格：每次调用经 `cost::agy_call_cost` 计价；P3 还没有 agy 模型的价格（模型名带努力档后缀），所以 `cost_usd` 为空、用过的模型全进 `unpriced_models`，归 agy-p3-price。
+  - Ctx 只看这行自己的调用：`context_tokens` 是最后一次（按 step）的总输入，`context_peak` 是最大的，`context_model` 是最后一次的模型。窗口归 agy-p3-price。
+  - 行被写过（`upsert_session` 会覆盖 context 列）就重算一次，事件在重算后只发一次。
+- 归属（决定 25，照 Codex）：从行的 `parent_id`（状态库的列、`conversation_parents`、`raw_summary` 17.5；收藏行是包里的；已删除的行是持久库记下的）往上走，下一个是已知会话（索引里有行，或 agy 持久库这个根下有它）而且还没走过才继续，停下的那个就是 owner，写进 `sessions.usage_owner`（自己时为空）。父会话不认识的是孤儿，算自己；之后 agy 有了这个父会话，下次扫描就改归它（`AgyUsageScan::regrouped`）。两个会话互指时互为 owner，每次调用在账本里仍只算一次；表里两行各显示自己加对方的。
+- 恢复：一行的调用比 agy 持久库少（agy 清理了会话、索引重建、另一个索引读得更多），扫描前就从持久库取出这行的全部调用，写事务里先写它们、再写这次日志读到的（日志为准），报告 `restored`。只有读了 agy 根的扫描才这样做。
+- 索引重建（版本不符、`clear_index`）前先把 `agy_calls` 抢救进持久库（`salvage_agy_usage`，同 Codex）。
+
+### 7.3 持久库的用量（版本 2）
+
+- `responses`：一次调用一行，主键 `(conversation_id, step_index)`，不带 `source_root`（同一会话复制到另一个根，调用相同），存 `turn`、`ts`、`model`、三种 token、`seen_at`。只增改不删。
+- `owners`：会话 → owner 和它名下的父会话，以最后一次记录的索引为准。
+- `usage_hourly`：按 owner、UTC 小时、模型（未知为 `''`）、是否子会话汇总；某个 owner 的调用或名下会话变了，就在同一事务里从 `responses` 重算这个 owner 的行。
+- 写入顺序同 Codex：`Db::transaction` 先写 Claude 的账本、再 Codex 的、再 agy 的，最后提交索引。agy 持久库被别的进程锁住时整次扫描按 busy 失败，索引不动，下次扫描重读这些调用；没有要记的调用时不碰持久库。损坏时改名为 `usage-ledger-agy.corrupt-<时间>.sqlite`、新建一份，用量从索引补回（每次打开索引后第一次读 agy 时也补一次 `reconcile_agy_ledger_once`）；会话元数据由下次扫描补回，已被 agy 清理的会话的元数据补不回来（P1 起就是这样）。
+- 读出：`Db::agy_ledger_usage(ids)` 给 Claude 格式的 `SessionUsage`（id 是行键 `agy:<owner>`），小时、模型、`sub`、`long_prompt` 从 `responses` 现算，元数据取各根里最新的那条会话记录。界面还没合并它（agy-p3-app）。
+
+### 7.4 收藏
+
+- 收藏行的调用 = 收藏包副本里的调用 ∪ 原件日志里的调用，都记在这行的 ID 下。副本是原件的前缀，step 相同的调用相同，所以 agy 还有原件时等于原件的，原件没了时是副本的，加上之前读到的、持久库里有的。
+- 原件日志从 `agy_original_marks` 接着读；不再是收藏的行，原件的读取位置删掉。
+
+### 7.5 验证
+
+- 行为测试：`tests/agy_usage.rs`（fixture `agy_usage/`，`gen_fixtures.py::agy_usage_main`，数字都在生成脚本里手算过）；差分测试在 `index/agy_transcript.rs`（分几次读的调用 = 整份读的）。
+- 参考实现：`scripts/agy-usage/expected_usage.py`，`--ledger` / `--index` 逐调用比对账本和索引（用法在 `../sessions/2026-11-26-agy-p3-ref.md` 文末）。冻结副本上 453 次调用 0 差异，会话行的合计、Ctx 分子和模型分组也一致（`../sessions/2026-11-26-agy-p3-ingest.md`）。改入账规则时两边一起改。
+- `asm` 在 P1–P3 期间不输出 agy 的用量（决定 8，`tests/agy_usage.rs::asm_output_is_the_same_with_or_without_agy_s_usage`）。

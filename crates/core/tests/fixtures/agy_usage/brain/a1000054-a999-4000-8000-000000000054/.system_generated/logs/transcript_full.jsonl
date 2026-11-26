@@ -1,0 +1,2 @@
+{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-21T09:02:30Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nYou are a subagent. List the files.\n</SYSTEM_MESSAGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-21T09:02:40Z","model":"claude-sonnet-5-5-low","content":"a b c","input_tokens":300,"cache_read_tokens":0,"output_tokens":30}
