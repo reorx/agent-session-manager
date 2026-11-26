@@ -23,6 +23,7 @@ from expected_usage import (
     main,
     read_log,
     read_root,
+    read_seen,
     ts_ms,
     usage_day,
 )
@@ -186,6 +187,18 @@ class Calls(Base):
         conv = read_root(self.root)[P]
         self.assertEqual(totals(conv), (4, 1_100, 1_200, 40, 2_300))
         self.assertEqual(conv.unknown_tokens, 3)
+
+    def test_a_token_count_above_2_to_the_40_is_unknown_like_a_missing_field(self):
+        # Codex's codex/usage.rs::count: a count past 1 << 40 is not a count, not clamped either
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(self.root, P, [call(1, 2**40, 0, 1), call(2, 2**40 + 1, 5, 2**41), call(3, 9, 2**40 + 7, 3)])
+        calls = read_root(self.root)[P].ordered()
+        self.assertEqual(
+            [(c.input, c.cache_read, c.output) for c in calls], [(2**40, 0, 1), (None, 5, None), (9, None, 3)]
+        )
+        conv = read_root(self.root)[P]
+        self.assertEqual(totals(conv), (3, 2**40 + 9, 5, 4, 2**40 + 14))
+        self.assertEqual(conv.unknown_tokens, 2)
 
     def test_only_whole_lines_of_json_objects_with_a_step_index_are_calls(self):
         partial = json.dumps(call(9, 999, 0, 9))[:40]
@@ -408,15 +421,211 @@ class Owners(Base):
             writer.close()
         self.assertEqual((convs[C].parent, convs[C].owner), (P, P))
 
-    def test_a_parent_known_only_from_its_log_or_history_still_owns(self):
-        write_state(self.root, [(C, P, 1, None), (G, X, 1, None)])
-        write_log(self.root, P, [call(1, 1, 0, 1)])
+    def test_a_parent_known_only_from_history_still_owns(self):
+        # r1 (F1): history.jsonl gives a never-seen conversation a history-only row (sessions.md),
+        # so it is known; a parent with only a log is not (next class)
+        write_state(self.root, [(G, X, 1, None)])
         (self.root / 'history.jsonl').write_text(
             json.dumps({'display': 'x', 'timestamp': 1, 'workspace': '/w', 'conversationId': X}) + '\n'
         )
         convs = read_root(self.root)
-        self.assertEqual((convs[C].owner, convs[G].owner), (P, X))
-        self.assertEqual(set(convs), {P, C, G, X})
+        self.assertEqual((convs[G].owner, convs[X].row), (X, True))
+        self.assertEqual(set(convs), {G, X})
+
+
+def write_ledger(path: Path, *, conversations=(), responses=(), owners=(), hourly=(), turn=True):
+    """An ASM agy ledger as usage-cache.md lays it out (conversations as sessions.md's v1)."""
+    db = sqlite3.connect(path)
+    db.execute(
+        'CREATE TABLE conversations (source_root TEXT NOT NULL, id TEXT NOT NULL, facts TEXT NOT NULL DEFAULT "{}", '
+        'PRIMARY KEY (source_root, id)) WITHOUT ROWID'
+    )
+    db.execute(
+        'CREATE TABLE responses (conversation_id TEXT NOT NULL, step_index INTEGER NOT NULL, '
+        + ('turn INTEGER, ' if turn else '')
+        + 'ts INTEGER NOT NULL, model TEXT, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, '
+        'output INTEGER NOT NULL, seen_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conversation_id, step_index)) '
+        'WITHOUT ROWID'
+    )
+    db.execute(
+        'CREATE TABLE owners (conversation_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, parent_id TEXT) WITHOUT ROWID'
+    )
+    db.execute(
+        'CREATE TABLE usage_hourly (owner_id TEXT NOT NULL, hour INTEGER NOT NULL, model TEXT NOT NULL, '
+        'sub INTEGER NOT NULL, responses INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, '
+        'output INTEGER NOT NULL, PRIMARY KEY (owner_id, hour, model, sub)) WITHOUT ROWID'
+    )
+    db.executemany('INSERT INTO conversations (source_root, id) VALUES (?, ?)', conversations)
+    cols = 'conversation_id, step_index, ' + ('turn, ' if turn else '') + 'ts, model, input, cache_read, output'
+    db.executemany(
+        f'INSERT INTO responses ({cols}) VALUES ({", ".join("?" * len(cols.split(", ")))})',
+        [r if turn else r[:2] + r[3:] for r in responses],
+    )
+    db.executemany('INSERT INTO owners VALUES (?, ?, ?)', owners)
+    db.executemany('INSERT INTO usage_hourly VALUES (?, ?, ?, ?, ?, ?, ?, ?)', hourly)
+    db.commit()
+    db.close()
+    return path
+
+
+class KnownRows(Base):
+    """r1 (F1): a conversation is known exactly when ASM gives it a row (sessions.md's rules)."""
+
+    def here(self):
+        return str(self.root.resolve())
+
+    def test_a_parent_with_only_a_log_has_no_row_so_its_child_owns_itself_and_its_calls_are_not_counted(self):
+        write_state(self.root, [(C, P, 1, None)])
+        write_log(self.root, P, [call(1, 10, 0, 1)])
+        write_log(self.root, C, [call(1, 20, 0, 2)])
+        convs = read_root(self.root)
+        self.assertEqual((convs[P].row, convs[C].row), (False, True))
+        self.assertEqual((convs[C].owner, convs[C].relation), (C, 'orphan'))
+        out = self.dir / 'out'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC'])
+        self.assertEqual([(c['conversation'], c['owner']) for c in read_tsv(out / 'calls.tsv')], [(C, C)])
+        self.assertEqual([o['owner'] for o in read_tsv(out / 'owners.tsv')], [C])
+        conv = {r['conversation']: r for r in read_tsv(out / 'conversations.tsv')}
+        self.assertEqual(
+            (conv[P]['row'], conv[P]['calls'], conv[P]['owner'], conv[P]['relation']), ('0', '1', '', 'no_row')
+        )
+        summary = json.loads((out / 'summary.json').read_text())
+        self.assertEqual((summary['rows'], summary['rowless_with_calls'], summary['rowless_calls']), (1, 1, 1))
+        self.assertEqual(summary['calls'], 1)
+
+    def test_a_parent_asm_has_seen_under_this_root_owns_once_its_ledger_is_given(self):
+        write_state(self.root, [(C, P, 1, None), (G, X, 1, None)])
+        write_log(self.root, C, [call(1, 20, 0, 2)])
+        ledger = write_ledger(self.dir / 'usage-ledger-agy.sqlite', conversations=[(self.here(), P), ('/else', X)])
+        blind = read_root(self.root)
+        self.assertEqual((blind[C].owner, blind[G].owner, P in blind), (C, G, False))
+        seen = read_seen(ledger, self.root)
+        convs = read_root(self.root, seen)
+        self.assertEqual((convs[C].owner, convs[P].row, convs[P].relation), (P, True, 'root'))
+        self.assertEqual((convs[G].owner, X in convs), (G, False), 'X was seen under another root')
+        self.assertEqual(seen.other_roots, ['/else'])
+
+    def test_a_conversation_agy_dropped_keeps_its_row_and_the_parent_asm_recorded(self):
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(self.root, P, [call(1, 10, 0, 1)])
+        write_log(self.root, C, [call(1, 20, 0, 2), call(2, 30, 20, 3)])
+        ledger = write_ledger(
+            self.dir / 'usage-ledger-agy.sqlite',
+            conversations=[(self.here(), P), (self.here(), C)],
+            owners=[(P, P, None), (C, P, P)],
+        )
+        convs = read_root(self.root, read_seen(ledger, self.root))
+        self.assertEqual(
+            (convs[C].row, convs[C].facts.listed, convs[C].parent, convs[C].parent_from, convs[C].owner),
+            (True, False, P, 'ledger', P),
+        )
+        out = self.dir / 'out'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC', '--ledger', str(ledger)])
+        owners = read_tsv(out / 'owners.tsv')
+        self.assertEqual([(o['owner'], o['calls'], o['input']) for o in owners], [(P, '3', '60')])
+
+    def test_without_a_readable_state_database_the_logs_make_rows(self):
+        write_log(self.root, P, [call(1, 10, 0, 1)])
+        write_log(self.root, C, [call(1, 20, 0, 2)])
+        for state in ('missing', 'not a database', 'no table'):
+            with self.subTest(state=state):
+                path = self.root / 'conversation_summaries.db'
+                path.unlink(missing_ok=True)
+                if state == 'not a database':
+                    path.write_bytes(b'not a database' * 300)
+                elif state == 'no table':
+                    sqlite3.connect(path).close()
+                convs = read_root(self.root)
+                self.assertEqual({cid: (c.row, c.owner) for cid, c in convs.items()}, {P: (True, P), C: (True, C)})
+                self.assertTrue(convs.state.startswith('degraded'), convs.state)
+        write_state(self.root, [(P, '', 0, None)])
+        convs = read_root(self.root)
+        self.assertEqual((convs.state, convs[P].row, convs[C].row), ('read', True, False))
+
+
+class Rows(Base):
+    """r1 (F4): what each ASM row, model group and hourly bucket should hold."""
+
+    def make_root(self):
+        # P owns C and, through C, G; C calls after P's last call (context is still P's own), P's
+        # peak is not its last call, and G's cache read is unknown (it adds 0 to G's context)
+        write_state(self.root, [(P, '', 0, None), (C, P, 1, None), (G, C, 2, None)])
+        write_log(
+            self.root,
+            P,
+            [
+                user(0),
+                call(1, 1_500, 0, 10, at='2026-11-24T10:00:00Z'),
+                call(2, 100, 1_000, 20, at='2026-11-24T10:30:00Z'),
+            ],
+        )
+        write_log(
+            self.root,
+            C,
+            [
+                call(1, 2_000, 0, 30, at='2026-11-24T10:59:59.999Z', model='gemini-3.8-flash-low'),
+                call(2, 500, 2_000, 40, at='2026-11-24T11:00:00Z', model='gemini-3.8-flash-low'),
+            ],
+        )
+        write_log(self.root, G, [call(1, 7, 0, 1, at='2026-11-24T11:00:00Z', model=None, drop=('cache_read_tokens',))])
+
+    def test_a_row_sums_its_own_calls_and_those_it_owns_and_its_context_is_its_own_last_call(self):
+        self.make_root()
+        out = self.dir / 'out'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC'])
+        rows = {r['conversation']: r for r in read_tsv(out / 'rows.tsv')}
+        pick = ('usage_owner', 'calls', 'input', 'cache_read', 'output', 'total_input')
+        pick += ('context_tokens', 'context_peak', 'context_model')
+        self.assertEqual(
+            {cid: tuple(r[k] for k in pick) for cid, r in rows.items()},
+            {
+                P: ('', '5', '4107', '3000', '101', '7107', '1100', '1500', 'gemini-4-neon-high'),
+                C: (P, '2', '2500', '2000', '70', '4500', '2500', '2500', 'gemini-3.8-flash-low'),
+                G: (P, '1', '7', '0', '1', '7', '7', '7', ''),
+            },
+        )
+        groups = [
+            (m['conversation'], m['model'], m['calls'], m['input'], m['output'])
+            for m in read_tsv(out / 'row_models.tsv')
+        ]
+        self.assertEqual(
+            groups,
+            [
+                (P, '', '1', '7', '1'),
+                (P, 'gemini-3.8-flash-low', '2', '2500', '70'),
+                (P, 'gemini-4-neon-high', '2', '1600', '30'),
+                (C, 'gemini-3.8-flash-low', '2', '2500', '70'),
+                (G, '', '1', '7', '1'),
+            ],
+        )
+
+    def test_hourly_buckets_are_utc_hours_by_owner_model_and_sub(self):
+        self.make_root()
+        out = self.dir / 'out'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'Asia/Kolkata'])
+        h10 = ts_ms('2026-11-24T10:00:00Z') // 3_600_000
+        self.assertEqual(
+            [
+                (h['owner'], h['hour'], h['start'], h['model'], h['sub'], h['calls'], h['input'])
+                for h in read_tsv(out / 'hourly.tsv')
+            ],
+            [
+                (P, str(h10), '2026-11-24T10:00:00Z', 'gemini-3.8-flash-low', '1', '1', '2000'),
+                (P, str(h10), '2026-11-24T10:00:00Z', 'gemini-4-neon-high', '0', '2', '1600'),
+                (P, str(h10 + 1), '2026-11-24T11:00:00Z', '', '1', '1', '7'),
+                (P, str(h10 + 1), '2026-11-24T11:00:00Z', 'gemini-3.8-flash-low', '1', '1', '500'),
+            ],
+        )
+
+    def test_conversations_on_a_loop_each_hold_their_own_calls_and_the_other_s(self):
+        a, b = (f'aaaaaaa{i}-0000-4000-8000-000000000000' for i in range(2))
+        write_state(self.root, [(a, b, 1, None), (b, a, 1, None)])
+        write_log(self.root, a, [call(1, 100, 0, 1)])
+        write_log(self.root, b, [call(1, 20, 0, 1)])
+        out = self.dir / 'out'
+        main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC'])
+        rows = {r['conversation']: (r['usage_owner'], r['calls'], r['input']) for r in read_tsv(out / 'rows.tsv')}
+        self.assertEqual(rows, {a: (b, '2', '120'), b: (a, '2', '120')})
 
 
 class Drops(Base):
@@ -507,6 +716,9 @@ class Outputs(Base):
                 'days.tsv',
                 'day_models.tsv',
                 'drops.tsv',
+                'rows.tsv',
+                'row_models.tsv',
+                'hourly.tsv',
                 'summary.json',
             },
         )
@@ -541,59 +753,145 @@ class Outputs(Base):
         self.assertEqual(summary['models'], {'gemini-4-neon-high': 2, '(unknown)': 1})
 
 
-class Comparisons(Base):
-    def make_root(self):
-        write_state(self.root, [(P, '', 0, None), (C, P, 1, None)])
-        write_log(self.root, P, [user(0), call(1, 100, 0, 10), call(2, 50, 100, 5)])
-        write_log(self.root, C, [call(1, 70, 0, 7, model=None)])
-        return read_root(self.root)
+def found(checks):
+    """(check, conversation, key, field) of every difference the checks report."""
+    return {(c.name, *d[:3]) for c in checks for d in c.diffs}
 
-    def ledger(self, responses, owners):
-        path = self.dir / 'usage-ledger-agy.sqlite'
-        db = sqlite3.connect(path)
-        db.execute(
-            'CREATE TABLE responses (conversation_id TEXT NOT NULL, step_index INTEGER NOT NULL, ts INTEGER NOT NULL, '
-            'model TEXT, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, output INTEGER NOT NULL, '
-            'seen_at INTEGER NOT NULL, PRIMARY KEY (conversation_id, step_index)) WITHOUT ROWID'
+
+T10, T1930, T20 = 1_795_514_400_000, 1_795_548_600_000, 1_795_550_400_000  # 2026-11-24 10:00, 19:30, 20:00 UTC
+H10, H19, H20 = 498_754, 498_763, 498_764  # those times // 3,600,000
+NEON = 'gemini-4-neon-high'
+
+
+class Comparisons(Base):
+    """P owns C; C's call is at 04:00 Shanghai, the next usage day there."""
+
+    def make_root(self, ledger=None):
+        write_state(self.root, [(P, '', 0, None), (C, P, 1, None)])
+        write_log(
+            self.root,
+            P,
+            [user(0), call(1, 100, 0, 10, at='2026-11-24T10:00:00Z'), call(2, 50, 100, 5, at='2026-11-24T19:30:00Z')],
         )
-        db.execute(
-            'CREATE TABLE owners (conversation_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, parent_id TEXT) WITHOUT ROWID'
-        )
-        db.executemany('INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?, ?, 0)', responses)
-        db.executemany('INSERT INTO owners VALUES (?, ?, ?)', owners)
-        db.commit()
-        db.close()
-        return path
+        write_log(self.root, C, [call(1, 70, 0, 7, model=None, at='2026-11-24T20:00:00Z')])
+        return read_root(self.root, read_seen(ledger, self.root) if ledger else None)
+
+    RESPONSES = [
+        (P, 1, 1, T10, NEON, 100, 0, 10),
+        (P, 2, 1, T1930, NEON, 50, 100, 5),
+        (C, 1, None, T20, None, 70, 0, 7),
+    ]
+    OWNERS = [(P, P, None), (C, P, P)]
+    HOURLY = [(P, H10, NEON, 0, 1, 100, 0, 10), (P, H19, NEON, 0, 1, 50, 100, 5), (P, H20, '', 1, 1, 70, 0, 7)]
+
+    def ledger(self, name='usage-ledger-agy.sqlite', **tables):
+        here = str(self.root.resolve())
+        tables = {'responses': self.RESPONSES, 'owners': self.OWNERS, 'hourly': self.HOURLY} | tables
+        return write_ledger(self.dir / name, conversations=[(here, P), (here, C)], **tables)
 
     def test_a_ledger_that_matches_has_no_differences_and_one_that_differs_says_why(self):
         convs = self.make_root()
-        t = 1_795_514_400_000
-        good = [
-            (P, 1, t, 'gemini-4-neon-high', 100, 0, 10),
-            (P, 2, t, 'gemini-4-neon-high', 50, 100, 5),
-            (C, 1, t, None, 70, 0, 7),
-        ]
-        owners = [(P, P, None), (C, P, P)]
-        self.assertEqual(compare_ledger(convs, self.ledger(good, owners)), [])
-        (self.dir / 'usage-ledger-agy.sqlite').unlink()
-        bad = [(P, 1, t, 'gemini-4-neon-high', 100, 10, 10), (C, 1, t + 1, 'x', 70, 0, 7), (X, 4, t, None, 1, 1, 1)]
-        diffs = compare_ledger(convs, self.ledger(bad, [(P, P, None), (C, C, None)]))
+        checks = compare_ledger(convs, self.ledger(), self.root, SHANGHAI)
+        self.assertEqual(found(checks), set())
         self.assertEqual(
-            {(d[1], d[2], d[3]) for d in diffs},
+            {c.name: c.compared for c in checks},
+            {'ledger.responses': 3, 'ledger.owners': 2, 'ledger.usage_hourly': 3, 'ledger.days': 2},
+        )
+        bad = [
+            (P, 1, 1, T10, NEON, 100, 10, 10),
+            (C, 1, None, T20 + 1, 'x', 70, 0, 7),
+            (X, 4, None, T10, None, 1, 1, 1),
+        ]
+        checks = compare_ledger(
+            convs, self.ledger('bad.sqlite', responses=bad, owners=[(P, P, None), (C, C, None)]), self.root, SHANGHAI
+        )
+        self.assertEqual(
+            found(checks),
             {
-                (P, 1, 'cache_read'),
-                (P, 2, 'missing'),
-                (C, 1, 'ts'),
-                (C, 1, 'model'),
-                (X, 4, 'extra'),
-                (C, None, 'owner'),
+                ('ledger.responses', P, 1, 'cache_read'),
+                ('ledger.responses', P, 2, 'missing'),
+                ('ledger.responses', C, 1, 'ts'),
+                ('ledger.responses', C, 1, 'model'),
+                ('ledger.responses', X, 4, 'extra'),
+                ('ledger.owners', C, None, 'owner'),
             },
         )
-        self.assertEqual(len(diffs), 6)
+        self.assertEqual(sum(len(c.diffs) for c in checks), 6)
+
+    def test_the_ledger_s_turn_is_compared_when_it_keeps_one(self):
+        # r1 (F2): the index restores agy_calls.turn from the ledger
+        convs = self.make_root()
+        turns = [(P, 1, 1, T10, NEON, 100, 0, 10), (P, 2, 2, T1930, NEON, 50, 100, 5), (C, 1, 1, T20, None, 70, 0, 7)]
+        checks = compare_ledger(convs, self.ledger(responses=turns), self.root, SHANGHAI)
+        self.assertEqual(found(checks), {('ledger.responses', P, 2, 'turn'), ('ledger.responses', C, 1, 'turn')})
+        checks = compare_ledger(convs, self.ledger('no-turn.sqlite', turn=False), self.root, SHANGHAI)
+        self.assertEqual(found(checks), set())
+
+    def test_a_count_asm_could_not_take_is_expected_as_0_in_its_not_null_columns(self):
+        # r1 (F3): past 1 << 40 a count is unknown, and ASM keeps an unknown count as 0
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(self.root, P, [call(1, 2**40 + 1, 5, 9, at='2026-11-24T10:00:00Z')])
+        convs = read_root(self.root)
+        hourly = [(P, H10, NEON, 0, 1, 0, 5, 9)]
+        here = str(self.root.resolve())
+        for stored, differs in ((0, set()), (2**40 + 1, {('ledger.responses', P, 1, 'input')})):
+            with self.subTest(stored=stored):
+                path = write_ledger(
+                    self.dir / f'cap-{stored}.sqlite',
+                    conversations=[(here, P)],
+                    responses=[(P, 1, None, T10, NEON, stored, 5, 9)],
+                    owners=[(P, P, None)],
+                    hourly=hourly,
+                )
+                self.assertEqual(found(compare_ledger(convs, path, self.root, SHANGHAI)), differs)
+
+    def test_a_call_without_a_time_is_not_compared_on_ts_and_is_in_no_bucket(self):
+        write_state(self.root, [(P, '', 0, None)])
+        write_log(self.root, P, [call(1, 10, 0, 1, at='not a time')])
+        convs = read_root(self.root)
+        here = str(self.root.resolve())
+        tables = {
+            'conversations': [(here, P)],
+            'responses': [(P, 1, None, 0, NEON, 10, 0, 1)],
+            'owners': [(P, P, None)],
+        }
+        self.assertEqual(found(compare_ledger(convs, write_ledger(self.dir / 'a.sqlite', **tables), self.root)), set())
+        bucketed = write_ledger(self.dir / 'b.sqlite', hourly=[(P, 0, NEON, 0, 1, 10, 0, 1)], **tables)
+        self.assertEqual(
+            found(compare_ledger(convs, bucketed, self.root)),
+            {('ledger.usage_hourly', P, f'0 {NEON} 0', 'extra'), ('ledger.days', None, '1969-12-31', 'extra')},
+            'where ASM files a call without a time shows as extra',
+        )
+
+    def test_hourly_buckets_and_4am_days_are_compared_by_owner_hour_model_and_sub(self):
+        convs = self.make_root()
+        moved = [(P, H10, NEON, 0, 1, 100, 0, 10), (P, H19, NEON, 0, 1, 50, 100, 5), (P, H19, '', 1, 1, 70, 0, 7)]
+        checks = compare_ledger(convs, self.ledger(hourly=moved), self.root, SHANGHAI)
+        self.assertEqual(
+            found(checks),
+            {
+                ('ledger.usage_hourly', P, f'{H20} (unknown) 1', 'missing'),
+                ('ledger.usage_hourly', P, f'{H19} (unknown) 1', 'extra'),
+                ('ledger.days', None, '2026-11-24', 'calls'),
+                ('ledger.days', None, '2026-11-24', 'input'),
+                ('ledger.days', None, '2026-11-24', 'output'),
+                ('ledger.days', None, '2026-11-25', 'missing'),
+            },
+        )
+        counted = [(P, H10, NEON, 0, 1, 100, 0, 10), (P, H19, NEON, 0, 2, 50, 100, 5), (P, H20, '', 0, 1, 70, 0, 7)]
+        checks = compare_ledger(convs, self.ledger('counted.sqlite', hourly=counted), self.root, SHANGHAI)
+        self.assertEqual(
+            found(checks),
+            {
+                ('ledger.usage_hourly', P, f'{H19} {NEON} 0', 'responses'),
+                ('ledger.usage_hourly', P, f'{H20} (unknown) 1', 'missing'),
+                ('ledger.usage_hourly', P, f'{H20} (unknown) 0', 'extra'),
+                ('ledger.days', None, '2026-11-24', 'calls'),
+            },
+        )
 
     def test_a_ledger_of_several_roots_is_compared_on_this_root_only(self):
         convs = self.make_root()
-        t = 1_795_514_400_000
         path = self.dir / 'roots.sqlite'
         db = sqlite3.connect(path)
         db.execute(
@@ -604,41 +902,134 @@ class Comparisons(Base):
         db.executemany(
             'INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             [
-                (here, P, 1, t, 'gemini-4-neon-high', 100, 0, 10),
-                (here, P, 2, t, 'gemini-4-neon-high', 50, 100, 5),
-                (here, C, 1, t, None, 70, 0, 7),
-                ('/elsewhere', X, 1, t, None, 1, 1, 1),
+                (here, P, 1, T10, NEON, 100, 0, 10),
+                (here, P, 2, T1930, NEON, 50, 100, 5),
+                (here, C, 1, T20, None, 70, 0, 7),
+                ('/elsewhere', X, 1, T10, None, 1, 1, 1),
             ],
         )
         db.commit()
         db.close()
-        self.assertEqual(compare_ledger(convs, path, self.root), [])
+        checks = compare_ledger(convs, path, self.root, SHANGHAI)
+        self.assertEqual(found(checks), set())
+        self.assertEqual([c.name for c in checks if c.note], ['ledger.owners', 'ledger.usage_hourly', 'ledger.days'])
 
-    def test_an_index_s_calls_and_owners_are_compared_by_row_key(self):
-        convs = self.make_root()
-        path = self.dir / 'index.sqlite'
+    def index(self, name='index.sqlite', *, sessions=None, groups=None, calls=None, full=True):
+        """An ASM index's agy parts: sessions (row totals and context), session_model_usage, agy_calls."""
+        path = self.dir / name
         db = sqlite3.connect(path)
-        db.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, provider TEXT, native_id TEXT, usage_owner TEXT)')
+        usage = (
+            ', tokens_in INTEGER, tokens_out INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, '
+            'context_tokens INTEGER, context_peak INTEGER, context_model TEXT'
+        )
+        db.execute(
+            'CREATE TABLE sessions (id TEXT PRIMARY KEY, provider TEXT, native_id TEXT, usage_owner TEXT'
+            + (usage if full else '')
+            + ')'
+        )
+        db.execute(
+            'CREATE TABLE session_model_usage (session_id TEXT NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL, '
+            'long_prompt INTEGER NOT NULL, responses INTEGER NOT NULL, input INTEGER NOT NULL, '
+            'cache_write_5m INTEGER NOT NULL DEFAULT 0, cache_write_1h INTEGER NOT NULL DEFAULT 0, '
+            'cache_read INTEGER NOT NULL, output INTEGER NOT NULL, web_search INTEGER NOT NULL DEFAULT 0, '
+            'cost_usd REAL, PRIMARY KEY (session_id, model, fast, long_prompt))'
+        )
         db.execute(
             'CREATE TABLE agy_calls (session_id TEXT NOT NULL, step_index INTEGER NOT NULL, turn INTEGER, ts INTEGER NOT NULL, '
             'model TEXT, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, output INTEGER NOT NULL, PRIMARY KEY (session_id, step_index))'
         )
+        if sessions is None:
+            sessions = [
+                (f'agy:{P}', 'agy', P, None, 220, 22, 100, 0, 150, 150, NEON),
+                (f'agy:{C}', 'agy', C, f'agy:{P}', 70, 7, 0, 0, 70, 70, None),
+                (P, 'claude', P, None, 9, 9, 9, 9, 9, 9, 'claude-opus-5-5'),
+            ]
+        width = 11 if full else 4
+        db.executemany(f'INSERT INTO sessions VALUES ({", ".join("?" * width)})', [s[:width] for s in sessions])
+        if groups is None:
+            groups = [
+                (f'agy:{P}', NEON, 0, 0, 1, 100, 0, 10),
+                (f'agy:{P}', NEON, 0, 1, 1, 50, 100, 5),
+                (f'agy:{P}', '', 0, 0, 1, 70, 0, 7),
+                (f'agy:{C}', '', 0, 0, 1, 70, 0, 7),
+                (P, 'claude-opus-5-5', 0, 0, 1, 9, 9, 9),
+            ]
         db.executemany(
-            'INSERT INTO sessions VALUES (?, ?, ?, ?)',
-            [(f'agy:{P}', 'agy', P, None), (f'agy:{C}', 'agy', C, f'agy:{P}'), (P, 'claude', P, None)],
+            'INSERT INTO session_model_usage (session_id, model, fast, long_prompt, responses, input, cache_read, output) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            groups,
         )
-        t = 1_795_514_400_000
-        db.executemany(
-            'INSERT INTO agy_calls VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [
-                (f'agy:{P}', 1, 1, t, 'gemini-4-neon-high', 100, 0, 10),
-                (f'agy:{P}', 2, 2, t, 'gemini-4-neon-high', 50, 100, 5),
-                (f'agy:{C}', 1, None, t, None, 70, 0, 7),
-            ],
-        )
+        if calls is None:
+            calls = [
+                (f'agy:{P}', 1, 1, T10, NEON, 100, 0, 10),
+                (f'agy:{P}', 2, 1, T1930, NEON, 50, 100, 5),
+                (f'agy:{C}', 1, None, T20, None, 70, 0, 7),
+            ]
+        db.executemany('INSERT INTO agy_calls VALUES (?, ?, ?, ?, ?, ?, ?, ?)', calls)
         db.commit()
         db.close()
-        self.assertEqual([(d[1], d[2], d[3], d[4], d[5]) for d in compare_index(convs, path)], [(P, 2, 'turn', 1, 2)])
+        return path
+
+    def test_an_index_s_calls_and_owners_are_compared_by_row_key(self):
+        convs = self.make_root()
+        calls = [
+            (f'agy:{P}', 1, 1, T10, NEON, 100, 0, 10),
+            (f'agy:{P}', 2, 2, T1930, NEON, 50, 100, 5),
+            (f'agy:{C}', 1, None, T20, None, 70, 0, 7),
+        ]
+        checks = compare_index(convs, self.index(calls=calls, full=False))
+        self.assertEqual(found(checks), {('index.agy_calls', P, 2, 'turn')})
+        self.assertIn('tokens_in', next(c.note for c in checks if c.name == 'index.sessions'))
+
+    def test_an_index_s_rows_hold_their_totals_context_owner_and_model_groups(self):
+        # r1 (F4): the row's tokens and calls are its own and its subagents'; context is its own last call
+        convs = self.make_root()
+        checks = compare_index(convs, self.index())
+        self.assertEqual(found(checks), set())
+        self.assertEqual(
+            {c.name: c.compared for c in checks},
+            {'index.agy_calls': 3, 'index.rows': 2, 'index.sessions': 2, 'index.session_model_usage': 3},
+        )
+        sessions = [
+            (f'agy:{P}', 'agy', P, None, 150, 22, 100, 0, 100, 150, NEON),
+            (f'agy:{C}', 'agy', C, None, 70, 7, 0, 3, 70, 70, 'x'),
+            (f'agy:{X}', 'agy', X, None, 0, 0, 0, 0, None, None, None),
+        ]
+        groups = [
+            (f'agy:{P}', NEON, 0, 0, 2, 150, 100, 15),
+            (f'agy:{P}', '', 0, 0, 2, 70, 0, 7),
+            (f'agy:{C}', '', 0, 0, 1, 70, 0, 7),
+        ]
+        checks = compare_index(convs, self.index('bad.sqlite', sessions=sessions, groups=groups))
+        self.assertEqual(
+            found(checks),
+            {
+                ('index.rows', X, None, 'extra'),
+                ('index.sessions', P, None, 'tokens_in'),
+                ('index.sessions', P, None, 'calls'),
+                ('index.sessions', P, None, 'context_tokens'),
+                ('index.sessions', C, None, 'usage_owner'),
+                ('index.sessions', C, None, 'tokens_cache_write'),
+                ('index.sessions', C, None, 'context_model'),
+                ('index.session_model_usage', P, '(unknown)', 'responses'),
+            },
+        )
+
+    def test_comparing_writes_one_line_per_difference_and_exits_1(self):
+        self.make_root()
+        out = self.dir / 'out'
+        ledger, index = self.ledger(), self.index()
+        args = ['--agy-dir', str(self.root), '--out', str(out), '--tz', 'Asia/Shanghai']
+        self.assertEqual(main([*args, '--ledger', str(ledger), '--index', str(index)]), 0)
+        self.assertEqual(read_tsv(out / 'comparison.tsv'), [])
+        report = (out / 'comparison.md').read_text()
+        self.assertIn('| ledger.usage_hourly | 3 | 0 |', report)
+        bad = self.index('bad.sqlite', calls=[(f'agy:{P}', 1, 1, T10, NEON, 100, 0, 10)])
+        self.assertEqual(main([*args, '--index', str(bad)]), 1)
+        self.assertEqual(
+            [(d['check'], d['conversation'], d['key'], d['field']) for d in read_tsv(out / 'comparison.tsv')],
+            [('index.agy_calls', P, '2', 'missing'), ('index.agy_calls', C, '1', 'missing')],
+        )
 
 
 if __name__ == '__main__':

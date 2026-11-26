@@ -3,13 +3,14 @@
 # ///
 """Independent reference for agy usage ingestion (plan 2026-11-24-agy-integration, P3 usage-cache.md).
 
-Lists every model call of every Antigravity CLI (agy) conversation log, the owner each call
-counts to, the 4:00 usage days and the cache read drops. Written from the plan and agy's raw
-files only; shares no code with crates/core/src/agy/ or index/agy_*.rs, so a difference between
-the two means one of them is wrong. Reads an agy root without writing it (the state database
-through a read-only connection: immutable when it has no write-ahead log, else mode=ro), and,
-to compare, ASM's agy ledger or index read-only. Writes only under --out, which is required:
-point it at the git-ignored tmp/. Run from the repo root.
+Lists every model call of every Antigravity CLI (agy) conversation ASM gives a row, the owner each
+call counts to, what each row, model group and hourly bucket should hold, the 4:00 usage days and
+the cache read drops. Written from the plan and agy's raw files only; shares no code with
+crates/core/src/agy/ or index/agy_*.rs, so a difference between the two means one of them is
+wrong. Reads an agy root without writing it (the state database through a read-only connection:
+immutable when it has no write-ahead log, else mode=ro), and, to compare, ASM's agy ledger or
+index read-only. Writes only under --out, which is required: point it at the git-ignored tmp/.
+Run from the repo root.
 
 Tests (behavior contracts; -B keeps __pycache__ out of scripts/):
   uv run --no-project --python 3.14 python -B scripts/agy-usage/test_expected_usage.py
@@ -18,60 +19,101 @@ List an agy root (a frozen copy, never ~/.gemini/antigravity-cli while agy runs)
   uv run --no-project --python 3.14 python -B scripts/agy-usage/expected_usage.py \
     --agy-dir <root> --out tmp/<date>-<task>/agy-usage-ref [--tz Asia/Shanghai]
 
-Compare with what ASM recorded (ASM_AGY_DIR=<root>, ASM_DB=<scratch index>; the agy ledger is
-usage-ledger-agy.sqlite beside the index). Either or both; exits 1 when anything differs:
-  ... expected_usage.py --agy-dir <root> --out <dir> --ledger <ledger> --index <index>
-  -> also comparison.tsv (source, conversation, step_index, field, expected, actual) and
-     comparison.md. Ledger: responses (tokens, ts, model) and owners. Index: agy_calls (tokens,
-     ts, model, turn) and sessions.usage_owner. Columns the other side lacks are not compared;
-     a missing table or key column is written to comparison.md.
+Compare with what ASM recorded. Build the index first with ASM_AGY_DIR=<root>, ASM_DB=<scratch
+index> (the agy ledger is usage-ledger-agy.sqlite beside it) and ASM_FAVORITES_DIR=<an empty
+scratch dir> (this script reads no favorite snapshots; ASM_CLAUDE_DIR / ASM_CODEX_DIR may be empty
+dirs too), then give either or both:
+  ... expected_usage.py --agy-dir <root> --out <dir> --tz <zone> \
+    --ledger <dir of ASM_DB>/usage-ledger-agy.sqlite --index <ASM_DB>
+  Exit 0: every check compared and found no difference; 1: a difference, or a check that could
+  not run (its note says why). --agy-dir must be the path ASM_AGY_DIR named (symlinks resolved),
+  since the ledger keeps conversations by that root. Checks:
+    ledger.responses           a call: ts, model, input, cache_read, output, turn (if it keeps one)
+    ledger.owners              a conversation's owner (one not listed owns itself)
+    ledger.usage_hourly        (owner, UTC hour, model, sub): responses, input, cache_read, output
+    ledger.days                usage_hourly summed by the 4:00 day (--tz) of each hour's start,
+                               against the calls' own days: calls, input, cache_read, output
+    index.agy_calls            a call: ts, model, input, cache_read, output, turn
+    index.rows                 which agy rows (sessions with an agy: id) there are
+    index.sessions             a row's tokens_in, tokens_cache_read, tokens_out, tokens_cache_write
+                               (0: agy logs no cache writes), calls (its session_model_usage
+                               responses), context_tokens, context_peak, context_model, usage_owner
+    index.session_model_usage  a row's (model) group summed over fast and long_prompt: responses,
+                               input, cache_read, output
+  -> comparison.tsv (check, conversation, key, field, expected, actual): key is the step_index of
+     a call, the model of a group, `hour model sub` of a bucket, the day of a day; field is a
+     column, or missing (here, not there) / extra (there, not here). comparison.md: compared and
+     differences per check, and the notes. Not compared: cost_usd and unpriced_models (pricing),
+     long_prompt (its threshold is pricing's). Expected differences: calls the ledger kept after
+     agy cleaned their log are extra; with a zone whose offset is not whole hours the day of the
+     hour across 04:00 can differ in ledger.days.
 
 Outputs (tab separated, a header line, blank = unknown; sorted by the first columns):
   calls.tsv          conversation step_index turn created_at ts_ms day model model_base input
                      cache_read output total_input owner sub
-  conversations.tsv  conversation listed parent parent_from nesting_depth subagent owner relation
-                     log calls input cache_read output total_input unknown_tokens models
+  conversations.tsv  conversation listed row parent parent_from nesting_depth subagent owner
+                     relation log calls input cache_read output total_input unknown_tokens models
                      model_bases last_step last_model last_total_input peak_total_input
                      comparable drops repeated changed unkeyed bad_lines
   models.tsv         conversation model model_base calls input cache_read output total_input
   owners.tsv         owner conversations calls input cache_read output total_input
                      unknown_tokens models model_bases
+  rows.tsv           conversation owner usage_owner calls input cache_read output total_input
+                     context_tokens context_peak context_model models
+  row_models.tsv     conversation model model_base calls input cache_read output total_input
+  hourly.tsv         owner hour start model sub calls input cache_read output total_input
   days.tsv           day calls input cache_read output total_input conversations owners models
   day_models.tsv     day model model_base calls input cache_read output total_input
   drops.tsv          conversation turn prev_step step prev_model model prev_cache_read
                      cache_read dropped reason
-  summary.json       the counts of all the above
-  conversations.tsv holds each conversation's own calls; an ASM session row that owns others
-  shows owners.tsv instead. models / model_bases are `name=calls` joined by `,` (most calls
-  first), with `(unknown)` for calls without a model.
+  summary.json       the counts of all the above (and of the comparison when there is one)
+  conversations.tsv lists every conversation found, with its own calls; row = 0 marks one ASM
+  gives no row, whose calls are in no other table. models.tsv and conversations.tsv hold a
+  conversation's own calls, owners.tsv each owner's (once per call), rows.tsv / row_models.tsv
+  what the ASM row shows (its own calls and those of the conversations it owns; context from its
+  own calls). model in rows, groups and buckets is the raw name, `` when unknown; models /
+  model_bases are `name=calls` joined by `,` (most calls first), with `(unknown)` for calls
+  without a model. hourly.tsv's hour is ts_ms // 3,600,000 (UTC) as in Codex's usage_hourly.
 
-Rules (usage-cache.md, independently restated):
-- A conversation is known when agy's state database (conversation_summaries) lists it, its
-  brain/<id>/.system_generated/logs/ has a log, or history.jsonl names it (conversationId, not a
-  slash_command). Its log is transcript_full.jsonl, else transcript.jsonl. Only lines ending in a
-  newline are read; a line that is not a JSON object is a bad line.
+Rules (usage-cache.md and sessions.md, independently restated):
+- A conversation is found when agy's state database (conversation_summaries) lists it, its
+  brain/<id>/.system_generated/logs/ has a log, history.jsonl names it (conversationId, not a
+  slash_command), or (with --ledger) ASM's agy ledger has seen it under this root. Its log is
+  transcript_full.jsonl, else transcript.jsonl. Only lines ending in a newline are read; a line
+  that is not a JSON object is a bad line.
+- It has an ASM row (sessions.md) when the state database lists it, history.jsonl names it, or the
+  ledger has seen it under this root; a log alone makes a row only when the state database is
+  missing or unreadable (summary.json's state says degraded). Only rows' calls count, and only
+  rows are known to the owner walk below (Codex: "once ASM knows that parent").
 - A call is a PLANNER_RESPONSE record. Its key is (conversation, step_index); a record without a
   whole-number step_index is unkeyed and left out. A step_index seen again is the same call and
   its last record counts (an upsert); `changed` counts repeats that differ in time, model or tokens.
 - input_tokens is the uncached input, cache_read_tokens the cache read, output_tokens the output;
-  total input = input + cache_read. A field that is missing or not a whole number from 0 to 2**63-1
-  is unknown: blank in calls.tsv, adds 0 to sums, and the call counts in unknown_tokens.
+  total input = input + cache_read. A field that is missing or not a whole number from 0 to 2**40
+  is unknown (past 2**40 it is not clamped: Codex's codex/usage.rs::count): blank in calls.tsv,
+  adds 0 to sums, and the call counts in unknown_tokens. ASM's columns are NOT NULL, so a
+  comparison expects 0 there; a call without a time is not compared on ts.
 - model is the record's non-empty string `model`, else unknown (a null model keeps its tokens);
   model_base strips one effort suffix (-low -medium -high -xhigh -max) with something before it.
 - created_at is RFC 3339 (offset required) in unix ms; the usage day is the local date when the
   local time is 04:00 or later, else the day before (--tz, default this Mac's zone; blank day when
-  the time is unknown).
+  the time is unknown). A call without a time is in no hourly bucket.
 - turn is the number of USER_INPUT records before the call in the log, blank before the first.
 - A conversation's parent is, in order: its parent_conversation_id column, conversation_parents,
-  raw_summary field 17.5. Its owner: walk up the parents while the next parent is a known
-  conversation not yet passed; where the walk stops is the owner (Codex's rule). relation: root
-  (no parent), child, orphan (parent not known: owns itself), on_loop (the parents lead back to it),
-  into_loop (they run into a loop it is not on). Every call counts to exactly one owner; sub = 1
-  when that owner is another conversation.
-- Cache read drops: in step_index order, adjacent calls of a conversation that is not a
-  subagent (no parent and nesting_depth 0) with both cache reads known are compared; a drop is
-  prev cache_read >= cache_read + 10,000. reason is model_switch when both models are known and
-  their base names differ, else unknown (agy logs no cache writes, TTL or server reason).
+  raw_summary field 17.5; for one the state database does not list, the parent the ledger's
+  owners table recorded. Its owner: walk up the parents while the next parent has a row and is not
+  yet passed; where the walk stops is the owner (Codex's rule, decision 25). relation: root (no
+  parent), child, orphan (parent has no row: owns itself), on_loop (the parents lead back to it),
+  into_loop (they run into a loop it is not on), no_row. Every call counts to exactly one owner;
+  sub = 1 when that owner is another conversation.
+- A row holds its own calls and those of every conversation it owns (a subagent's row: its own;
+  usage_owner its owner, blank when it is its own). context_tokens / context_peak are the last /
+  largest input + cache_read of its own calls in step_index order (an unknown part adds 0),
+  context_model the last one's model.
+- Cache read drops: in step_index order, adjacent calls of a row that is not a subagent (no parent
+  and nesting_depth 0) with both cache reads known are compared; a drop is prev cache_read >=
+  cache_read + 10,000. reason is model_switch when both models are known and their base names
+  differ, else unknown (agy logs no cache writes, TTL or server reason).
 """
 
 import argparse
@@ -89,7 +131,9 @@ from zoneinfo import ZoneInfo
 
 EFFORTS = ('-low', '-medium', '-high', '-xhigh', '-max')
 DROP_AT = 10_000
-MAX_COUNT = 2**63 - 1
+MAX_COUNT = 1 << 40  # codex/usage.rs::count: a token count past it is not one
+MAX_STEP = 2**63 - 1
+HOUR_MS = 3_600_000
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 DAY_STARTS = time(4)
 LOG_NAMES = ('transcript_full.jsonl', 'transcript.jsonl')
@@ -98,14 +142,14 @@ UNKNOWN = '(unknown)'
 
 
 class Missing(Exception):
-    """A compared database lacks a table or a key column."""
+    """A database lacks a table or a key column, or is not there."""
 
 
-def count(value):
-    """A whole number from 0 up to MAX_COUNT, else unknown (bools are not numbers here)."""
+def count(value, limit=MAX_COUNT):
+    """A whole number from 0 up to limit, else unknown (bools are not numbers here)."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if 0 <= value <= MAX_COUNT else None
+    return value if 0 <= value <= limit else None
 
 
 def name(value):
@@ -148,6 +192,10 @@ def day_start_ms(day: date, tz):
     return (datetime.combine(day, DAY_STARTS, tzinfo=tz) - EPOCH) // timedelta(milliseconds=1)
 
 
+def hour_start(hour):
+    return (EPOCH + timedelta(milliseconds=hour * HOUR_MS)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 def reject_constant(token):
     raise ValueError(f'{token} is not JSON')
 
@@ -180,6 +228,17 @@ class Call:
 
     def facts(self):
         return (self.ms, self.model, self.input, self.cache_read, self.output)
+
+    def stored(self):
+        """What ASM's NOT NULL columns should hold for it: an unknown count is 0."""
+        return {
+            'ts': self.ms,
+            'model': self.model,
+            'input': self.input or 0,
+            'cache_read': self.cache_read or 0,
+            'output': self.output or 0,
+            'turn': self.turn,
+        }
 
 
 @dataclass
@@ -214,7 +273,7 @@ def read_log(path: Path, conversation: str) -> Log:
         if rec.get('type') == 'USER_INPUT':
             turn += 1
         elif rec.get('type') == 'PLANNER_RESPONSE':
-            step = count(rec.get('step_index'))
+            step = count(rec.get('step_index'), MAX_STEP)
             if step is None:
                 log.unkeyed += 1
                 continue
@@ -290,12 +349,22 @@ def raw_summary_parent(blob):
 
 @dataclass
 class Facts:
-    """What agy's state database says about a conversation."""
+    """What agy's state database (or, for one it does not list, ASM's ledger) says of a conversation."""
 
     listed: bool = False
     parent: str | None = None
     parent_from: str = ''
     nesting_depth: int = 0
+
+
+@dataclass
+class Seen:
+    """What ASM's agy ledger remembers: the conversations it has seen under this root, the parents
+    its owners table recorded, and the other roots it has conversations of."""
+
+    ids: set = field(default_factory=set)
+    parents: dict = field(default_factory=dict)
+    other_roots: list = field(default_factory=list)
 
 
 def open_read_only(path: Path):
@@ -310,14 +379,15 @@ def columns(db, table):
 
 
 def read_state(root: Path) -> dict:
+    """Facts of the conversations agy's state database lists; raises Missing or sqlite3's error."""
     path = root / 'conversation_summaries.db'
     if not path.is_file():
-        return {}
+        raise Missing(f'{path.name} does not exist')
     db = open_read_only(path)
     try:
         have = columns(db, 'conversation_summaries')
         if 'conversation_id' not in have:
-            return {}
+            raise Missing(f'{path.name} has no conversation_summaries.conversation_id')
         picked = ', '.join(
             c if c in have else 'NULL' for c in ('parent_conversation_id', 'nesting_depth', 'raw_summary')
         )
@@ -331,7 +401,7 @@ def read_state(root: Path) -> dict:
     for cid, column, depth, raw in rows:
         if not name(cid):
             continue
-        f = Facts(listed=True, nesting_depth=count(depth) or 0)
+        f = Facts(listed=True, nesting_depth=count(depth, MAX_STEP) or 0)
         for source, parent in (
             ('column', name(column)),
             ('parents_table', name(table.get(cid))),
@@ -410,6 +480,7 @@ class Conversation:
     id: str
     facts: Facts
     log: Log | None
+    row: bool = True
     owner: str = ''
     relation: str = 'root'
 
@@ -467,6 +538,15 @@ class Conversation:
         return out
 
 
+class Root(dict):
+    """An agy root's conversations by id; state is how its state database read."""
+
+    state = 'read'
+
+    def rows(self):
+        return {cid: c for cid, c in self.items() if c.row}
+
+
 def walk(cid: str, parents: dict, known: set):
     """(owner, relation): up the parents while the next one is known and not yet passed."""
     own = parents.get(cid)
@@ -483,18 +563,71 @@ def walk(cid: str, parents: dict, known: set):
     return current, 'child'
 
 
-def read_root(root: Path) -> dict:
-    facts = read_state(root)
+def read_root(root: Path, seen: Seen | None = None) -> Root:
+    seen = seen or Seen()
+    convs = Root()
+    try:
+        facts = read_state(root)
+    except (Missing, sqlite3.DatabaseError) as e:  # sessions.md: then the logs make the rows
+        facts, convs.state = {}, f'degraded: {e}'
     logs = find_logs(root)
-    known = set(facts) | set(logs) | history_ids(root)
-    convs = {
-        cid: Conversation(cid, facts.get(cid, Facts()), read_log(logs[cid], cid) if cid in logs else None)
-        for cid in sorted(known)
-    }
+    history = history_ids(root)
+    rows = set(facts) | history | seen.ids | (set(logs) if convs.state != 'read' else set())
+    for cid in sorted(set(facts) | set(logs) | history | seen.ids):
+        f = facts.get(cid, Facts())
+        if not f.listed and (parent := name(seen.parents.get(cid))):
+            f = Facts(parent=parent, parent_from='ledger')
+        convs[cid] = Conversation(cid, f, read_log(logs[cid], cid) if cid in logs else None, row=cid in rows)
     parents = {cid: c.parent for cid, c in convs.items() if c.parent}
     for cid, c in convs.items():
-        c.owner, c.relation = walk(cid, parents, known)
+        c.owner, c.relation = walk(cid, parents, rows) if c.row else ('', 'no_row')
     return convs
+
+
+def held_calls(convs: Root) -> dict:
+    """The calls each row's token columns sum: its own and those of every conversation it owns."""
+    held = {cid: list(c.items) for cid, c in convs.rows().items()}
+    for cid, c in convs.rows().items():
+        if c.owner != cid:
+            held[c.owner] += c.items
+    return held
+
+
+def context(calls):
+    """(context_tokens, context_peak, context_model): the last and largest input + cache_read of
+    the calls in step order, an unknown part adding 0, and the last one's model."""
+    if not calls:
+        return None, None, None
+    sizes = [(c.input or 0) + (c.cache_read or 0) for c in calls]
+    return sizes[-1], max(sizes), calls[-1].model
+
+
+def expected_row(convs: Root, cid: str, held: list) -> dict:
+    """What ASM's agy row should show: totals of the calls it holds, context of its own calls."""
+    conv = convs[cid]
+    t = tally(held)
+    tokens, peak, model = context(conv.items)
+    return {
+        'tokens_in': t['input'],
+        'tokens_cache_read': t['cache_read'],
+        'tokens_out': t['output'],
+        'tokens_cache_write': 0,
+        'calls': t['calls'],
+        'context_tokens': tokens,
+        'context_peak': peak,
+        'context_model': model,
+        'usage_owner': conv.owner if conv.owner != cid else None,
+    }
+
+
+def hourly(convs: Root) -> dict:
+    """(owner, UTC hour, model or '', sub) -> the calls in that bucket (calls with a time only)."""
+    buckets = defaultdict(list)
+    for cid, conv in convs.rows().items():
+        for c in conv.items:
+            if c.ms is not None:
+                buckets[(conv.owner, c.ms // HOUR_MS, c.model or '', int(conv.owner != cid))].append(c)
+    return buckets
 
 
 def blank(value):
@@ -517,9 +650,17 @@ def write_tsv(path: Path, header, rows):
 SUMS = ('calls', 'input', 'cache_read', 'output', 'total_input')
 
 
-def write_tables(convs: dict, tz, out: Path):
-    calls = [c for conv in convs.values() for c in conv.ordered()]
-    owner_of = {cid: conv.owner for cid, conv in convs.items()}
+def by_model(calls) -> dict:
+    groups = defaultdict(list)
+    for c in calls:
+        groups[c.model or ''].append(c)
+    return groups
+
+
+def write_tables(convs: Root, tz, out: Path):
+    rows = convs.rows()
+    calls = [c for conv in rows.values() for c in conv.ordered()]
+    owner_of = {cid: conv.owner for cid, conv in rows.items()}
     day_of = {(c.conversation, c.step): usage_day(c.ms, tz) for c in calls}
     day = lambda c: d.isoformat() if (d := day_of[(c.conversation, c.step)]) else ''  # noqa: E731
     write_tsv(
@@ -533,14 +674,14 @@ def write_tables(convs: dict, tz, out: Path):
             for c in calls
         ),
     )
-    rows = []
+    lines = []
     for cid, conv in convs.items():
         items, log = conv.ordered(), conv.log
         last = items[-1] if items else None
         peak = max((c.total_input for c in items if c.total_input is not None), default=None)
-        rows.append(
-            [cid, conv.facts.listed, conv.parent, conv.parent_from, conv.facts.nesting_depth, conv.subagent]
-            + [conv.owner, conv.relation, log.kind if log else '']
+        lines.append(
+            [cid, conv.facts.listed, conv.row, conv.parent, conv.parent_from, conv.facts.nesting_depth]
+            + [conv.subagent, conv.owner, conv.relation, log.kind if log else '']
             + [conv.tally[k] for k in (*SUMS, 'unknown_tokens')]
             + [spread(model_counts(items)), spread(model_counts(items, base=True))]
             + [last and last.step, last and last.model, last and last.total_input, peak]
@@ -549,21 +690,19 @@ def write_tables(convs: dict, tz, out: Path):
         )
     write_tsv(
         out / 'conversations.tsv',
-        ('conversation', 'listed', 'parent', 'parent_from', 'nesting_depth', 'subagent', 'owner', 'relation', 'log')
-        + (*SUMS, 'unknown_tokens', 'models', 'model_bases')
+        ('conversation', 'listed', 'row', 'parent', 'parent_from', 'nesting_depth', 'subagent', 'owner', 'relation')
+        + ('log', *SUMS, 'unknown_tokens', 'models', 'model_bases')
         + ('last_step', 'last_model', 'last_total_input', 'peak_total_input', 'comparable', 'drops')
         + ('repeated', 'changed', 'unkeyed', 'bad_lines'),
-        rows,
+        lines,
     )
-    by_model = defaultdict(list)
-    for c in calls:
-        by_model[(c.conversation, c.model or '')].append(c)
     write_tsv(
         out / 'models.tsv',
         ('conversation', 'model', 'model_base', *SUMS),
         (
             [cid, model, base_model(model or None), *(tally(group)[k] for k in SUMS)]
-            for (cid, model), group in sorted(by_model.items())
+            for cid, conv in sorted(rows.items())
+            for model, group in sorted(by_model(conv.items).items())
         ),
     )
     by_owner = defaultdict(list)
@@ -577,6 +716,35 @@ def write_tables(convs: dict, tz, out: Path):
             [owner, members[owner], *(tally(by_owner[owner])[k] for k in (*SUMS, 'unknown_tokens'))]
             + [spread(model_counts(by_owner[owner])), spread(model_counts(by_owner[owner], base=True))]
             for owner in sorted(members)
+        ),
+    )
+    held = held_calls(convs)
+    write_tsv(
+        out / 'rows.tsv',
+        ('conversation', 'owner', 'usage_owner', *SUMS, 'context_tokens', 'context_peak', 'context_model', 'models'),
+        [
+            [cid, conv.owner, r['usage_owner'], r['calls'], r['tokens_in'], r['tokens_cache_read'], r['tokens_out']]
+            + [r['tokens_in'] + r['tokens_cache_read'], r['context_tokens'], r['context_peak'], r['context_model']]
+            + [spread(model_counts(held[cid]))]
+            for cid, conv, r in ((cid, conv, expected_row(convs, cid, held[cid])) for cid, conv in sorted(rows.items()))
+        ],
+    )
+    write_tsv(
+        out / 'row_models.tsv',
+        ('conversation', 'model', 'model_base', *SUMS),
+        (
+            [cid, model, base_model(model or None), *(tally(group)[k] for k in SUMS)]
+            for cid in sorted(held)
+            for model, group in sorted(by_model(held[cid]).items())
+        ),
+    )
+    buckets = hourly(convs)
+    write_tsv(
+        out / 'hourly.tsv',
+        ('owner', 'hour', 'start', 'model', 'sub', *SUMS),
+        (
+            [owner, hour, hour_start(hour), model, sub, *(tally(group)[k] for k in SUMS)]
+            for (owner, hour, model, sub), group in sorted(buckets.items())
         ),
     )
     by_day = defaultdict(list)
@@ -603,7 +771,7 @@ def write_tables(convs: dict, tz, out: Path):
             for (d, model), group in sorted(by_day_model.items())
         ),
     )
-    drops = [d for conv in convs.values() for d in conv.drops()]
+    drops = [d for conv in rows.values() for d in conv.drops()]
     write_tsv(
         out / 'drops.tsv',
         ('conversation', 'turn', 'prev_step', 'step', 'prev_model', 'model')
@@ -614,15 +782,21 @@ def write_tables(convs: dict, tz, out: Path):
             for d in drops
         ),
     )
-    logs = [conv.log for conv in convs.values() if conv.log]
+    logs = [conv.log for conv in rows.values() if conv.log]
     relations = Counter(conv.relation for conv in convs.values())
+    rowless = [conv for conv in convs.values() if not conv.row and conv.calls]
     return {
+        'state': convs.state,
         'conversations': len(convs),
+        'rows': len(rows),
         'listed': sum(conv.facts.listed for conv in convs.values()),
-        'with_log': len(logs),
+        'with_log': sum(1 for conv in convs.values() if conv.log),
         'with_calls': sum(1 for conv in convs.values() if conv.calls),
-        'unlisted_with_calls': sum(1 for conv in convs.values() if conv.calls and not conv.facts.listed),
+        'unlisted_with_calls': sum(1 for conv in rows.values() if conv.calls and not conv.facts.listed),
+        'rowless_with_calls': len(rowless),
+        'rowless_calls': sum(conv.calls for conv in rowless),
         'calls': len(calls),
+        'untimed_calls': sum(c.ms is None for c in calls),
         'tokens': {k: v for k, v in tally(calls).items() if k not in ('calls', 'unknown_tokens')},
         'unknown_tokens': sum(c.unknown for c in calls),
         **{k: sum(getattr(log, k) for log in logs) for k in ('repeated', 'changed', 'unkeyed', 'bad_lines')},
@@ -631,6 +805,7 @@ def write_tables(convs: dict, tz, out: Path):
             m or UNKNOWN: n for m, n in sorted(model_counts(calls, base=True).items(), key=lambda kv: kv[0] or '')
         },
         'days': len(by_day),
+        'hourly_buckets': len(buckets),
         'owners': {
             'owners': len(members),
             'roots': relations['root'],
@@ -638,10 +813,10 @@ def write_tables(convs: dict, tz, out: Path):
             'orphans': relations['orphan'],
             'on_loops': relations['on_loop'],
             'into_loops': relations['into_loop'],
-            'subagents': sum(conv.subagent for conv in convs.values()),
+            'subagents': sum(conv.subagent for conv in rows.values()),
         },
         'drops': {
-            'comparable': sum(conv.comparable() for conv in convs.values()),
+            'comparable': sum(conv.comparable() for conv in rows.values()),
             'drops': len(drops),
             'model_switch': sum(d.reason == 'model_switch' for d in drops),
             'unknown': sum(d.reason == 'unknown' for d in drops),
@@ -649,39 +824,93 @@ def write_tables(convs: dict, tz, out: Path):
     }
 
 
-def compare_calls(source: str, convs: dict, rows: dict, fields) -> list:
-    """Each difference between the calls here and rows {(conversation, step): {field: value}}."""
-    mine = {(c.conversation, c.step): c for conv in convs.values() for c in conv.ordered()}
-    diffs = []
-    for key in sorted(mine.keys() | rows.keys()):
-        if key not in rows:
-            diffs.append((source, *key, 'missing', 'listed here', 'absent'))
-            continue
-        if key not in mine:
-            diffs.append((source, *key, 'extra', 'absent', 'present'))
-            continue
-        c, row = mine[key], rows[key]
-        want = {'ts': c.ms, 'model': c.model, 'input': c.input, 'cache_read': c.cache_read}
-        want |= {'output': c.output, 'turn': c.turn}
-        for f in fields:
-            got = row[f] or None if f == 'model' else row[f]
-            if got != want[f]:
-                diffs.append((source, *key, f, want[f], got))
-    return diffs
+@dataclass
+class Check:
+    """One comparison: how many keys it looked at and each (conversation, key, field, expected,
+    actual) that differs; note says why it could not run, or what it skipped."""
+
+    name: str
+    compared: int = 0
+    diffs: list = field(default_factory=list)
+    note: str = ''
 
 
-def compare_owners(source: str, convs: dict, owners: dict) -> list:
+def compare_keyed(check: Check, mine: dict, theirs: dict, fields) -> Check:
+    """mine / theirs: (conversation, key) -> {field: value}; a field either side lacks is not compared."""
+    keys = mine.keys() | theirs.keys()
+    check.compared = len(keys)
+    for k in sorted(keys, key=lambda k: tuple('' if v is None else v for v in k)):
+        if k not in theirs:
+            check.diffs.append((*k, 'missing', 'listed here', 'absent'))
+        elif k not in mine:
+            check.diffs.append((*k, 'extra', 'absent', 'present'))
+        else:
+            for f in fields:
+                if f in mine[k] and f in theirs[k] and mine[k][f] != theirs[k][f]:
+                    check.diffs.append((*k, f, mine[k][f], theirs[k][f]))
+    return check
+
+
+def compare_calls(check: Check, convs: Root, rows: dict, fields) -> Check:
+    """rows: (conversation, step) -> {field: value} as the other side keeps the calls; a call
+    without a time leaves ts out (ASM has to store some time)."""
+    mine = {}
+    for conv in convs.rows().values():
+        for c in conv.ordered():
+            want = c.stored()
+            mine[(c.conversation, c.step)] = {f: want[f] for f in fields if not (f == 'ts' and want['ts'] is None)}
+    theirs = {k: {f: (v or None) if f == 'model' else v for f, v in row.items()} for k, row in rows.items()}
+    return compare_keyed(check, mine, theirs, fields)
+
+
+def compare_owners(check: Check, convs: Root, owners: dict) -> Check:
     """owners: conversation -> owner as the other side keeps it; one it leaves out owns itself."""
-    diffs = []
-    for cid, conv in convs.items():
+    rows = convs.rows()
+    for cid, conv in rows.items():
         if cid not in owners and not conv.calls:
             continue
+        check.compared += 1
         theirs = owners.get(cid) or cid
         if theirs != conv.owner:
-            diffs.append((source, cid, None, 'owner', conv.owner, theirs))
-    for cid in sorted(set(owners) - set(convs)):
-        diffs.append((source, cid, None, 'extra', 'absent', owners[cid]))
-    return diffs
+            check.diffs.append((cid, None, 'owner', conv.owner, theirs))
+    for cid in sorted(set(owners) - set(rows)):
+        check.diffs.append((cid, None, 'extra', 'absent', owners[cid]))
+    return check
+
+
+def bucket_key(hour, model, sub):
+    return f'{hour} {model or UNKNOWN} {sub}'
+
+
+def sums(group) -> dict:
+    t = tally(group)
+    return {'responses': t['calls'], 'input': t['input'], 'cache_read': t['cache_read'], 'output': t['output']}
+
+
+def compare_hourly(convs: Root, rows: list, tz) -> list:
+    """rows: (owner, hour, model, sub, responses, input, cache_read, output) of usage_hourly."""
+    fields = ('responses', 'input', 'cache_read', 'output')
+    mine = {(o, bucket_key(h, m, s)): sums(g) for (o, h, m, s), g in hourly(convs).items()}
+    theirs = {}
+    for owner, hour, model, sub, *values in rows:
+        theirs[(owner, bucket_key(hour, model, sub))] = dict(zip(fields, values))
+    hours = compare_keyed(Check('ledger.usage_hourly'), mine, theirs, fields)
+    want = defaultdict(lambda: dict.fromkeys(('calls', 'input', 'cache_read', 'output'), 0))
+    for conv in convs.rows().values():
+        for c in conv.items:
+            if (d := usage_day(c.ms, tz)) is not None:
+                w = want[(None, d.isoformat())]
+                w['calls'] += 1
+                for f in ('input', 'cache_read', 'output'):
+                    w[f] += getattr(c, f) or 0
+    got = defaultdict(lambda: dict.fromkeys(('calls', 'input', 'cache_read', 'output'), 0))
+    for _owner, hour, _model, _sub, responses, *values in rows:
+        g = got[(None, usage_day(hour * HOUR_MS, tz).isoformat())]
+        g['calls'] += responses
+        for f, v in zip(('input', 'cache_read', 'output'), values):
+            g[f] += v
+    days = compare_keyed(Check('ledger.days'), dict(want), dict(got), ('calls', 'input', 'cache_read', 'output'))
+    return [hours, days]
 
 
 def connect_read_only(path: Path):
@@ -690,14 +919,38 @@ def connect_read_only(path: Path):
     return sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
 
 
-def compare_ledger(convs: dict, path: Path, root: Path | None = None) -> list:
+def read_seen(path: Path, root: Path) -> Seen:
+    """The conversations ASM's agy ledger has seen under root and the parents it recorded."""
+    db = connect_read_only(path)
+    try:
+        if not {'source_root', 'id'} <= columns(db, 'conversations'):
+            raise Missing(f'{path.name}: conversations lacks source_root or id')
+        here = os.path.realpath(root)
+        seen = Seen()
+        for source_root, cid in db.execute('SELECT source_root, id FROM conversations'):
+            if source_root == here:
+                seen.ids.add(cid)
+            elif source_root not in seen.other_roots:
+                seen.other_roots.append(source_root)
+        if {'conversation_id', 'parent_id'} <= columns(db, 'owners'):
+            seen.parents = dict(db.execute('SELECT conversation_id, parent_id FROM owners'))
+    finally:
+        db.close()
+    seen.other_roots.sort()
+    return seen
+
+
+HOURLY_COLUMNS = ('owner_id', 'hour', 'model', 'sub', 'responses', 'input', 'cache_read', 'output')
+
+
+def compare_ledger(convs: Root, path: Path, root: Path | None = None, tz=timezone.utc) -> list:
     db = connect_read_only(path)
     try:
         have = columns(db, 'responses')
         need = {'conversation_id', 'step_index', 'input', 'cache_read', 'output'}
         if not need <= have:
             raise Missing(f'{path.name}: responses lacks {sorted(need - have)}')
-        fields = ['input', 'cache_read', 'output', *(f for f in ('ts', 'model') if f in have)]
+        fields = ['input', 'cache_read', 'output', *(f for f in ('ts', 'model', 'turn') if f in have)]
         where, args = '', ()
         if 'source_root' in have:
             roots = [r[0] for r in db.execute('SELECT DISTINCT source_root FROM responses')]
@@ -707,17 +960,73 @@ def compare_ledger(convs: dict, path: Path, root: Path | None = None) -> list:
                     raise Missing(f'{path.name}: responses has several source roots {roots}, none is {wanted}')
                 where, args = ' WHERE source_root = ?', (wanted,)
         query = f'SELECT conversation_id, step_index, {", ".join(fields)} FROM responses{where}'
-        rows = {(r[0], r[1]): dict(zip(fields, r[2:])) for r in db.execute(query, args)}
+        responses = {(r[0], r[1]): dict(zip(fields, r[2:])) for r in db.execute(query, args)}
         owners = None
         if {'conversation_id', 'owner_id'} <= columns(db, 'owners'):
             owners = dict(db.execute('SELECT conversation_id, owner_id FROM owners'))
+        buckets = None
+        if set(HOURLY_COLUMNS) <= columns(db, 'usage_hourly'):
+            buckets = db.execute(f'SELECT {", ".join(HOURLY_COLUMNS)} FROM usage_hourly').fetchall()
     finally:
         db.close()
-    diffs = compare_calls('ledger', convs, rows, fields)
-    return diffs + (compare_owners('ledger', convs, owners) if owners is not None else [])
+    checks = [compare_calls(Check('ledger.responses'), convs, responses, fields)]
+    if owners is None:
+        checks.append(Check('ledger.owners', note='no owners table with conversation_id, owner_id'))
+    else:
+        checks.append(compare_owners(Check('ledger.owners'), convs, owners))
+    if buckets is None:
+        note = f'no usage_hourly table with {", ".join(HOURLY_COLUMNS)}'
+        checks += [Check('ledger.usage_hourly', note=note), Check('ledger.days', note=note)]
+    else:
+        checks += compare_hourly(convs, buckets, tz)
+    return checks
 
 
-def compare_index(convs: dict, path: Path) -> list:
+SESSION_COLUMNS = (
+    'tokens_in',
+    'tokens_cache_read',
+    'tokens_out',
+    'tokens_cache_write',
+    'context_tokens',
+    'context_peak',
+    'context_model',
+    'usage_owner',
+)
+
+
+def compare_sessions(convs: Root, sessions: dict, groups: dict | None, present) -> list:
+    """sessions: native id -> {column: value}; groups: (native id, model key) -> sums, or None."""
+    rows = convs.rows()
+    shown = sorted(set(rows) & set(sessions))
+    listed = compare_keyed(
+        Check('index.rows'), {(cid, None): {} for cid in rows}, {(cid, None): {} for cid in sessions}, ()
+    )
+    held = held_calls(convs)
+    lacking = [c for c in SESSION_COLUMNS if c not in present] + ([] if groups is not None else ['calls'])
+    totals = Check('index.sessions', note=f'not compared: {", ".join(lacking)}' if lacking else '')
+    mine, theirs = {}, {}
+    for cid in shown:
+        want, got = expected_row(convs, cid, held[cid]), dict(sessions[cid])
+        if groups is not None:
+            got['calls'] = sum(v['responses'] for (g, _), v in groups.items() if g == cid)
+        if got.get('usage_owner') is None and not convs[cid].calls:
+            want.pop('usage_owner')  # a row without calls of its own may leave it out
+        mine[(cid, None)] = want
+        theirs[(cid, None)] = {f: v for f, v in got.items() if f in want}
+    compare_keyed(totals, mine, theirs, (*SESSION_COLUMNS[:4], 'calls', *SESSION_COLUMNS[4:]))
+    checks = [listed, totals]
+    if groups is None:
+        checks.append(Check('index.session_model_usage', note='no session_model_usage table'))
+        return checks
+    mine = {(cid, model or UNKNOWN): sums(group) for cid in shown for model, group in by_model(held[cid]).items()}
+    theirs = {k: v for k, v in groups.items() if k[0] in shown}
+    checks.append(
+        compare_keyed(Check('index.session_model_usage'), mine, theirs, ('responses', 'input', 'cache_read', 'output'))
+    )
+    return checks
+
+
+def compare_index(convs: Root, path: Path) -> list:
     db = connect_read_only(path)
     try:
         have = columns(db, 'agy_calls')
@@ -726,21 +1035,34 @@ def compare_index(convs: dict, path: Path) -> list:
             raise Missing(f'{path.name}: agy_calls lacks {sorted(need - have)}')
         fields = ['input', 'cache_read', 'output', *(f for f in ('ts', 'model', 'turn') if f in have)]
         query = f'SELECT session_id, step_index, {", ".join(fields)} FROM agy_calls'
-        rows = {
+        calls = {
             (r[0].removeprefix('agy:'), r[1]): dict(zip(fields, r[2:]))
             for r in db.execute(query)
             if isinstance(r[0], str) and r[0].startswith('agy:')
         }
-        owners = None
-        if {'id', 'usage_owner'} <= columns(db, 'sessions'):
-            owners = {
-                sid.removeprefix('agy:'): owner.removeprefix('agy:') if owner else None
-                for sid, owner in db.execute("SELECT id, usage_owner FROM sessions WHERE id LIKE 'agy:%'")
-            }
+        if 'id' not in columns(db, 'sessions'):
+            raise Missing(f'{path.name}: sessions lacks id')
+        present = [c for c in SESSION_COLUMNS if c in columns(db, 'sessions')]
+        sessions = {}
+        for sid, *values in db.execute(f"SELECT {', '.join(['id', *present])} FROM sessions WHERE id LIKE 'agy:%'"):
+            row = dict(zip(present, values))
+            if 'usage_owner' in row:
+                row['usage_owner'] = row['usage_owner'].removeprefix('agy:') if row['usage_owner'] else None
+            sessions[sid.removeprefix('agy:')] = row
+        groups = None
+        if {'session_id', 'model', 'responses', 'input', 'cache_read', 'output'} <= columns(db, 'session_model_usage'):
+            groups = {}
+            for sid, model, *values in db.execute(
+                'SELECT session_id, model, sum(responses), sum(input), sum(cache_read), sum(output) '
+                "FROM session_model_usage WHERE session_id LIKE 'agy:%' GROUP BY session_id, model"
+            ):
+                groups[(sid.removeprefix('agy:'), model or UNKNOWN)] = dict(
+                    zip(('responses', 'input', 'cache_read', 'output'), values)
+                )
     finally:
         db.close()
-    diffs = compare_calls('index', convs, rows, fields)
-    return diffs + (compare_owners('index', convs, owners) if owners is not None else [])
+    checks = [compare_calls(Check('index.agy_calls'), convs, calls, fields)]
+    return checks + compare_sessions(convs, sessions, groups, present)
 
 
 def local_zone():
@@ -752,44 +1074,66 @@ def local_zone():
     return datetime.now().astimezone().tzinfo
 
 
+def write_comparison(out: Path, checks: list, notes: list, heading: list):
+    write_tsv(
+        out / 'comparison.tsv',
+        ('check', 'conversation', 'key', 'field', 'expected', 'actual'),
+        ([c.name, *d] for c in checks for d in c.diffs),
+    )
+    lines = ['# agy usage: reference vs ASM', '', *heading]
+    lines += [f'- differences: {sum(len(c.diffs) for c in checks)}', '']
+    lines += ['| check | compared | differences | note |', '|---|---|---|---|']
+    lines += [f'| {c.name} | {c.compared} | {len(c.diffs)} | {c.note} |' for c in checks]
+    lines += ['', *(f'- {note}' for note in notes)] if notes else []
+    (out / 'comparison.md').write_text('\n'.join(lines) + '\n')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--agy-dir', type=Path, required=True, help='the agy root (a frozen copy)')
     ap.add_argument('--out', type=Path, required=True, help='where the tables go (under tmp/)')
     ap.add_argument('--tz', help="IANA zone of the 4:00 usage day (default: this Mac's)")
     ap.add_argument('--ledger', type=Path, help="ASM's usage-ledger-agy.sqlite to compare with")
-    ap.add_argument('--index', type=Path, help="ASM's index to compare agy_calls and usage_owner with")
+    ap.add_argument('--index', type=Path, help="ASM's index to compare agy_calls and the agy rows with")
     args = ap.parse_args(argv)
     if not args.agy_dir.is_dir():
         ap.error(f'{args.agy_dir} is not a directory')
     tz = ZoneInfo(args.tz) if args.tz else local_zone()
-    convs = read_root(args.agy_dir)
+    notes, seen = [], Seen()
+    if args.ledger:
+        try:
+            seen = read_seen(args.ledger, args.agy_dir)
+        except Missing as e:
+            notes.append(f'ledger: seen conversations not read: {e}')
+        if not seen.ids and seen.other_roots:
+            notes.append(f'ledger: no conversations of {os.path.realpath(args.agy_dir)}; it has {seen.other_roots}')
+    convs = read_root(args.agy_dir, seen)
     args.out.mkdir(parents=True, exist_ok=True)
-    summary = {'agy_dir': str(args.agy_dir), 'tz': str(tz), **write_tables(convs, tz, args.out)}
+    summary = {'agy_dir': str(args.agy_dir), 'tz': str(tz), 'seen': len(seen.ids), **write_tables(convs, tz, args.out)}
     differs = False
     if args.ledger or args.index:
-        diffs, notes = [], []
+        checks = []
         for label, path, run in (
-            ('ledger', args.ledger, lambda p: compare_ledger(convs, p, args.agy_dir)),
+            ('ledger', args.ledger, lambda p: compare_ledger(convs, p, args.agy_dir, tz)),
             ('index', args.index, lambda p: compare_index(convs, p)),
         ):
             if path is None:
                 continue
             try:
-                diffs += run(path)
+                checks += run(path)
             except Missing as e:
                 notes.append(f'{label}: not compared: {e}')
-        write_tsv(
-            args.out / 'comparison.tsv', ('source', 'conversation', 'step_index', 'field', 'expected', 'actual'), diffs
-        )
-        by_field = Counter(f'{d[0]}.{d[3]}' for d in diffs)
-        summary['comparison'] = {'differences': len(diffs), 'by_field': dict(sorted(by_field.items())), 'notes': notes}
-        lines = ['# agy usage: reference vs ASM', '', f'- calls listed here: {summary["calls"]}']
-        lines += [f'- {label}: {path}' for label, path in (('ledger', args.ledger), ('index', args.index)) if path]
-        lines += [f'- differences: {len(diffs)}', *(f'  - {k}: {n}' for k, n in sorted(by_field.items()))]
-        lines += [f'- {note}' for note in notes]
-        (args.out / 'comparison.md').write_text('\n'.join(lines) + '\n')
-        differs = bool(diffs or notes)
+        notes += [f'{c.name}: {c.note}' for c in checks if c.note]
+        heading = [f'- agy root: {args.agy_dir} (tz {tz}, state {convs.state})']
+        heading += [f'- rows here: {summary["rows"]}, calls: {summary["calls"]}, seen in the ledger: {len(seen.ids)}']
+        heading += [f'- {label}: {path}' for label, path in (('ledger', args.ledger), ('index', args.index)) if path]
+        write_comparison(args.out, checks, notes, heading)
+        summary['comparison'] = {
+            'differences': sum(len(c.diffs) for c in checks),
+            'checks': {c.name: {'compared': c.compared, 'differences': len(c.diffs)} for c in checks},
+            'notes': notes,
+        }
+        differs = bool(summary['comparison']['differences'] or notes)
     (args.out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
     print(json.dumps(summary))
     return 1 if differs else 0
