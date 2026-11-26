@@ -143,7 +143,8 @@ Rules (usage-cache.md and sessions.md, independently restated):
   A row's estimate is of the calls it holds; a group's or day's of its calls; an amount is blank
   when none of the calls has one.
 - Ctx (usage-cache.md §2): context_tokens over the window of context_model's base (WINDOWS: Neon
-  512,000 by decision 24, the public windows of the others; a model with a window may have no
+  512,000 and 3.8 Flash 256,000 as agy records them in conversations/*.db gen_metadata field
+  1.9.10.4, decisions 24 and 29; the public windows of the others; a model with a window may have no
   price and the other way round); blank when the window is unknown.
 """
 
@@ -190,7 +191,7 @@ WINDOWS = {
     'gemini-4-hydrogen': 1_048_576,  # G2
     'gemini-4-carbon': 1_048_576,  # G2
     'gemini-4-argon': 1_048_576,  # G2
-    'gemini-3.8-flash': 1_048_576,  # G2's input limit (agy records 256,000 for it: r2 summary)
+    'gemini-3.8-flash': 256_000,  # decision 29: agy's gen_metadata field 1.9.10.4 (all 29 records), not G2's 1,048,576
     'claude-opus-5-5': 1_000_000,  # C1 / C2: 1M
     'claude-sonnet-5-5': 1_000_000,  # C1 / C2: 1M
     'gpt-oss-120b': 131_072,  # O1, V3

@@ -1071,14 +1071,14 @@ class Prices(Base):
 class Contexts(Base):
     """r2: Ctx is the last own call's input + cache read over its model's window (usage-cache.md §2)."""
 
-    def test_windows_are_neon_s_512k_and_the_public_ones_and_unknown_otherwise(self):
+    def test_windows_are_agy_s_own_for_neon_and_flash_the_public_ones_else_and_unknown_otherwise(self):
         windows = {
             NEON: 512_000,  # decision 24
             'gemini-4-neon': 512_000,
             'gemini-4-hydrogen-low': 1_048_576,
             'gemini-4-carbon-medium': 1_048_576,
             'gemini-4-argon-high': 1_048_576,
-            'gemini-3.8-flash-low': 1_048_576,
+            'gemini-3.8-flash-low': 256_000,  # r3, decision 29: agy's gen_metadata, not the API's 1,048,576
             'claude-opus-5-5-high': 1_000_000,
             'claude-sonnet-5-5-low': 1_000_000,
             'gpt-oss-120b-medium': 131_072,  # a window without a price
@@ -1095,7 +1095,7 @@ class Contexts(Base):
         write_state(self.root, [(P, '', 0, None), (C, P, 1, None), (G, '', 0, None), (X, '', 0, None)])
         write_log(self.root, P, [call(1, 6_000, 300_000, 10), call(2, 2_000, 254_000, 10)])
         write_log(self.root, C, [call(1, 65_536, 0, 1, model='gpt-oss-120b-medium')])
-        write_log(self.root, G, [call(1, 500_000, 0, 1), call(2, 2_144, 260_000, 1, model='gemini-3.8-flash-low')])
+        write_log(self.root, G, [call(1, 500_000, 0, 1), call(2, 4_000, 60_000, 1, model='gemini-3.8-flash-low')])
         write_log(self.root, X, [call(1, 7, 0, 1, model=None)])
         out = self.dir / 'out'
         main(['--agy-dir', str(self.root), '--out', str(out), '--tz', 'UTC'])
@@ -1106,7 +1106,7 @@ class Contexts(Base):
             {
                 P: ('256000', '306000', NEON, '512000', '0.500000'),
                 C: ('65536', '65536', 'gpt-oss-120b-medium', '131072', '0.500000'),
-                G: ('262144', '500000', 'gemini-3.8-flash-low', '1048576', '0.250000'),
+                G: ('64000', '500000', 'gemini-3.8-flash-low', '256000', '0.250000'),
                 X: ('7', '7', '', '', ''),
             },
         )
