@@ -169,8 +169,41 @@ fn each_priced_agy_model_bills_its_standard_rates() {
         assert_eq!(agy_price(agy), pricing::price(claude));
         assert_eq!(agy_window(agy), pricing::builtin_window(claude));
     }
-    // the priced Gemini models a session can be compared as, each with a price
-    assert!(GEMINI_MODELS.iter().all(|m| agy_price(m).is_some() && agy_base_model(m) == *m));
+    // the Gemini models a session can be compared as: every Gemini base name agy runs or lists
+    // (pricing.md §1) that has a price, and no other (a priced one missing from the list could not
+    // be picked as a target)
+    let gemini = [
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-pro-orchestrator",
+        "gemini-4-hydrogen-sonar",
+        "gemini-4-hydrogen-tiered",
+    ];
+    let priced: BTreeSet<&str> = gemini.into_iter().filter(|m| agy_price(m).is_some()).collect();
+    assert_eq!(GEMINI_MODELS.iter().copied().collect::<BTreeSet<_>>(), priced);
+    assert_eq!(priced.len(), 6);
+    assert_eq!(GEMINI_MODELS.len(), 6, "each once");
+    assert!(GEMINI_MODELS.iter().all(|m| agy_base_model(m) == *m), "base names");
+}
+
+/// Decision 31: a `claude-*` base name is priced and windowed by Claude's table as it is, not only
+/// Claude 5.5's (Sonnet 4.6 at $3 / $0.30 / $15, Opus 4.5's 200,000 window); one the table lacks
+/// has neither.
+#[test]
+fn a_claude_name_outside_claude_5_5_takes_claude_s_table_too() {
+    assert_eq!(agy_price("claude-sonnet-4-6-high"), pricing::price("claude-sonnet-4-6"));
+    assert!(agy_price("claude-sonnet-4-6-high").is_some());
+    assert_usd(agy_call_cost(&call(Some("claude-sonnet-4-6-high"), 1_000, 10_000, 1_000)), 0.003 + 0.003 + 0.015);
+    assert_eq!(agy_window("claude-sonnet-4-6-high"), pricing::builtin_window("claude-sonnet-4-6"));
+    assert_eq!(agy_window("claude-sonnet-4-6-high"), Some(1_000_000));
+    assert_eq!(agy_window("claude-opus-4-5-medium"), Some(200_000));
+    assert_eq!(agy_price("claude-foo-high"), None);
+    assert_eq!(agy_window("claude-foo-high"), None);
+    assert_eq!(agy_call_cost(&call(Some("claude-foo-high"), 1_000, 10_000, 1_000)), None);
 }
 
 /// Uncached input and cache reads at their own rates: 20,000 + 3,000 uncached and 43,000 read
@@ -281,6 +314,20 @@ fn a_comparison_reprices_the_main_model_s_calls_and_says_what_it_covers() {
     // nothing priced: no main model, no comparison
     assert_eq!(compare_agy(&[call(Some("gpt-oss-120b-medium"), 1, 1, 1), call(None, 1, 1, 1)], "claude-opus-5-5"), None);
     assert_eq!(compare_agy(&[], "claude-opus-5-5"), None);
+}
+
+/// Two base models that cost the same: the main one is the one with more calls (as Claude's and
+/// Codex's `primary_model`), whichever came first. Neon's one call of 2,000 output tokens and
+/// Opus 5.5's two of 750 each are $0.03 either way.
+#[test]
+fn a_tie_in_cost_goes_to_the_model_with_more_calls() {
+    let neon = call(Some("gemini-4-neon-high"), 0, 0, 2_000);
+    let opus = call(Some("claude-opus-5-5-high"), 0, 0, 750);
+    assert_eq!(agy_call_cost(&neon), Some(agy_call_cost(&opus).unwrap() + agy_call_cost(&opus).unwrap()), "an exact tie");
+    for calls in [[neon.clone(), opus.clone(), opus.clone()], [opus.clone(), opus.clone(), neon.clone()]] {
+        let c = compare_agy(&calls, "gemini-4-carbon").unwrap();
+        assert_eq!((c.source.as_str(), c.switched_responses), ("claude-opus-5-5", 2), "{calls:?}");
+    }
 }
 
 /// Compared as its own main model, a session's estimate does not change; whatever the calls, the
