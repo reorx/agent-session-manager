@@ -4889,6 +4889,36 @@ fn the_status_bar_says_while_agy_records_cannot_all_be_read(cx: &mut TestAppCont
     wait_until(cx, &h, "a scan that reads agy's database", |app, _| app.agy_notice.is_none() && !app.scan_in_flight);
 }
 
+/// Decision 40: an agy root that holds none of agy's records (here only an empty `brain/`, as
+/// agy can leave behind) is no agy root: no notice and no Antigravity row, as on a Mac without
+/// agy.
+#[gpui_kit::test]
+fn an_agy_root_without_any_records_says_nothing(cx: &mut TestAppContext) {
+    let h = start(cx, |dir| std::fs::create_dir_all(default_agy(dir).brain_dir()).unwrap(), |dir| dir.join("index.sqlite"));
+    wait_until(cx, &h, "the start-up scan", |app, cx| matches!(app.index_status, IndexStatus::Idle(_)) && !app.scan_in_flight && shown_rows(app, cx) > 0);
+    h.app.read_with(cx, |app, cx| {
+        assert_eq!(app.agy_notice, None);
+        assert!(app.table.read(cx).delegate().rows.iter().all(|r| !r.is_agy()));
+        assert_eq!(app.source_counts[3], 0);
+    });
+}
+
+/// The status bar and `asm index` give the same reason for agy's records not read in full:
+/// core's `AgyState::unread_reason` (a lock on agy's database or on the agy ledger is one case).
+#[test]
+fn the_agy_notice_gives_core_s_reason() {
+    use agent_session_core::index::{AgyScanReport, AgyState, ScanReport};
+    let notice = |state: AgyState| crate::agy_notice(&ScanReport { agy: Some(AgyScanReport { state, ..Default::default() }), ..Default::default() });
+    assert_eq!(notice(AgyState::Locked).as_deref(), Some("Antigravity records not fully read (its database or the agy ledger is locked)"));
+    assert_eq!(notice(AgyState::Degraded("no summary database".into())).as_deref(),
+        Some("Antigravity records not fully read (read from transcript logs only: no summary database)"));
+    assert_eq!(notice(AgyState::Unreachable("denied".into())).as_deref(), Some("Antigravity records not fully read (its folder cannot be read: denied)"));
+    assert_eq!((notice(AgyState::Read), notice(AgyState::NoRoot)), (None, None));
+    for state in [AgyState::Locked, AgyState::Degraded("x".into()), AgyState::Unreachable("y".into())] {
+        assert_eq!(notice(state.clone()).map(|n| n.to_string()), state.unread_reason().map(|why| format!("Antigravity records not fully read ({why})")));
+    }
+}
+
 /// S4 in the app: an automatic scan in which only agy changed (it deleted a conversation, started
 /// one, and the prompts of a history-only one left `history.jsonl`), nothing of Claude's or
 /// Codex's, still reloads the table: the deleted one turns into History, the new one is listed,

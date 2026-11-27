@@ -960,7 +960,9 @@ read drop also has `nearby_observations`, the model changes before the preceding
 (one call away): `[{conversation_call, model_changed_from, model}]`.
 
 agy text: totals and groups print `agy · hit … · R read / I input · N calls · read drops D (P
-comparable pairs)`, adding `· K after a model change` when some drops followed one. ID mode prints
+comparable pairs)`, adding `· K after a model change` when some drops followed one; without a call
+(say, a `--model` agy never ran) R and I are `—`, as Codex writes them, while the JSON keeps 0 for
+the token counts and null for `hit_rate`. ID mode prints
 `agy · main conversation · …` or `agy · subagent conversation, not compared · …`, then each drop as
 `conversation call N · turn T · step S · TIME · MODEL · cache read drop · X fewer tokens · cause
 unknown` (or `· after a model change from M`), its nearby observations as `  before conversation
@@ -1349,8 +1351,13 @@ over the included agy rows; an agy row without calls has null coverage. Text add
 priced / M unpriced` to an agy row (`· no calls` without any), `· unpriced: MODEL (N calls), …`
 when some are, `· no priceable calls` when none is priced, an `agy calls: N priced / M unpriced`
 part to the totals line (and to the `as MODEL:` line) and a last `agy not priced: MODEL (N calls),
-…` line, before the `* Partial estimate` footnote. With agy in scope, `--windows` starts with `N
-Codex sessions and M agy sessions skipped (window comparison is available for Claude)`.
+…` line, before the `* Partial estimate` footnote. With agy in scope, `--windows` starts with `M
+agy sessions skipped (window comparison is available for Claude)`, written `N Codex sessions and M
+agy sessions skipped (…)` when Codex is in scope too (the index has Codex sessions and no
+`--provider` other than codex was given).
+An agy row's own calls and those of the subagent conversations whose usage it owns count once: on
+that row. A subagent's row (one whose usage counts under another) lists its own calls but has
+`included_in_totals` false, outside `asm cost ID`.
 Comparison JSON has `meta`, `comparison` (matched, missing_recorded, zero_recorded,
 missing_estimate, estimated_usd, recorded_usd over the matched rows), and `results` for
 the largest differences. Lookup errors use the same JSON contract as `session`.
@@ -1399,12 +1406,18 @@ Output: one line of Claude scan counts and timings, one line of combined index t
 when Codex or agy rows are present, a line of counts per source (as `asm stats` gives them: the
 `codex:` line when Codex rows are present, the `agy:` line when agy rows are). The command
 refreshes every configured root. When this refresh could not read agy's records in full, the
-`agy:` line ends with what happened (the app's status bar says the same), and the line appears
-even before any agy row: `· not fully read (its database or the agy ledger is locked); agy rows
-kept as they were`, `· not fully read (read from transcript logs only: WHY); rows kept, new
-conversations added from brain/` (`conversation_summaries.db` missing or unreadable), `· not
-fully read (its folder cannot be read: WHY); agy rows kept as they were`, or, with agy rows,
-`· its folder is missing; agy rows kept as they were`. No provider filter
+`agy:` line ends with what happened, and the line appears even before any agy row: `· not fully
+read (its database or the agy ledger is locked); agy rows kept as they were`, `· not fully read
+(read from transcript logs only: WHY); rows kept, new conversations added from brain/`
+(`conversation_summaries.db` missing or unreadable while agy's folder still has some of its
+records: a conversation folder under `brain/`, `history.jsonl`, a file under `conversations/` or
+`annotations/`), or `· not fully read (its folder cannot be read: WHY); agy rows kept as they
+were`. The reason in parentheses is the one the app's status bar gives after `Antigravity records
+not fully read`. A folder that holds none of those records (an empty one, or one with only an
+empty `brain/`, `presence/` or `cache/`) counts as no folder: without agy rows the output is the
+same as without an agy root; with agy rows, the line ends with `· its folder is missing; agy rows
+kept as they were`, or `· its folder holds no agy records; agy rows kept as they were` when the
+folder is there. No provider filter
 or JSON option. Fails (exit 1) when the
 app or another `asm` holds the write lock (on an index no scan has gone through yet, it first waits up to 60
 seconds for the process building it, unless `--rebuild` is given; see "The index and the write

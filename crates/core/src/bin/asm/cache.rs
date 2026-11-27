@@ -88,6 +88,7 @@ impl App {
         };
         let provider = a.id.as_ref().map(|_| sessions[0].id.provider()).or(scope.provider);
         let show_claude = provider.is_none_or(|p| p == Provider::Claude);
+        // by `provider`, not `scope`'s: with an ID it is that session's own source
         let show_codex = scope.show_codex && provider.is_none_or(|p| p == Provider::Codex);
         let show_agy = scope.show_agy && provider.is_none_or(|p| p == Provider::Agy);
         let model = a.model.as_deref().map(|m| normalize(m).to_string());

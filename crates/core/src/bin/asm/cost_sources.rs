@@ -25,7 +25,9 @@ impl App {
             let other = scope.provider.is_some_and(|p| p != Provider::Claude);
             if agy {
                 if codex + agy_rows > 0 || other {
-                    writeln!(self.out, "{codex} Codex sessions and {agy_rows} agy sessions skipped (window comparison is available for Claude)")?;
+                    // Codex's part only with Codex in scope, as in `cache` and `stats`
+                    let codex = if scope.codex_in_scope() { format!("{codex} Codex sessions and ") } else { String::new() };
+                    writeln!(self.out, "{codex}{agy_rows} agy sessions skipped (window comparison is available for Claude)")?;
                 }
             } else if codex > 0 || other {
                 writeln!(self.out, "{codex} Codex sessions skipped (window comparison is available for Claude)")?;

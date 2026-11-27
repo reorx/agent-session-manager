@@ -322,10 +322,38 @@ fn cost_filters_and_windows_cover_agy_rows() {
     let (_, err) = checked(h.run(&["cost", "--provider", "agy", "-p", "nowhere", "--no-scan"]), 1);
     assert!(err.contains("no agy project matches 'nowhere'"), "{err}");
 
+    // no Codex part without Codex's sessions (as in `cache` and `stats`)
     let (text, _) = checked(h.run(&["cost", "--windows", "--no-scan"]), 0);
-    assert!(text.starts_with("0 Codex sessions and 6 agy sessions skipped (window comparison is available for Claude)\n"), "{text}");
+    assert!(text.starts_with("6 agy sessions skipped (window comparison is available for Claude)\n"), "{text}");
     let (text, _) = checked(h.run(&["cost", "--windows", "--provider", "agy", "--no-scan"]), 0);
-    assert_eq!(text, "0 Codex sessions and 6 agy sessions skipped (window comparison is available for Claude)\n");
+    assert_eq!(text, "6 agy sessions skipped (window comparison is available for Claude)\n");
+
+    let both = Home::with_codex("agy_pricing");
+    let codex = json_out(both.run(&["cost", "--provider", "codex", "-n", "1000", "--json"]), 0)["meta"]["total"].as_u64().unwrap();
+    assert!(codex > 0);
+    let (text, _) = checked(both.run(&["cost", "--windows", "--no-scan"]), 0);
+    assert!(text.starts_with(&format!("{codex} Codex sessions and 6 agy sessions skipped (window comparison is available for Claude)\n")), "{text}");
+    let (text, _) = checked(both.run(&["cost", "--windows", "--provider", "agy", "--no-scan"]), 0);
+    assert_eq!(text, "6 agy sessions skipped (window comparison is available for Claude)\n", "Codex is not in scope");
+}
+
+/// A subagent's calls count once: under the conversation that owns them (`usage_owner`), whose
+/// row shows them with its own; the subagent's row lists its own and stays out of the totals.
+#[test]
+fn cost_counts_a_subagent_s_calls_once_under_its_parent() {
+    let h = Home::new("agy_cache");
+    let v = json_out(h.run(&["cost", "--provider", "agy", "-n", "100", "--json"]), 0);
+    let rows = by_id(&v["results"]);
+    let calls = |c: &Value| c["complete"].as_u64().unwrap() + c["unknown"].as_u64().unwrap();
+    assert_eq!((calls(&rows[&c_child()]["agy_coverage"]), &rows[&c_child()]["included_in_totals"]), (2, &json!(false)));
+    assert_eq!(calls(&rows[&c_main()]["agy_coverage"]), 13, "its own 11 and the subagent's 2");
+    let included: Vec<&Value> = v["results"].as_array().unwrap().iter().filter(|r| r["included_in_totals"] == true).collect();
+    assert_eq!(included.len(), 6);
+    let totals = &v["totals"]["agy_coverage"];
+    assert_eq!((totals["complete"].clone(), totals["unknown"].clone()), (json!(20), json!(1)), "21 calls, each once");
+    approx(&v["totals"]["estimated_usd"], included.iter().filter_map(|r| r["estimated_usd"].as_f64()).sum());
+    let (text, _) = checked(h.run(&["cost", "--provider", "agy", "-n", "100", "--no-scan"]), 0);
+    assert!(text.contains("7 sessions · estimated ") && text.contains(" · agy calls: 20 priced / 1 unpriced\n"), "{text}");
 }
 
 /// An ID or prefix in two sources is ambiguous (with `--provider` to choose); `--provider agy`
@@ -421,6 +449,41 @@ fn cache_overview_reports_agy_hits_and_read_drops() {
     for want in ["gemini-4-neon", "gemini-4-neon-low"] {
         let v = json_out(h.run(&["cache", "--provider", "agy", "-d", "0", "--model", want, "--json", "--no-scan"]), 0);
         assert_eq!(v["agy"]["totals"]["calls"], 13, "{want}");
+    }
+    // a model none of agy's calls ran: nothing read, nothing input, as Codex writes it
+    let none = json_out(h.run(&["cache", "--provider", "agy", "-d", "0", "--model", "gemini-4-carbon", "--json", "--no-scan"]), 0);
+    assert_eq!(r(&none["agy"]["totals"]), r(&json!({"calls": 0, "input_tokens": 0, "cache_read_tokens": 0, "hit_rate": null,
+        "comparable_pairs": 0, "read_drops": null, "model_switch_drops": 0})));
+    let (text, _) = checked(h.run(&["cache", "--provider", "agy", "-d", "0", "--model", "gemini-4-carbon", "--no-scan"]), 0);
+    assert_eq!(text.lines().nth(1), Some("agy · hit — · — read / — input · 0 calls · read drops — (0 comparable pairs)"), "{text}");
+}
+
+/// One session's cache report has its own source's part only, with Codex's data in the index
+/// too: a Claude session's no Codex or agy part, an agy conversation's no Codex part.
+#[test]
+fn cache_for_one_session_has_its_own_source_s_part_only() {
+    let h = Home::with_codex("agy_cache");
+    checked(h.run(&["index"]), 0);
+    let claude = json_out(h.run(&["cache", S1, "--json", "--no-scan"]), 0);
+    assert_eq!((claude.get("codex"), claude.get("agy")), (None, None), "{claude}");
+    let (text, _) = checked(h.run(&["cache", S1, "--no-scan"]), 0);
+    assert!(!text.contains("Codex ·") && !text.contains("agy ·"), "{text}");
+    let agy = json_out(h.run(&["cache", &c_main(), "--json", "--no-scan"]), 0);
+    assert_eq!((agy.get("codex"), agy["agy"]["main"].clone()), (None, json!(true)), "{agy}");
+    let (text, _) = checked(h.run(&["cache", &c_main(), "--no-scan"]), 0);
+    assert!(!text.contains("Codex ·") && text.contains("agy · main conversation · "), "{text}");
+}
+
+/// A Claude model agy ran is matched by every name `asm` takes for it: with or without
+/// `claude-`, at any effort level.
+#[test]
+fn cache_matches_agy_s_claude_calls_by_any_name_of_the_model() {
+    let h = Home::new("agy_pricing");
+    checked(h.run(&["index"]), 0);
+    // p_claude ran claude-opus-5-5-high once, claude-haiku-5-5-low twice, claude-sonnet-5-5-medium once
+    for (want, calls) in [("opus-5-5", 1), ("claude-opus-5-5", 1), ("claude-opus-5-5-high", 1), ("opus-5-5-low", 1), ("haiku-5-5", 2), ("claude-haiku-5-5", 2)] {
+        let v = json_out(h.run(&["cache", "--provider", "agy", "-d", "0", "--model", want, "--json", "--no-scan"]), 0);
+        assert_eq!((&v["agy"]["totals"]["calls"], ids(&v["results"])), (&json!(calls), vec![p_claude()]), "{want}");
     }
 }
 
@@ -742,4 +805,103 @@ fn index_reports_how_agy_s_records_were_read() {
     let plain = Home::new("agy_conv");
     let (out, _) = checked(plain.asm().env("ASM_AGY_DIR", NO_AGY).arg("index").output().unwrap(), 0);
     assert_eq!(out.lines().count(), 2, "{out}");
+}
+
+/// Decision 40: an agy root that holds none of agy's records (an empty folder; one with only an
+/// empty `brain/` beside folders agy keeps nothing of a conversation in) counts as no agy root.
+/// With Claude's data alone, and with Claude's and Codex's, `index` and `stats` say word for word
+/// what they say without one.
+#[test]
+fn an_agy_root_without_any_of_agy_s_records_is_no_agy_root() {
+    let times = regex::Regex::new(r"\d+\.\d{3}s").unwrap();
+    for codex in [false, true] {
+        let h = if codex { Home::with_codex("agy_minimal") } else { Home::new("agy_minimal") };
+        let tmp = h.sb.tmp.path();
+        let empty = tmp.join("agy-empty");
+        fs::create_dir_all(&empty).unwrap();
+        let brain_only = tmp.join("agy-brain-only");
+        for dir in ["brain", "presence", "cache"] {
+            fs::create_dir_all(brain_only.join(dir)).unwrap();
+        }
+        let answers = |name: &str, root: &Path| -> Vec<(String, String)> {
+            let db = tmp.join(name).join("index.sqlite");
+            let run = |args: &[&str]| {
+                let (out, err) = checked(h.asm().env("ASM_AGY_DIR", root).env("ASM_DB", &db).args(args).output().unwrap(), 0);
+                (times.replace_all(&out.replace(db.to_str().unwrap(), "<DB>"), "<T>s").into_owned(), err)
+            };
+            [&["index"][..], &["stats"], &["index"], &["stats", "--provider", "claude"], &["stats", "--provider", "agy"]]
+                .into_iter().map(run).collect()
+        };
+        let without = answers("idx-without", Path::new(NO_AGY));
+        assert!(!without[0].0.contains("agy:"), "{}", without[0].0);
+        assert_eq!(answers("idx-empty", &empty), without, "an empty agy folder (Codex: {codex})");
+        assert_eq!(answers("idx-brain-only", &brain_only), without, "an empty brain/ (Codex: {codex})");
+    }
+}
+
+/// Decision 40's other side: a root without agy's summary database that still has some of agy's
+/// records is read from them, and `index` says it was not read in full: conversation logs under
+/// `brain/` (rows from them), or `history.jsonl` alone.
+#[test]
+fn an_agy_root_with_only_some_of_agy_s_records_is_read_from_what_it_has() {
+    let h = Home::new("agy_conv");
+    let tmp = h.sb.tmp.path();
+    let brain = tmp.join("agy-brain");
+    fs::create_dir_all(&brain).unwrap();
+    fs::rename(h.agy.root().join("brain"), brain.join("brain")).unwrap();
+    let history = tmp.join("agy-history");
+    fs::create_dir_all(&history).unwrap();
+    fs::rename(h.agy.history_file(), history.join("history.jsonl")).unwrap();
+    for (name, root, rows) in [("idx-brain", &brain, "agy: 7 sessions, "), ("idx-history", &history, "agy: ")] {
+        let db = tmp.join(name).join("index.sqlite");
+        let (out, _) = checked(h.asm().env("ASM_AGY_DIR", root).env("ASM_DB", &db).arg("index").output().unwrap(), 0);
+        let line = out.lines().last().unwrap();
+        assert!(line.starts_with(rows) && line.contains(" · not fully read (read from transcript logs only: no summary database at "), "{name}: {out}");
+    }
+}
+
+/// Decision 40 with agy rows in the index: agy's folder emptied is as if it were gone (the rows
+/// kept as they were), and `index` says which of the two it is.
+#[test]
+fn index_says_when_agy_s_folder_holds_none_of_its_records_any_more() {
+    let h = Home::new("agy_conv");
+    checked(h.run(&["index"]), 0);
+    let before = json_out(h.run(&["cost", "--provider", "agy", "-n", "100", "--json", "--no-scan"]), 0);
+    fs::rename(h.agy.root(), h.sb.tmp.path().join("agy-moved")).unwrap();
+    fs::create_dir_all(h.agy.root().join("brain")).unwrap();
+    let (out, _) = checked(h.run(&["index"]), 0);
+    assert!(out.lines().last().unwrap().starts_with("agy: 9 sessions, "), "{out}");
+    assert!(out.lines().last().unwrap().ends_with(" files · its folder holds no agy records; agy rows kept as they were"), "{out}");
+    let after = json_out(h.run(&["cost", "--provider", "agy", "-n", "100", "--json", "--no-scan"]), 0);
+    assert_eq!(after["results"], before["results"], "rows kept as they were");
+}
+
+/// The other two ways agy's records can go unread, on `index`'s agy line: its summary database
+/// held locked by another process, and its folder out of reach.
+#[test]
+fn index_says_when_agy_s_records_are_locked_or_out_of_reach() {
+    let h = Home::new("agy_conv");
+    checked(h.run(&["index"]), 0);
+    let locker = rusqlite::Connection::open(h.agy.summary_db()).unwrap();
+    let mode: String = locker.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let locked = h.run(&["index"]);
+    locker.execute_batch("COMMIT").unwrap();
+    let (out, _) = checked(locked, 0);
+    assert!(out.lines().last().unwrap().starts_with("agy: 9 sessions, "), "{out}");
+    assert!(out.lines().last().unwrap().ends_with(" files · not fully read (its database or the agy ledger is locked); agy rows kept as they were"), "{out}");
+
+    use std::os::unix::fs::PermissionsExt;
+    let sb = sandbox();
+    let gate = sb.tmp.path().join("gate");
+    let far = Home { agy: agy_copy("agy_conv", &gate.join("agy")), sb, codex: None };
+    checked(far.run(&["index"]), 0);
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = far.run(&["index"]);
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+    let (out, _) = checked(blocked, 0);
+    let line = out.lines().last().unwrap();
+    assert!(line.starts_with("agy: 9 sessions, ") && line.contains(" files · not fully read (its folder cannot be read: "), "{out}");
+    assert!(line.ends_with("Permission denied (os error 13)); agy rows kept as they were"), "{out}");
 }

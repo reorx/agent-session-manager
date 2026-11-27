@@ -413,7 +413,7 @@ Codex 卡片上方可显示 fork 前缀、缺段、运行中的提示及缓存�
 - 索引打不开时 store 线程先关掉请求通道，再发出 `Failed`，然后结束，表格保持为空。之后的扫描请求（定时、窗口激活、Scan Now、菜单的 Scan / Rebuild）发不出去，`Store::request` 返回 false，`AppRoot::request_scan` 当场按扫描失败处理：不留在扫描中，菜单第三行是 `Scan failed HH:MM`，状态栏保留打不开的原因（之前没有出错信息时显示 `cannot scan: the index is not open, restart the app`）。先关通道再报错，是为了让 app 收到 `Failed` 之后发的请求一定被拒，不会丢在通道里等一个永远不来的结束事件。索引文件损坏、版本不符或 schema 与本版本建出的不一致都不算打不开：打开时会清空重建，之后按冷启动处理
 - 搜索失败时搜索线程丢弃自己的连接，下次搜索重新打开。它的连接在第一次文本搜索时才建立，那时 store 线程已经把索引建好了
 - Codex 的记录没读全时（扫描报告的 `codex.state` 是 `Locked`、`Degraded` 或 `Unreachable`）状态栏中间多一段琥珀色的 ` · Codex records not fully read`，悬停看原因（`main.rs::codex_notice`），两个视图都显示。它不是错误：扫描照常结束，下一次读全的扫描（`Read` 或 `NoRoot`）就把它去掉。日志里打 `codex notice: …` / `codex notice: cleared`
-- agy 的记录没读全时（`agy.state` 是 `Locked`、`Degraded`（摘要库读不了，行只来自 transcript 日志）或 `Unreachable`）同样多一段 ` · Antigravity records not fully read`（`main.rs::agy_notice`，`AppRoot.agy_notice`），和 Codex 的那段各自出现、各自消失，日志打 `agy notice: …` / `agy notice: cleared`
+- agy 的记录没读全时（`agy.state` 是 `Locked`、`Degraded`（摘要库读不了，行只来自 transcript 日志）或 `Unreachable`）同样多一段 ` · Antigravity records not fully read`（`main.rs::agy_notice`，`AppRoot.agy_notice`；悬停的原因出自 core `AgyState::unread_reason`，与 `asm index` 同词，锁是 `its database or the agy ledger is locked`）。agy 根在但一份 agy 记录都没有时（空目录、只有空 `brain/`，决定 40）core 报 `NoRoot`，不提示。它和 Codex 的那段各自出现、各自消失，日志打 `agy notice: …` / `agy notice: cleared`
 
 ## 相关文件
 

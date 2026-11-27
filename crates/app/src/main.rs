@@ -58,7 +58,7 @@ use agent_session_core::format::{fmt_change, fmt_usd, human_size};
 use agent_session_core::pricing::display_name;
 use agent_session_core::agy::AgyDir;
 use agent_session_core::codex::CodexDir;
-use agent_session_core::index::{AgyState, CodexState, ScanReport};
+use agent_session_core::index::{CodexState, ScanReport};
 use agent_session_core::model::{ItemAddress, Reader};
 use agent_session_core::search::Matcher;
 use agent_session_core::usage::{CodexUsageData, UsageData, UsageRange};
@@ -349,15 +349,12 @@ fn scan_changed_nothing(report: &ScanReport) -> bool {
 }
 
 /// What the status bar says while a scan could not read all of Antigravity's records (its
-/// summary database locked, read from transcript logs only, or its folder unreachable); `None`
-/// when it read them, or there is no agy root. The rows the index has stay as they were.
+/// summary database or the agy ledger locked, read from transcript logs only, or its folder
+/// unreachable), with the reason `asm index` gives too (`AgyState::unread_reason`); `None` when
+/// it read them, or there is no agy root (none of agy's records, decision 40). The rows the
+/// index has stay as they were.
 fn agy_notice(report: &ScanReport) -> Option<SharedString> {
-    let why = match &report.agy.as_ref()?.state {
-        AgyState::Read | AgyState::NoRoot => return None,
-        AgyState::Locked => "its database is locked".to_string(),
-        AgyState::Degraded(reason) => format!("read from transcript logs only: {reason}"),
-        AgyState::Unreachable(reason) => format!("its folder cannot be read: {reason}"),
-    };
+    let why = report.agy.as_ref()?.state.unread_reason()?;
     Some(format!("Antigravity records not fully read ({why})").into())
 }
 

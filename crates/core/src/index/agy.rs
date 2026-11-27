@@ -55,7 +55,9 @@ pub enum AgyState {
     /// Read: the agy rows reflect `conversation_summaries.db` + ledger + `history.jsonl`.
     #[default]
     Read,
-    /// No agy root directory: nothing read, ledger not opened, no row changed.
+    /// No agy root directory, or one that holds none of agy's records (`holds_no_records`,
+    /// decision 40: an empty folder is as good as none): nothing read, ledger not opened, no row
+    /// changed.
     NoRoot,
     /// The agy root could not be resolved (e.g. parent directory permission denied): nothing read,
     /// no row changed; Claude and Codex continue as usual.
@@ -66,6 +68,20 @@ pub enum AgyState {
     /// `conversation_summaries.db` missing or unreadable (why): new conversations discovered from
     /// `brain/` transcripts were added; existing rows are kept untouched.
     Degraded(String),
+}
+
+impl AgyState {
+    /// Why this scan could not read all of agy's records, in the words both the app's status bar
+    /// and `asm index` use; `None` when it read them, or there is no agy root to read.
+    pub fn unread_reason(&self) -> Option<String> {
+        match self {
+            AgyState::Read | AgyState::NoRoot => None,
+            // a lock on either: `prepare_live` gives up on both the same way
+            AgyState::Locked => Some("its database or the agy ledger is locked".into()),
+            AgyState::Degraded(why) => Some(format!("read from transcript logs only: {why}")),
+            AgyState::Unreachable(why) => Some(format!("its folder cannot be read: {why}")),
+        }
+    }
 }
 
 /// The agy part of a scan.
@@ -427,7 +443,7 @@ fn prepare_live(dir: &AgyDir, db: &Db, root: std::result::Result<String, String>
         Ok(root) => root,
         Err(why) => return Ok(Prepared::nothing_read(None, AgyState::Unreachable(why), started)),
     };
-    if !dir.root().is_dir() {
+    if !dir.root().is_dir() || holds_no_records(dir) {
         return Ok(Prepared::nothing_read(Some(root), AgyState::NoRoot, started));
     }
     let index_version = agy_version(db)?;
@@ -591,6 +607,31 @@ pub fn agy_transcript_candidates(dir: &AgyDir, favorites: &Path, ledger: &Path, 
         matches.insert(id.to_string(), row);
     }
     Ok((has_agy, matches.into_values().collect()))
+}
+
+/// Decision 40: an agy root with none of the places agy keeps a conversation in — no summary
+/// database (nor its `-wal`), no `history.jsonl`, no folder under `brain/`, nothing in
+/// `conversations/` or `annotations/` — is no root, whatever else it has (`presence/`, `cache/`
+/// and the like hold nothing of a conversation). A place that cannot be looked at counts as one
+/// that has something: reading it is what says what is wrong.
+fn holds_no_records(dir: &AgyDir) -> bool {
+    let absent = |path: &Path| path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let empty = |path: &Path, folders_only: bool| match std::fs::read_dir(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(entries) => !entries.into_iter().any(|entry| {
+            let Ok(entry) = entry else { return true };
+            !entry.file_name().to_string_lossy().starts_with('.') && (!folders_only || entry.file_type().is_ok_and(|t| t.is_dir()))
+        }),
+    };
+    let summary = dir.summary_db();
+    let mut wal = summary.clone().into_os_string();
+    wal.push("-wal");
+    absent(&summary)
+        && absent(Path::new(&wal))
+        && absent(&dir.history_file())
+        && empty(&dir.brain_dir(), true)
+        && empty(&dir.conversations_dir(), false)
+        && empty(&dir.annotations_dir(), false)
 }
 
 fn read_summary_db(path: &Path) -> Result<SummaryRead> {

@@ -44,12 +44,15 @@ fn call_json(i: usize, c: &CacheCall) -> Value {
         "comparable":c.comparable,"dropped":c.dropped,"cause":cause,"model_changed_from":c.model_changed_from})
 }
 
+/// Without a call (a `--model` agy never ran), nothing was read or input: `—`, as Codex writes it.
 pub(super) fn metrics(s: &Value) -> String {
     let switches = s["model_switch_drops"].as_u64().unwrap_or(0);
     let after = if switches > 0 { format!(" · {} after a model change", commas(switches)) } else { String::new() };
+    let calls = s["calls"].as_u64().unwrap_or(0);
+    let tokens = |v: &Value| if calls == 0 { "—".into() } else { count(v) };
     format!("hit {} · {} read / {} input · {} · read drops {} ({}){after}",
-        percent(s["hit_rate"].as_f64()), count(&s["cache_read_tokens"]), count(&s["input_tokens"]),
-        counted(s["calls"].as_u64().unwrap_or(0), "call", "calls"), count(&s["read_drops"]),
+        percent(s["hit_rate"].as_f64()), tokens(&s["cache_read_tokens"]), tokens(&s["input_tokens"]),
+        counted(calls, "call", "calls"), count(&s["read_drops"]),
         counted(s["comparable_pairs"].as_u64().unwrap_or(0), "comparable pair", "comparable pairs"))
 }
 

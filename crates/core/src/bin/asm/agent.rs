@@ -203,6 +203,12 @@ impl SourceScope {
         self.show_agy && self.provider.is_none_or(|p| p == Provider::Agy)
     }
 
+    /// The same for Codex's own parts: the index has Codex sessions (or `--provider codex`) and
+    /// no other source was chosen.
+    pub fn codex_in_scope(self) -> bool {
+        self.show_codex && self.provider.is_none_or(|p| p == Provider::Codex)
+    }
+
     pub fn excluded(self, include_self: bool) -> Vec<SessionId> {
         let claude = excluded_session(include_self);
         let codex = (!include_self).then(|| std::env::var("CODEX_THREAD_ID").ok()).flatten()

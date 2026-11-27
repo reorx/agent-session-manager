@@ -116,7 +116,7 @@ impl App {
         let _snapshot = db.conn().unchecked_transaction()?;
         let has_codex = db.has_sessions_for(Provider::Codex)?;
         let has_agy = db.has_sessions_for(Provider::Agy)?;
-        let agy_note = agy_state_note(&report, has_agy);
+        let agy_note = agy_state_note(&report, has_agy, self.agy.root());
         let show_agy = has_agy || agy_note.is_some();
         let mixed = has_codex || show_agy;
         let stats = match (has_codex, show_agy) {
@@ -224,14 +224,19 @@ fn provider_files(db: &Db, provider: Provider, claude_files: usize) -> Result<us
     }
 }
 
-/// What `asm index` says on agy's line when this refresh could not read agy's records in full
-/// (the app's status bar words, `agy_notice`); its folder gone only matters with agy rows.
-fn agy_state_note(report: &ScanReport, has_agy: bool) -> Option<String> {
-    match &report.agy.as_ref()?.state {
-        AgyState::Read => None,
-        AgyState::NoRoot => has_agy.then(|| "its folder is missing; agy rows kept as they were".into()),
-        AgyState::Locked => Some("not fully read (its database or the agy ledger is locked); agy rows kept as they were".into()),
-        AgyState::Unreachable(why) => Some(format!("not fully read (its folder cannot be read: {why}); agy rows kept as they were")),
-        AgyState::Degraded(why) => Some(format!("not fully read (read from transcript logs only: {why}); rows kept, new conversations added from brain/")),
+/// What `asm index` says on agy's line when this refresh could not read agy's records in full,
+/// with the reason the app's status bar gives (`AgyState::unread_reason`). No root to read only
+/// matters with agy rows: its folder gone, or (decision 40) left without any of agy's records.
+fn agy_state_note(report: &ScanReport, has_agy: bool, root: &Path) -> Option<String> {
+    let state = &report.agy.as_ref()?.state;
+    if *state == AgyState::NoRoot {
+        let what = if root.is_dir() { "its folder holds no agy records" } else { "its folder is missing" };
+        return has_agy.then(|| format!("{what}; agy rows kept as they were"));
     }
+    let why = state.unread_reason()?;
+    let kept = match state {
+        AgyState::Degraded(_) => "rows kept, new conversations added from brain/",
+        _ => "agy rows kept as they were",
+    };
+    Some(format!("not fully read ({why}); {kept}"))
 }
