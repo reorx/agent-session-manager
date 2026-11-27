@@ -206,6 +206,13 @@ pub struct ListFilter {
 const COUNT_MESSAGES: &str =
     "SELECT count(*) FROM messages WHERE (kind <> 'thinking' AND NOT (role = 'user' AND text = '')) = 1 AND (?1 IS NULL OR address = ?1)";
 
+/// The agy messages `stats` counts. `CROSS JOIN` starts from the few agy sessions via
+/// `UNIQUE (provider, native_id)` instead of scanning every counted message in `messages_counted`;
+/// writing the filter without `= 1` keeps SQLite on `messages_session_ts (session_id=?)` instead
+/// of re-scanning `messages_counted` once per agy session.
+const COUNT_AGY_MESSAGES: &str = "SELECT count(*) FROM sessions s CROSS JOIN messages m \
+    WHERE m.session_id = s.id AND s.provider = 'agy' AND m.kind <> 'thinking' AND NOT (m.role = 'user' AND m.text = '')";
+
 /// Where a `messages` row's text is, from its `address, turn_id, item_id, part` columns starting
 /// at column `first` (also for the full-text search's first hit).
 pub(crate) fn message_at(r: &Row, first: usize) -> rusqlite::Result<MessageAt> {
@@ -1304,23 +1311,37 @@ impl Db {
     }
 
     /// The rows `stats_for` counts as messages, of one source or all. Claude's and agy's rows
-    /// share the `offset` address: Claude's are those less agy's, which are counted through the
-    /// agy rows (few) instead of every message.
+    /// share the `offset` address: Claude's are those less agy's, which are counted from the few
+    /// agy sessions (`COUNT_AGY_MESSAGES`) instead of scanning every message.
     fn message_count(&self, provider: Option<Provider>) -> Result<usize> {
-        let by_address = |address: Option<&str>| -> Result<usize> {
-            Ok(self.conn.query_row(COUNT_MESSAGES, [address], |r| r.get::<_, i64>(0))? as usize)
-        };
-        let agy = || -> Result<usize> {
-            let sql = "SELECT count(*) FROM sessions s JOIN messages m ON m.session_id = s.id
-                 WHERE s.provider = 'agy' AND (m.kind <> 'thinking' AND NOT (m.role = 'user' AND m.text = '')) = 1";
-            Ok(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
-        };
         match provider {
-            None => by_address(None),
-            Some(Provider::Codex) => by_address(Some(address_of(Provider::Codex))),
-            Some(Provider::Claude) => Ok(by_address(Some(address_of(Provider::Claude)))? - agy()?),
-            Some(Provider::Agy) => agy(),
+            None => self.count_messages_by_address(None),
+            Some(Provider::Codex) => self.count_messages_by_address(Some(address_of(Provider::Codex))),
+            Some(Provider::Claude) => Ok(self.count_messages_by_address(Some(address_of(Provider::Claude)))? - self.count_agy_messages()?),
+            Some(Provider::Agy) => self.count_agy_messages(),
         }
+    }
+
+    fn message_count_for(&self, providers: &[Provider]) -> Result<usize> {
+        let has = |p| providers.contains(&p);
+        match (has(Provider::Claude), has(Provider::Codex), has(Provider::Agy)) {
+            (false, false, false) => Ok(0),
+            (true, true, true) => self.count_messages_by_address(None),
+            (true, false, true) => self.count_messages_by_address(Some(address_of(Provider::Claude))),
+            (true, true, false) => Ok(self.count_messages_by_address(None)? - self.count_agy_messages()?),
+            (false, true, true) => Ok(self.count_messages_by_address(Some(address_of(Provider::Codex)))? + self.count_agy_messages()?),
+            (true, false, false) => Ok(self.count_messages_by_address(Some(address_of(Provider::Claude)))? - self.count_agy_messages()?),
+            (false, true, false) => self.count_messages_by_address(Some(address_of(Provider::Codex))),
+            (false, false, true) => self.count_agy_messages(),
+        }
+    }
+
+    fn count_messages_by_address(&self, address: Option<&str>) -> Result<usize> {
+        Ok(self.conn.prepare_cached(COUNT_MESSAGES)?.query_row([address], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    fn count_agy_messages(&self) -> Result<usize> {
+        Ok(self.conn.prepare_cached(COUNT_AGY_MESSAGES)?.query_row([], |r| r.get::<_, i64>(0))? as usize)
     }
 
     /// `stats_for` across a subset of providers (e.g. Claude + Codex while agy is hidden from CLI).
@@ -1343,10 +1364,7 @@ impl Db {
         } else {
             format!("SELECT count(DISTINCT project_id) FROM sessions WHERE provider IN ({in_list})")
         };
-        let mut messages = 0;
-        for provider in providers {
-            messages += self.message_count(Some(*provider))?;
-        }
+        let messages = self.message_count_for(providers)?;
         Ok(IndexStats {
             sessions: count_sql(&format!("SELECT count(*) FROM sessions WHERE provider IN ({in_list})"))?,
             history_only: count_sql(&format!("SELECT count(*) FROM sessions WHERE carrier = 'history' AND provider IN ({in_list})"))?,
@@ -1883,6 +1901,153 @@ mod tests {
                 .unwrap();
             assert_eq!(plan, ["SEARCH messages USING COVERING INDEX messages_counted (<expr>=?)"], "{address:?}");
         }
+    }
+
+    #[test]
+    fn the_agy_message_count_walks_agy_sessions_not_every_message() {
+        let plan_of = |db: &Db| -> Vec<String> {
+            db.conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {COUNT_AGY_MESSAGES}"))
+                .unwrap()
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        let expected = [
+            "SEARCH s USING INDEX sqlite_autoindex_sessions_2 (provider=?)",
+            "SEARCH m USING INDEX messages_session_ts (session_id=?)",
+        ];
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(plan_of(&db), expected, "empty index");
+
+        let proj = db.upsert_project(Some("-tmp-p"), Some("/tmp/p")).unwrap();
+        let make_rows = |n: i64| -> Vec<MessageRow> {
+            (0..n)
+                .map(|i| MessageRow {
+                    uuid: format!("m{i}"),
+                    parent_uuid: None,
+                    role: Role::Assistant,
+                    kind: TextKind::Reply,
+                    ts: i,
+                    text: "body".into(),
+                    is_meta: false,
+                    byte_offset: i as u64,
+                    byte_len: 4,
+                    model: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    at: MessageAt::Offset,
+                })
+                .collect()
+        };
+        let claude_rows = make_rows(10);
+        for i in 0..20 {
+            let claude = SessionSummary::transcript(&format!("c{i}"), "-tmp-p", Path::new("/tmp/p/t.jsonl"));
+            db.upsert_session(&claude, proj).unwrap();
+            db.insert_messages(&claude.id, &claude_rows).unwrap();
+        }
+        let agy = SessionSummary::agy("g1", Some("/tmp/p"), AgySession::default());
+        db.upsert_session(&agy, proj).unwrap();
+        db.insert_messages(&agy.id, &claude_rows[..2]).unwrap();
+        db.conn.execute_batch("ANALYZE;").unwrap();
+        assert_eq!(plan_of(&db), expected, "populated index after ANALYZE");
+    }
+
+    #[test]
+    fn message_counts_cover_every_provider_and_subset() {
+        let msg = |uuid: &str, role: Role, kind: TextKind, text: &str, at: MessageAt, offset: u64| MessageRow {
+            uuid: uuid.into(),
+            parent_uuid: None,
+            role,
+            kind,
+            ts: 1_000 + offset as i64,
+            text: text.into(),
+            is_meta: false,
+            byte_offset: offset,
+            byte_len: text.len() as u64,
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            at,
+        };
+        let item = |id: &str| MessageAt::Item(ItemAddress { turn_id: "t1".into(), item_id: id.into(), part: 0 });
+        let put = |db: &Db, s: SessionSummary, project: i64, rows: &[MessageRow]| {
+            let id = s.id.clone();
+            db.upsert_session(&s, project).unwrap();
+            db.insert_messages(&id, rows).unwrap();
+        };
+        let claude_row = |id: &str| {
+            let mut s = SessionSummary::transcript(id, "-tmp-p", Path::new("/tmp/p/t.jsonl"));
+            s.project_path = Some("/tmp/p".into());
+            s
+        };
+        let codex_row = |id: &str| SessionSummary::codex(id, Some("/tmp/p"), CodexThread::default());
+        let agy_row = |id: &str| SessionSummary::agy(id, Some("/tmp/p"), AgySession::default());
+        let check = |db: &Db, claude: usize, codex: usize, agy: usize| {
+            assert_eq!(db.stats_for(None).unwrap().messages, claude + codex + agy, "all");
+            assert_eq!(db.stats_for(Some(Provider::Claude)).unwrap().messages, claude, "claude");
+            assert_eq!(db.stats_for(Some(Provider::Codex)).unwrap().messages, codex, "codex");
+            assert_eq!(db.stats_for(Some(Provider::Agy)).unwrap().messages, agy, "agy");
+            for (providers, want) in [
+                (&[][..], 0),
+                (&[Provider::Claude][..], claude),
+                (&[Provider::Codex][..], codex),
+                (&[Provider::Agy][..], agy),
+                (&[Provider::Claude, Provider::Codex][..], claude + codex),
+                (&[Provider::Claude, Provider::Agy][..], claude + agy),
+                (&[Provider::Codex, Provider::Agy][..], codex + agy),
+                (&[Provider::Claude, Provider::Codex, Provider::Agy][..], claude + codex + agy),
+            ] {
+                assert_eq!(db.stats_for_providers(providers).unwrap().messages, want, "{providers:?}");
+            }
+        };
+
+        // Empty index
+        let db = Db::open_in_memory().unwrap();
+        check(&db, 0, 0, 0);
+
+        // Claude + Codex, without any agy rows
+        let proj = db.upsert_project(Some("-tmp-p"), Some("/tmp/p")).unwrap();
+        put(&db, claude_row("c1"), proj, &[
+            msg("u1", Role::User, TextKind::Prompt, "hi", MessageAt::Offset, 1),
+            msg("u2", Role::User, TextKind::Other, "context", MessageAt::Offset, 2),
+            msg("u3", Role::User, TextKind::Other, "", MessageAt::Offset, 3), // media-only user row: uncounted
+            msg("a1", Role::Assistant, TextKind::Reply, "hello", MessageAt::Offset, 4),
+            msg("a2", Role::Assistant, TextKind::Reply, "", MessageAt::Offset, 5), // empty assistant reply: counted
+            msg("t1", Role::Assistant, TextKind::Thinking, "hmm", MessageAt::Offset, 6), // thinking: uncounted
+        ]);
+        check(&db, 4, 0, 0);
+
+        put(&db, codex_row("x1"), proj, &[
+            msg("xu1", Role::User, TextKind::Prompt, "hi", item("i1"), 1),
+            msg("xu2", Role::User, TextKind::Other, "", item("i2"), 2),
+            msg("xa1", Role::Assistant, TextKind::Reply, "ok", item("i3"), 3),
+            msg("xt1", Role::Assistant, TextKind::Thinking, "plan", item("i4"), 4),
+        ]);
+        check(&db, 4, 2, 0);
+
+        // Add agy rows (one with mixed counted/uncounted messages, one with no messages)
+        put(&db, agy_row("g1"), proj, &[
+            msg("gu1", Role::User, TextKind::Prompt, "ask", MessageAt::Offset, 1),
+            msg("gu2", Role::User, TextKind::Other, "", MessageAt::Offset, 2),
+            msg("ga1", Role::Assistant, TextKind::Reply, "ans1", MessageAt::Offset, 3),
+            msg("ga2", Role::Assistant, TextKind::Reply, "ans2", MessageAt::Offset, 4),
+            msg("gt1", Role::Assistant, TextKind::Thinking, "thought", MessageAt::Offset, 5),
+        ]);
+        put(&db, agy_row("g2"), proj, &[]);
+        check(&db, 4, 2, 3);
+
+        // Agy-only index
+        let agy_only = Db::open_in_memory().unwrap();
+        let p2 = agy_only.codex_project(Some("/tmp/p")).unwrap();
+        put(&agy_only, agy_row("g1"), p2, &[
+            msg("gu1", Role::User, TextKind::Prompt, "ask", MessageAt::Offset, 1),
+            msg("gu2", Role::User, TextKind::Other, "", MessageAt::Offset, 2),
+            msg("ga1", Role::Assistant, TextKind::Reply, "ans", MessageAt::Offset, 3),
+            msg("gt1", Role::Assistant, TextKind::Thinking, "thought", MessageAt::Offset, 4),
+        ]);
+        check(&agy_only, 0, 0, 2);
     }
     #[test]
     fn ledger_error_origin_preserves_busy_but_excludes_index_corruption() {
