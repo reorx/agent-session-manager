@@ -365,6 +365,85 @@ fn missing_agy_root_is_quietly_skipped_and_does_not_open_ledger() {
     assert!(!agy_ledger_path(&sb.db_path()).exists(), "no agy root must not create agy ledger");
 }
 
+/// Decision 40's boundaries (usage review R2), one agy root layout per row: a root that holds
+/// none of agy's records is no root (`NoRoot`: no agy row, no agy ledger opened); any one of
+/// them — the summary database, its `-wal` alone, `history.jsonl`, a folder under `brain/`, an
+/// entry in `conversations/` or `annotations/` — makes it a root that is read. Files under
+/// `brain/` and entries starting with `.` are not records; a place that cannot be looked at counts
+/// as one that has something (reading it is what says what is wrong).
+#[cfg(unix)]
+#[test]
+fn agy_root_layouts_with_and_without_any_of_agy_s_records() {
+    use std::os::unix::fs::PermissionsExt;
+
+    enum Put {
+        Dir(&'static str),
+        File(&'static str),
+        Link(&'static str, &'static str),
+        /// a folder nobody can list (mode 000), opened up again after the scan
+        Sealed(&'static str),
+    }
+    use Put::*;
+    let no_root = true;
+    let rows: &[(&str, &[Put], bool)] = &[
+        ("an empty folder", &[], no_root),
+        ("empty brain/, presence/ and cache/", &[Dir("brain"), Dir("presence"), Dir("cache")], no_root),
+        ("empty conversations/ and annotations/", &[Dir("conversations"), Dir("annotations")], no_root),
+        ("files where agy keeps nothing of a conversation", &[File("presence/p.json"), File("cache/c.bin"), File("settings.json")], no_root),
+        ("only files under brain/", &[File("brain/notes.txt"), File("brain/.DS_Store")], no_root),
+        ("only entries starting with a dot",
+            &[File(".DS_Store"), Dir("brain/.tmp"), File("conversations/.DS_Store"), File("annotations/.x.pbtxt")], no_root),
+        ("conversation_summaries.db", &[File("conversation_summaries.db")], !no_root),
+        ("only the summary database's -wal", &[File("conversation_summaries.db-wal")], !no_root),
+        ("a summary database link to nothing", &[Link("conversation_summaries.db", "gone.db")], !no_root),
+        ("history.jsonl", &[File("history.jsonl")], !no_root),
+        ("an empty history.jsonl", &[File("history.jsonl.empty")], !no_root),
+        ("a conversation folder under brain/", &[Dir("brain/a1000099-a999-4000-8000-000000000099")], !no_root),
+        ("a file under conversations/", &[File("conversations/c.db")], !no_root),
+        ("a file under annotations/", &[File("annotations/x.pbtxt")], !no_root),
+        ("brain/ that cannot be listed", &[Sealed("brain")], !no_root),
+        ("conversations/ that cannot be listed", &[Sealed("conversations")], !no_root),
+        ("annotations/ that cannot be listed", &[Sealed("annotations")], !no_root),
+    ];
+
+    let sb = sandbox();
+    let mut wrong = Vec::new();
+    for (i, (what, puts, want_no_root)) in rows.iter().enumerate() {
+        let root = sb.tmp.path().join(format!("agy-{i}"));
+        std::fs::create_dir_all(&root).unwrap();
+        for put in puts.iter() {
+            match put {
+                Dir(rel) | Sealed(rel) => std::fs::create_dir_all(root.join(rel)).unwrap(),
+                // `history.jsonl.empty`: a history.jsonl of 0 bytes
+                File(rel) => {
+                    let (rel, body) = rel.strip_suffix(".empty").map_or((*rel, &b"x\n"[..]), |rel| (rel, &b""[..]));
+                    std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+                    std::fs::write(root.join(rel), body).unwrap();
+                }
+                Link(rel, to) => std::os::unix::fs::symlink(root.join(to), root.join(rel)).unwrap(),
+            }
+        }
+        let sealed: Vec<PathBuf> = puts.iter().filter_map(|p| match p { Sealed(rel) => Some(root.join(rel)), _ => None }).collect();
+        for path in &sealed {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let db_path = sb.tmp.path().join(format!("index-{i}")).join("index.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Db::open(&db_path).unwrap();
+        let scanned = Indexer::new(sb.claude.clone(), None).with_agy(AgyDir::new(&root)).scan(&mut db, &mut |_| {});
+        for path in &sealed {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let state = scanned.unwrap().agy.unwrap().state;
+        let is_no_root = state == AgyState::NoRoot;
+        let quiet = rows_of(&db, Provider::Agy).is_empty() && !agy_ledger_path(&db_path).exists();
+        if is_no_root != *want_no_root || (is_no_root && !quiet) {
+            wrong.push(format!("{what}: {state:?} (agy rows or agy ledger: {})", !quiet));
+        }
+    }
+    assert!(wrong.is_empty(), "layouts read the wrong way:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn locked_summary_db_keeps_existing_agy_rows_and_leaves_claude_and_codex_intact() {
     let t = Three::new();
