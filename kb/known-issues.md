@@ -51,11 +51,11 @@
 - Codex 根不存在时（换了 `CODEX_HOME`、目录被删），`index/codex.rs` 的准备阶段直接返回 `NoRoot`，不从 Codex 持久库补回调用。这时重建索引，收藏的 Codex 线程只剩快照包里的调用，会话表上的 token 和费用偏低；持久库里的响应还在，Usage 视图不受影响。
 - 处理方向：照 agy 的 `index/agy.rs::prepare`，根不在、持久库在时也走补回。
 
-## 用量：agy 持久库损坏后，已被 agy 清理的会话从会话表消失
+## 用量：已被 agy 清理的会话，在持久库损坏或 agy 根缺失 / 为空后重建索引时从会话表消失
 
-- 记录：2026-11-26（agy P3 ingest「交给协调者」，`kb/sessions/2026-11-26-agy-p3-ingest.md` 第五节；P1 起就是这样）
-- `usage-ledger-agy.sqlite` 损坏时会被隔离并重建，用量从索引补回，还在 agy 状态库里的会话下次扫描就补回元数据。已经被 agy 清理的会话，项目、标题只存在于旧持久库里，补不回来，这些行从会话表里消失（它们的用量仍从索引补回）。
-- 处理方向：重建持久库时，从索引里的 agy 行把已删除会话的元数据也写回去。
+- 记录：2026-11-26（agy P3 ingest「交给协调者」，`kb/sessions/2026-11-26-agy-p3-ingest.md` 第五节；P1 起就是这样）；2026-11-27 补根缺失 / 为空的情形（agy P4 usage 复核 R1，`tmp/2026-11-25-agy-integration/agy-p4-review/review-usage.md`）
+- 两种情形，会话表都少了 ASM 见过、后来被 agy 清理掉的那些 History 行（项目、标题只在持久库里）：① `usage-ledger-agy.sqlite` 损坏被隔离重建，元数据补不回；② agy 根不存在或里面没有任何 agy 记录（空根按无根处理，协调记录决定 40）时整库重建索引，`NoRoot` 不打开持久库，已删除的行不恢复。已有的索引不受影响，用量照样从索引 / 持久库读，Usage 视图仍能看到。
+- 处理方向：①重建持久库时从索引里的 agy 行写回已删除会话的元数据；②`NoRoot` 时也只读打开已有的持久库，恢复其中的已删除行（缺根与空根一起改）。
 
 ## 命中率：回合卡四舍五入，会话表和 Metadata 向下取整，同一会话差 0.1 个百分点
 
@@ -220,6 +220,12 @@
 - 记录：2026-11-24（Codex 接入 P2 的 app 审阅 P1；P2 验收复现）。Claude 和 Codex 都有，从 M3 的两段式搜索起就存在。
 - 表格的 Matches 和命中位置来自 SQLite FTS5 trigram 的大小写折叠，详情的高亮和「n / m hits」来自 Rust `Matcher`，两者的 Unicode 折叠表不同。例：两段文字分别是格鲁吉亚文的 `ᲐᲑᲒ`（Mtavruli）和 `აბგ`，搜 `აბგ` 时 Matches 是 1，详情是 2，详情默认停在表格没命中的那一段。ASCII 和常见文字不受影响。
 - 处理方向：让文本搜索和卡片高亮用同一套选段规则（例如 FTS 命中后用 `Matcher` 复核，或高亮只标 FTS 命中的段）。
+
+## 搜索：搜工具参数名时 `asm` 算命中，界面详情不标
+
+- 记录：2026-11-27（agy P4 find 审阅 D5，`tmp/2026-11-25-agy-integration/agy-p4-review/review-find.md`）。Claude、Codex、agy 三种来源一样，不是 agy 引入的。
+- 带 Tools 范围搜工具参数的名字（如 `WaitMsBeforeAsync`、`Replacement`）时，`asm search` 按 `cli.md` 规定的 `key: value` 拼法把参数名也算进去，行上有命中；界面详情只在参数值里找，同一会话打开后没有这个命中可跳。agent 照 `asm` 的命中让用户去界面看时会找不到。
+- 处理方向：两边用同一种工具输入文字（参数名要么都算、要么都不算），命中数在 core 一处算。
 
 ## 详情：没有搜索词时，扫描追加了内容，已打开的详情不重读，导出却是新的
 

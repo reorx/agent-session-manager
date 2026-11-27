@@ -46,10 +46,10 @@ tags:
 
 ### 整体验收
 
-- [ ] 在包含 Claude、Codex、`agy` 的三来源混合数据上，桌面端和 `asm` CLI 都能找出同一项目、同一原话的三条会话，正确区分来源、跳转命中位置并给出各自可用的恢复命令。
-- [ ] 普通、运行中、带自定义 agent、带子会话、无正文日志、仅历史、仅收藏及含未计价模型的 `agy` 会话按各期规格验收，可用信息始终可读，缺失部分有明确提示。
-- [ ] 三种来源的 token、缓存命中与估算费用可分开核对，混合汇总可解释且标明未计价覆盖范围；重扫、续写、收藏、重建索引与删除原件均不丢账也不重复计费。
-- [ ] 既有 Claude 与 Codex 的数据、操作、命令行兼容性及桌面响应速度在接入后无新增可复现回退。
+- [x] 在包含 Claude、Codex、`agy` 的三来源混合数据上，桌面端和 `asm` CLI 都能找出同一项目、同一原话的三条会话，正确区分来源、跳转命中位置并给出各自可用的恢复命令。
+- [x] 普通、运行中、带自定义 agent、带子会话、无正文日志、仅历史、仅收藏及含未计价模型的 `agy` 会话按各期规格验收，可用信息始终可读，缺失部分有明确提示。
+- [x] 三种来源的 token、缓存命中与估算费用可分开核对，混合汇总可解释且标明未计价覆盖范围；重扫、续写、收藏、重建索引与删除原件均不丢账也不重复计费。
+- [x] 既有 Claude 与 Codex 的数据、操作、命令行兼容性及桌面响应速度在接入后无新增可复现回退。（2026-11-27 P4 验收：Claude 最大会话首帧多 11–21 ms 未定位，仍远低于目标，已接受；见 `kb/sessions/2026-11-27-agy-p4-verify.md`）
 
 ## Tech Design
 
@@ -96,7 +96,7 @@ SELECT conversation_id, parent_id FROM conversation_parents;
 - [x] [P1 发现与恢复](sessions.md)（2026-11-25，`kb/sessions/2026-11-25-agy-p1-*.md`）：新增 `Provider::Agy`、`AgyDir`、`agy_sessions`、`usage-ledger-agy.sqlite` v1、Source `Antigravity` / 徽章 `AGY`、Metadata 与 `agy --resume`。同步新增 `kb/docs/agy-session-data-format.md`（参照 `kb/docs/codex-session-data-format.md`）。
 - [x] [P2 搜索与阅读](conversation-search.md)（2026-11-26，`kb/sessions/2026-11-2*-agy-p2-*.md`）：接入 `transcript_full.jsonl` 解析、增量消息索引、正则扫描（读进内存，不 mmap：agy 是否只追加没核实）、回合卡、TXT 导出与 `favorites/agy/<id>/` 自包含快照。更新搜索与导出说明。
 - [x] [P3 用量与缓存](usage-cache.md)（2026-11-26，`kb/sessions/2026-11-26-agy-p3-*.md`）：`usage-ledger-agy.sqlite` 迁至 v2、接入 `agy_calls` 与父子归属、扩展模型标准化/价格/窗口、打通 Today / Usage / 抽屉下钻与缓存读取骤降观察。更新费用与缓存口径文档。
-- [ ] [P4 CLI 与整体验收](cli-parity.md)：先改 `skills/asm/references/cli.md`，再扩展 `asm`（`--agy-dir`、`--provider agy`、`ANTIGRAVITY_CONVERSATION_ID` 排除、直接路径阅读）、更新 `skills/asm/` 与 `README.md`，完成三来源混合数据与性能回归验收。每期完成后更新 `kb/docs/product-prd.md` 与 `AGENTS.md`。
+- [x] [P4 CLI 与整体验收](cli-parity.md)：先改 `skills/asm/references/cli.md`，再扩展 `asm`（`--agy-dir`、`--provider agy`、`ANTIGRAVITY_CONVERSATION_ID` 排除、直接路径阅读）、更新 `skills/asm/` 与 `README.md`，完成三来源混合数据与性能回归验收。每期完成后更新 `kb/docs/product-prd.md` 与 `AGENTS.md`。
 
 ### 跨期风险与待定
 

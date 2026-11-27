@@ -80,12 +80,12 @@ tags:
 
 ### 实施步骤
 
-- [ ] 先更新 `skills/asm/references/cli.md`，明确 `--agy-dir`、`--provider agy`、直接文件路径规则、`ANTIGRAVITY_CONVERSATION_ID` 排除、未计价与缓存观察输出格式。
-- [ ] 为三来源混查、`--provider agy`、三来源同 ID / 前缀歧义、`ANTIGRAVITY_CONVERSATION_ID` 自动排除与 `--include-self`、`transcript` 直接路径/快照、收藏与迁移、退出码和 JSON 编写 CLI 行为测试（C1、C2）。
-- [ ] 实现 `crates/core/src/bin/asm/*`、`support/transcript.rs`、`search/scan.rs` 改动，跑通 `spec.rs` 规范测试与全部 `cargo test`。
-- [ ] 更新 `skills/asm/` 其余文档与 `README.md`，确认 `.agents/skills/asm` 可被 `agy` 新会话自动发现，并分别在 `agy`、Claude、Codex 新会话中跑通端到端验收任务（C1）。
-- [ ] 在固定的 Claude-only、Codex-only、Agy-only 与三来源混合冻结副本上用 release 构建实测性能基准（热启动、无变化与单会话追加扫描、筛选排序、FTS、正则、最大会话首帧），确认达到产品目标且无回退（C3）。
-- [ ] 执行最终 `make test`、`make parity`、桌面三来源实机截图验收（隔离目录，覆盖 All / Antigravity 单选 / 命中跳转 / 无正文与仅历史 / 收藏 / Usage 抽屉 / 未计价提示，检查 `scripts/screenshot-clicks.sh` 坐标），最后同步 `kb/docs/product-prd.md` 与 `AGENTS.md`。
+- [x] 先更新 `skills/asm/references/cli.md`，明确 `--agy-dir`、`--provider agy`、直接文件路径规则、`ANTIGRAVITY_CONVERSATION_ID` 排除、未计价与缓存观察输出格式。
+- [x] 为三来源混查、`--provider agy`、三来源同 ID / 前缀歧义、`ANTIGRAVITY_CONVERSATION_ID` 自动排除与 `--include-self`、`transcript` 直接路径/快照、收藏与迁移、退出码和 JSON 编写 CLI 行为测试（C1、C2）。
+- [x] 实现 `crates/core/src/bin/asm/*`、`support/transcript.rs`、`search/scan.rs` 改动，跑通 `spec.rs` 规范测试与全部 `cargo test`。
+- [x] 更新 `skills/asm/` 其余文档与 `README.md`，确认 `.agents/skills/asm` 可被 `agy` 新会话自动发现，并分别在 `agy`、Claude、Codex 新会话中跑通端到端验收任务（C1）。
+- [x] 在固定的 Claude-only、Codex-only、Agy-only 与三来源混合冻结副本上用 release 构建实测性能基准（热启动、无变化与单会话追加扫描、筛选排序、FTS、正则、最大会话首帧），确认达到产品目标且无回退（C3）。（2026-11-27：`asm index` / `stats` 汇总变慢已修，见 `kb/sessions/2026-11-27-agy-p4-stats.md`；Claude 最大会话首帧中位数多 11–21 ms、仍远低于 200 ms，原因未定位，用户叫停带窗口的测试后接受，见 `kb/sessions/2026-11-27-agy-p4-verify.md`「C3」）
+- [x] 执行最终 `make test`、`make parity`、桌面三来源实机截图验收（隔离目录，覆盖 All / Antigravity 单选 / 命中跳转 / 无正文与仅历史 / 收藏 / Usage 抽屉 / 未计价提示，检查 `scripts/screenshot-clicks.sh` 坐标），最后同步 `kb/docs/product-prd.md` 与 `AGENTS.md`。（`screenshot-clicks.sh` 的真点击没测：坐标在 Usage P3 时就偏了，`kb/next-up.md` 有条目，agy 没移动控件）
 
 ### 测试与验证
 
