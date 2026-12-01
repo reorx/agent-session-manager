@@ -109,7 +109,7 @@ tags:
 
 ### 实施步骤
 
-- [ ] 0. **实测**（只读），结果写 `tmp/2026-11-23-cache-expiry-reminder/reminder-probe.md`，改变设计处回来改本节：`herdr agent list` 里区分 Claude / Codex / agy 的字段名与取值；多个 herdr 客户端（本机 iTerm2 + ET）时 `agent focus` 切哪个；`make dev-bundle` 的 ad-hoc 签名 .app 能否弹授权框并送达通知；点通知本体和点 `Go to Session` 按钮后，本应用和 iTerm2 各自能否被激活（两项分开记）。（2026-12-01：只做了 `herdr agent list`：种类按顶层 `agent` 判，`agent_session` 部分 pane 没有；其余留实机。）
+- [ ] 0. **实测**（只读），结果写 `tmp/2026-11-23-cache-expiry-reminder/reminder-probe.md`，改变设计处回来改本节：`herdr agent list` 里区分 Claude / Codex / agy 的字段名与取值；多个 herdr 客户端（本机 iTerm2 + ET）时 `agent focus` 切哪个；`make dev-bundle` 的 ad-hoc 签名 .app 能否弹授权框并送达通知；点通知本体和点 `Go to Session` 按钮后，本应用和 iTerm2 各自能否被激活（两项分开记）。（2026-12-01：只做了 `herdr agent list`：种类按顶层 `agent` 判，`agent_session` 部分 pane 没有；其余留实机。实机验收：授权框与送达通过；本应用经通知本体、按钮都能到前台；iTerm2 因 C1 的缺陷没能测；多客户端未测。）
 - [x] 1. fixture 与 `tail.rs`（先写行为测试，再加 `Record.cache_control`）。
 - [x] 2. `procs.rs`（临时目录里的 pid 文件；用测试进程自己的 pid 算活着）。
 - [x] 3. `policy.rs`。
@@ -117,9 +117,9 @@ tags:
 - [x] 5. `asm-live` 线程和 `LiveTracker`（fixture 目录上 `poll`，追加一行后快照更新）。
 - [x] 6. 菜单与 `reminder.rs`，更新 `screenshot-resident.sh`。
 - [x] 7. 通知：无界面窗口里用临时 claude 目录（pid 文件指向 `sleep` 子进程）、`LiveConfig` 的时钟偏移和假 herdr；确认现有 `keyboard_tests` 不起 `asm-live`、不执行真实 herdr。
-- [ ] 8. 跳转：先会话表上的 `NotInHerdr`，再真实 herdr 的 `Focused`；通知本体和按钮分别实测。（2026-12-01：`NotInHerdr` 部分做完、无界面测试覆盖；真实 herdr 和通知点击留实机。）
-- [ ] 9. `make dev-bundle` 与授权（首次出现热会话弹授权框；拒绝后出现 `Notifications Off…`）。（2026-12-01：`make dev-bundle` 做完、`codesign --verify` 通过、未启动；授权部分留实机。）
-- [ ] 10. 实机验收、文档、提交。验收时窗口关着放 30 分钟，看 `live: tick` 日志间隔是否漂移。
+- [ ] 8. 跳转：先会话表上的 `NotInHerdr`，再真实 herdr 的 `Focused`；通知本体和按钮分别实测。（2026-12-01：`NotInHerdr` 部分做完、无界面测试覆盖；真实 herdr 和通知点击留实机。实机验收：pane 能切，终端带不到前台（`process_table()` 读不到 root 的 `login`），不通过。）
+- [x] 9. `make dev-bundle` 与授权（首次出现热会话弹授权框；拒绝后出现 `Notifications Off…`）。（2026-12-01：`make dev-bundle` 做完、`codesign --verify` 通过、未启动；授权部分留实机。实机验收 A0–A4 通过。）
+- [ ] 10. 实机验收、文档、提交。验收时窗口关着放 30 分钟，看 `live: tick` 日志间隔是否漂移。（2026-12-01 实机验收做过：节拍与 CPU 通过；C1、B4 不通过，见 `kb/sessions/2026-12-01-cer-p1-accept.md`。）
 
 ### 风险
 
