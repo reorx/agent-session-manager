@@ -27,6 +27,7 @@ mod codex_tour;
 mod conversation;
 mod cost_tab;
 mod detail;
+mod dev_bundle;
 mod drilldown;
 mod favorites;
 #[cfg(test)]
@@ -2237,6 +2238,12 @@ fn app_menu_items(updates: bool) -> Vec<MenuItem> {
 }
 
 fn main() {
+    // before anything reads a path: the dev bundle run without its data directory must stop here
+    if let Some(why) = dev_bundle::refusal(notify_auth::bundle_id().as_deref(), std::env::var_os("ASM_DB").as_deref()) {
+        println!("{why}");
+        eprintln!("{why}");
+        std::process::exit(1);
+    }
     // closing the window hides it (`close_requested`); only Quit ends the app
     let app = gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::Explicit);
     let (menu, menu_commands) = async_channel::unbounded();

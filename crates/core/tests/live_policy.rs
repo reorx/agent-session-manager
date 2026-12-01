@@ -95,12 +95,25 @@ fn a_session_that_was_busy_at_the_time_is_reminded_once_it_is_not() {
 }
 
 #[test]
-fn a_session_that_ended_is_forgotten() {
+fn a_session_missing_from_one_check_is_not_reminded_again() {
     let mut reminders = Reminders::default();
     assert_eq!(reminders.due(&[hour("a", START)], START + 50 * MIN).len(), 1);
+    // its pid file was being rewritten, say
     assert!(reminders.due(&[], START + 51 * MIN).is_empty());
-    // the same id, same request, back (a resumed session with an unchanged tail): reminded again
-    assert_eq!(reminders.due(&[hour("a", START)], START + 52 * MIN).len(), 1);
+    assert!(reminders.due(&[hour("a", START)], START + 52 * MIN).is_empty(), "the same cache");
+}
+
+#[test]
+fn a_reminder_is_forgotten_once_its_cache_has_expired() {
+    let mut reminders = Reminders::default();
+    reminders.due(&[hour("a", START), hour("b", START + 5 * MIN)], START + 56 * MIN);
+    assert_eq!(reminders.remembered(), 2);
+    reminders.due(&[], START + 59 * MIN + 59_999);
+    assert_eq!(reminders.remembered(), 2, "ended or not, the cache is still there");
+    reminders.due(&[], START + 60 * MIN);
+    assert_eq!(reminders.remembered(), 1);
+    reminders.due(&[], START + 65 * MIN);
+    assert_eq!(reminders.remembered(), 0);
 }
 
 #[test]

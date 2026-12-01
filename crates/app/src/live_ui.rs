@@ -18,6 +18,7 @@ use crate::{AppRoot, MainView, notify_auth};
 
 pub const NOT_IN_HERDR_NOTICE: &str = "这个会话不在 herdr 里，请到它所在的终端继续";
 pub const SESSION_ENDED_NOTICE: &str = "这个会话已经退出";
+pub const FOCUS_FAILED_NOTICE: &str = "herdr 没能切换到这个会话，请到它所在的终端继续";
 /// How often the permission is read back at most.
 const AUTH_QUERY_GAP_MS: i64 = 60_000;
 /// The default bundle id for the settings link when the app is not run from a bundle.
@@ -28,6 +29,8 @@ const FALLBACK_BUNDLE_ID: &str = "com.reorx.agent-session-manager";
 pub struct PendingReveal {
     pub id: String,
     pub after_scan: u64,
+    /// Said once the scan ended: why the user is here.
+    pub notice: &'static str,
 }
 
 #[derive(Default)]
@@ -105,10 +108,10 @@ impl AppRoot {
                         self.bring_terminal_forward(&hint, cx);
                     }
                 }
-                LiveEvent::NotInHerdr { id, gone } => self.not_in_herdr(&id, gone, window, cx),
-                LiveEvent::FocusFailed { id, error } => {
+                LiveEvent::NotInHerdr { id, gone } => self.land_on_session(&id, gone, NOT_IN_HERDR_NOTICE, window, cx),
+                LiveEvent::FocusFailed { id, error, gone } => {
                     eprintln!("live: could not switch to {id}: {error}");
-                    self.say(format!("herdr 没能切换到这个会话：{error}"), window, cx);
+                    self.land_on_session(&id, gone, FOCUS_FAILED_NOTICE, window, cx);
                 }
             }
         }
@@ -186,13 +189,20 @@ impl AppRoot {
         println!("go to session: {id}");
         let sent = self.live.live.as_ref().is_some_and(|live| live.request(LiveRequest::Focus(id.to_owned())));
         if !sent {
-            self.not_in_herdr(id, false, window, cx);
+            self.land_on_session(id, false, NOT_IN_HERDR_NOTICE, window, cx);
         }
     }
 
-    /// The session has no pane (or has ended): our window opens on the session table. A session
-    /// the index does not have yet is scanned for first.
-    fn not_in_herdr(&mut self, id: &str, gone: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// No pane was switched to (there is none, herdr failed, or the session has ended): our
+    /// window comes forward on the session table and says `notice`. A session the index does not
+    /// have yet is scanned for first.
+    fn land_on_session(&mut self, id: &str, gone: bool, notice: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        // a menu row that thought herdr had the session did not bring us forward at the click
+        #[cfg(test)]
+        self.live.effects.push("bring forward".into());
+        if cx.try_global::<Resident>().is_some() {
+            resident::bring_forward();
+        }
         self.show_window(window, cx);
         self.set_view(MainView::Sessions, window, cx);
         if gone {
@@ -201,13 +211,13 @@ impl AppRoot {
         }
         if self.table.read(cx).delegate().row_by_id(id).is_some() {
             self.reveal_session(id, window, cx);
-            self.say(NOT_IN_HERDR_NOTICE, window, cx);
+            self.say(notice, window, cx);
             return;
         }
         // the scan queued behind the one that may be running is the one that has the session
         let after_scan = self.live.scan_ends + u64::from(self.scan_in_flight) + 1;
         println!("go to session: {id} is not in the index, scanning (after scan {after_scan})");
-        self.live.pending_reveal = Some(PendingReveal { id: id.to_owned(), after_scan });
+        self.live.pending_reveal = Some(PendingReveal { id: id.to_owned(), after_scan, notice });
         self.rescan(false, cx);
     }
 
@@ -222,12 +232,12 @@ impl AppRoot {
         if self.live.scan_ends < pending.after_scan {
             return;
         }
-        let Some(PendingReveal { id, .. }) = self.live.pending_reveal.take() else { return };
+        let Some(PendingReveal { id, notice, .. }) = self.live.pending_reveal.take() else { return };
         // a session so new that it has no prompt yet may still have no row: then only the notice
         if self.table.read(cx).delegate().row_by_id(&id).is_some() {
             self.reveal_session(&id, window, cx);
         }
-        self.say(NOT_IN_HERDR_NOTICE, window, cx);
+        self.say(notice, window, cx);
     }
 
     fn bring_terminal_forward(&mut self, hint: &agent_session_core::live::TerminalHint, cx: &mut Context<Self>) {

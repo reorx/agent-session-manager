@@ -35,6 +35,7 @@ tags:
 - 在 herdr 里：切到那个 pane，并把本机运行 herdr 的终端应用带到前台；找不到终端就只切 pane。
 - 不在 herdr 里、或没装 herdr：打开本应用，切到会话表并选中它（被过滤挡住时像 Usage 下钻那样放宽）；刚开、还没进索引的会话先扫描，扫完再选中；右下角提示「这个会话不在 herdr 里，请到它所在的终端继续」。不提供 resume 命令（会抢同一份记录）。
 - 会话已退出：落到会话表，提示「这个会话已经退出」。
+- herdr 命令失败（没回应、pane 切不过去）：同样打开会话表并选中，提示「herdr 没能切换到这个会话，请到它所在的终端继续」。
 
 **6. 边界**：刚开、没有记录的会话不显示；被闲置压缩后上下文变小多半从列表消失；报告不出状态的旧版本按闲置；到期时间按请求开始时间算，可能比服务端早几秒到几十秒，提醒只会早不会晚；第一次关窗的说明框加一句「应用没开着就没有缓存提醒」。
 
@@ -51,7 +52,7 @@ tags:
 | 两个会话同时到点合成一条，点它弹菜单 | `policy.rs`、`reminder.rs`、GPUI（模拟点击 → `ShowMenu`） | 两个会话同时到点 |
 | 在忙、小上下文、5 分钟 TTL、已过期、SDK 进程都不通知 | `policy.rs`、`procs.rs` | — |
 | 1 小时降到 5 分钟（请求只写 `ephemeral`）后按 5 分钟算 | `tail.rs` | — |
-| 标题 `⏳N`；Warm Caches 的列表、排序、标记、空状态，剩余时间误差 ≤ 1 分钟 | `resident.rs`、`reminder.rs`、`policy.rs::warm` | `make screenshot-resident` 扩一步，截打开的菜单 |
+| 标题 `⏳N`；Warm Caches 的列表、排序、标记、空状态，剩余时间误差 ≤ 1 分钟 | `resident.rs`、`reminder.rs`、`policy.rs::warm` | 手动截打开的菜单（实机清单 B5）。原定给 `make screenshot-resident` 扩一步，改掉了：脚本拒绝带 pid 文件的目录，只能截到空状态 |
 | herdr 会话：点菜单行或通知本体，pane 切换、终端到前台；点 `Go to Session` 按钮单独记录 | `procs.rs`（终端识别）、`herdr.rs`（假 herdr） | 真实 herdr 三种点法各一次 |
 | 不在 herdr 的会话（含还没进索引的）：窗口出现、选中、有提示 | GPUI（`NotInHerdr` → 选中 / 扫描后选中 / 扫描后仍无行则只提示） | 不经 herdr 起一个会话后点它 |
 | 拒绝权限后出现 `Notifications Off…`，计数和列表照常 | `resident.rs` 视图测试 | 开发包里拒绝授权 |
@@ -92,7 +93,7 @@ tags:
   - `fold`：主线 `api-request` 存为 `pending { id, timestamp, ttl }`，TTL 规则见 index 决策 2（`cacheControl` 整体缺失或为空沿用上一次，起初按 5 分钟）。非 sidechain、非 `<synthetic>`、带 usage 的 assistant 记录把 `pending` 提交为 `request_ms` / `ttl`（`requestRef` 与 `pending.id` 都有时必须相等），并更新 `context = prompt_of(usage).0` 和 `model`；没有响应的请求永不提交。`compact_boundary` 标记 `compacted_after_call` 直到下一次主线调用。
   - `window() -> Option<CacheWindow { request_ms, ttl_ms, expires_ms, context, model }>`：无已提交请求或已压缩为 `None`。不变量：任意切分点 `open(前半)+append(后半) == open(全文)`。
 - `live/mod.rs`：`LiveTracker::poll() -> Vec<LiveSession { session_id, pid, cwd, name, status, transcript, cache }>`；`LiveStatus { Idle, Waiting, Busy, Unknown }`（`shell` 记 Idle）。记录文件先按 `cwd` 编码目录找，找不到再扫各项目目录并缓存；文件 `len` / `mtime` 变了才 `append`；退出的会话清掉。
-- `live/policy.rs`：`MIN_CONTEXT = 50_000`、`REMIND_BEFORE = 10 min`；`warm(sessions, now_ms)`（Idle / Waiting / Unknown、上下文够、未到期，按剩余升序，带 `expiring`）；`Reminders { notified: HashMap<会话, request_ms> }::due(entries, now_ms)`（1 小时 TTL、`expiring`、本周期未提醒；退出的清掉）。
+- `live/policy.rs`：`MIN_CONTEXT = 50_000`、`REMIND_BEFORE = 10 min`；`warm(sessions, now_ms)`（Idle / Waiting / Unknown、上下文够、未到期，按剩余升序，带 `expiring`）；`Reminders { notified: HashMap<会话, request_ms> }::due(entries, now_ms)`（1 小时 TTL、`expiring`、本周期未提醒；记录留到那份缓存过期才清，会话在某一次检查里缺席不会重复提醒）。
 - `live/herdr.rs`：`Herdr::locate(configured)`（配置路径、`PATH`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`）；`agents()`（宽松解析 `pane_id`、`agent_status`、`agent_session.value`、`focused`、区分 agent 种类的字段）；`focus(pane)`；子进程 3 秒超时，错误上抛。
 
 **app**

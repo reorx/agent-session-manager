@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::live::herdr::{AgentKind, Herdr};
-use agent_session_core::live::{LiveSession, LiveTracker, TerminalHint, procs, recent_transcript_activity};
+use agent_session_core::live::{LiveSession, LiveTracker, PidFileWatch, TerminalHint, procs, recent_transcript_activity};
 use async_channel::Receiver;
 
 /// How often the thread looks at the sessions.
@@ -100,7 +100,9 @@ pub enum LiveEvent {
     Focused { id: String, terminal: Option<TerminalHint> },
     /// No pane has the session: it does not run in herdr, or it has ended (`gone`).
     NotInHerdr { id: String, gone: bool },
-    FocusFailed { id: String, error: String },
+    /// herdr is there but a command of it failed: it did not answer, or the pane could not be
+    /// switched to (`gone`: the session has ended anyway).
+    FocusFailed { id: String, error: String, gone: bool },
 }
 
 pub struct Live {
@@ -125,7 +127,7 @@ impl Live {
 }
 
 fn run(config: LiveConfig, claude: ClaudeDir, requests: mpsc::Receiver<LiveRequest>, events: async_channel::Sender<LiveEvent>) {
-    let mut thread = Thread { tracker: LiveTracker::new(claude.clone()), claude, herdr: config.herdr(), config, last_tick: None, warned_no_pid_files: false };
+    let mut thread = Thread { tracker: LiveTracker::new(claude.clone()), claude, herdr: config.herdr(), config, last_tick: None, pid_file_watch: PidFileWatch::default() };
     println!("live: started (herdr {})", if thread.herdr.is_some() { "found" } else { "not used" });
     let mut due = true;
     loop {
@@ -153,7 +155,7 @@ struct Thread {
     herdr: Option<Herdr>,
     config: LiveConfig,
     last_tick: Option<Instant>,
-    warned_no_pid_files: bool,
+    pid_file_watch: PidFileWatch,
 }
 
 impl Thread {
@@ -171,13 +173,13 @@ impl Thread {
     }
 
     /// Claude Code may keep its pid files elsewhere one day: say so once when transcripts are
-    /// being written but no session shows.
+    /// being written but there is no pid file at all.
     fn check_pid_files(&mut self, at_ms: i64) {
-        if self.tracker.pid_files_seen() > 0 {
-            self.warned_no_pid_files = false;
-        } else if !self.warned_no_pid_files && recent_transcript_activity(&self.claude.projects_dir(), at_ms - self.config.clock_offset_ms, 10 * 60_000) {
-            self.warned_no_pid_files = true;
-            eprintln!("live: transcripts were written in the last 10 minutes, but {} has no pid files", self.tracker.sessions_dir().display());
+        // file times are of the real clock
+        let now_ms = at_ms - self.config.clock_offset_ms;
+        let (sessions, projects) = (self.tracker.sessions_dir(), self.claude.projects_dir());
+        if self.pid_file_watch.check(&sessions, now_ms, || recent_transcript_activity(&projects, now_ms, 10 * 60_000)) {
+            eprintln!("live: transcripts were written in the last 10 minutes, but {} has no pid files", sessions.display());
         }
     }
 
@@ -206,25 +208,29 @@ impl Thread {
         let Some(herdr) = self.herdr.clone() else { return self.not_in_herdr(id) };
         let agents = match herdr.agents() {
             Ok(agents) => agents,
-            // herdr is installed but not answering (no server running): nothing to switch
-            Err(err) => {
-                eprintln!("live: herdr agent list: {err:#}");
-                return self.not_in_herdr(id);
-            }
+            // no server running, or no answer in time: not the same as "herdr has no pane for it"
+            Err(err) => return self.focus_failed(id, &err),
         };
         let Some(agent) = agents.into_iter().find(|a| a.kind == AgentKind::Claude && a.session_id.as_deref() == Some(id)) else {
             return self.not_in_herdr(id);
         };
         match herdr.focus(&agent.pane_id) {
             Ok(()) => LiveEvent::Focused { id: id.to_owned(), terminal: procs::local_terminal() },
-            Err(err) => LiveEvent::FocusFailed { id: id.to_owned(), error: format!("{err:#}") },
+            Err(err) => self.focus_failed(id, &err),
         }
     }
 
-    /// `gone` when the session's process is not running any more.
+    fn focus_failed(&mut self, id: &str, err: &anyhow::Error) -> LiveEvent {
+        LiveEvent::FocusFailed { id: id.to_owned(), error: format!("{err:#}"), gone: self.gone(id) }
+    }
+
+    /// The session's process is not running any more.
+    fn gone(&mut self, id: &str) -> bool {
+        !self.tracker.poll().iter().any(|s| s.session_id == id)
+    }
+
     fn not_in_herdr(&mut self, id: &str) -> LiveEvent {
-        let gone = !self.tracker.poll().iter().any(|s| s.session_id == id);
-        LiveEvent::NotInHerdr { id: id.to_owned(), gone }
+        LiveEvent::NotInHerdr { id: id.to_owned(), gone: self.gone(id) }
     }
 }
 

@@ -6,7 +6,7 @@ use std::process::{Child, Command};
 
 use agent_session_core::claude::paths::{ClaudeDir, encode_project_path};
 use agent_session_core::live::procs::start_time_ms;
-use agent_session_core::live::{LiveStatus, LiveTracker};
+use agent_session_core::live::{LiveStatus, LiveTracker, PidFileWatch};
 
 const T0: i64 = 1_796_119_200_000;
 const CWD: &str = "/Users/me/Code/alpha";
@@ -133,7 +133,6 @@ fn a_dead_process_a_reused_pid_and_an_sdk_session_are_not_listed() {
     let mut tracker = f.tracker();
     let sessions = tracker.poll();
     assert_eq!(sessions.iter().map(|s| s.pid).collect::<Vec<_>>(), [live]);
-    assert_eq!(tracker.pid_files_seen(), 4 - 1, "the sdk one is not a pid file we read");
 }
 
 #[test]
@@ -159,6 +158,44 @@ fn a_session_that_ends_leaves_the_list() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(tracker.poll().is_empty());
+}
+
+#[test]
+fn without_any_pid_file_the_transcripts_are_looked_at_once_in_ten_minutes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let mut watch = PidFileWatch::default();
+    let scans = std::cell::Cell::new(0);
+    let mut check = |at_ms: i64, written: bool| {
+        watch.check(&sessions, at_ms, || {
+            scans.set(scans.get() + 1);
+            written
+        })
+    };
+    // nothing open, nothing written: a normal idle machine, ten minutes of 15 s ticks
+    for tick in 0..40 {
+        assert!(!check(1_000 + tick * 15_000, false));
+    }
+    assert_eq!(scans.get(), 1);
+    // ten minutes after the last look: again, and now something was written
+    assert!(check(601_000, true));
+    assert_eq!(scans.get(), 2);
+    assert!(!check(1_201_000, true), "said once");
+}
+
+#[test]
+fn any_pid_file_means_nothing_is_wrong_even_one_of_an_sdk_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("1.abc.key"), "x").unwrap();
+    let mut watch = PidFileWatch::default();
+    assert!(watch.check(&sessions, 1_000, || true), "a key file is not a pid file");
+    std::fs::write(sessions.join("1.json"), r#"{"pid":1,"sessionId":"s","entrypoint":"sdk-ts"}"#).unwrap();
+    assert!(!watch.check(&sessions, 700_000, || panic!("no reason to look at the transcripts")));
+    // they go again: it can be said again
+    std::fs::remove_file(sessions.join("1.json")).unwrap();
+    assert!(watch.check(&sessions, 1_400_000, || true));
 }
 
 /// Read-only look at the real `~/.claude` (`cargo test -p agent-session-core --test live_tracker real_ -- --ignored --nocapture`).

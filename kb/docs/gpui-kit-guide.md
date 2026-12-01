@@ -258,7 +258,7 @@ GPUI 和 gpui-component 都没有菜单栏项（`NSStatusItem`）的封装，`gp
 | 接口 | 用 GPUI 自带的 `cx.show_system_notification` / `cx.on_system_notification_response`（回调只给 `&mut App`，窗口靠捕获的 `window.window_handle()` 和 `WeakEntity`）。不要自己给 `UNUserNotificationCenter` 设 delegate，会和 GPUI 抢、丢点击回调 |
 | 授权 | GPUI 没有授权接口：`notify_auth.rs` 用 `objc2-user-notifications` 只调请求授权和读设置。授权框没回答时发出的通知会丢，所以在第一次要发之前就请求 |
 | 需要 bundle | 没有 bundle id 的裸二进制（`make dev`）里 GPUI 的通知整体停用，`UNUserNotificationCenter` 直接让进程 abort，所以两个调用先查 `bundleIdentifier` |
-| 开发包 | `make dev-bundle` → `tmp/dev-bundle/Agent Session Manager Dev.app`（`bundle-app.sh --dev`）：bundle id `com.reorx.agent-session-manager.dev`（通知权限和安装版分开）、ad-hoc 签名、没有 Sparkle，Info.plist 的 `LSEnvironment` 把 `ASM_DB` 指到开发数据目录。`LSEnvironment` 只在经 `open` / Finder 启动时生效，直接跑包里的二进制要自己设 `ASM_DB` |
+| 开发包 | `make dev-bundle` → `tmp/dev-bundle/Agent Session Manager Dev.app`（`bundle-app.sh --dev`）：bundle id `com.reorx.agent-session-manager.dev`（通知权限和安装版分开）、ad-hoc 签名、没有 Sparkle，Info.plist 的 `LSEnvironment` 把 `ASM_DB` 指到开发数据目录。`LSEnvironment` 只在经 `open` / Finder 启动时生效；直接跑包里的二进制又没设 `ASM_DB` 时应用报错退出（`dev_bundle.rs`），不会碰安装版的数据 |
 | 测试 | 先 `cx.set_app_identity(..)`，再看 `cx.shown_system_notifications()`，用 `cx.simulate_system_notification_response` 模拟点击（`keyboard_tests/live_tests.rs`） |
 
 ## 自绘图表：`Plot`

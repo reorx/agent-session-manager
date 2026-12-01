@@ -6,9 +6,11 @@
 //! the usual places instead of trusting `PATH`.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -91,21 +93,12 @@ impl Herdr {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("cannot start {}", self.path.display()))?;
-        // read both pipes while waiting: a full pipe would block the child
-        let readers = [child.stdout.take().map(drain), child.stderr.take().map(drain)];
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("herdr {} timed out after {:?}", args.join(" "), self.timeout);
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        let [stdout, stderr] = readers.map(|reader| reader.and_then(|r| r.join().ok()).unwrap_or_default());
+        let finished = collect(&mut child, Instant::now() + self.timeout);
+        if !matches!(finished, Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let Some((status, stdout, stderr)) = finished? else { bail!("herdr {} timed out after {:?}", args.join(" "), self.timeout) };
         if !status.success() {
             bail!("herdr {} failed ({status}): {}", args.join(" "), stderr.trim());
         }
@@ -113,12 +106,40 @@ impl Herdr {
     }
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
+/// Waits for the child to exit and both of its pipes to close, reading them meanwhile (a full
+/// pipe would block it). `None` at the deadline: also when the child has exited but something it
+/// started still holds a pipe, which a plain read would wait for as long as that runs.
+fn collect(child: &mut Child, deadline: Instant) -> std::io::Result<Option<(ExitStatus, String, String)>> {
+    let mut pipes = [child.stdout.take().map(OwnedFd::from).map(File::from), child.stderr.take().map(OwnedFd::from).map(File::from)];
+    let mut read = [Vec::new(), Vec::new()];
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut status = None;
+    loop {
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        if let Some(status) = status
+            && pipes.iter().all(Option::is_none)
+        {
+            let [stdout, stderr] = read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            return Ok(Some((status, stdout, stderr)));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        // a closed pipe is -1, which poll passes over: with both closed it only sleeps
+        let mut fds = pipes.each_ref().map(|pipe| libc::pollfd { fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 });
+        // SAFETY: `fds` is an array of that many pollfd, each with an open descriptor or -1.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 2) };
+        for ((fd, pipe), bytes) in fds.iter().zip(&mut pipes).zip(&mut read) {
+            // something to read or the writer gone: the read does not block
+            let Some(file) = pipe.as_mut().filter(|_| fd.revents != 0) else { continue };
+            match file.read(&mut chunk)? {
+                0 => *pipe = None,
+                n => bytes.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
 }
 
 /// `{"result": {"agents": [...]}}`. An agent without a pane id is left out; any other field may

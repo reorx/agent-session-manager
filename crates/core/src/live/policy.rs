@@ -64,21 +64,35 @@ pub fn warm(sessions: &[LiveSession], now_ms: i64) -> Vec<Warm> {
 /// new request starts a new cache. Lives in memory only.
 #[derive(Debug, Default)]
 pub struct Reminders {
-    notified: HashMap<String, i64>,
+    notified: HashMap<String, Reminded>,
+}
+
+/// The cache a session was reminded about.
+#[derive(Debug)]
+struct Reminded {
+    request_ms: i64,
+    expires_ms: i64,
 }
 
 impl Reminders {
     /// The warm sessions to remind the user about now (`expiring`, and not yet reminded for
-    /// this cache), marked as reminded. A session that is no longer running is forgotten.
+    /// this cache), marked as reminded. A reminder is remembered until its cache expires, whether
+    /// or not the session shows: one missing from a single check (its pid file half written) must
+    /// not be reminded a second time.
     pub fn due(&mut self, sessions: &[LiveSession], now_ms: i64) -> Vec<Warm> {
-        self.notified.retain(|id, _| sessions.iter().any(|s| &s.session_id == id));
+        self.notified.retain(|_, reminded| now_ms < reminded.expires_ms);
         let due: Vec<Warm> = warm(sessions, now_ms)
             .into_iter()
-            .filter(|w| w.expiring && self.notified.get(&w.session_id) != Some(&w.request_ms))
+            .filter(|w| w.expiring && self.notified.get(&w.session_id).is_none_or(|r| r.request_ms != w.request_ms))
             .collect();
         for w in &due {
-            self.notified.insert(w.session_id.clone(), w.request_ms);
+            self.notified.insert(w.session_id.clone(), Reminded { request_ms: w.request_ms, expires_ms: w.expires_ms });
         }
         due
+    }
+
+    /// How many sessions' reminders are still held.
+    pub fn remembered(&self) -> usize {
+        self.notified.len()
     }
 }

@@ -194,7 +194,10 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 
 - **`LiveConfig` 决定跑什么**（`AppPaths.live`）：默认 `enabled: false`、`herdr: Off`，只有 `AppPaths::from_env` 打开线程并读 `ASM_HERDR`、`ASM_LIVE_CLOCK_OFFSET_MS`。所以测试里不起线程，也不会执行真实的 herdr（`a_test_app_starts_no_live_thread_and_never_runs_herdr`）。
 - **`NotInHerdr`**：显示窗口、切到会话表。表里有行就 `reveal_session`；没有行且会话还活着，记 `pending_reveal` 并发一次非安静的扫描（不走有 30 秒节流的自动扫描）。`scan_ends` 数结束的扫描（完成、跳过、失败都算）：请求时正有扫描在跑，就等它后面那一次结束再选中，仍没有行只提示。`gone` 只提示「已经退出」。
-- **herdr 不回答**（server 没起）时按 `NotInHerdr` 处理，只记日志。
+- **herdr 命令失败**（server 没起、超时、pane 切不过去）发 `FocusFailed`：和 `NotInHerdr` 一样打开会话表，提示换成「herdr 没能切换到这个会话…」。两条路都在这时才把窗口带到前台（`bring_forward`），因为菜单行记着「在 herdr 里」时点击当场没有带。
+- herdr 子进程和它的输出一起限时 3 秒：进程已经退出但派生出的进程还占着管道，也算超时。
+- **提醒记录留到缓存过期**（`Reminders`），不按这一次在不在列表里：读到写了一半的 pid 文件会让会话缺席一拍。
+- 没有任何 pid 文件时最多每 10 分钟看一次记录文件有没有在写（`PidFileWatch`），有就记一行日志。
 - **菜单开着时不改 Warm Caches**：固定的 10 个行 item 加 `and N more`、`No warm caches`、`Notifications Off…`，只改标题和显隐；菜单关闭发 `ResidentCommand::MenuClosed`，那时再应用最新内容。
 - 日志：`live: tick · …`（带与上一拍的间隔，窗口关着时看有没有被 App Nap 拖慢）、`notify: …`、`notification: …`、`go to session: …`、`live: focused …`。
 

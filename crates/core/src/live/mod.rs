@@ -48,30 +48,21 @@ struct Tracked {
 pub struct LiveTracker {
     claude: ClaudeDir,
     tracked: HashMap<String, Tracked>,
-    /// How many pid files the last poll found (before telling alive from dead).
-    pid_files: usize,
 }
 
 impl LiveTracker {
     pub fn new(claude: ClaudeDir) -> Self {
-        LiveTracker { claude, tracked: HashMap::new(), pid_files: 0 }
+        LiveTracker { claude, tracked: HashMap::new() }
     }
 
     pub fn sessions_dir(&self) -> PathBuf {
         self.claude.root().join("sessions")
     }
 
-    /// How many interactive pid files the last `poll` read; none at all while sessions are
-    /// running would mean Claude Code changed where it keeps them.
-    pub fn pid_files_seen(&self) -> usize {
-        self.pid_files
-    }
-
     /// The sessions whose process is alive, by pid, with what is known of their cache. Reads a
     /// transcript only when it changed since the last poll; a session that ended is forgotten.
     pub fn poll(&mut self) -> Vec<LiveSession> {
         let mut files = procs::read_pid_files(&self.sessions_dir());
-        self.pid_files = files.len();
         files.retain(|file| procs::is_alive(file.pid, file.started_at_ms));
         // a resumed session leaves the old pid file next to the new one: the newer process counts
         files.sort_by_key(|file| std::cmp::Reverse(file.started_at_ms));
@@ -141,8 +132,42 @@ fn refresh(tracked: &mut Tracked) {
     }
 }
 
-/// True when a transcript under `projects` was written in the last `within_ms`: a way to notice
-/// that sessions run while no pid file shows them. Reads the modification time of every project's files, so call it only when something is already wrong.
+/// The shortest time between two looks at the transcripts (`PidFileWatch`).
+const WATCH_GAP_MS: i64 = 10 * 60_000;
+
+/// Notices that Claude Code no longer keeps pid files where we look: sessions are being written
+/// while `sessions/` has no `.json` at all. Having none is also what an idle machine looks like,
+/// and telling the two apart means walking every transcript, so that is done at most once in ten
+/// minutes.
+#[derive(Debug, Default)]
+pub struct PidFileWatch {
+    looked_ms: Option<i64>,
+    warned: bool,
+}
+
+impl PidFileWatch {
+    /// True when it is time to say so (once, until pid files show again). `recently_written` is
+    /// the costly look, and is only called when there is no pid file of any kind.
+    pub fn check(&mut self, sessions_dir: &Path, now_ms: i64, recently_written: impl FnOnce() -> bool) -> bool {
+        if has_pid_files(sessions_dir) {
+            self.warned = false;
+            return false;
+        }
+        if self.warned || self.looked_ms.is_some_and(|looked| now_ms - looked < WATCH_GAP_MS) {
+            return false;
+        }
+        self.looked_ms = Some(now_ms);
+        self.warned = recently_written();
+        self.warned
+    }
+}
+
+fn has_pid_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.filter_map(Result::ok).any(|entry| entry.path().extension().is_some_and(|ext| ext == "json")))
+}
+
+/// True when a transcript under `projects` was written in the last `within_ms`. Reads the
+/// modification time of every project's files (`PidFileWatch` says how often).
 pub fn recent_transcript_activity(projects: &Path, now_ms: i64, within_ms: i64) -> bool {
     let Ok(dirs) = std::fs::read_dir(projects) else { return false };
     dirs.filter_map(Result::ok).filter_map(|dir| std::fs::read_dir(dir.path()).ok()).flat_map(|files| files.filter_map(Result::ok)).any(|file| {

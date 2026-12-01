@@ -1,6 +1,6 @@
 ---
 created: 2026-09-08
-updated: 2026-11-24
+updated: 2026-12-01
 tags:
   - claude-code
   - data-format
@@ -24,11 +24,27 @@ tags:
 | `~/.claude/projects/<encoded-path>/sessions-index.json` | Claude Code 自己维护的 session 索引（version 1），仅部分项目存在（本机 85 个项目里 15 个，共 170 条） | 不可靠，只能当补充 |
 | `~/.claude/projects/<encoded-path>/memory/` | 该项目的 auto-memory | 与 session 无关 |
 | `~/.claude/history.jsonl` | 全局提示历史：每条 `display`、`project`、`sessionId`、`timestamp`(ms)、`pastedContents` | **永不清理**，是 transcript 被清理后唯一能恢复 session 存在性的来源 |
-| `~/.claude/sessions/<pid>.json` | 当前存活进程的运行时信息 | 进程退出即删除，可用于判断"session 正在运行" |
+| `~/.claude/sessions/<pid>.json` | 当前存活进程的运行时信息 | 进程退出即删除（崩溃会留下），用于判断"session 正在运行"，字段见下 |
 | `~/.claude/file-history/` | 文件修改备份，与 `file-history-*` 记录对应 | — |
 | `~/.claude/cache/model-catalog/` | Claude Code 缓存的模型目录，提供模型声明的输入窗口 | Claude Code 定期重新获取与清理；本应用只读 |
 
 规模（本机，2026-10-23）：156 个项目目录、1,942 份主 transcript（2.9GB）+ 257 份 subagent transcript（196MB）；最大单文件 70MB；history.jsonl 已被 Claude Code 截短到 408 行。2026-09-08 时是 654 份、917MB，增长很快，估算性能时以最新数字为准。Rust 索引器冷启动全量扫描约 3.6s（页缓存热），其中写库约 3.3s。
+
+### 运行中进程的 pid 文件
+
+`sessions/<pid>.json` 是未公开格式，缓存快过期提醒（core `live/procs.rs`）按宽松规则读：解析不了、缺 `pid` 或 `sessionId` 的文件跳过。同目录还有 `<pid>.<…>.key`，本应用不读。下表按 2.1.321–2.1.332 实测：
+
+| 字段 | 内容 | 本应用的用法 |
+|---|---|---|
+| `pid`、`sessionId` | 进程号、会话 id | 必需 |
+| `cwd` | 工作目录 | 找记录文件：`projects/<encode(cwd)>/<sessionId>.jsonl`，找不到再扫各项目目录 |
+| `startedAt` | 毫秒时间戳 | 与进程实际启动时间相差 ≤ 120 秒才算活着（防 pid 复用和残留文件） |
+| `kind` | 实测都是 `interactive` | 其他值不纳入；缺失按可纳入 |
+| `entrypoint` | `cli`；SDK 起的进程是 `sdk-ts` | 只纳入 `cli` 或缺失 |
+| `status` | `idle` / `busy` / `waiting` / `shell`（这一轮结束、后台 shell 还在跑） | `shell` 当闲置；缺失或不认识记为未知，按闲置处理 |
+| `name` | 会话名 | 会话表还没有这一行时当标题 |
+
+另有 `statusUpdatedAt`、`updatedAt`、`version`、`procStart`、`nameSource`、`messagingSocketPath`、`peerProtocol` 等字段，不读。记录里的 `entrypoint`（§2.1）取值是 `cli` / `sdk-cli`，和 pid 文件的 SDK 取值写法不同。
 
 ### 项目路径编码
 
@@ -125,6 +141,8 @@ assistant 特有：`requestId`、`requestRef`（关联 `api-request.id`）、`ef
 ### 2.5 缓存重建判定
 
 详情 Reader 按 `message.id` 对主线调用去重，忽略 `<synthetic>`。从第一次出现的响应记录沿 `parentUuid` 找最近的其他调用，分块回复的每个 uuid 都参与关联，中间的 user / attachment 等记录也参与回溯；最多走 10,000 步，断链、无 uuid 或超限时退回文件里的上一次调用。与该祖先调用的 prompt 比较，本次少读缓存达到 10,000 token 才记重建，因此 rewind 放弃的后缀不算丢失。
+
+`api-request` 的 `cacheControl` 是顶层数组，每项是 `{"path": […], "value": {"type": "ephemeral", "ttl": "1h"}}`：`type` / `ttl` 在 `value` 里。1 小时的项写 `ttl: "1h"`，5 分钟的项只写 `type`，没有 `ttl`。缓存快过期提醒（core `live/tail.rs`）用最后一项定主线请求（`querySource: "repl_main_thread"`）的 TTL。
 
 `api-request` 只保留计数、指纹、设置和时间，不保存消息正文。`keep` 是相对同一 `querySource` 的上一次请求，包含中断或出错而没有回复的请求；上一请求长度为它的 `keep + tail.len()`。system / 工具指纹和 beta 集合在内存里存哈希，beta 排序、去重后比较。字段缺失保留为未知，不把缺失与空列表混为一谈。
 

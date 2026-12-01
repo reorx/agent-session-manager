@@ -88,6 +88,23 @@ fn a_command_that_hangs_is_given_up_on() {
 }
 
 #[test]
+fn a_process_left_holding_the_output_does_not_hang_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("background.pid");
+    // herdr exits at once, but what it started keeps its stdout open
+    let body = format!("sleep 20 &\necho $! > '{}'\necho '{{\"result\":{{\"agents\":[]}}}}'\nexit 0", pid_file.display());
+    let herdr = Herdr::new(fake(dir.path(), &body)).with_timeout(Duration::from_secs(2));
+    let started = std::time::Instant::now();
+    let result = herdr.agents();
+    let took = started.elapsed();
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    std::process::Command::new("kill").arg(pid.trim()).status().unwrap();
+    assert!(took < Duration::from_secs(10), "the 20 s sleep is not waited for: {took:?}");
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("timed out"), "{err}");
+}
+
+#[test]
 fn output_larger_than_a_pipe_does_not_block_the_child() {
     let dir = tempfile::tempdir().unwrap();
     let path = fake(dir.path(), "head -c 300000 /dev/zero | tr '\\0' 'x'; exit 0");

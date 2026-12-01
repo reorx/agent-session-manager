@@ -8,7 +8,10 @@
 //! `ttl` at all) for five minutes. A request without `cacheControl` keeps the TTL of the one before.
 //!
 //! `open` reads from the end in growing windows until it has the request; `append` then reads
-//! only what was added. Either way the result is what reading the whole file would give.
+//! only what was added. Either way the result is what reading the whole file would give, with one
+//! exception: a TTL carried over from before the window. If the request found has no
+//! `cacheControl` and the `1h` one before it lies outside the window, it counts as five minutes:
+//! the session is then not reminded about (fewer reminders), never reminded wrongly.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -79,7 +82,7 @@ impl Default for TailState {
 
 impl TailState {
     /// Reads from the end in windows of 256 KB, doubling up to 8 MB, until the last answered
-    /// request or a compaction is in it. The state is the same whatever the window.
+    /// request or a compaction is in it. See the module doc for what the window can miss.
     pub fn open(path: &Path) -> std::io::Result<TailState> {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
@@ -158,6 +161,8 @@ impl TailState {
             Some("system") if r.subtype.as_deref() == Some("compact_boundary") => {
                 self.compacted = true;
                 self.saw_compact = true;
+                // a request from before it is not answered by what follows
+                self.pending = None;
             }
             _ => {}
         }

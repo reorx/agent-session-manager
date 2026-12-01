@@ -82,6 +82,18 @@ fn compaction_ends_the_window_until_the_next_main_call() {
 }
 
 #[test]
+fn an_answer_after_a_compaction_does_not_take_the_request_from_before_it() {
+    let one_hour = std::fs::read_to_string(fixture("one_hour")).unwrap();
+    let answer = one_hour.lines().find(|line| line.contains("\"usage\"")).unwrap();
+    let boundary = r#"{"type":"system","subtype":"compact_boundary"}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    // an answer with usage but no `api-request` of its own after the compaction
+    std::fs::write(&path, format!("{one_hour}{boundary}\n{answer}\n")).unwrap();
+    assert_eq!(TailState::open(&path).unwrap().window(), None);
+}
+
+#[test]
 fn a_file_without_requests_has_no_window() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("empty.jsonl");

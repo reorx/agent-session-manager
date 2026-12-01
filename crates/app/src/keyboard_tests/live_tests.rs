@@ -11,8 +11,9 @@ use gpui_kit::SystemNotificationResponse;
 use serde_json::json;
 
 use super::*;
-use crate::live::{HerdrSetting, LiveConfig};
-use crate::live_ui::{NOT_IN_HERDR_NOTICE, SESSION_ENDED_NOTICE};
+use crate::live::{HerdrSetting, LiveConfig, LiveEvent};
+use crate::live_ui::{FOCUS_FAILED_NOTICE, NOT_IN_HERDR_NOTICE, SESSION_ENDED_NOTICE};
+use agent_session_core::live::TerminalHint;
 use crate::resident::ResidentCommand;
 
 /// How far the clock runs ahead: a request made now is 50 minutes and 5 seconds old.
@@ -62,7 +63,7 @@ impl Rig {
                 let script = bin.join("herdr");
                 std::fs::write(
                     &script,
-                    "#!/bin/bash\nhere=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\ncase \"$1 $2\" in\n  \"agent list\") cat \"$here/agents.json\" ;;\n  \"agent focus\") echo \"$3\" >> \"$here/focus.log\" ;;\n  *) echo \"$*\" >> \"$here/unexpected.log\"; exit 2 ;;\nesac\n",
+                    "#!/bin/bash\nhere=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\ncase \"$1 $2\" in\n  \"agent list\") cat \"$here/agents.json\" ;;\n  \"agent focus\") echo \"$3\" >> \"$here/focus.log\"; if [ \"$3\" = gone ]; then echo 'no such pane' >&2; exit 1; fi ;;\n  *) echo \"$*\" >> \"$here/unexpected.log\"; exit 2 ;;\nesac\n",
                 )
                 .unwrap();
                 std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -91,16 +92,32 @@ impl Rig {
 
     /// Starts a process, writes its pid file and a transcript that ends with a request of the
     /// given age (appended to the fixture's own when the session is one of the fixture's).
+    /// Starts several at once: their pid files appear in one step (the directory is renamed into
+    /// place), so that no beat of the thread can see some of them without the others.
+    fn start_together(&mut self, specs: Vec<Spec>) {
+        let sessions = self.claude().join("sessions");
+        let staging = self.claude().join("sessions.staging");
+        assert!(!sessions.exists(), "only for the first sessions of a rig");
+        for spec in specs {
+            self.start_in(&staging, spec);
+        }
+        std::fs::rename(staging, sessions).unwrap();
+    }
+
     fn start(&mut self, spec: Spec) -> u32 {
+        self.start_in(&self.claude().join("sessions"), spec)
+    }
+
+    /// `start`, with the pid file written into `sessions`.
+    fn start_in(&mut self, sessions: &std::path::Path, spec: Spec) -> u32 {
         let child = Command::new("sleep").arg("600").spawn().unwrap();
         let pid = child.id();
         let started = agent_session_core::live::procs::start_time_ms(pid).unwrap();
         self.children.push(child);
         let pid_file = json!({"pid": pid, "sessionId": spec.id, "cwd": CWD, "startedAt": started, "kind": "interactive", "entrypoint": spec.entrypoint, "name": format!("name-{}", spec.id), "status": spec.status});
-        let sessions = self.claude().join("sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::write(sessions.join(format!("{pid}.json")), pid_file.to_string()).unwrap();
         self.write_request(&spec);
+        std::fs::create_dir_all(sessions).unwrap();
+        std::fs::write(sessions.join(format!("{pid}.json")), pid_file.to_string()).unwrap();
         pid
     }
 
@@ -256,8 +273,7 @@ fn the_same_cache_is_notified_once_and_a_new_request_notifies_again(cx: &mut Tes
 #[gpui_kit::test]
 fn sessions_due_together_are_one_notification_and_clicking_it_opens_the_menu(cx: &mut TestAppContext) {
     let mut rig = Rig::launch(cx, OFFSET_MS);
-    rig.start(Spec::idle(S1));
-    rig.start(Spec::idle(S2));
+    rig.start_together(vec![Spec::idle(S1), Spec::idle(S2)]);
     wait_for_notifications(cx, 1);
     let_the_thread_beat(cx, &rig);
     let notifications = shown(cx);
@@ -329,6 +345,57 @@ fn a_click_on_a_session_in_herdr_switches_the_pane_and_leaves_the_window_alone(c
 }
 
 #[gpui_kit::test]
+fn the_terminal_herdr_runs_in_is_brought_forward_after_the_switch(cx: &mut TestAppContext) {
+    // what the thread answers, fed in directly: which terminal it finds depends on the machine
+    let rig = Rig::launch(cx, OFFSET_MS);
+    let focused = |cx: &mut TestAppContext, terminal: Option<TerminalHint>| {
+        let app = rig.h.app.clone();
+        in_window(cx, &rig.h, |window, cx| app.update(cx, |app, cx| app.on_live_events(vec![LiveEvent::Focused { id: S1.into(), terminal }], window, cx)));
+    };
+    focused(cx, None);
+    assert!(rig.effects(cx).is_empty(), "no terminal on this Mac: nothing to bring forward");
+    focused(cx, Some(TerminalHint::Pid(42)));
+    focused(cx, Some(TerminalHint::Bundle("com.googlecode.iterm2".into())));
+    assert_eq!(rig.effects(cx), ["terminal Pid(42)", "terminal Bundle(\"com.googlecode.iterm2\")"]);
+}
+
+/// A click that herdr could not serve: our window comes forward on the session, and says so.
+fn lands_with_the_failure_notice(cx: &mut TestAppContext, rig: &Rig) {
+    wait_until(cx, &rig.h, "the notice", |app, _| app.notices.iter().any(|n| n.as_ref() == FOCUS_FAILED_NOTICE));
+    assert!(!hidden(cx, &rig.h), "the window came back");
+    assert_eq!(selected(cx, rig), Some(S1.to_string()));
+    assert_eq!(rig.effects(cx), ["bring forward"]);
+    rig.h.app.read_with(cx, |app, _| assert!(!app.notices.iter().any(|n| n.as_ref() == NOT_IN_HERDR_NOTICE), "not 'it does not run in herdr'"));
+}
+
+#[gpui_kit::test]
+fn a_pane_that_cannot_be_switched_to_is_said_and_the_window_comes_forward(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    // listed, but gone by the time of the switch
+    rig.set_panes(&[(S1, "gone")]);
+    rig.start(Spec::idle(S1));
+    wait_for_notifications(cx, 1);
+    close_like_the_red_button(cx, &rig.h);
+    let tag = shown(cx)[0].tag.to_string();
+    click(cx, &tag, None);
+    lands_with_the_failure_notice(cx, &rig);
+    assert_eq!(rig.focus_log(), ["gone"]);
+}
+
+#[gpui_kit::test]
+fn a_herdr_that_does_not_answer_is_said_and_the_window_comes_forward(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    rig.start(Spec::idle(S1));
+    wait_for_notifications(cx, 1);
+    std::fs::write(rig.herdr_dir().join("agents.json"), "no server running").unwrap();
+    close_like_the_red_button(cx, &rig.h);
+    let tag = shown(cx)[0].tag.to_string();
+    click(cx, &tag, None);
+    lands_with_the_failure_notice(cx, &rig);
+    assert!(rig.focus_log().is_empty());
+}
+
+#[gpui_kit::test]
 fn a_click_on_a_session_outside_herdr_opens_the_table_on_it(cx: &mut TestAppContext) {
     let mut rig = Rig::launch(cx, OFFSET_MS);
     // herdr knows other panes only
@@ -343,6 +410,7 @@ fn a_click_on_a_session_outside_herdr_opens_the_table_on_it(cx: &mut TestAppCont
     assert!(rig.focus_log().is_empty());
     assert!(!hidden(cx, &rig.h), "the window came back");
     assert_eq!(selected(cx, &rig), Some(S1.to_string()));
+    assert_eq!(rig.effects(cx), ["bring forward"], "also from a row that thought herdr had it");
     rig.h.app.read_with(cx, |app, _| assert_eq!(app.view, crate::MainView::Sessions));
 }
 
