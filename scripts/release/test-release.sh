@@ -50,6 +50,27 @@ done
 echo 'PASS: bundle-app rejects malformed versions and build numbers'
 scripts/release/bundle-app.sh /usr/bin/true "$app" 1.2.3 42 >/dev/null
 
+# --- bundle-app.sh --dev (make dev-bundle): its own identity and data, no Sparkle, ad-hoc signed
+dev_app="$work/dev/$DEV_APP_NAME.app"
+ASM_DB="$work/dev-data/index-multi.sqlite" SPARKLE_DIR="$work/no-sparkle" \
+    scripts/release/bundle-app.sh --dev /usr/bin/true "$dev_app" 0.0.0 0 >/dev/null
+plist="$dev_app/Contents/Info.plist"
+[[ "$DEV_BUNDLE_ID" == com.reorx.agent-session-manager.dev && "$DEV_APP_NAME" == 'Agent Session Manager Dev' ]] || fail 'dev identity'
+expect CFBundleIdentifier "$DEV_BUNDLE_ID"
+expect CFBundleName "$DEV_APP_NAME"
+expect CFBundleDisplayName "$DEV_APP_NAME"
+expect CFBundleExecutable "$EXECUTABLE"
+expect LSEnvironment:ASM_DB "$work/dev-data/index-multi.sqlite"
+! grep -q '<key>SU' "$plist" || fail 'the dev bundle has Sparkle keys'
+[[ ! -e "$dev_app/Contents/Frameworks/Sparkle.framework" ]] || fail 'the dev bundle carries Sparkle'
+codesign --verify --deep --strict "$dev_app" || fail 'the dev bundle does not verify'
+signature=$(codesign -dv "$dev_app" 2>&1)
+grep -qx 'Signature=adhoc' <<< "$signature" && grep -qx "Identifier=$DEV_BUNDLE_ID" <<< "$signature" || fail "dev signature: $signature"
+plist="$app/Contents/Info.plist"
+expect CFBundleIdentifier com.reorx.agent-session-manager
+! grep -q LSEnvironment "$plist" || fail 'the release bundle sets an environment'
+echo 'PASS: bundle-app --dev makes an ad-hoc signed bundle with the dev id, name and data directory, without Sparkle'
+
 # --- render-appcast.sh: one item for the final dmg, signed and self-verified
 mkdir -p "$work/bin"
 cat > "$work/bin/sign_update" <<'SH'

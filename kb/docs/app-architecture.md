@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-11-25
+updated: 2026-12-01
 tags:
   - architecture
   - threads
@@ -24,6 +24,7 @@ tags:
 | `asm-store` | 索引的读写连接（`Db` 自带用量账本的连接）、模型目录 | 读索引、扫描并写索引（同时记账）、读账本、读取模型窗口、收藏与目录迁移 |
 | `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件；Codex 线程不带 Tools 时读本索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页读 Codex 的历史库（每次扫描在 rayon 线程上各开一组只读连接：历史库和索引，扫完即关） |
 | `asm-reader` | 读取 Codex 原线程详情或导出时开的历史库只读连接，构建 Codex 和 agy 回合卡时开的索引只读连接 | 读 Claude 记录文件、Codex 历史库或收藏包、agy 对话日志，以及相应来源的 `history.jsonl`，转换成回合卡并写导出的 TXT |
+| `asm-live` | `LiveTracker`（各运行中会话记录文件末尾的状态）、herdr 的路径 | 每 15 秒读 Claude 的 pid 文件和记录末尾，装了 herdr 再跑 `agent list`；收到请求时切 herdr 的 pane。不碰索引和账本 |
 | rayon 线程池 | 无 | 扫描时并行解析文件，正则搜索时并行扫文件和 Codex 线程 |
 
 界面向后台线程发请求，后台线程用事件回应。两个方向都是无界队列，发送方不等待接收方。主线程给每条后台线程配一个接收任务。
@@ -177,6 +178,26 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 
 日志：发起时打 `auto-scan: <触发>`，结束打 `scan (automatic): <报告>`，今天的费用变了打 `today: …`，换日打 `usage day: <旧> → <新>`。
 
+## 缓存快过期提醒（`asm-live`）
+
+数据来自 `<claude>/sessions/<pid>.json` 和记录文件末尾，不读索引（索引只在扫描时更新，读它还要和 store 线程抢锁）。判断都在 core：`live/tail.rs`（增量读末尾得缓存窗口）、`live/procs.rs`（pid 文件、进程是否活着、本机终端）、`live/policy.rs`（哪些缓存还热、何时提醒）、`live/herdr.rs`。界面状态在主线程的 `LiveState`（`live_ui.rs`），文字在 `reminder.rs`。
+
+请求与事件（`live.rs`）：
+
+| 请求 | 何时 | 回应事件 |
+|---|---|---|
+| （无，超时） | 每 `poll_interval`，启动后立即一次 | `Snapshot { at_ms, sessions, in_herdr }` |
+| `PollNow` | 窗口变为激活 | `Snapshot` |
+| `Focus(id)` | 点 Warm Caches 的行或单个会话的通知 | `Focused { id, terminal }`、`NotInHerdr { id, gone }` 或 `FocusFailed { id, error }`；不附带 `Snapshot` |
+
+主线程收到 `Snapshot`：算 `warm` 和到点的提醒（`Reminders::due`，每个缓存周期一次，只在内存里），第一次出现 1 小时 TTL 的热会话时请求通知授权，之后每分钟最多读回一次授权状态，发系统通知，再 `sync_resident`（菜单的 Warm Caches 段和标题的 `⏳N`）。
+
+- **`LiveConfig` 决定跑什么**（`AppPaths.live`）：默认 `enabled: false`、`herdr: Off`，只有 `AppPaths::from_env` 打开线程并读 `ASM_HERDR`、`ASM_LIVE_CLOCK_OFFSET_MS`。所以测试里不起线程，也不会执行真实的 herdr（`a_test_app_starts_no_live_thread_and_never_runs_herdr`）。
+- **`NotInHerdr`**：显示窗口、切到会话表。表里有行就 `reveal_session`；没有行且会话还活着，记 `pending_reveal` 并发一次非安静的扫描（不走有 30 秒节流的自动扫描）。`scan_ends` 数结束的扫描（完成、跳过、失败都算）：请求时正有扫描在跑，就等它后面那一次结束再选中，仍没有行只提示。`gone` 只提示「已经退出」。
+- **herdr 不回答**（server 没起）时按 `NotInHerdr` 处理，只记日志。
+- **菜单开着时不改 Warm Caches**：固定的 10 个行 item 加 `and N more`、`No warm caches`、`Notifications Off…`，只改标题和显隐；菜单关闭发 `ResidentCommand::MenuClosed`，那时再应用最新内容。
+- 日志：`live: tick · …`（带与上一拍的间隔，窗口关着时看有没有被 App Nap 拖慢）、`notify: …`、`notification: …`、`go to session: …`、`live: focused …`。
+
 ## 窗口隐藏之后
 
 关窗不是关窗：红色按钮（`on_window_should_close` 的回调返回 false）、`⌘W` 和 File > Close Window（`CloseWindow` action）都走 `AppRoot::close_requested`，它把窗口 `orderOut:` 掉、把 activation policy 切到 Accessory（没有 Dock 图标、不在 `⌘Tab`、菜单栏交还给别的应用），记下 `window_hidden`。窗口对象、`AppRoot`、`Store`、搜索线程、所有任务都原样留着，所以：
@@ -187,8 +208,9 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 | 自动扫描的定时器 | 每 600 秒醒一次（是 `AppRoot` 的任务，实体还在）；隐藏前停在 Usage 也是 600 秒，重新显示后回到每分钟 |
 | 事件的应用 | 照常：行、用量、今天的费用都更新到 `AppRoot` 里 |
 | 渲染 | 不发生：GPUI 在窗口被遮挡时停掉 display link，`cx.notify()` 只标脏，重开时一次重绘（usage-p2-probe 实测隐藏期间 `render` 调用 0 次）。所以 `on_store_events` 不需要为隐藏的窗口跳过任何计算 |
-| 菜单栏项 | `sync_resident` 在扫描开始 / 结束、收到用量、换日时把标题和三行信息推过去，内容没变就不推 |
-| 出错 | `Failed` 只改状态栏（看不见）和菜单第三行的计数；不弹通知。通知只由窗口里的操作引起，窗口隐藏时不会发生。store 线程已经不在时（索引打不开），扫描当场算失败，见「出错时」 |
+| 菜单栏项 | `sync_resident` 在扫描开始 / 结束、收到用量、换日、`asm-live` 的快照和授权状态变化时把标题和各行推过去，内容没变就不推 |
+| `asm-live` | 照常每 15 秒检查并发通知 |
+| 出错 | `Failed` 只改状态栏（看不见）和菜单第三行的计数；不弹通知。窗口右下角的通知只由窗口里的操作引起，窗口隐藏时不会发生（缓存提醒是系统通知，另见上一节）。store 线程已经不在时（索引打不开），扫描当场算失败，见「出错时」 |
 
 菜单栏菜单的命令从 AppKit 进来：菜单项的 target（`resident::MenuTarget`，`define_class!` 定义的 NSObject）只把一个 `ResidentCommand` 送进 `async_channel`，`AppRoot::listen_to_menu` 起的任务收到后调 `on_resident_command`。AppKit 的回调里不碰 GPUI 的 `App`（那时它可能正被借用）。Finder / Spotlight 再次打开应用时 AppKit 调 `applicationShouldHandleReopen:`（只在没有可见窗口时），`main()` 里的 `on_reopen` 往同一条通道送 `OpenSessions`。
 

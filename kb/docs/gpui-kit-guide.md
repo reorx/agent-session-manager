@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-11-25
+updated: 2026-12-01
 tags:
   - gpui
   - gpui-kit
@@ -251,6 +251,16 @@ GPUI 和 gpui-component 都没有菜单栏项（`NSStatusItem`）的封装，`gp
 
 菜单栏管理工具（这台机器上是 Thaw）会把新的菜单栏项收进隐藏区（屏幕外），要用户在工具里拖到可见区；脚本不能指望点到它（见下文 `screenshot-resident`）。
 
+## 系统通知与开发包
+
+| 要点 | 做法 |
+|---|---|
+| 接口 | 用 GPUI 自带的 `cx.show_system_notification` / `cx.on_system_notification_response`（回调只给 `&mut App`，窗口靠捕获的 `window.window_handle()` 和 `WeakEntity`）。不要自己给 `UNUserNotificationCenter` 设 delegate，会和 GPUI 抢、丢点击回调 |
+| 授权 | GPUI 没有授权接口：`notify_auth.rs` 用 `objc2-user-notifications` 只调请求授权和读设置。授权框没回答时发出的通知会丢，所以在第一次要发之前就请求 |
+| 需要 bundle | 没有 bundle id 的裸二进制（`make dev`）里 GPUI 的通知整体停用，`UNUserNotificationCenter` 直接让进程 abort，所以两个调用先查 `bundleIdentifier` |
+| 开发包 | `make dev-bundle` → `tmp/dev-bundle/Agent Session Manager Dev.app`（`bundle-app.sh --dev`）：bundle id `com.reorx.agent-session-manager.dev`（通知权限和安装版分开）、ad-hoc 签名、没有 Sparkle，Info.plist 的 `LSEnvironment` 把 `ASM_DB` 指到开发数据目录。`LSEnvironment` 只在经 `open` / Finder 启动时生效，直接跑包里的二进制要自己设 `ASM_DB` |
+| 测试 | 先 `cx.set_app_identity(..)`，再看 `cx.shown_system_notifications()`，用 `cx.simulate_system_notification_response` 模拟点击（`keyboard_tests/live_tests.rs`） |
+
 ## 自绘图表：`Plot`
 
 Usage 视图的图（`usage_chart.rs`）没有用 gpui-component 现成的 `BarChart` / `LineChart`：它们画不了按模型堆叠、前一天的虚线框、移动平均和现在线叠在一张图上。做法是实现 `gpui_kit::component::plot::Plot`，在 `paint` 里用库提供的零件（`Grid`、`PlotAxis`、`shape::Bar`、`shape::Line`、`label::PlotLabel`）和 `window.paint_quad` / `paint_path` 自己画。
@@ -351,11 +361,11 @@ use core::prelude::v1::test;
 
 **`screenshot-resident` 的步骤也由文件驱动，顺序由脚本定。** autoplay 启动读完用量后打 `autoplay-resident: shown · <标题> | <三行> · status bar <Today>`，之后按序号执行脚本放进 gate 目录的命令文件（`1-close`、`2-menu`、`3-scan`…），每条做完打 `autoplay-resident: <命令> · …`：`close`（红色按钮的路径）、`menu`（在固定位置弹出菜单栏项的菜单，打印左上角坐标）、`close-menu`、`scan`（先关菜单，再经菜单项触发 Scan Now，等扫描结束）、`wait-scan`（等脚本真点击触发的扫描）、`open`（经菜单项 Open Sessions，打印窗口是否激活、表格是否有焦点）、`wait-open`（等脚本真点击或 `open` 引起的重开，打印同样的内容）、`quit`。菜单项经 `performActionForItemAtIndex:` 触发，走的是 target → 通道 → GPUI 任务这条真实路径，但不算用户的点击：macOS 可能因此不把应用带到前台（前台是游戏时就这样），要验点击就用 `RESIDENT_CLICK=1`。菜单不是点菜单栏项弹出的，因为 Thaw 把菜单栏项收在屏幕外；菜单栏条的截图里也就看不到它，它的标题以日志为准。脚本把应用带到前台两次（启动、Open Sessions），这期间敲的键会进应用的窗口。
 
-**判定。** 脚本根据状态栏 Today 校对菜单栏标题。完整估价和只有 Claude 的金额取整到美元；部分估价的小计低于一美元时为 `<$1*`，其余取整后带 `*`。状态栏的小计只显示到分，显示 `$1.00*` 或以 `.50*` 结尾时，接受边界两侧都可能产生的标题。金额不可用时显示 `—`，账本不可用时标题为空。
+**判定。** 脚本根据状态栏 Today 校对菜单栏标题，标题末尾的 ` ⏳N` 先去掉再比。脚本给 app 一个不存在的 `ASM_HERDR`，记录目录里有 `sessions/*.json` 时拒绝运行：菜单要停在 `No warm caches`，点击偏移才对得上。完整估价和只有 Claude 的金额取整到美元；部分估价的小计低于一美元时为 `<$1*`，其余取整后带 `*`。状态栏的小计只显示到分，显示 `$1.00*` 或以 `.50*` 结尾时，接受边界两侧都可能产生的标题。金额不可用时显示 `—`，账本不可用时标题为空。
 
 其余步骤按日志和窗口列表验证。关窗后应有 `hidden=true`，窗口离开屏幕且进程仍在。扫描应结束，有 `RESIDENT_BEFORE_SCAN` 时 Today 应变化。截菜单时应有本进程的菜单窗口（`winid --menu`）。重开后应有 `shown=true active=true table-focused=true`，Quit 后进程应以状态 0 退出。未通过的项当场打印 `FAILED: …` 并继续收集证据，最后列出全部并退出 1。窗口没出现、关窗没隐藏或应用中途退出时立即退出 1。从第一次关窗说明退出时，日志应有 `window: first-close notice · 立即退出`，退出码应为 0。`make test-screenshot-resident` 用替身运行 26 个行为用例，涵盖标题与上述流程，无需启动 GUI、截屏或点击。
 
-**点击前的确认。** `RESIDENT_CLICK=1` 每次点击前用 `winid --at x,y`（`CGWindowListCopyWindowInfo` 里点击处最上层的窗口）确认那里是本进程的窗口（菜单），并且日志表明菜单开着；否则不点，记一项不过，改用程序化的选择。有的 Mac 上 Dock 有一个盖满整个屏幕的窗口（层级 20，`kCGDockWindowLevel`，不透明度 1），点击会穿过它，只有 Dock 本身那一条接点击；`winid --at` 原来对任何坐标都答 Dock（usage-p3-accept 踩过），现在在屏幕的可见区域（`NSScreen.visibleFrame`，不含菜单栏和 Dock 条）里跳过这个窗口，在 Dock 条上照旧答 Dock。别的层级照常算数：别的应用的浮动面板、工具窗口在层级 3–19，确实会接住点击（usage-p3-accept 的 `topwin.py` 跳过 1–23 全部层级，会把这种点击放过去）。菜单项的位置是相对菜单左上角量出来的：2026-11-16 加了 Open Usage 后在 `3-menu.png` 上重量，Open Sessions +101、Open Usage +125、Scan Now +148（行中心），脚本用 100 和 148，两次真点击都选中了对的项。菜单再加减项要重量。
+**点击前的确认。** `RESIDENT_CLICK=1` 每次点击前用 `winid --at x,y`（`CGWindowListCopyWindowInfo` 里点击处最上层的窗口）确认那里是本进程的窗口（菜单），并且日志表明菜单开着；否则不点，记一项不过，改用程序化的选择。有的 Mac 上 Dock 有一个盖满整个屏幕的窗口（层级 20，`kCGDockWindowLevel`，不透明度 1），点击会穿过它，只有 Dock 本身那一条接点击；`winid --at` 原来对任何坐标都答 Dock（usage-p3-accept 踩过），现在在屏幕的可见区域（`NSScreen.visibleFrame`，不含菜单栏和 Dock 条）里跳过这个窗口，在 Dock 条上照旧答 Dock。别的层级照常算数：别的应用的浮动面板、工具窗口在层级 3–19，确实会接住点击（usage-p3-accept 的 `topwin.py` 跳过 1–23 全部层级，会把这种点击放过去）。菜单项的位置是相对菜单左上角量出来的：2026-11-16 加了 Open Usage 后在 `3-menu.png` 上重量，Open Sessions +101、Open Usage +125、Scan Now +148（行中心），脚本当时用 100 和 148，两次真点击都选中了对的项。2026-12-01 菜单在它们上方加了 Warm Caches 段和一条分隔线，脚本改用**估算值** 158（Open Sessions）和 206（Scan Now），还没有实测。菜单再加减项要重量。
 
 **agent-desktop 能做什么**（usage-p3-accept 2026-11-16 实测，证据在 `tmp/2026-11-12-usage-stats/usage-p3-accept/ad-*.json`）。它走辅助功能接口，默认无头、不动光标，可以和别的验收同时跑；但 GPUI 自绘的内容几乎没有辅助功能元素，所以用处有限：
 

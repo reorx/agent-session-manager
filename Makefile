@@ -30,6 +30,9 @@ dv: dev ## Alias for dev
 
 dev-autoplay: build run-autoplay ## Build and launch with the scripted interaction
 
+dev-bundle: build ## Wrap the debug binary into tmp/dev-bundle/Agent Session Manager Dev.app (own bundle id and dev data, ad-hoc signed; not launched): notifications need a bundle
+	scripts/release/bundle-app.sh --dev "$(BIN)" "tmp/dev-bundle/Agent Session Manager Dev.app" 0.0.0 0
+
 release-bin: ## Release build of the app binary (no bundle)
 	cargo build --release -p $(APP)
 
@@ -144,5 +147,5 @@ release-local: build-release ## The whole release chain locally into dist/releas
 clean: ## Remove this project's build artifacts only (the target dir is shared across projects)
 	cargo clean -p $(APP) -p $(CORE)
 
-.PHONY: help setup build run run-autoplay dev dv dev-autoplay release-bin check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident test-screenshot-agy bin asm install-cli parity icon clean \
+.PHONY: help setup build dev-bundle run run-autoplay dev dv dev-autoplay release-bin check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident test-screenshot-agy bin asm install-cli parity icon clean \
 	build-release notarize-app dmg notarize appcast test-release test-dev release release-local

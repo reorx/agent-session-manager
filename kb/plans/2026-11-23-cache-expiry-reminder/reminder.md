@@ -76,7 +76,7 @@ tags:
 3. **菜单开着时不重建 Warm Caches 段**，只更新固定的几行；`Resident::perform` 改用保存的 `NSMenuItem` 引用，不再用固定下标。
 4. **终端应用识别**（core 找、app 用 `NSRunningApplication` 激活）：从每个进程名正好是 `herdr` 的客户端往上走祖先，途经 `etterminal` / `sshd` / `mosh-server` 的跳过；可执行文件在 `*.app/Contents/MacOS/` 下的用它的 pid；路径含 `/iTerm2/iTermServer` 的用 bundle id `com.googlecode.iterm2`。激活发生在用户点击之后，符合协作式激活（见 `resident.rs::bring_forward`）。点菜单行时，不在 herdr 的会话在回调里当场 `bring_forward()`，在 herdr 的不调（要到前台的是终端）。
 5. **会话显示名**：`rows` 里有同 id 就用它的 `project` 和 `title`，否则用 `cwd` 最后一段加 pid 文件的 `name`。
-6. **`make dev-bundle`**：用 `bundle-app.sh` 把 debug 二进制包成 `tmp/dev-bundle/Agent Session Manager Dev.app`，bundle id 改 `com.reorx.agent-session-manager.dev`（`config.sh` 的 `BUNDLE_ID` 可由环境覆盖），不带 Sparkle，ad-hoc 签名；不用正式 bundle id，免得和已装版本共用通知权限。
+6. **`make dev-bundle`**：用 `bundle-app.sh --dev` 把 debug 二进制包成 `tmp/dev-bundle/Agent Session Manager Dev.app`，bundle id 改 `com.reorx.agent-session-manager.dev`（`config.sh` 的 `DEV_BUNDLE_ID`，不让环境改正式版的 `BUNDLE_ID`），Info.plist 的 `LSEnvironment` 指向开发数据目录，不带 Sparkle，ad-hoc 签名；不用正式 bundle id，免得和已装版本共用通知权限。
 7. **点通知的回调在 `AppRoot::new` 注册**（不在 `main()`），捕获 `window.window_handle()` 和 `WeakEntity<AppRoot>`，这样 `main` 和 `keyboard_tests` 都能拿到窗口去 `show_window` / `reveal_session` / `say`。
 
 ### 数据与逻辑
@@ -84,7 +84,7 @@ tags:
 索引、账本、`state.json` 不变，不提升 `SCHEMA_VERSION`。
 
 **core**
-- `transcript.rs::Record` 加 `cache_control: Option<Vec<CacheControlEntry>>`（`cache_field` 降级），`CacheControlValue { kind: Option<String> /* "type" */, ttl: Option<String> }`；只在 `live` 里读。
+- `transcript.rs::Record` 加 `cache_control: Option<Vec<CacheControlEntry>>`（`cache_field` 降级），每项是 `{ path, value: CacheControlValue { kind: Option<String> /* "type" */, ttl: Option<String> } }`；只在 `live` 里读。
 - `live/procs.rs`：`read_pid_files`（宽松解析，坏文件跳过；`kind` 为 `interactive` 或缺失、`entrypoint` 为 `cli` 或缺失才要）；`is_alive(pid, started_at_ms)`（`proc_pidinfo(PROC_PIDTBSDINFO)` 的启动时间与 `startedAt` 相差 ≤ 120 秒，失败退回 `kill(pid,0)`）；`local_terminal() -> Option<TerminalHint { Pid, Bundle }>`（决策 4，祖先判断抽成吃 `(pid, ppid, path)` 列表的纯函数）。
 - `live/tail.rs`：`TailState`。
   - `open(path)`：窗口从 256 KB 起翻倍（上限 8 MB），每个窗口从 EOF 整段读、只丢窗口开头不完整的行（窗口起点为 0 时不丢）；找到最后一次有效主线请求和主线调用，或见到 `compact_boundary` 就停；到上限仍没有则 `window()` 为 `None`。
@@ -108,16 +108,16 @@ tags:
 
 ### 实施步骤
 
-- [ ] 0. **实测**（只读），结果写 `tmp/2026-11-23-cache-expiry-reminder/reminder-probe.md`，改变设计处回来改本节：`herdr agent list` 里区分 Claude / Codex / agy 的字段名与取值；多个 herdr 客户端（本机 iTerm2 + ET）时 `agent focus` 切哪个；`make dev-bundle` 的 ad-hoc 签名 .app 能否弹授权框并送达通知；点通知本体和点 `Go to Session` 按钮后，本应用和 iTerm2 各自能否被激活（两项分开记）。
-- [ ] 1. fixture 与 `tail.rs`（先写行为测试，再加 `Record.cache_control`）。
-- [ ] 2. `procs.rs`（临时目录里的 pid 文件；用测试进程自己的 pid 算活着）。
-- [ ] 3. `policy.rs`。
-- [ ] 4. `herdr.rs`（步骤 0 录下的输出做 fixture；假 herdr 脚本测 `focus` 和超时）。
-- [ ] 5. `asm-live` 线程和 `LiveTracker`（fixture 目录上 `poll`，追加一行后快照更新）。
-- [ ] 6. 菜单与 `reminder.rs`，更新 `screenshot-resident.sh`。
-- [ ] 7. 通知：无界面窗口里用临时 claude 目录（pid 文件指向 `sleep` 子进程）、`LiveConfig` 的时钟偏移和假 herdr；确认现有 `keyboard_tests` 不起 `asm-live`、不执行真实 herdr。
-- [ ] 8. 跳转：先会话表上的 `NotInHerdr`，再真实 herdr 的 `Focused`；通知本体和按钮分别实测。
-- [ ] 9. `make dev-bundle` 与授权（首次出现热会话弹授权框；拒绝后出现 `Notifications Off…`）。
+- [ ] 0. **实测**（只读），结果写 `tmp/2026-11-23-cache-expiry-reminder/reminder-probe.md`，改变设计处回来改本节：`herdr agent list` 里区分 Claude / Codex / agy 的字段名与取值；多个 herdr 客户端（本机 iTerm2 + ET）时 `agent focus` 切哪个；`make dev-bundle` 的 ad-hoc 签名 .app 能否弹授权框并送达通知；点通知本体和点 `Go to Session` 按钮后，本应用和 iTerm2 各自能否被激活（两项分开记）。（2026-12-01：只做了 `herdr agent list`：种类按顶层 `agent` 判，`agent_session` 部分 pane 没有；其余留实机。）
+- [x] 1. fixture 与 `tail.rs`（先写行为测试，再加 `Record.cache_control`）。
+- [x] 2. `procs.rs`（临时目录里的 pid 文件；用测试进程自己的 pid 算活着）。
+- [x] 3. `policy.rs`。
+- [x] 4. `herdr.rs`（步骤 0 录下的输出做 fixture；假 herdr 脚本测 `focus` 和超时）。
+- [x] 5. `asm-live` 线程和 `LiveTracker`（fixture 目录上 `poll`，追加一行后快照更新）。
+- [x] 6. 菜单与 `reminder.rs`，更新 `screenshot-resident.sh`。
+- [x] 7. 通知：无界面窗口里用临时 claude 目录（pid 文件指向 `sleep` 子进程）、`LiveConfig` 的时钟偏移和假 herdr；确认现有 `keyboard_tests` 不起 `asm-live`、不执行真实 herdr。
+- [ ] 8. 跳转：先会话表上的 `NotInHerdr`，再真实 herdr 的 `Focused`；通知本体和按钮分别实测。（2026-12-01：`NotInHerdr` 部分做完、无界面测试覆盖；真实 herdr 和通知点击留实机。）
+- [ ] 9. `make dev-bundle` 与授权（首次出现热会话弹授权框；拒绝后出现 `Notifications Off…`）。（2026-12-01：`make dev-bundle` 做完、`codesign --verify` 通过、未启动；授权部分留实机。）
 - [ ] 10. 实机验收、文档、提交。验收时窗口关着放 30 分钟，看 `live: tick` 日志间隔是否漂移。
 
 ### 风险

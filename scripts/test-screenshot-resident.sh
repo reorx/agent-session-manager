@@ -34,6 +34,11 @@ case "$FAKE_SCENARIO" in
   partial-wrong-amount) title='$3*'; today='$1.78* (estimated subtotal · 1 calls unpriced)' ;;
   partial-missing-marker) title='$2'; today='$1.78* (estimated subtotal · 1 calls unpriced)' ;;
   complete-extra-marker) title='$2*'; today='$1.78 (API estimate)' ;;
+  warm-count) title='$0 ⏳2' ;;
+  warm-count-only) title='⏳1'; today='—' ;;
+  warm-partial) title='<$1* ⏳12'; today='$0.93* (estimated subtotal · 1 calls unpriced)' ;;
+  warm-bad-title) title='$3 ⏳2' ;;
+  no-herdr) [ -n "${ASM_HERDR:-}" ] && [ ! -e "$ASM_HERDR" ] || title='$3' ;;
 esac
 touch "$state/window"
 line "shown · $title | Today  $today | In 53k · Out 1k | Scanned 14:44 · status bar Today $today"
@@ -152,6 +157,17 @@ check partial-half-dollar-from-below pass "all checks passed"
 check partial-wrong-amount fail "the title"
 check partial-missing-marker fail "the title"
 check complete-extra-marker fail "the title"
+# the title's count of expiring caches comes after the cost
+check warm-count pass "all checks passed"
+check warm-count-only pass "all checks passed"
+check warm-partial pass "all checks passed"
+check warm-bad-title fail "the title"
+# the app is pointed at a herdr that does not exist, and a copy with pid files is refused: the
+# menu would have Warm Caches rows and the click offsets would be off
+check no-herdr pass "all checks passed"
+mkdir -p "$work/pid-files/claude/sessions"
+echo '{}' > "$work/pid-files/claude/sessions/1.json"
+check pid-files fail "has pid files"
 # the frontmost window under Scan Now is not the app's menu: no click
 check click-elsewhere fail "is '1 Window Server', not the app's menu; not clicking" RESIDENT_CLICK=1
 

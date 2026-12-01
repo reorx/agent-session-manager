@@ -18,7 +18,7 @@
 # the menu's three lines at each step, the `shown` one also the status bar's Today.
 #
 # Every step is checked: the title reflects the status bar's Today in whole dollars with any
-# partial-estimate marker, the close hid the window (gone from the screen, the process alive),
+# partial-estimate marker (a ` ⏳N` of expiring caches after it is left out of the comparison), the close hid the window (gone from the screen, the process alive),
 # a scan finished (and changed Today after RESIDENT_BEFORE_SCAN), each menu was on screen
 # when captured, Open Sessions brought the window
 # back in front with the table focused, Quit ended the process with exit status 0. A failed check
@@ -65,6 +65,10 @@
 # show it, and the menu is opened at a fixed place instead of under the item. Bringing the app to
 # the front happens twice (launch, Open Sessions); keys typed meanwhile go to the app's window.
 # The window is found by process id, so <binary> may be the one inside the .app.
+# The app gets no herdr (ASM_HERDR names a path that does not exist), and a Claude directory with
+# pid files (sessions/*.json) is refused: the menu must show `No warm caches`, which the click
+# offsets assume.
+#
 # Refuses to run unless ASM_DB and ASM_CLAUDE_DIR point at copies. Usage:
 # screenshot-resident.sh <binary> <out-dir>. Its behaviour tests: test-screenshot-resident.sh.
 set -euo pipefail
@@ -77,6 +81,10 @@ ROOT=$(cd "$HERE/.." && pwd)
 . "$HERE/shot-lib.sh"
 
 require_copies "a dev build must not open the real index and usage ledger"
+if compgen -G "$ASM_CLAUDE_DIR/sessions/*.json" > /dev/null; then
+  echo "$ASM_CLAUDE_DIR/sessions has pid files: move them away, the menu must show no warm caches" >&2
+  exit 2
+fi
 mkdir -p "$OUT"
 build_winid
 wake-screen
@@ -85,6 +93,7 @@ SETTLE=${RESIDENT_SETTLE:-0.5}
 read -r SCREEN_W SCREEN_H < <("$WINID" --screen)
 DOCK=$(defaults read com.apple.dock orientation 2>/dev/null || echo bottom)
 STAMP=$(date +%H%M%S)
+export ASM_HERDR="$OUT/no-herdr-$STAMP"
 export ASM_STATE="${ASM_STATE:-$OUT/state-$STAMP.json}"
 if [ "${RESIDENT_NOTICE:-0}" != 1 ] && [ ! -e "$ASM_STATE" ]; then
   # as on every launch after the first close: the window closes without the notice
@@ -196,6 +205,8 @@ check_title() {
   local title today amount dollars want= alternate=
   title=$(field "$1" 1)
   title=${title// /}
+  # the count of caches about to expire, after the cost
+  [[ "$title" =~ ^(.*)⏳[0-9]+$ ]] && title=${BASH_REMATCH[1]}
   today=$(sed -n 's/.*· status bar Today //p' <<< "$1")
   amount=${today%% *}
   case "$today" in
@@ -326,9 +337,10 @@ clicked() { [ "$(count "^menu bar: $1\$")" -gt "$2" ] || fail_check "click: the 
 
 # --- the menu, Scan Now -------------------------------------------------------------------
 before=$(count '^menu bar: ScanNow$')
-# measured on 3-menu.png with Open Usage in the menu (2026-11-16): Open Sessions 101, Open Usage
-# 125, Scan Now 148 points below the menu's top-left corner; both clicks chose their item
-if menu_step 3-menu && [ "${RESIDENT_CLICK:-0}" = 1 ] && click_item "Scan Now" 148; then
+# ESTIMATED, not measured: on 3-menu.png of 2026-11-16 Open Sessions was 101, Open Usage 125 and
+# Scan Now 148 points below the menu's top-left corner. The Warm Caches group since added above
+# them (its heading, `No warm caches` and one more separator) is about 58 points: 159 / 183 / 206.
+if menu_step 3-menu && [ "${RESIDENT_CLICK:-0}" = 1 ] && click_item "Scan Now" 206; then
   step wait-scan
   clicked ScanNow "$before"
 else
@@ -355,7 +367,7 @@ fi
 how="Open Sessions chosen without a click"
 before=$(count '^menu bar: OpenSessions$')
 if menu_step 5-menu; then
-  if [ "${RESIDENT_CLICK:-0}" = 1 ] && [ -z "${RESIDENT_REOPEN:-}" ] && click_item "Open Sessions" 100; then
+  if [ "${RESIDENT_CLICK:-0}" = 1 ] && [ -z "${RESIDENT_REOPEN:-}" ] && click_item "Open Sessions" 158; then
     how="a click on Open Sessions"
   else
     step close-menu

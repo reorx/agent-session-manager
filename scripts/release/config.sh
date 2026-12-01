@@ -3,6 +3,9 @@ APP_NAME="Agent Session Manager"   # .app file name, CFBundleName, dmg volume na
 DMG_NAME=AgentSessionManager       # release asset prefix: GitHub turns spaces in asset names into dots
 EXECUTABLE=agent-session-manager   # cargo binary, Contents/MacOS/<this>
 BUNDLE_ID=com.reorx.agent-session-manager
+# `bundle-app.sh --dev` (make dev-bundle): its own identity, so it shares no notification permission with the installed app
+DEV_APP_NAME="Agent Session Manager Dev"
+DEV_BUNDLE_ID=com.reorx.agent-session-manager.dev
 REPO=reorx/agent-session-manager
 CASK_TOKEN=agent-session-manager
 DESC="Browse, search and resume Claude Code, Codex and Antigravity CLI sessions"
