@@ -905,3 +905,38 @@ fn index_says_when_agy_s_records_are_locked_or_out_of_reach() {
     assert!(line.starts_with("agy: 9 sessions, ") && line.contains(" files · not fully read (its folder cannot be read: "), "{out}");
     assert!(line.ends_with("Permission denied (os error 13)); agy rows kept as they were"), "{out}");
 }
+
+/// `asm cache --sort cost` over three sources: all time, each source's rows add up to what
+/// `asm cost` totals for that source (every call is counted once), and the rows come in
+/// descending amounts, the ones without an estimate last.
+#[test]
+fn cache_sort_cost_ranks_three_sources_by_what_asm_cost_estimates() {
+    let mut h = Home::new("agy_pricing");
+    let codex = h.sb.tmp.path().join("codex");
+    codex_copy("codex_usage", &codex);
+    h.codex = Some(codex);
+    h.claude(&p_claude(), "a Claude row without calls");
+    let all = json_out(h.run(&["cache", "-d", "0", "--sort", "cost", "-n", "0", "--json"]), 0);
+    assert_eq!(all["meta"]["sort"], "cost");
+    let providers: std::collections::BTreeSet<_> =
+        all["results"].as_array().unwrap().iter().map(|r| r["provider"].as_str().unwrap().to_string()).collect();
+    assert!(providers.contains("agy") && providers.contains("codex"), "{providers:?}");
+    let amounts: Vec<Option<f64>> = all["results"].as_array().unwrap().iter().map(|r| r["estimated_usd"].as_f64()).collect();
+    let known = amounts.iter().take_while(|a| a.is_some()).count();
+    assert!(amounts[known..].iter().all(Option::is_none), "unpriced rows last: {amounts:?}");
+    assert!(amounts[..known].windows(2).all(|w| w[0] >= w[1]), "descending: {amounts:?}");
+    for provider in ["agy", "codex"] {
+        let cache = json_out(h.run(&["cache", "-d", "0", "--sort", "cost", "-n", "0", "--provider", provider, "--json", "--no-scan"]), 0);
+        let rows = cache["results"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{provider}");
+        let sum: f64 = rows.iter().filter_map(|r| r["estimated_usd"].as_f64()).sum();
+        let cost = json_out(h.run(&["cost", "--provider", provider, "--json", "--no-scan"]), 0);
+        approx(&json!(sum), cost["totals"]["estimated_usd"].as_f64().unwrap());
+    }
+    let (text, _) = checked(h.run(&["cache", "-d", "0", "--sort", "cost", "--no-scan"]), 0);
+    assert!(text.contains("top sessions by cost:"), "{text}");
+    let ranked = text.split("top sessions by cost:\n").nth(1).unwrap();
+    assert!(ranked.lines().take_while(|l| !l.starts_with("showing")).all(|l| l.contains(" · cost in range ")), "{text}");
+    let (plain, _) = checked(h.run(&["cache", "-d", "0", "--no-scan"]), 0);
+    assert!(!plain.contains("cost in range"), "{plain}");
+}

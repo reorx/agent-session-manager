@@ -1633,7 +1633,7 @@ impl CostCoverage {
         (self.partial == 0 && self.unknown == 0).then_some(self.estimated_usd).flatten()
     }
 
-    pub(crate) fn record(&mut self, lines: crate::pricing::CodexCostLines) {
+    pub fn record(&mut self, lines: crate::pricing::CodexCostLines) {
         let estimated_usd = lines.total();
         self.add(Self {
             estimated_usd,
@@ -1839,6 +1839,9 @@ pub struct CacheReport {
     pub groups: std::collections::BTreeMap<Option<String>, CacheStats>,
     /// The agy rows' own calls (`Db::agy_cache`).
     pub agy: ReadDropReport,
+    /// What each session's calls in the range cost at API prices, by row key (`asm cache --sort
+    /// cost`): the billing responses counted in `sessions`, subagents' included.
+    pub costs: std::collections::BTreeMap<String, CostCoverage>,
 }
 
 /// Cache reads and read drops of calls (agy's), as `CacheReport` holds Claude's rebuilds: in all,
@@ -1849,6 +1852,8 @@ pub struct ReadDropReport {
     pub totals: ReadDropStats,
     pub sessions: std::collections::BTreeMap<String, ReadDropStats>,
     pub groups: std::collections::BTreeMap<Option<String>, ReadDropStats>,
+    /// What each row's calls counted here cost at API prices, by row key.
+    pub costs: std::collections::BTreeMap<String, CostCoverage>,
 }
 
 /// What some calls read from the cache, and the drops between them (`agy::cache`).

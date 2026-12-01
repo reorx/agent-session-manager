@@ -6,6 +6,7 @@ use anyhow::Result;
 use chrono::{Local, TimeZone};
 use rusqlite::params;
 use crate::agy::cache::{CacheCall, DropCause};
+use crate::cost::{agy_call_coverage, agy_call_cost};
 use crate::{model::*, pricing::{agy_base_model, normalize}};
 use super::Db;
 
@@ -16,7 +17,7 @@ impl Db {
         let selected: HashMap<&str, &SessionSummary> = sessions.iter().map(|s| (s.id.row_key(), s)).collect();
         let mut out = CacheReport::default();
         let mut usage = self.conn.prepare_cached("SELECT session_id, model, NULLIF(ts,0), input, cache_write_5m,
-            cache_write_1h, cache_read, output, web_search FROM api_usage
+            cache_write_1h, cache_read, output, web_search, cost_usd FROM api_usage
             WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts < ?2)
             AND (ts != 0 OR (?1 IS NULL AND ?2 IS NULL))")?;
         let mut rows = usage.query(params![query.since_ms, query.until_ms])?;
@@ -27,6 +28,8 @@ impl Db {
             let Some(s) = selected.get(id.as_str()).filter(|_| matches_model(query, &model)) else { continue };
             let tokens = Tokens { input: r.get::<_, i64>(3)? as u64, cache_write_5m: r.get::<_, i64>(4)? as u64, cache_write_1h: r.get::<_, i64>(5)? as u64,
                 cache_read: r.get::<_, i64>(6)? as u64, output: r.get::<_, i64>(7)? as u64, web_search: r.get::<_, i64>(8)? as u64 };
+            let priced: Option<f64> = r.get(9)?;
+            out.costs.entry(id).or_default().add(response_coverage(priced));
             visit(&mut out, query, s, &model, ts, |stats| { stats.calls += 1; stats.tokens.add(&tokens); });
         }
         let mut calls = self.conn.prepare_cached("SELECT session_id, model, ts FROM cache_calls
@@ -77,6 +80,7 @@ fn visit_agy(out: &mut ReadDropReport, q: &CacheQuery, s: &SessionSummary, c: &C
     }
     out.totals.add(c);
     out.sessions.entry(s.id.row_key().to_string()).or_default().add(c);
+    out.costs.entry(s.id.row_key().to_string()).or_default().add(agy_call_coverage(agy_call_cost(&c.call)));
     if let Some(by) = q.group {
         let key = match by {
             CacheGroup::Day => ts.and_then(|ts| Local.timestamp_millis_opt(ts).single()).map(|t| t.format("%Y-%m-%d").to_string()),
@@ -111,6 +115,11 @@ impl ReadDropStats {
             self.read_drops = None;
         }
     }
+}
+
+/// One Claude response's share of a cost: priced whole (its stored cost) or not at all.
+fn response_coverage(usd: Option<f64>) -> CostCoverage {
+    CostCoverage { estimated_usd: usd, complete: u64::from(usd.is_some()), partial: 0, unknown: u64::from(usd.is_none()) }
 }
 
 fn matches_model(q: &CacheQuery, model: &str) -> bool {

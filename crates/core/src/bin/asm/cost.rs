@@ -16,7 +16,7 @@ use crate::App;
 use crate::agent::{ProviderArgs, resolve_id, usage};
 
 #[path = "cost_sources.rs"]
-mod sources;
+pub(crate) mod sources;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum CostSort {

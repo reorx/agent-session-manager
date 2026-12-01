@@ -36,7 +36,7 @@ asm search --help | grep -q -- --provider &&
 | `asm projects [-d N]` | Projects with sessions, most recent first; to pick a `-p` value when the user names an app or repository loosely |
 | `asm transcript ID --outline` | One line per turn: number, time, first line of the prompt |
 | `asm transcript ID --turns N --grep TERM...` | Only those turns, and in them only the items around the hits; add `--tools` to read tool calls, `--context 1` for the turns around |
-| `asm cache [-d N] [-p P] [--by day\|project\|model] [--sort rebuild-cost\|hit\|tokens]` | Prompt cache over a range (default 7 days). Shows hit rate and input split, Claude rebuilds and their cost, and Codex and agy read drops |
+| `asm cache [-d N] [-p P] [--by day\|project\|model] [--sort rebuild-cost\|hit\|tokens\|cost]` | Prompt cache over a range (default 7 days); `--sort cost` ranks sessions by what their calls in the range cost. Shows hit rate and input split, Claude rebuilds and their cost, and Codex and agy read drops |
 | `asm cache ID [--calls]` | One session's whole lifetime. `--calls` adds its indexed calls |
 | `asm cost [ID] [--provider claude\|codex\|agy]` | API-equivalent cost estimates with coverage. A partial estimate covers only the priced usage; agy rows name their models without a public price |
 

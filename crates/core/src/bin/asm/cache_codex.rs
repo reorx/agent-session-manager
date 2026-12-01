@@ -2,8 +2,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use agent_session_core::codex::cache::{CacheCall, CacheContext};
+use agent_session_core::cost::codex_call_cost;
 use agent_session_core::index::Db;
-use agent_session_core::model::{CodexCall, SessionId};
+use agent_session_core::model::{CodexCall, CostCoverage, SessionId};
 use chrono::{Local, TimeZone};
 
 use super::*;
@@ -24,6 +25,8 @@ pub(super) struct CodexStats {
     cached: Option<u64>,
     comparable_pairs: u64,
     read_drops: u64,
+    /// What these calls cost at OpenAI prices (`asm cache --sort cost`).
+    pub cost: CostCoverage,
 }
 
 impl CodexStats {
@@ -35,6 +38,7 @@ impl CodexStats {
             }
         };
         self.calls += 1;
+        self.cost.record(codex_call_cost(call).1);
         self.complete_inputs += u64::from(call.tokens.input_splits());
         add(&mut self.input, call.tokens.input);
         add(&mut self.cached, call.tokens.cache_read_tokens());

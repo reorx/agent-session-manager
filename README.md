@@ -33,6 +33,7 @@ asm projects -d 30                      # projects active in the last 30 days
 asm transcript 3c7e91a2 --outline       # one line per turn
 asm transcript 3c7e91a2 --turns 4 --grep healthz   # only the parts of turn 4 around the hits
 asm cache                               # last 7 days: Claude rebuilds, Codex and agy read drops
+asm cache -d 1 --sort cost              # the most expensive sessions by calls in the last day
 asm cache 019a --provider codex --calls # one Codex session's read drops and calls
 asm cache 7e6e --provider agy --calls   # one agy conversation's read drops and calls
 asm cost 019a --provider codex --json   # API estimate and pricing coverage

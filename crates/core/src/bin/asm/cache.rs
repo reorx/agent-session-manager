@@ -5,6 +5,7 @@ use agent_session_core::{claude::paths::home_dir, format::{fmt_usd, fmt_datetime
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
+use crate::cost::sources::estimate_text;
 use crate::{App, agent::{ProviderArgs, RangeArgs, SourceScope, now_ms, project_name, resolve_id, rfc3339, title, usage}};
 
 #[path = "cache_codex.rs"]
@@ -14,10 +15,10 @@ mod agy;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Group { Day, Project, Model }
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Sort { RebuildCost, Hit, Tokens }
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum Sort { RebuildCost, Hit, Tokens, Cost }
 impl Sort {
-    fn name(self) -> &'static str { match self { Self::RebuildCost => "rebuild-cost", Self::Hit => "hit", Self::Tokens => "tokens" } }
+    fn name(self) -> &'static str { match self { Self::RebuildCost => "rebuild-cost", Self::Hit => "hit", Self::Tokens => "tokens", Self::Cost => "cost" } }
 }
 impl Group {
     fn name(self) -> &'static str { match self { Self::Day => "day", Self::Project => "project", Self::Model => "model" } }
@@ -44,7 +45,7 @@ pub struct CacheArgs {
     /// Add a group table
     #[arg(long, value_enum)]
     by: Option<Group>,
-    /// Session ranking (default: rebuild-cost)
+    /// Session ranking (default: rebuild-cost; cost: what the calls in range cost)
     #[arg(long, value_enum)]
     sort: Option<Sort>,
     /// Maximum ranked sessions (default 10; 0 is unlimited)
@@ -196,7 +197,9 @@ impl App {
             None => String::new(),
         };
         let source = r["provider"].as_str().map(|p| format!(" · {p}")).unwrap_or_default();
-        writeln!(self.out, "{}{source}  {}  {}{metrics}  {}", string(&r["session_id"]), time(&r["updated_at"]), string(&r["project"]), string(&r["title"]))?;
+        // `--sort cost`: what the calls in the range cost, after the title
+        let range_cost = r.get("estimated_usd").map(|usd| format!(" · cost in range {}", estimate_text(usd.as_f64(), r["partial"] == true))).unwrap_or_default();
+        writeln!(self.out, "{}{source}  {}  {}{metrics}  {}{range_cost}", string(&r["session_id"]), time(&r["updated_at"]), string(&r["project"]), string(&r["title"]))?;
         if stats.is_none() { writeln!(self.out, "started {} · updated {}", time(&r["started_at"]), time(&r["updated_at"]))?; }
         Ok(())
     }
@@ -218,6 +221,8 @@ impl RankStats<'_> {
             Sort::RebuildCost => optional_number(cost(self), cost(other), true),
             Sort::Hit => optional_number(hit(self), hit(other), false),
             Sort::Tokens => tokens(other).cmp(&tokens(self)),
+            // ranked by `cache_ranking` on the range cost, which is not a part of these stats
+            Sort::Cost => Ordering::Equal,
         }
     }
 
@@ -232,19 +237,26 @@ impl RankStats<'_> {
 
 fn cache_ranking(sessions: &[SessionSummary], claude: &CacheReport, codex: &codex::CodexCache, scope: SourceScope, sort: Sort, limit: usize) -> (usize, Vec<Value>) {
     let mut ranked: Vec<_> = sessions.iter().filter_map(|s| {
-        let stats = match s.id.provider() {
-            Provider::Claude => RankStats::Claude(claude.sessions.get(s.id.row_key())?),
-            Provider::Codex => RankStats::Codex(codex.sessions.get(&s.id)?),
-            Provider::Agy => RankStats::Agy(claude.agy.sessions.get(s.id.row_key())?),
+        let (stats, cost) = match s.id.provider() {
+            Provider::Claude => (RankStats::Claude(claude.sessions.get(s.id.row_key())?), claude.costs.get(s.id.row_key())),
+            Provider::Codex => { let c = codex.sessions.get(&s.id)?; (RankStats::Codex(c), Some(&c.cost)) }
+            Provider::Agy => (RankStats::Agy(claude.agy.sessions.get(s.id.row_key())?), claude.agy.costs.get(s.id.row_key())),
         };
-        Some((s, stats))
+        Some((s, stats, cost.copied().unwrap_or_default()))
     }).collect();
-    ranked.sort_by(|(a, av), (b, bv)| av.order(bv, sort).then_with(|| b.updated_at.cmp(&a.updated_at)).then_with(|| a.id.row_key().cmp(b.id.row_key())));
+    ranked.sort_by(|(a, av, ac), (b, bv, bc)| {
+        let by_sort = if sort == Sort::Cost { optional_number(ac.estimated_usd, bc.estimated_usd, true) } else { av.order(bv, sort) };
+        by_sort.then_with(|| b.updated_at.cmp(&a.updated_at)).then_with(|| a.id.row_key().cmp(b.id.row_key()))
+    });
     let total = ranked.len();
     if limit > 0 { ranked.truncate(limit); }
-    let results = ranked.into_iter().map(|(s, stats)| {
+    let results = ranked.into_iter().map(|(s, stats, cost)| {
         let mut v = session_json(s, scope);
         v["stats"] = stats.json();
+        if sort == Sort::Cost {
+            v["estimated_usd"] = json!(cost.estimated_usd);
+            v["partial"] = json!(cost.partial > 0 || cost.unknown > 0);
+        }
         v
     }).collect();
     (total, results)

@@ -388,7 +388,7 @@ impl EstimateTotal {
     }
 }
 
-fn estimate_text(usd: Option<f64>, partial: bool) -> String {
+pub(crate) fn estimate_text(usd: Option<f64>, partial: bool) -> String {
     match usd {
         Some(usd) if partial => partial_cost(usd, 0.01, fmt_usd),
         Some(usd) => fmt_usd(usd),

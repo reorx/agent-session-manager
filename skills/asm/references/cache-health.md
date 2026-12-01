@@ -151,7 +151,14 @@ asm cache --by day          # or --by project, --by model: one row per group, un
 asm cache -p fieldcam       # one project (directory or part of its path, repeatable)
 asm cache --model opus-5-5  # only calls made with that model (subagents included)
 asm cache --sort hit -n 20  # lowest hit rate first; --sort tokens: most input first
+asm cache -d 1 --sort cost  # the most expensive sessions of the last day
 ```
+
+To answer "which session cost the most in some period", use `asm cache -d N --sort cost` (or
+`--since` / `--until`). It adds up only the calls made in the range, subagents included for
+Claude, and ends each line with `cost in range $…` (`*` when some calls have no price). `asm cost
+--since` filters sessions by their last update and gives each one's whole-life total, so it
+ranks a long session by money spent before the period too.
 
 A group row is `<key>  hit … · write … · rebuilds … · $…`; `--by project` keys are project
 paths, and lists every project with a call in the range. A day with many rebuilds, or one

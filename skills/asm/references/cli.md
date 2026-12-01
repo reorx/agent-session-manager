@@ -804,6 +804,7 @@ asm cache --project fieldcam --by day --json
 asm cache 3c7e91a2 --calls
 asm cache --provider codex --by day
 asm cache --provider agy a100 --calls
+asm cache -d 1 --sort cost
 ```
 
 | Option | Meaning |
@@ -817,7 +818,7 @@ asm cache --provider agy a100 --calls
 | `--model M` | Normalized model of each call, including subagents; not the session's main model. |
 | `--include-self` | Include the current Claude, Codex and agy sessions, otherwise excluded in overview. |
 | `--by GROUP` | Add groups: day, project, model. |
-| `--sort ORDER` | Session ranking: rebuild-cost (default, descending), hit (ascending), tokens (descending). |
+| `--sort ORDER` | Session ranking: rebuild-cost (default, descending), hit (ascending), tokens (descending), cost (what the calls in range cost, descending). |
 | `-n, --limit N` | Show at most N sessions; default 10, 0 means unlimited. |
 | `--calls` | ID only: include the session's indexed calls, in source order. |
 | `--json` | One pretty JSON object. |
@@ -848,6 +849,28 @@ remove tokens. Ranking puts unknown costs/hits last, then breaks ties by session
 updated time descending and ID ascending. Groups sort by key ascending, unknown
 last; causes by code ascending. Limit truncates only the session ranking, never
 totals, causes or groups. Sessions are counted if any matching fact exists.
+
+`--sort cost` ranks by what a session's calls **in the range** cost at API prices:
+the question "which session was the most expensive in the last day". `asm cost
+--since` filters sessions by their last update and gives each session's whole-life
+total; this does not. The amount is the sum, over the calls whose time is in the
+range (and, with `--model`, whose model matches), of the same per-call estimate
+`asm cost` and the app use (`api_usage.cost_usd` for Claude; OpenAI prices for
+Codex; Gemini prices for agy). Claude subagent calls count toward the parent
+session, as in `asm cost`. A Codex or agy row counts only its own calls (a child
+thread or subagent is its own row here, as in every cache count); a Codex child
+whose own row is gone stays with its parent. Every session with a priced or
+unpriced call in the range is ranked, including one whose only calls in range
+are a subagent's. A session with no estimate at all (`—`, JSON null) ranks after
+the priced ones; a partial estimate (some calls unpriced) is a lower bound
+marked `*`. Ties keep the usual order (updated time descending, then ID). Sorts
+other than cost print and return exactly what they did before.
+
+With `--sort cost` the heading is `top sessions by cost:` and every session line
+(Claude, Codex, agy) ends with `· cost in range $1.23` (`—` without an estimate,
+`$1.23*` partial). In JSON each result gains `estimated_usd` (number or null) and
+`partial` (boolean), the fields `asm cost --json` uses; `meta.sort` is `"cost"`.
+Totals and groups do not change.
 
 All text percentages are truncated to one decimal place, as in `asm session`; JSON ratios are unchanged.
 

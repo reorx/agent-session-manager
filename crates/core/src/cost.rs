@@ -136,7 +136,7 @@ fn agy_cost_as(call: &AgyCall, model: &str) -> Option<f64> {
 
 /// An agy call's share of a coverage: a priced model prices all of it (its three counts are all
 /// there: a missing one is 0), so a call is complete or unknown, never partly priced.
-fn agy_call_coverage(usd: Option<f64>) -> CostCoverage {
+pub(crate) fn agy_call_coverage(usd: Option<f64>) -> CostCoverage {
     CostCoverage { estimated_usd: usd, complete: u64::from(usd.is_some()), partial: 0, unknown: u64::from(usd.is_none()) }
 }
 
