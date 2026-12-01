@@ -16,6 +16,15 @@ If Homebrew says it cannot load the cask, run `brew trust --tap reorx/tap` first
 
 The app checks for updates once a day and asks before installing; you can also choose **Agent Session Manager → Check for Updates…**. Its index, view state and favorites live in `~/Library/Application Support/dev.reorx.AgentSessionManager/`.
 
+## Cache expiry reminders
+
+Closing the window keeps the app in the menu bar, where it watches the Claude Code sessions running on this Mac. When an idle session with at least 50k tokens of context is 10 minutes away from losing its 1-hour prompt cache, you get a notification and the menu bar shows `⏳N` next to today's cost, so you can get back before the next message has to rebuild the whole cache.
+
+- The menu bar menu lists every warm cache under **Warm Caches**, with its time left and context size.
+- Click a notification, its **Go to Session** button or a menu row to return to the session. If it runs in [herdr](https://herdr.dev), the app switches to its pane and brings your terminal forward; otherwise it opens the session table with the session selected.
+- macOS asks for notification permission the first time. If you decline, the menu shows **Notifications Off…**, which opens System Settings.
+- Reminders only work while the app is running, and only for Claude Code sessions on this Mac (not Codex, agy or remote machines). Sessions on a 5-minute cache are listed but not counted or notified.
+
 ## `asm` CLI and agent skill
 
 `asm` finds, reads and checks usage for local Claude Code, Codex and Antigravity CLI (`agy`)
@@ -128,6 +137,7 @@ All common commands are in the `Makefile`. `make` or `make help` lists them.
 | `make screenshot` | Wake the screen, launch the app and save three window screenshots to `tmp/<date>-screenshots/` (override with `SHOT_DIR=…`) |
 | `make screenshot-search` | Run the scripted search session (`ASM_SEARCH_AUTOPLAY=1`) and save seven screenshots; types and clicks nothing |
 | `make screenshot-detail` | Tour the Conversation tab (`ASM_DETAIL_AUTOPLAY=1`: turn cards, steps, a search hit in a tool output, special cards, the biggest session, a history-only session, a code block, `]` twice, Metadata) and save up to twelve screenshots; types and clicks nothing |
+| `make dev-bundle` | Wrap the debug binary in `tmp/dev-bundle/Agent Session Manager Dev.app` (own bundle id, ad-hoc signed, dev data directory); notifications only work from a bundle, so launch it with `open` |
 | `make bin` | Print the debug binary path |
 | `make clean` | Remove only this project's artifacts |
 
