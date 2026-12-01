@@ -511,20 +511,6 @@ fn a_version_rebuild_corrects_iterations_in_the_ledger_but_keeps_deleted_session
     assert_eq!(db.ledger_usage(Some(&[SessionId::claude(S1)])).unwrap().unwrap(), deleted);
 }
 
-/// What `read_responses` and `read_sessions` touch of an index the installed 1.0 built (schema
-/// version 9): sessions keyed by bare id, projects keyed by the encoded directory name.
-const SCHEMA_9_SUBSET: &str = "
-    CREATE TABLE projects (id INTEGER PRIMARY KEY, encoded_dir TEXT NOT NULL UNIQUE, path TEXT, agent TEXT NOT NULL DEFAULT 'claude-code');
-    CREATE TABLE sessions (id TEXT PRIMARY KEY, id_known INTEGER NOT NULL DEFAULT 1, project_id INTEGER NOT NULL REFERENCES projects(id),
-        file_path TEXT, source TEXT NOT NULL DEFAULT 'transcript', transcript_missing INTEGER NOT NULL DEFAULT 0, title TEXT,
-        first_prompt TEXT NOT NULL DEFAULT '', entrypoint TEXT, is_background INTEGER NOT NULL DEFAULT 0, started_at INTEGER,
-        updated_at INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE api_usage (session_id TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '', msg_id TEXT NOT NULL, model TEXT NOT NULL,
-        ts INTEGER NOT NULL, input INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL, cache_write_1h INTEGER NOT NULL,
-        cache_read INTEGER NOT NULL, output INTEGER NOT NULL, web_search INTEGER NOT NULL, fast INTEGER NOT NULL DEFAULT 0,
-        cost_usd REAL, PRIMARY KEY (session_id, agent, msg_id)) WITHOUT ROWID;
-    PRAGMA user_version = 9;";
-
 fn add_old_response(old: &std::path::Path, msg_id: &str) {
     Connection::open(old).unwrap().execute(
         "INSERT INTO api_usage VALUES (?1, '', ?2, 'claude-sonnet-5', 3600000, 100, 20, 30, 40, 50, 1, 0, NULL)", [S1, msg_id]).unwrap();
@@ -558,16 +544,15 @@ fn a_new_default_index_salvages_the_old_index_beside_it_once() {
     let project: String = ledger_of().query_row("SELECT project_key FROM sessions WHERE id = ?1", [S1], |r| r.get(0)).unwrap();
     assert_eq!(project, ALPHA, "the ledger keeps the encoded directory name as the project");
     assert_eq!(count(db.conn(), "sessions"), 0, "nothing of the old index goes into the new one");
-    let look = Connection::open(&old).unwrap();
-    assert_eq!(look.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), 9, "the old index is not rebuilt");
-    assert_eq!(count(&look, "api_usage"), 2);
-    drop(look);
+    assert!(!old.exists(), "the copy is made, so the old index is deleted");
+    assert_eq!(db.meta("legacy_salvage").unwrap(), None, "nothing is owed any more");
 
-    add_old_response(&old, "m3");
+    // a file of that name that turns up later is none of the new index's business
+    let old = old_index(&dir, &["m3"]);
     drop(db);
     let _db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
     assert_eq!(responses(), 2, "an index that is built already does not salvage again");
-    assert!(old.exists());
+    assert!(old.exists(), "and does not delete it");
 }
 
 /// An index the installed 1.0 built in `dir` (schema 9, rollback journal): S1 of alpha with
@@ -611,15 +596,54 @@ fn a_salvage_of_the_old_index_that_failed_is_made_on_a_later_open() {
     lock.execute_batch("BEGIN EXCLUSIVE; SELECT count(*) FROM api_usage;").unwrap();
     let db = Db::open_with(&dir.join("index-multi.sqlite"), std::time::Duration::from_millis(100)).unwrap();
     assert_eq!(responses(), 0, "the old index was locked");
+    assert!(old.exists(), "a copy that failed leaves the old index where it is");
+    assert_eq!(db.meta("legacy_salvage").unwrap().as_deref(), Some("index.sqlite"), "and the copy stays owed");
     lock.execute_batch("COMMIT").unwrap();
     drop((lock, db));
 
     let db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
     assert_eq!(responses(), 2, "the next open copies what the first could not");
-    add_old_response(&old, "m3");
+    assert!(!old.exists(), "and then deletes the old index");
     drop(db);
     let _db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
     assert_eq!(responses(), 2, "once made, the copy is not made again");
+}
+
+/// Everything of the old index goes once its usage is in the ledger: the file and the journal
+/// files SQLite keeps beside it. The CLI's old index goes the same way, the app's stays alone.
+#[test]
+fn a_salvaged_old_index_is_deleted_with_its_journal_files() {
+    let sb = sandbox();
+    let dir = sb.tmp.path().join("data");
+    let old = old_index(&dir, &["m1"]);
+    let cli_old = dir.join("index-cli.sqlite");
+    std::fs::copy(&old, &cli_old).unwrap();
+    let sidecars: Vec<_> = ["index.sqlite-wal", "index.sqlite-shm", "index.sqlite-journal"].iter().map(|n| dir.join(n)).collect();
+    for f in &sidecars { std::fs::write(f, b"").unwrap(); }
+
+    let db = Db::open(&dir.join("index-cli-multi.sqlite")).unwrap();
+    assert!(!cli_old.exists(), "the CLI's old index is gone");
+    assert!(old.exists() && sidecars.iter().all(|f| f.exists()), "the app's old index and its files are not the CLI's to delete");
+    drop(db);
+
+    let db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
+    assert!(!old.exists());
+    for f in &sidecars { assert!(!f.exists(), "{} should be deleted", f.display()); }
+    assert_eq!(db.meta("legacy_salvage").unwrap(), None);
+}
+
+/// An old index that is no database cannot be read, so its usage is given up: but a file that
+/// could not be read is not deleted for it.
+#[test]
+fn an_old_index_that_cannot_be_read_is_kept() {
+    let sb = sandbox();
+    let dir = sb.tmp.path().join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("index.sqlite");
+    std::fs::write(&old, vec![b'x'; 4096]).unwrap();
+    let db = Db::open(&dir.join("index-multi.sqlite")).unwrap();
+    assert_eq!(db.meta("legacy_salvage").unwrap(), None, "given up");
+    assert!(old.exists(), "unreadable, so left for the user");
 }
 
 /// The old app's index and the old CLI's are refreshed apart and share the ledger: the one beside

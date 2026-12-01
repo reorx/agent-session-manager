@@ -47,6 +47,16 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be vMAJOR.MINOR.PATCH: $GITHUB_REF_NAME" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # The Release body starts with the annotated tag's message (publish.sh writes it). Fail now, not after
+      # 15 minutes of build, when the tag has none. checkout fetches an annotated tag as a ref to its
+      # commit, so the tag is fetched again to get its message.
+      - name: Release notes from the tag
+        if: github.ref_type == 'tag'
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          scripts/release/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
       # Rust from mise.toml
       - uses: jdx/mise-action@v5
 
@@ -56,7 +66,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: make test && make test-release
+        run: make test && make test-release && make test-dev
 
       - name: Import Developer ID certificate
         env:
@@ -116,7 +126,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          scripts/release/release-notes.sh > "$RUNNER_TEMP/release-notes.md"
           # published bytes are never replaced; a fix after publishing is a new version
           gh release create "$GITHUB_REF_NAME" dist/release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Agent Session Manager $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --generate-notes

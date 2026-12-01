@@ -18,15 +18,11 @@ setup: ## Install the Rust toolchain (mise) and the Metal Toolchain if missing
 build: ## Debug build of all crates
 	cargo build --workspace
 
-run: ## Launch the existing debug binary, replacing any running instance
-	@pkill -x $(APP) 2>/dev/null || true
-	@for i in $$(seq 1 20); do pgrep -qx $(APP) || break; sleep 0.1; done
-	@$(BIN)
+run: ## Launch the existing debug binary on the dev data directory, replacing a running debug instance (never the installed app)
+	@scripts/dev/run-app.sh "$(BIN)"
 
 run-autoplay: ## Like run, but scroll / select / sort automatically after launch
-	@pkill -x $(APP) 2>/dev/null || true
-	@for i in $$(seq 1 20); do pgrep -qx $(APP) || break; sleep 0.1; done
-	@ASM_SPIKE_AUTOPLAY=1 $(BIN)
+	@scripts/dev/run-app.sh "$(BIN)" autoplay
 
 dev: build run ## Build and launch the app (the usual dev loop)
 
@@ -34,7 +30,7 @@ dv: dev ## Alias for dev
 
 dev-autoplay: build run-autoplay ## Build and launch with the scripted interaction
 
-release: ## Release build of the app
+release-bin: ## Release build of the app binary (no bundle)
 	cargo build --release -p $(APP)
 
 check: ## Type-check without producing binaries
@@ -88,9 +84,8 @@ screenshot-agy: build ## Tour Antigravity (agy) conversations: Source = Antigrav
 bin: ## Print the path of the debug binary
 	@echo "$(BIN)"
 
-asm: ## Run the asm CLI (release build), e.g. make asm ARGS="list -d 7"
-	@cargo build --release -p $(CORE) --bin asm -q
-	@$(TARGET_DIR)/release/asm $(ARGS)
+asm: ## Run the asm CLI (release build) on the dev data directory, e.g. make asm ARGS="list -d 7"
+	@scripts/dev/asm.sh $(ARGS)
 
 install-cli: ## Build a release asm and copy it to ~/.local/bin/asm (PREFIX=DIR for DIR/bin); a copy, so run it again after updating
 	@cargo build --release -p $(CORE) --bin asm -q
@@ -136,6 +131,12 @@ appcast: ## Sign the final dmg and write dist/release/appcast.xml (key: SPARKLE_
 test-release: ## Behaviour tests for the release scripts (no keychain, network or signing)
 	scripts/release/test-release.sh
 
+test-dev: ## Behaviour tests for the dev scripts: dev data directory, what make run stops (starts no app)
+	scripts/dev/test-dev.sh
+
+release: ## Publish VERSION=x.y.z (tag, CI, Release, brew, install here, asm): NOTES=notes.md, DRY_RUN=1 to only check; kb/docs/release.md
+	@scripts/release/publish.sh
+
 release-local: build-release ## The whole release chain locally into dist/release/; uploads nothing
 	rm -rf dist/release
 	$(MAKE) notarize-app dmg notarize appcast
@@ -143,5 +144,5 @@ release-local: build-release ## The whole release chain locally into dist/releas
 clean: ## Remove this project's build artifacts only (the target dir is shared across projects)
 	cargo clean -p $(APP) -p $(CORE)
 
-.PHONY: help setup build run run-autoplay dev dv dev-autoplay release check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident test-screenshot-agy bin asm install-cli parity icon clean \
-	build-release notarize-app dmg notarize appcast test-release release-local
+.PHONY: help setup build run run-autoplay dev dv dev-autoplay release-bin check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident test-screenshot-agy bin asm install-cli parity icon clean \
+	build-release notarize-app dmg notarize appcast test-release test-dev release release-local

@@ -170,3 +170,17 @@ pub fn strip_ansi(s: &str) -> String {
     let re = regex::Regex::new("\x1b\\[[0-9;]*m").unwrap();
     re.replace_all(s, "").into_owned()
 }
+
+/// What `read_responses` and `read_sessions` touch of an index the installed 1.0 built (schema
+/// version 9): sessions keyed by bare id, projects keyed by the encoded directory name.
+pub const SCHEMA_9_SUBSET: &str = "
+    CREATE TABLE projects (id INTEGER PRIMARY KEY, encoded_dir TEXT NOT NULL UNIQUE, path TEXT, agent TEXT NOT NULL DEFAULT 'claude-code');
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, id_known INTEGER NOT NULL DEFAULT 1, project_id INTEGER NOT NULL REFERENCES projects(id),
+        file_path TEXT, source TEXT NOT NULL DEFAULT 'transcript', transcript_missing INTEGER NOT NULL DEFAULT 0, title TEXT,
+        first_prompt TEXT NOT NULL DEFAULT '', entrypoint TEXT, is_background INTEGER NOT NULL DEFAULT 0, started_at INTEGER,
+        updated_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE api_usage (session_id TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '', msg_id TEXT NOT NULL, model TEXT NOT NULL,
+        ts INTEGER NOT NULL, input INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL, cache_write_1h INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL, output INTEGER NOT NULL, web_search INTEGER NOT NULL, fast INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL, PRIMARY KEY (session_id, agent, msg_id)) WITHOUT ROWID;
+    PRAGMA user_version = 9;";

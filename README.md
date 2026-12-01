@@ -1,8 +1,8 @@
 # Agent Session Manager
 
-A macOS desktop app (Rust + [GPUI](https://gpui.rs/) via [gpui-kit](https://gpui-kit.com)) that lists every local Claude Code session in a fast, filterable, sortable, searchable table with a detail pane.
+A macOS desktop app (Rust + [GPUI](https://gpui.rs/) via [gpui-kit](https://gpui-kit.com)) that lists every local Claude Code, Codex and Antigravity CLI session in one fast, filterable, sortable, searchable table with a detail pane, plus token usage and cost.
 
-It reads your Claude Code data in `~/.claude` and keeps its own index; it never changes that data.
+It reads the data those tools keep on your Mac (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`) and keeps its own index; it never changes that data.
 
 ## Install
 
@@ -118,9 +118,11 @@ All common commands are in the `Makefile`. `make` or `make help` lists them.
 | `make dev` (or `make dv`) | Build and launch the app: the usual dev loop |
 | `make dev-autoplay` | Same, but scroll / select / sort automatically after launch (`ASM_SPIKE_AUTOPLAY=1`) |
 | `make run` / `make run-autoplay` | Launch the existing binary without rebuilding |
-| `make build` / `make release` | Debug build of the workspace / release build of the app |
+| `make build` / `make release-bin` | Debug build of the workspace / release build of the app binary |
+| `make release VERSION=x.y.z` | Publish a version: tag, CI build, Release, Homebrew, install on this Mac (`NOTES=notes.md`, `DRY_RUN=1` to only check; see `kb/docs/release.md`) |
 | `make check` / `make clippy` / `make test` / `make fmt` | The usual cargo tasks across the workspace |
 | `make asm ARGS="list -d 7"` | Run the `asm` CLI (release build) |
+| `make test-release` / `make test-dev` | Behaviour tests for the release scripts / the dev-data scripts |
 | `make install-cli` | Copy a release `asm` to `~/.local/bin/asm` (`PREFIX=…` to change); a copy, so run it again after updating |
 | `make parity` | Diff `asm` against `~/Code/scripts/claude_session_search.py` on the real `~/.claude` |
 | `make screenshot` | Wake the screen, launch the app and save three window screenshots to `tmp/<date>-screenshots/` (override with `SHOT_DIR=…`) |
@@ -131,6 +133,7 @@ All common commands are in the `Makefile`. `make` or `make help` lists them.
 
 Notes:
 
+- Development builds (`make dev`, `make asm`, the screenshot commands) use their own data directory, `~/Library/Application Support/dev.reorx.AgentSessionManager.dev/`, so the installed app's index, usage ledgers and state are left alone. The first use copies the usage ledgers from the installed app's directory as a starting point. Set `ASM_DB` to use another index.
 - Build output does not go to `./target`. The global `~/.cargo/config.toml` points every project at `~/Library/Caches/cargo-target`; `make bin` shows the exact path.
 - First build takes about 1.5 minutes (GPUI + Metal shaders); incremental builds take a couple of seconds.
 - `make screenshot` needs `wake-screen` on `PATH` (the display must be awake, otherwise captures are black).

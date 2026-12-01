@@ -20,6 +20,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 # shellcheck source=shot-lib.sh
 . "$HERE/shot-lib.sh"
+# shellcheck source=dev/env.sh
+. "$HERE/dev/env.sh"
+use_dev_data app
 STEPS=(conversation steps-open step-open expand-all search-hit next-hit special big-session history-session code-block next-turn metadata)
 
 mkdir -p "$OUT"

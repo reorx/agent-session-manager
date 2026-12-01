@@ -15,16 +15,57 @@ brew install --cask reorx/tap/agent-session-manager
 
 或从 [Releases](https://github.com/reorx/agent-session-manager/releases) 下载 `AgentSessionManager-<version>.dmg`。只支持 Apple Silicon，macOS 14 及以上。
 
-## 发一个版本
+## 发一个版本（标准流程）
 
-在 master 上打 `vMAJOR.MINOR.PATCH` tag 并 push，其余全部由 CI 完成：
+**什么时候发**：每个功能验收通过、提交之后，都公开发一个正式版，并装到本机。用户日常用的是装好的版本，不是 `make dev`。以后在新会话里说「发布新版本」，读这一节照做即可。
+
+**版本号**：`MAJOR.MINOR.PATCH`，不带 `v`。有新功能升 minor（1.1.0），只有修复升 patch（1.1.1），major 只在不兼容时升。发版的 agent 看上次 tag 以来的提交（`git log $(git describe --tags --abbrev=0)..HEAD --oneline`）判断，并在报告里写出升了哪一位和理由。版本号只来自 tag，构建号取 CI 的 run number，Cargo.toml 的 `version` 与产品版本无关。
+
+**写 notes**：英文，写给用户看（Release 页的「What's new」），一个标题句加几条要点，只写用户感知得到的变化，不写内部重构。存成文件，例如 `tmp/<date>-release/notes.md`。它会成为附注 tag 的说明；CI 把它放在 Release 正文最前面，下面接安装说明和 GitHub 生成的提交列表。notes 为空时脚本拒绝发版。
+
+**命令**（在 master、工作区干净、测试已过的情况下）：
 
 ```sh
-git tag v1.1.0
-git push origin v1.1.0
+make release VERSION=1.1.0 NOTES=tmp/2026-12-01-release/notes.md DRY_RUN=1   # 先只检查，打印步骤，什么都不改
+make release VERSION=1.1.0 NOTES=tmp/2026-12-01-release/notes.md             # 真发
 ```
 
-版本号只来自 tag（`v1.1.0` → Info.plist 的 `CFBundleShortVersionString` 1.1.0），构建号（`CFBundleVersion`）取 CI 的 run number，Sparkle 按构建号比较新旧。Cargo.toml 的 `version` 与产品版本无关，发版不用改。
+没设 `NOTES` 又在终端里跑时，脚本会打开 `$EDITOR` 让你写；agent 一律用 `NOTES=`。脚本在 `scripts/release/publish.sh`，参数都是环境变量：`VERSION`、`NOTES`、`DRY_RUN`。
+
+**每一步做什么**（总共约 25 到 30 分钟，大部分在等 CI）：
+
+| 步骤 | 做什么 | 耗时 |
+|---|---|---|
+| 1 检查 | 在 master；工作区干净（被 ignore 的不算）；和 origin 同步（只能领先）；版本号格式对且高于最新 tag；tag 还不存在；notes 非空；`gh` 已登录；`brew` 里 `reorx/tap` 已 tap 且已 trust。全部检查完一起报，每条失败都写了怎么修 | 几秒 |
+| 2 打 tag | 附注 tag（说明是 notes），`git push --atomic origin master vX.Y.Z`：tag 一推，CI 就开始 | 几秒 |
+| 3 等 CI | 找到这个 tag 的 release workflow run，每 20 秒查一次。失败时打印 run 链接和失败的步骤 | 20 到 25 分钟 |
+| 4 核对 | Release 上有 dmg、`SHA256SUMS`、`appcast.xml`；homebrew job 成功；tap 里 cask 的版本等于这次的版本 | 几秒 |
+| 5 装到本机 | 安装版在运行就先让它退出（给它的 bundle id 发 Apple Event `quit`，等于菜单 Quit，也是 cask 的 `uninstall quit` 用的办法；不发按键）；`brew update`；没装过 `brew install --cask reorx/tap/agent-session-manager`，装过 `brew upgrade --cask --greedy reorx/tap/agent-session-manager`；再核对 `/Applications/Agent Session Manager.app` 的版本、`spctl` 显示 `source=Notarized Developer ID`、`codesign --verify --deep --strict` | 约 1 分钟 |
+| 6 启动 | `open -a` 打开安装版，确认进程起来。**会弹出窗口**，所以只在真发版时做，dry-run 和测试都不做 | 几秒 |
+| 7 装 `asm` | 在 tag 对应的提交上 `make install-cli`，重装 `~/.local/bin/asm`，确认它是新写的 | 约 1 分钟 |
+| 8 总结 | 版本、构建号、Release 链接、安装位置、`asm` 路径，和下面要做的事 | |
+
+用户的数据目录不动：安装版独占 `~/Library/Application Support/dev.reorx.AgentSessionManager/`；开发版（`make dev`、`make asm`、截图命令）用 `…AgentSessionManager.dev/`，所以发版装上后，开发版和安装版互不影响。
+
+**失败了怎么办**：先看脚本打印的 run 链接和失败的步骤，再看文末「失败了怎么办」一节。脚本停在哪一步，前面的步骤已经做完，不会回滚：
+
+- 第 1 步失败：什么都没改，照提示修了再跑。
+- 第 2 步 push 失败：tag 只在本地，按提示重推或 `git tag -d vX.Y.Z`。
+- 第 3 步 CI 失败：按下面「失败了怎么办」处理（重跑、或删 tag 重打）。**只有 homebrew job 失败**时，在 Actions 页面 Re-run failed jobs，然后重跑第 4 步以后：因为 tag 已存在，`make release` 会拒绝，手动做 `brew update && brew upgrade --cask --greedy reorx/tap/agent-session-manager`，再 `make install-cli`。
+- 第 5 步之后失败（装不上、版本不对、Gatekeeper 不认）：Release 已经发布，不要重打 tag。看 `brew` 的输出，修好后手动完成剩下的步骤。发布后发现问题发新的 patch 版本。
+
+**发版后要更新**：
+
+1. 在下面「发版记录」表里加一行（版本、日期、构建号、主要内容），脚本总结里有构建号。
+2. 删掉 `kb/next-up.md` 里这次发版已经办完的条目，结果记进对应文档。
+3. 提交（`git add kb/docs/release.md kb/next-up.md`），下次发版时一起 push。
+4. 在 `AGENTS.md` 的「当前状态」里，只在发版带来了新的事实（比如首个多来源版本）时改一句。
+
+### 发版记录
+
+| 版本 | 日期 | 构建号 | 主要内容 |
+|---|---|---|---|
+| v1.0.0 | 2026-10-28 | 2 | 首个公开版：会话表、搜索、详情、费用、收藏、Sparkle 更新，只含 Claude Code |
 
 ## 产物
 
@@ -49,14 +90,14 @@ Contents/
 
 **release**（macos-15，arm64）
 1. mise 装 `mise.toml` 里的 Rust，`make setup` 补 Metal Toolchain，`Swatinem/rust-cache` 缓存 `target/`
-2. `make test` 与 `make test-release`
+2. `make test`、`make test-release` 与 `make test-dev`
 3. 临时 keychain 导入 Developer ID Application 证书
 4. `make build-release VERSION=<tag> BUILD_NUMBER=<run number>`：`cargo build --release` → `bundle-app.sh` 拼 .app → `sign-app.sh` 由内到外重签全部嵌套代码（主程序和 Sparkle 的 Autoupdate、Updater.app、两个 XPC 服务、framework）→ `verify-app.sh` 逐个自查 Developer ID、hardened runtime、时间戳、无 `get-task-allow`，另查主程序含 arm64
 5. `make notarize-app dmg notarize`，公证两轮：
    - app 打 zip 公证，票据钉进 app。Homebrew 装的是从 dmg 里拷出来的 app，只钉 dmg 的话装好的 app 没票据，离线首次启动会被 Gatekeeper 拦
    - 用已带票据的 app 打 dmg → 签 dmg → 公证 → staple → 终验：挂载后对 app 评估要求 `source=Notarized Developer ID`，且 app 自带票据
 6. staple 之后算 `SHA256SUMS`，`make appcast` 对最终 dmg 签名并生成 `appcast.xml`
-7. 上传 artifact，在本仓库创建 Release（安装说明 + 自动生成的变更列表），附件是 dmg、`SHA256SUMS`、`appcast.xml`
+7. 上传 artifact，在本仓库创建 Release（正文依次是附注 tag 的说明「What's new」、安装说明、自动生成的变更列表；tag 不是附注 tag 或说明为空，第 1 步就失败，不等到构建完。`release-notes.sh <tag>` 拼前两段，`test-release.sh` 测它），附件是 dmg、`SHA256SUMS`、`appcast.xml`
 
 **homebrew**（ubuntu，只在 tag 触发时跑）
 1. 从刚发布的 Release 下载 dmg 与 `SHA256SUMS` 并核验
@@ -151,6 +192,10 @@ Sparkle 的分发核对：下载 Release 上的三个文件，核对 appcast 的
 - **stapler 报 Error 68 / network connection was lost**：`notarize.sh` 已重试 5 次；仍失败就重跑原 run
 - Release 已存在时发布步骤失败，不使用 `--clobber`。发布后修复发新版本，不替换已发布字节：cask 的 sha256 和 Sparkle 签名都绑定旧文件
 
+## 从 1.0 升级
+
+多来源版本第一次启动：建新索引 `index-multi.sqlite`，把 1.0 的 `index.sqlite` 里账本还没有的用量抢救进账本，成功后删掉 `index.sqlite`（含 `-wal`、`-shm`、`-journal`）；抢救失败会保留旧文件，下次打开再试，旧文件读不了（不是数据库）时放弃抢救也不删。`asm` 的 `index-cli.sqlite` 同理。Codex、agy 的持久库在第一次扫描时新建。行为测试：`crates/core/tests/upgrade_from_1_0.rs`（由 `make test-release` 跑）。app 和 `asm` 的索引这一版不合并（`asm` 还没打进 app）。
+
 ## 与 skill 模板的差异
 
 - 没有 XcodeGen / xcodebuild：`bundle-app.sh` 拼 bundle，Info.plist 由它生成；没有 `Config/Release.xcconfig`，签名全在 `sign-app.sh`
@@ -162,6 +207,7 @@ Sparkle 的分发核对：下载 Release 上的三个文件，核对 appcast 的
 ## 相关文件
 
 - `.github/workflows/release.yml`
-- `scripts/release/`：`config.sh`、`bundle-app.sh`、`list-code.sh`、`sign-app.sh`、`verify-app.sh`、`make-dmg.sh`、`notarize.sh`、`render-appcast.sh`、`sparkle-tools.sh`、`render-cask.sh`、`release-notes.sh`、`test-release.sh`
+- `scripts/release/`：`config.sh`、`bundle-app.sh`、`list-code.sh`、`sign-app.sh`、`verify-app.sh`、`make-dmg.sh`、`notarize.sh`、`render-appcast.sh`、`sparkle-tools.sh`、`render-cask.sh`、`release-notes.sh`、`publish.sh`（`make release`）、`version.sh`、`test-release.sh`
+- `scripts/dev/`：开发版的数据目录（`env.sh`）、`make run` 只杀开发二进制（`kill-dev-app.sh`）、`run-app.sh`、`asm.sh`、行为测试 `test-dev.sh`
 - `crates/app/src/updater.rs`
-- `Makefile`：`build-release` / `notarize-app` / `dmg` / `notarize` / `appcast` / `test-release` / `release-local`
+- `Makefile`：`release`（发版）/ `test-dev` / `build-release` / `notarize-app` / `dmg` / `notarize` / `appcast` / `test-release` / `release-local`

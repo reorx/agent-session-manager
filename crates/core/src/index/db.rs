@@ -444,7 +444,7 @@ impl Db {
     /// (`paths::legacy_index`); building it notes that the usage only that one may still hold
     /// (its transcripts can be gone) is owed to the ledger they share. This copies it: only the
     /// responses the ledger lacks (`Ledger::add_missing`: the old index can be behind the ledger),
-    /// reading the old file, never changing or removing it. The note names the old file, which is
+    /// reading the old file and never changing it. Once the copy succeeds the old file and its journal files are deleted (`delete_old_index`); a file that cannot be read is given up on but kept. The note names the old file, which is
     /// looked for beside the index as this open names it, so the directory an open runs from does
     /// not matter. Until a copy succeeds the note stays and every open tries again; an old file
     /// that is no database, or certainly no longer there, is given up. Failures are reported,
@@ -466,11 +466,13 @@ impl Db {
             true => open_query_only(&legacy, busy_timeout).and_then(|old| self.add_missing_to_ledger(&old)),
             false => Ok(()),
         };
-        match copied {
-            Err(e) if is_corrupt(&e) => eprintln!("salvage usage from {}: {e:#} (given up)", legacy.display()),
+        // only a file whose usage is now in the ledger is deleted; one that could not be read stays
+        let salvaged = match copied {
+            Err(e) if is_corrupt(&e) => { eprintln!("salvage usage from {}: {e:#} (given up)", legacy.display()); false }
             Err(e) => return Err(e.context(format!("{}", legacy.display()))),
-            Ok(()) => {}
-        }
+            Ok(()) => there,
+        };
+        if salvaged { delete_old_index(&legacy).with_context(|| format!("delete {}", legacy.display()))?; }
         self.conn.execute("DELETE FROM meta WHERE key = ?1", [LEGACY_SALVAGE])?;
         Ok(())
     }
@@ -1721,6 +1723,19 @@ fn open_query_only(path: &Path, busy_timeout: std::time::Duration) -> Result<Con
 
 /// `meta` key of the older index whose usage is still owed to the ledger (`build_schema`).
 const LEGACY_SALVAGE: &str = "legacy_salvage";
+
+/// Remove an old index and the files SQLite keeps beside it. The main file goes last, so a failure
+/// part way leaves the note and the file for the next open, which copies again (nothing twice).
+fn delete_old_index(index: &Path) -> std::io::Result<()> {
+    let name = index.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        match std::fs::remove_file(index.with_file_name(format!("{name}{suffix}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// The file `note` names, in the directory of `index`. Only the note's last component counts:
 /// notes written before this one kept the whole path, as the open that wrote them named it.

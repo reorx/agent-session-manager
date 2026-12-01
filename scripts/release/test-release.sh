@@ -147,3 +147,233 @@ bundle_line=$(grep -nFx "$app/Contents/Frameworks/Helper.app" "$SIGN_ORDER" | cu
 framework_line=$(grep -nFx "$app/Contents/Frameworks/Sparkle.framework" "$SIGN_ORDER" | cut -d: -f1)
 [[ "$helper_line" -lt "$bundle_line" && -n "$framework_line" ]] || fail 'nested code signed out of order'
 echo 'PASS: sign-app re-signs nested code inside out, keeping entitlements'
+
+# --- cask description: what `brew audit` wants (no leading article, no app name, no final period)
+[[ "$DESC" != [Aa]\ * && "$DESC" != [Tt]he\ * && "$DESC" != *"$APP_NAME"* && "$DESC" != *. && ${#DESC} -le 80 ]] || fail "DESC breaks brew audit rules: $DESC"
+for source_name in 'Claude Code' Codex Antigravity; do [[ "$DESC" == *"$source_name"* ]] || fail "DESC lacks $source_name"; done
+echo 'PASS: the cask description names the three sources and follows the audit rules'
+
+# --- version.sh
+source scripts/release/version.sh
+for good in 0.0.1 1.0.0 1.10.20; do version_valid "$good" || fail "rejected version $good"; done
+for bad in v1.0.0 1.0 1.0.0.0 01.0.0 1.0.x '' ' 1.0.0'; do ! version_valid "$bad" || fail "accepted version '$bad'"; done
+version_gt 1.10.0 1.9.0 && version_gt 1.0.1 1.0.0 && version_gt 2.0.0 1.99.99 || fail 'version_gt misses a higher version'
+! version_gt 1.0.0 1.0.0 && ! version_gt 1.9.0 1.10.0 && ! version_gt 0.9.9 1.0.0 || fail 'version_gt accepts a version that is not higher'
+[[ "$(printf 'v1.9.0\nv1.10.0\nnightly\nv1.2.0\n' | version_latest)" == v1.10.0 ]] || fail 'version_latest is not the numeric maximum'
+echo 'PASS: versions are compared by number, and the latest tag is the numeric maximum'
+
+# --- release-notes.sh: What's new from the annotated tag, in front of the install instructions
+notes_repo="$work/notes-repo"
+git init -q "$notes_repo"
+(
+    cd "$notes_repo"
+    export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+    git commit -q --allow-empty -m one
+    printf 'Added Codex sessions.\n\n- Faster search\n' > "$work/tag-notes.md"
+    git tag -a v1.1.0 -F "$work/tag-notes.md" --cleanup=whitespace
+    git tag v1.2.0
+    git tag -a v1.3.0 -m '   '
+)
+notes_script="$PWD/scripts/release/release-notes.sh"
+body=$(cd "$notes_repo" && "$notes_script" v1.1.0)
+[[ "$(sed -n 1p <<< "$body")" == "## What's new" ]] || fail "release body does not start with What's new"
+grep -qx 'Added Codex sessions.' <<< "$body" && grep -qx -- '- Faster search' <<< "$body" || fail 'tag notes missing from the release body'
+[[ "$(grep -n '^## ' <<< "$body" | cut -d: -f2- | tr '\n' '|')" == "## What's new|## Install|## Updates|" ]] || fail 'release body sections are out of order'
+[[ "$("$notes_script" | sed -n 1p)" == '## Install' ]] || fail 'release-notes.sh without a tag changed'
+for tag in v1.2.0 v1.3.0 v9.9.9; do
+    if (cd "$notes_repo" && "$notes_script" "$tag") >/dev/null 2>&1; then fail "made a release body for $tag, which has no notes"; fi
+done
+echo "PASS: the release body is the tag's notes, then the install instructions; a lightweight, blank or missing tag has none"
+
+# --- publish.sh: checks, dry run, and the whole run against stand-ins for git hosting, gh, brew and the app
+stubs="$work/stubs"
+mkdir -p "$stubs"
+cat > "$stubs/gh" <<'SH'
+#!/bin/bash
+echo "gh $*" >> "$CALLS"
+case "$1 $2" in
+    'auth status') exit "${GH_AUTH_FAIL:-0}" ;;
+    'run list') echo 1234 ;;
+    'run view')
+        if [[ "$*" == *'--json status'* ]]; then printf 'completed\t%s\thttps://github.com/runs/1234\n' "${RUN_CONCLUSION:-success}"
+        elif [[ "$*" == *'select(.name == "homebrew")'* ]]; then echo "${HOMEBREW_JOB:-success}"
+        else echo '  failed: job release, step: Notarize app, package and notarize dmg'; fi ;;
+    'release view') echo "${RELEASE_ASSETS:-AgentSessionManager-$VERSION.dmg SHA256SUMS appcast.xml}" ;;
+    'api '*) printf '  version "%s"\n' "${CASK_VERSION:-$VERSION}" | base64 ;;
+esac
+SH
+cat > "$stubs/brew" <<'SH'
+#!/bin/bash
+echo "brew $*" >> "$CALLS"
+case "$1" in
+    tap) [[ -n "${BREW_NO_TAP:-}" ]] || echo reorx/tap ;;
+    trust) [[ -n "${BREW_UNTRUSTED:-}" ]] && echo '{"taps":[]}' || echo '{"taps":["reorx/tap"]}' ;;
+    list) exit "${BREW_INSTALLED:-1}" ;;
+    install | upgrade)
+        plist="$APPS_DIR/Agent Session Manager.app/Contents/Info.plist"
+        mkdir -p "$(dirname "$plist")"
+        /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${INSTALLED_VERSION:-$VERSION}" -c 'Add :CFBundleVersion string 77' "$plist" >/dev/null 2>&1 \
+            || /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${INSTALLED_VERSION:-$VERSION}" "$plist" ;;
+esac
+SH
+cat > "$stubs/make" <<'SH'
+#!/bin/bash
+echo "make $*" >> "$CALLS"
+prefix=${2#PREFIX=}
+mkdir -p "$prefix/bin"
+printf '#!/bin/sh\necho asm\n' > "$prefix/bin/asm"
+chmod +x "$prefix/bin/asm"
+SH
+printf '#!/bin/bash\necho "spctl $*" >> "$CALLS"\necho "$2: accepted"; echo "source=${SPCTL_SOURCE:-Notarized Developer ID}"\n' > "$stubs/spctl"
+printf '#!/bin/bash\necho "codesign $*" >> "$CALLS"\nexit "${CODESIGN_FAIL:-0}"\n' > "$stubs/codesign"
+printf '#!/bin/bash\necho "open $*" >> "$CALLS"\ntouch "$OPENED"\n' > "$stubs/open"
+printf '#!/bin/bash\necho "osascript $*" >> "$CALLS"\n' > "$stubs/osascript"
+printf '#!/bin/bash\n[[ -e "$OPENED" ]]\n' > "$stubs/pgrep"
+chmod +x "$stubs"/*
+
+# a clone of a bare "origin" on master with the 1.0.0 tag, run from inside it
+publish_case=0
+new_repo() {
+    publish_case=$((publish_case + 1))
+    case_dir="$work/publish-$publish_case"
+    git init -q --bare -b master "$case_dir/origin.git"
+    git clone -q "$case_dir/origin.git" "$case_dir/repo" 2>/dev/null
+    (
+        cd "$case_dir/repo"
+        export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+        git checkout -q -b master
+        echo one > file
+        git add file
+        git commit -q -m 'first release'
+        git tag -a v1.0.0 -m 'first'
+        echo two > file
+        git commit -q -am 'a feature'
+        git push -q origin master v1.0.0
+    )
+    printf 'Codex and Antigravity sessions are listed next to Claude Code ones.\n' > "$case_dir/notes.md"
+}
+# run_publish VERSION [ENV=value ...]: stdout and stderr in $out, exit status in $rc
+run_publish() {
+    local version=$1
+    shift
+    : > "$case_dir/calls"
+    rm -f "$case_dir/opened"
+    set +e
+    out=$(cd "$case_dir/repo" && env PATH="$stubs:$PATH" CALLS="$case_dir/calls" OPENED="$case_dir/opened" APPS_DIR="$case_dir/apps" \
+        PREFIX="$case_dir/prefix" VERSION="$version" NOTES="$case_dir/notes.md" POLL_INTERVAL=0 RUN_APPEAR_TIMEOUT=1 RUN_TIMEOUT=1 \
+        GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t "$@" \
+        "$OLDPWD/scripts/release/publish.sh" < /dev/null 2>&1)
+    rc=$?
+    set -e
+}
+root_dir=$PWD
+OLDPWD=$root_dir
+tag_local() { git -C "$case_dir/repo" tag -l "$1"; }
+tag_remote() { git -C "$case_dir/origin.git" tag -l "$1"; }
+expect_refused() { # name, expected text; the run must stop in the checks and change nothing
+    [[ "$rc" -ne 0 ]] || fail "$1: publish.sh went ahead"
+    grep -qF -- "$2" <<< "$out" || { echo "$out" >&2; fail "$1: output lacks '$2'"; }
+    [[ -z "$(tag_local v1.1.0)$(tag_remote v1.1.0)" ]] || fail "$1: a tag was made"
+    ! grep -qE '^(brew (update|install|upgrade)|make|open) ' "$case_dir/calls" || fail "$1: it installed something"
+}
+
+new_repo
+run_publish 1.1.0 'DRY_RUN=1'
+[[ "$rc" -eq 0 ]] || { echo "$out" >&2; fail "dry run failed ($rc)"; }
+for n in 1 2 3 4 5 6 7 8; do grep -q "$n/8" <<< "$out" || fail "dry run does not list step $n/8"; done
+grep -q 'dry run: nothing was tagged' <<< "$out" || fail 'dry run does not say it changed nothing'
+[[ -z "$(tag_local v1.1.0)$(tag_remote v1.1.0)" ]] || fail 'dry run made a tag'
+! grep -qE '^(brew (update|install|upgrade)|make|open|osascript) ' "$case_dir/calls" || fail 'dry run touched brew, make or the app'
+[[ "$(git -C "$case_dir/repo" rev-parse HEAD)" == "$(git -C "$case_dir/origin.git" rev-parse master)" ]] || fail 'dry run pushed'
+[[ ! -e "$case_dir/apps" && ! -e "$case_dir/prefix" ]] || fail 'dry run installed something'
+echo 'PASS: a dry run checks, lists the eight steps, and tags, pushes, installs and opens nothing'
+
+run_publish 1.1.0 'DRY_RUN=1' 'NOTES='
+[[ "$rc" -eq 0 ]] && grep -q 'warn  NOTES is not set' <<< "$out" || { echo "$out" >&2; fail 'a dry run without notes should only warn'; }
+echo 'PASS: a dry run without notes warns instead of failing'
+
+new_repo; git -C "$case_dir/repo" switch -q -c feature
+run_publish 1.1.0; expect_refused 'wrong branch' 'on branch feature'
+
+new_repo; echo x > "$case_dir/repo/untracked"
+run_publish 1.1.0; expect_refused 'dirty tree' 'uncommitted changes'
+
+new_repo; echo x > "$case_dir/repo/file"
+run_publish 1.1.0; expect_refused 'modified file' 'uncommitted changes'
+
+new_repo
+git clone -q "$case_dir/origin.git" "$case_dir/other" 2>/dev/null
+(cd "$case_dir/other" && echo three > file && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git commit -q -am 'elsewhere' && git push -q origin master)
+run_publish 1.1.0; expect_refused 'behind origin' 'behind origin/master'
+
+new_repo; echo x > "$case_dir/repo/untracked"
+run_publish v1.1.0; expect_refused 'two failures at once, bad version' "is not MAJOR.MINOR.PATCH"
+grep -q 'uncommitted changes' <<< "$out" || fail 'the checks stopped at the first failure instead of listing them all'
+
+new_repo
+for v in 1.0.0 0.9.0; do run_publish "$v"; expect_refused "version $v" 'is not above the latest tag v1.0.0'; done
+run_publish ''; [[ "$rc" -ne 0 ]] && grep -q 'usage: make release' <<< "$out" || fail 'accepted an empty version'
+
+new_repo; git -C "$case_dir/repo" tag v1.1.0
+run_publish 1.1.0
+[[ "$rc" -ne 0 ]] && grep -q 'already exists locally' <<< "$out" || fail 'accepted a tag that exists locally'
+
+new_repo; (cd "$case_dir/repo" && git tag v1.1.0 && git push -q origin v1.1.0 && git tag -d v1.1.0 >/dev/null)
+run_publish 1.1.0
+# the check's own fetch brings the tag in, so it is refused as the latest tag
+[[ "$rc" -ne 0 ]] && grep -q 'is not above the latest tag v1.1.0' <<< "$out" || { echo "$out" >&2; fail 'accepted a tag that exists on origin'; }
+
+new_repo
+run_publish 1.1.0 'NOTES='; expect_refused 'no notes' 'no release notes'
+: > "$case_dir/blank.md"; printf '  \n\n' >> "$case_dir/blank.md"
+run_publish 1.1.0 "NOTES=$case_dir/blank.md"; expect_refused 'blank notes' 'is blank'
+run_publish 1.1.0 "NOTES=$case_dir/missing.md"; expect_refused 'missing notes file' 'not found'
+run_publish 1.1.0 GH_AUTH_FAIL=1; expect_refused 'gh logged out' 'gh is not logged in'
+run_publish 1.1.0 BREW_NO_TAP=1; expect_refused 'tap missing' 'is not tapped'
+run_publish 1.1.0 BREW_UNTRUSTED=1; expect_refused 'tap untrusted' 'is not trusted'
+echo 'PASS: publish.sh refuses, with the fix, a wrong branch, a dirty or behind tree, a bad, old or taken version, missing or blank notes, no gh login, an untapped or untrusted tap; and changes nothing'
+
+new_repo
+run_publish 1.1.0
+[[ "$rc" -eq 0 ]] || { echo "$out" >&2; fail "the full run failed ($rc)"; }
+[[ "$(git -C "$case_dir/repo" cat-file -t refs/tags/v1.1.0)" == tag ]] || fail 'the tag is not annotated'
+[[ "$(git -C "$case_dir/repo" for-each-ref --format='%(contents)' refs/tags/v1.1.0)" == "$(cat "$case_dir/notes.md")" ]] || fail "the tag's message is not the notes"
+[[ "$(tag_remote v1.1.0)" == v1.1.0 ]] || fail 'the tag was not pushed'
+[[ "$(git -C "$case_dir/repo" rev-parse HEAD)" == "$(git -C "$case_dir/origin.git" rev-parse v1.1.0^{commit})" ]] || fail 'the tag is not on the pushed HEAD'
+[[ "$(git -C "$case_dir/origin.git" rev-parse master)" == "$(git -C "$case_dir/repo" rev-parse HEAD)" ]] || fail 'master was not pushed'
+calls=$(cut -d' ' -f1-2 "$case_dir/calls" | tr '\n' ',')
+[[ "$calls" == *'brew update,brew list,brew install,'* && "$calls" != *'brew upgrade'* ]] || fail "a first install should be update, list, install: $calls"
+grep -q 'brew install --cask reorx/tap/agent-session-manager' "$case_dir/calls" || fail 'wrong install command'
+grep -q "^open -a $case_dir/apps/Agent Session Manager.app" "$case_dir/calls" || fail 'the installed app was not opened'
+grep -q "^make install-cli PREFIX=$case_dir/prefix" "$case_dir/calls" || fail 'asm was not reinstalled'
+grep -q '^codesign --verify --deep --strict' "$case_dir/calls" && grep -q '^spctl -a -t execute -vv' "$case_dir/calls" || fail 'the installed app was not assessed'
+! grep -q '^osascript' "$case_dir/calls" || fail 'asked a stopped app to quit'
+grep -q 'build 77' <<< "$out" && grep -q 'releases/tag/v1.1.0' <<< "$out" || fail 'the summary lacks the build number or the Release link'
+echo 'PASS: a full run tags with the notes, pushes, waits, verifies, installs with brew, opens the app and reinstalls asm'
+
+new_repo
+run_publish 1.1.0 BREW_INSTALLED=0
+grep -q 'brew upgrade --cask --greedy reorx/tap/agent-session-manager' "$case_dir/calls" && ! grep -q '^brew install' "$case_dir/calls" || fail 'an installed cask should be upgraded with --greedy'
+echo 'PASS: an installed app is upgraded with --greedy, not installed again'
+
+new_repo
+run_publish 1.1.0 RUN_CONCLUSION=failure
+[[ "$rc" -ne 0 ]] && grep -q 'https://github.com/runs/1234' <<< "$out" && grep -q 'Notarize app' <<< "$out" && grep -q '失败了怎么办' <<< "$out" || { echo "$out" >&2; fail 'a failed run does not print the link, the failed step and where to read on'; }
+! grep -qE '^(brew (update|install|upgrade)|make|open) ' "$case_dir/calls" || fail 'installed after a failed run'
+for broken in 'RELEASE_ASSETS=SHA256SUMS appcast.xml' HOMEBREW_JOB=failure CASK_VERSION=1.0.0; do
+    new_repo
+    run_publish 1.1.0 "$broken"
+    [[ "$rc" -ne 0 ]] || fail "went on although $broken"
+    ! grep -qE '^(brew (update|install|upgrade)|make|open) ' "$case_dir/calls" || fail "installed although $broken"
+done
+new_repo
+run_publish 1.1.0 INSTALLED_VERSION=1.0.0; [[ "$rc" -ne 0 ]] && grep -q 'installed app is 1.0.0' <<< "$out" || fail 'accepted an installed app of the wrong version'
+new_repo
+run_publish 1.1.0 SPCTL_SOURCE='Developer ID'; [[ "$rc" -ne 0 ]] && grep -q 'Notarized Developer ID' <<< "$out" || fail 'accepted an app Gatekeeper does not call notarized'
+new_repo
+run_publish 1.1.0 CODESIGN_FAIL=1; [[ "$rc" -ne 0 ]] || fail 'accepted a failed codesign verification'
+echo 'PASS: a failed run, missing Release files, a failed homebrew job, a stale cask, a wrong installed version or a failed Gatekeeper / codesign check stops the run before the next step'
+
+# --- upgrading from 1.0: its usage is kept, its index deleted, the Codex and agy databases created (three sources)
+cargo test -q -p agent-session-core --test upgrade_from_1_0 >/dev/null 2>"$work/upgrade.log" || { cat "$work/upgrade.log" >&2; fail 'the upgrade from 1.0 test failed'; }
+echo 'PASS: upgrading from 1.0 keeps its usage, deletes its index and creates the Codex and agy databases (crates/core/tests/upgrade_from_1_0.rs)'

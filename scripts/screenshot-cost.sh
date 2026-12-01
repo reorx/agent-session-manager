@@ -14,6 +14,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 # shellcheck source=shot-lib.sh
 . "$HERE/shot-lib.sh"
+# shellcheck source=dev/env.sh
+. "$HERE/dev/env.sh"
+use_dev_data app
 STEPS=(opus-by-context as-sonnet other-models by-input by-hit cache-breaks cache-note metadata-hit hidden-columns)
 
 mkdir -p "$OUT"

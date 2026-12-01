@@ -33,6 +33,9 @@ CARDS_SESSION=5f6eea99-2f43-4938-9035-b9db89173039
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 WINID="$ROOT/tmp/winid"
+# shellcheck source=dev/env.sh
+. "$HERE/dev/env.sh"
+use_dev_data app
 
 mkdir -p "$OUT" "$ROOT/tmp"
 if [ ! -x "$WINID" ] || [ "$HERE/winid.swift" -nt "$WINID" ]; then
