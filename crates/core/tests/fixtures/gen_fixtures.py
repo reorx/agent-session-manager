@@ -3847,6 +3847,181 @@ def agy_cache_main():
     print(f'wrote {AGY_CACHE_OUT}')
 
 
+# ---------------------------------------------------------------------------------------------
+# Live sessions (`live/`): what `core::live` reads of a running session. Transcript tails with
+# `api-request` records (their `cacheControl` decides the TTL) and the pid files under
+# `~/.claude/sessions`. Shapes follow Claude Code 2.1.332. Ids are explicit (no `uid()`), so
+# adding this never changes the other fixtures.
+
+LIVE_OUT = Path(__file__).parent / 'live'
+LIVE_SID = 'aaaaaaaa-0000-4000-8000-00000000000a'
+LIVE_T0 = '2026-12-01T10:00:00.000Z'
+
+
+def live_cache_control(ttl):
+    """`ttl` '1h': 1-hour markers (the system prompt and the last message); None: 5-minute ones,
+    which Claude Code writes without any `ttl`."""
+    mark = {'type': 'ephemeral', 'ttl': '1h'} if ttl else {'type': 'ephemeral'}
+    return [
+        {'path': ['system', 1], 'value': dict(mark, scope='global') if ttl else dict(mark)},
+        {'path': ['system', 2], 'value': dict(mark)},
+        {'path': ['messages', 1, 'content'], 'value': dict(mark)},
+    ]
+
+
+def live_request(rid, ts, ttl='1h', source='repl_main_thread', cache_control=True):
+    d = {
+        'type': 'api-request',
+        'sessionId': LIVE_SID,
+        'id': rid,
+        'timestamp': ts,
+        'version': '2.1.332',
+        'querySource': source,
+        'shapeHash': 'shape',
+        'params': {'model': 'claude-opus-5-5', 'betas': ['claude-code-20250219']},
+        'keep': 0,
+        'tail': ['hash'],
+    }
+    if cache_control is True:
+        d['cacheControl'] = live_cache_control(ttl)
+    elif cache_control is not False:
+        d['cacheControl'] = cache_control  # a deliberately odd value
+    d['requestDigest'] = 'digest'
+    return d
+
+
+def live_reply(uuid, ts, rid, context=152000, model='claude-opus-5-5', sidechain=False, ref=True, usage=True):
+    """An assistant record answering request `rid`; its prompt is `context` tokens."""
+    d = {
+        'parentUuid': None,
+        'isSidechain': sidechain,
+        'sessionId': LIVE_SID,
+        'uuid': uuid,
+        'timestamp': ts,
+        'type': 'assistant',
+        'message': {
+            'id': f'msg_{uuid}',
+            'role': 'assistant',
+            'model': model,
+            'content': [{'type': 'text', 'text': 'ok'}],
+            'stop_reason': 'end_turn',
+        },
+    }
+    if ref:
+        d['requestRef'] = rid
+    if usage:
+        d['message']['usage'] = api_usage(inp=1000, out=20, w1h=1000, read=context - 2000)
+    return d
+
+
+def live_prompt(uuid, ts, text='go on'):
+    return {'type': 'user', 'uuid': uuid, 'parentUuid': None, 'sessionId': LIVE_SID, 'timestamp': ts,
+            'isSidechain': False, 'message': {'role': 'user', 'content': text}}
+
+
+def live_compact(uuid, ts):
+    return {'type': 'system', 'subtype': 'compact_boundary', 'uuid': uuid, 'parentUuid': None,
+            'sessionId': LIVE_SID, 'timestamp': ts, 'isSidechain': False, 'content': 'Conversation compacted'}
+
+
+LIVE_T1 = '2026-12-01T10:30:00.000Z'
+LIVE_T2 = '2026-12-01T11:00:00.000Z'
+
+
+def live_transcripts():
+    """name → records. The last valid main-thread request decides, and the comments below say
+    what each file stands for."""
+    one = lambda t, ttl='1h', n='a': [  # a prompt, a request, its answer
+        live_prompt(f'p-{n}', t),
+        live_request(f'r-{n}', t, ttl),
+        live_reply(f'u-{n}', t.replace('.000Z', '.500Z'), f'r-{n}'),
+    ]
+    return {
+        # the plain case: one request with 1-hour markers, 152k tokens of context
+        'one_hour': one(LIVE_T0),
+        # a later request replaces the earlier one
+        'two_requests': one(LIVE_T0) + one(LIVE_T1, '1h', 'b'),
+        # 5-minute markers carry no ttl at all
+        'five_minutes': one(LIVE_T0, None),
+        # 1 hour, then a request that only writes `ephemeral` (Claude Code dropped to 5 minutes)
+        'ttl_drop': one(LIVE_T0) + one(LIVE_T1, None, 'b'),
+        # a request without `cacheControl` keeps the TTL of the one before
+        'ttl_omitted': one(LIVE_T0) + [
+            live_prompt('p-b', LIVE_T1), live_request('r-b', LIVE_T1, cache_control=False),
+            live_reply('u-b', '2026-12-01T10:30:00.500Z', 'r-b', context=160000)],
+        # an empty and an odd `cacheControl` count as missing too
+        'ttl_empty': one(LIVE_T0) + [
+            live_prompt('p-b', LIVE_T1), live_request('r-b', LIVE_T1, cache_control=[]),
+            live_reply('u-b', '2026-12-01T10:30:00.500Z', 'r-b')],
+        'ttl_odd': one(LIVE_T0) + [
+            live_prompt('p-b', LIVE_T1), live_request('r-b', LIVE_T1, cache_control='bad'),
+            live_reply('u-b', '2026-12-01T10:30:00.500Z', 'r-b')],
+        # the second request never got an answer: the first still stands
+        'no_response': one(LIVE_T0) + [live_prompt('p-b', LIVE_T1), live_request('r-b', LIVE_T1)],
+        # only an SDK-sourced request, with an answer
+        'sdk_only': [live_request('r-s', LIVE_T0, source='sdk'), live_reply('u-s', LIVE_T0, 'r-s')],
+        # an SDK request between the main request and its answer does not replace it
+        'sdk_between': [live_request('r-a', LIVE_T0), live_request('r-s', LIVE_T0, source='sdk'),
+                        live_reply('u-a', '2026-12-01T10:00:00.500Z', 'r-a')],
+        # a subagent's answer (sidechain) never commits the main request
+        'sidechain_reply': one(LIVE_T0) + [live_prompt('p-b', LIVE_T1), live_request('r-b', LIVE_T1),
+                                         live_reply('u-b', LIVE_T1, 'r-b', sidechain=True)],
+        # a synthetic answer (an error Claude Code made up) and an answer without usage
+        'synthetic_reply': [live_request('r-a', LIVE_T0), live_reply('u-a', LIVE_T0, 'r-a', model='<synthetic>')],
+        'no_usage': [live_request('r-a', LIVE_T0), live_reply('u-a', LIVE_T0, 'r-a', usage=False)],
+        # an answer to some other request
+        'other_ref': [live_request('r-a', LIVE_T0), live_reply('u-a', LIVE_T0, 'r-other')],
+        # an answer without `requestRef` belongs to the pending request
+        'no_ref': [live_request('r-a', LIVE_T0), live_reply('u-a', LIVE_T0, 'r-a', ref=False)],
+        # compaction: nothing is warm until the next main-thread answer
+        'compact_last': one(LIVE_T0) + [live_compact('c-1', LIVE_T1)],
+        'compact_then_call': one(LIVE_T0) + [live_compact('c-1', LIVE_T1)] + one(LIVE_T2, '1h', 'b'),
+    }
+
+
+def live_pid_file(pid, **fields):
+    d = {
+        'pid': pid, 'sessionId': f'aaaaaaaa-0000-4000-8000-{pid:012d}', 'cwd': '/Users/me/Code/alpha',
+        'startedAt': 1795576207534, 'version': '2.1.332', 'kind': 'interactive', 'entrypoint': 'cli',
+        'name': f'session-{pid}', 'status': 'idle', 'updatedAt': 1795576540038, 'statusUpdatedAt': 1795576540038,
+    }
+    for key, value in fields.items():
+        if value is None:
+            d.pop(key, None)
+        else:
+            d[key] = value
+    return d
+
+
+def live_pid_files():
+    """file name → content (a dict, or raw text for a file that is not JSON)."""
+    return {
+        '1001.json': live_pid_file(1001),
+        '1002.json': live_pid_file(1002, entrypoint='sdk-ts'),
+        '1003.json': live_pid_file(1003, kind=None, entrypoint=None, status='shell'),
+        '1004.json': live_pid_file(1004, kind='daemon'),
+        '1005.json': live_pid_file(1005, status='waiting'),
+        '1006.json': live_pid_file(1006, status='busy'),
+        '1007.json': live_pid_file(1007, status=None),
+        '1008.json': live_pid_file(1008, sessionId=None),
+        '1009.json': live_pid_file(1009, status='sleeping'),
+        '1010.json': live_pid_file(1010, cwd=None),
+        'broken.json': '{"pid": 1011, "sessionId":',
+        '1001.abcdef.key': 'not a pid file',
+    }
+
+
+def live_main():
+    for name, records in live_transcripts().items():
+        write_jsonl(LIVE_OUT / f'{name}.jsonl', records)
+    shutil.rmtree(LIVE_OUT / 'sessions', ignore_errors=True)
+    for name, content in live_pid_files().items():
+        path = LIVE_OUT / 'sessions' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if isinstance(content, str) else dumps(content) + '\n', encoding='utf-8')
+    print(f'wrote {LIVE_OUT}')
+
+
 def keep_empty_dirs(root: Path):
     """Put a `.gitkeep` in every empty directory under `root`: git carries no empty directory, and
     a fresh checkout (the release CI) would lack one a test needs (`agy/brain/<id>` of a
@@ -3873,6 +4048,7 @@ if __name__ == '__main__':
     agy_usage_main()
     agy_pricing_main()
     agy_cache_main()
+    live_main()
     write_jsonl(OUT.parent / 'turn_rules.jsonl', turn_rule_rows())
     write_jsonl(OUT.parent / 'reader.jsonl', reader_rows)
     write_jsonl(OUT.parent / 'conversation.jsonl', conversation_rows())

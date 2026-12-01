@@ -1,0 +1,129 @@
+{
+ "id": "cli:agent:list",
+ "result": {
+  "agents": [
+   {
+    "agent": "claude",
+    "agent_session": {
+     "agent": "claude",
+     "kind": "id",
+     "source": "herdr:claude",
+     "value": "aaaaaaaa-0000-4000-8000-000000001001"
+    },
+    "agent_status": "idle",
+    "cwd": "/Users/me/Code/project1",
+    "focused": true,
+    "foreground_cwd": "/Users/me/Code/project1",
+    "pane_id": "w1:p1",
+    "revision": 3,
+    "state_change_seq": 27,
+    "tab_id": "tab_id-1",
+    "terminal_id": "terminal_id-1",
+    "terminal_title": "project1: claude",
+    "terminal_title_stripped": "project1: claude",
+    "workspace_id": "workspace_id-1"
+   },
+   {
+    "agent": "claude",
+    "agent_session": {
+     "agent": "claude",
+     "kind": "id",
+     "source": "herdr:claude",
+     "value": "aaaaaaaa-0000-4000-8000-000000001002"
+    },
+    "agent_status": "working",
+    "cwd": "/Users/me/Code/project2",
+    "focused": false,
+    "foreground_cwd": "/Users/me/Code/project2",
+    "pane_id": "w1:p2",
+    "revision": 14,
+    "state_change_seq": 16708,
+    "tab_id": "tab_id-2",
+    "terminal_id": "terminal_id-2",
+    "terminal_title": "project2: claude",
+    "terminal_title_stripped": "project2: claude",
+    "workspace_id": "workspace_id-2"
+   },
+   {
+    "agent": "claude",
+    "agent_session": {
+     "agent": "claude",
+     "kind": "id",
+     "source": "herdr:claude",
+     "value": "aaaaaaaa-0000-4000-8000-000000001003"
+    },
+    "agent_status": "done",
+    "completion_seq": 16722,
+    "cwd": "/Users/me/Code/project3",
+    "focused": false,
+    "foreground_cwd": "/Users/me/Code/project3",
+    "pane_id": "w1:p3",
+    "revision": 20,
+    "state_change_seq": 16722,
+    "tab_id": "tab_id-3",
+    "terminal_id": "terminal_id-3",
+    "terminal_title": "project3: claude",
+    "terminal_title_stripped": "project3: claude",
+    "workspace_id": "workspace_id-3"
+   },
+   {
+    "agent": "codex",
+    "agent_session": {
+     "agent": "codex",
+     "kind": "id",
+     "source": "herdr:codex",
+     "value": "aaaaaaaa-0000-4000-8000-000000001004"
+    },
+    "agent_status": "done",
+    "completion_seq": 16713,
+    "cwd": "/Users/me/Code/project4",
+    "focused": false,
+    "foreground_cwd": "/Users/me/Code/project4",
+    "interactive_ready": true,
+    "name": "agent-4",
+    "pane_id": "w1:p4",
+    "revision": 5,
+    "state_change_seq": 16713,
+    "tab_id": "tab_id-4",
+    "terminal_id": "terminal_id-4",
+    "terminal_title": "project4: codex",
+    "terminal_title_stripped": "project4: codex",
+    "workspace_id": "workspace_id-4"
+   },
+   {
+    "agent": "codex",
+    "agent_status": "idle",
+    "completion_seq": 9701,
+    "cwd": "/Users/me/Code/project5",
+    "focused": false,
+    "foreground_cwd": "/Users/me/Code/project5",
+    "pane_id": "w1:p5",
+    "revision": 11,
+    "state_change_seq": 9701,
+    "tab_id": "tab_id-5",
+    "terminal_id": "terminal_id-5",
+    "terminal_title": "project5: codex",
+    "terminal_title_stripped": "project5: codex",
+    "workspace_id": "workspace_id-5"
+   },
+   {
+    "agent": "agy",
+    "agent_status": "done",
+    "completion_seq": 16572,
+    "cwd": "/Users/me/Code/project6",
+    "focused": false,
+    "foreground_cwd": "/Users/me/Code/project6",
+    "interactive_ready": true,
+    "name": "agent-6",
+    "pane_id": "w1:p6",
+    "revision": 3,
+    "state_change_seq": 16572,
+    "tab_id": "tab_id-6",
+    "terminal_id": "terminal_id-6",
+    "terminal_title": "project6: agy",
+    "terminal_title_stripped": "project6: agy",
+    "workspace_id": "workspace_id-6"
+   }
+  ]
+ }
+}

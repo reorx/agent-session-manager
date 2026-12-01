@@ -8,6 +8,7 @@ pub mod claude;
 pub mod codex;
 pub mod format;
 pub mod index;
+pub mod live;
 pub mod model;
 pub mod pricing;
 pub mod search;

@@ -186,6 +186,10 @@ pub(crate) struct Record<'a> {
     #[serde(rename = "shapeHash")]
     #[serde(default, deserialize_with = "cache_field")]
     pub(crate) shape_hash: Option<String>,
+    /// The `cache_control` markers of an `api-request`, in request order. Only `live` reads it.
+    #[serde(rename = "cacheControl")]
+    #[serde(default, deserialize_with = "cache_field")]
+    pub(crate) cache_control: Option<Vec<CacheControlEntry>>,
     #[serde(default, deserialize_with = "cache_field")]
     pub(crate) keep: Option<u32>,
     #[serde(default, deserialize_with = "cache_field")]
@@ -214,6 +218,20 @@ pub(crate) struct Record<'a> {
     pub(crate) origin: Option<Origin>,
     #[serde(borrow)]
     pub(crate) message: Option<Message<'a>>,
+}
+
+/// One `cacheControl` item of an `api-request`: where it sits (ignored) and the marker itself.
+#[derive(Deserialize)]
+pub(crate) struct CacheControlEntry {
+    #[serde(default, deserialize_with = "cache_field")]
+    pub(crate) value: Option<CacheControlValue>,
+}
+
+/// `{"type": "ephemeral", "ttl": "1h"}`: a 5-minute marker never writes `ttl`.
+#[derive(Deserialize)]
+pub(crate) struct CacheControlValue {
+    #[serde(default, deserialize_with = "cache_field")]
+    pub(crate) ttl: Option<String>,
 }
 
 #[derive(Deserialize)]
