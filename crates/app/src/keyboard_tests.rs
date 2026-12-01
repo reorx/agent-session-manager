@@ -65,6 +65,19 @@ fn start_at(
     db: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
     agy: impl FnOnce(&std::path::Path) -> agent_session_core::agy::AgyDir,
 ) -> Harness {
+    // no live thread, no herdr: what these tests never start (`a_test_app_starts_no_live_thread…`)
+    start_full(cx, prepare, more, db, agy, |_| crate::live::LiveConfig::default())
+}
+
+/// `start_at`, with the live thread `live` configures (given the throw-away directory).
+fn start_full(
+    cx: &mut TestAppContext,
+    prepare: impl FnOnce(&std::path::Path),
+    more: impl FnOnce(&std::path::Path),
+    db: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+    agy: impl FnOnce(&std::path::Path) -> agent_session_core::agy::AgyDir,
+    live: impl FnOnce(&std::path::Path) -> crate::live::LiveConfig,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     prepare(dir.path());
     let claude = dir.path().join("claude");
@@ -78,6 +91,7 @@ fn start_at(
         db: db(dir.path()),
         state: dir.path().join("state.json"),
         favorites: agent_session_core::favorites::FavoritesDir { root: dir.path().join("favorites"), trash: agent_session_core::favorites::Trash::Dir(dir.path().join("trash")), from_env: false },
+        live: live(dir.path()),
     };
     // the store and search threads are real ones; the test scheduler must put up with their wake-ups
     cx.executor().allow_parking();
@@ -1142,6 +1156,9 @@ fn window_active(cx: &mut TestAppContext, h: &Harness) -> bool {
 fn saved_state(h: &Harness) -> crate::settings::ViewState {
     crate::settings::ViewState::load(&h._dir.path().join("state.json"))
 }
+
+#[cfg(test)]
+mod live_tests;
 
 #[gpui_kit::test]
 fn closing_the_window_hides_it_and_keeps_the_app_running(cx: &mut TestAppContext) {

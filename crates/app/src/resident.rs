@@ -1,5 +1,6 @@
 //! The menu bar item that keeps the app around once its window is closed: an icon and today's
-//! cost in the menu bar, a menu with today's numbers, the last scan, Open Sessions, Open Usage,
+//! cost in the menu bar (and how many prompt caches are about to expire), a menu with today's
+//! numbers, the last scan, the sessions whose cache is still warm, Open Sessions, Open Usage,
 //! Scan Now and Quit. Closing the window only hides it (`AppRoot::close_requested`), so the store thread,
 //! the automatic scans and everything on screen stay as they were.
 //!
@@ -15,19 +16,21 @@
 //! opening the app again from Finder also ask for the front at once (`bring_forward`): GPUI's
 //! activation alone was refused while a game was in front (usage-p2-accept).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use agent_session_core::format::{fmt_tokens, fmt_usd};
 use crate::usage_data::{UsageTotals, coverage_note};
+use crate::reminder::{WarmMenu, title_with_expiring};
 use async_channel::Sender;
 use chrono::NaiveTime;
 use gpui_kit::{App, Global, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use agent_session_core::live::TerminalHint;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
+    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication, NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSString};
@@ -40,7 +43,7 @@ const AUTOSAVE_NAME: &str = "AgentSessionManagerToday";
 
 /// What a menu item asks the app to do. A menu item's target sends it over a channel; a GPUI
 /// task hands it to `AppRoot::on_resident_command`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResidentCommand {
     /// The window, on the session table.
     OpenSessions,
@@ -50,6 +53,17 @@ pub enum ResidentCommand {
     Reopen,
     ScanNow,
     Quit,
+    /// A session in the Warm Caches group (or a notification about it): its pane in herdr, else
+    /// the session table with the session selected.
+    GoToSession(String),
+    /// The menu bar menu, as a click on the item would open it (a notification about several sessions).
+    ShowMenu,
+    /// The session table (`and N more`).
+    OpenSessionsList,
+    /// The system settings page of this app's notifications (`Notifications Off…`).
+    OpenNotificationSettings,
+    /// The menu closed: what changed while it was open can be shown.
+    MenuClosed,
 }
 
 /// The menu bar button's title, the menu's three read-only lines and whether Scan Now is
@@ -61,25 +75,35 @@ pub struct ResidentView {
     pub tokens: String,
     pub scanned: String,
     pub scanning: bool,
+    pub warm: WarmMenu,
 }
 
 impl ResidentView {
-    /// `today`: `None` without a usage ledger (or before it was read).
+    /// `today`: `None` without a usage ledger (or before it was read). No cache reminders yet:
+    /// `with_warm` adds them.
     pub fn new(today: Option<&UsageTotals>, scans: &ScanRecord, scanning: bool) -> Self {
+        let cost = match today {
+            // Codex's or agy's calls in it: an API estimate, marked when some are unpriced
+            Some(t) if t.estimated() && t.coverage().complete_usd().is_none() => crate::usage_data::partial_cost(t.known_cost(), 1.0, |cost| title(Some(cost))),
+            Some(t) if t.estimated() => title(Some(t.known_cost())),
+            _ => title(today.map(|t| t.claude.cost.total())),
+        };
         ResidentView {
-            title: match today {
-                // Codex's or agy's calls in it: an API estimate, marked when some are unpriced
-                Some(t) if t.estimated() && t.coverage().complete_usd().is_none() => {
-                    crate::usage_data::partial_cost(t.known_cost(), 1.0, |cost| title(Some(cost)))
-                }
-                Some(t) if t.estimated() => title(Some(t.known_cost())),
-                _ => title(today.map(|t| t.claude.cost.total())),
-            },
+            title: cost,
             today: menu_today(today),
             tokens: menu_tokens(today),
             scanned: menu_scanned(scanning, scans),
             scanning,
+            warm: WarmMenu::default(),
         }
+    }
+
+    /// With the Warm Caches group, and the hour-long caches in their last ten minutes (`expiring`)
+    /// counted after the cost: `$204 ⏳2`.
+    pub fn with_warm(mut self, warm: &WarmMenu, expiring: usize) -> Self {
+        self.title = title_with_expiring(&self.title, expiring);
+        self.warm = warm.clone();
+        self
     }
 }
 
@@ -210,6 +234,31 @@ define_class!(
             self.send(ResidentCommand::Quit);
         }
 
+        /// A row of the Warm Caches group: its `representedObject` is the session id and its
+        /// `tag` says whether herdr has the session's pane (1) or not (0).
+        #[unsafe(method(goToSession:))]
+        fn go_to_session(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(id) = item.representedObject().and_then(|o| o.downcast_ref::<NSString>().map(|s| s.to_string())) else { return };
+            // not in herdr: our own window is what comes forward, now, while the click is fresh. In
+            // herdr the terminal comes forward instead, once herdr has switched panes
+            if item.tag() == 0 {
+                bring_forward();
+            }
+            self.send(ResidentCommand::GoToSession(id));
+        }
+
+        #[unsafe(method(openSessionsList:))]
+        fn open_sessions_list(&self, _sender: Option<&AnyObject>) {
+            bring_forward();
+            self.send(ResidentCommand::OpenSessionsList);
+        }
+
+        #[unsafe(method(openNotificationSettings:))]
+        fn open_notification_settings(&self, _sender: Option<&AnyObject>) {
+            self.send(ResidentCommand::OpenNotificationSettings);
+        }
+
         /// The autoplay's stand-in for a click on the menu bar item (`Resident::pop_up_later`):
         /// menu tracking is a nested run loop, so this runs from the run loop, never inside a
         /// GPUI update.
@@ -234,6 +283,7 @@ define_class!(
             self.ivars().menu_open.set(false);
             let open_for = self.ivars().opened_at.take().map_or(0.0, |at| at.elapsed().as_secs_f64());
             println!("menu bar: menu closed (open {open_for:.2} s)");
+            self.send(ResidentCommand::MenuClosed);
         }
     }
 );
@@ -261,18 +311,30 @@ pub struct Resident {
     today: Retained<NSMenuItem>,
     tokens: Retained<NSMenuItem>,
     scanned: Retained<NSMenuItem>,
+    open_sessions: Retained<NSMenuItem>,
+    open_usage: Retained<NSMenuItem>,
     scan_now: Retained<NSMenuItem>,
+    quit: Retained<NSMenuItem>,
+    warm: WarmItems,
+    /// What the Warm Caches group should show; it is applied once no menu is open, so that rows
+    /// do not change under the pointer.
+    warm_wanted: RefCell<WarmMenu>,
+    warm_shown: RefCell<Option<WarmMenu>>,
     /// Menu items hold their target and the menu its delegate weakly: this keeps it alive.
     target: Retained<MenuTarget>,
 }
 
-impl Global for Resident {}
+/// The Warm Caches group: a fixed set of items between the scan line and the first separator,
+/// shown, hidden and retitled as the sessions change (never added or removed, so a menu that
+/// is open keeps its shape).
+struct WarmItems {
+    rows: Vec<Retained<NSMenuItem>>,
+    more: Retained<NSMenuItem>,
+    empty: Retained<NSMenuItem>,
+    notifications_off: Retained<NSMenuItem>,
+}
 
-/// Menu items by index (`Resident::perform`), in the order `install` adds them.
-const OPEN_SESSIONS_ITEM: isize = 4;
-const OPEN_USAGE_ITEM: isize = 5;
-const SCAN_NOW_ITEM: isize = 6;
-const QUIT_ITEM: isize = 8;
+impl Global for Resident {}
 
 /// Puts the item into the menu bar and stores the `Resident` global. Menu items send their
 /// commands to `commands`.
@@ -301,23 +363,45 @@ pub fn install(cx: &mut App, commands: Sender<ResidentCommand>) {
     let today = info_item(mtm, &view.today);
     let tokens = info_item(mtm, &view.tokens);
     let scanned = info_item(mtm, &view.scanned);
+    let warm = WarmItems {
+        rows: (0..crate::reminder::MENU_ROWS).map(|_| hidden(action_item(mtm, "", sel!(goToSession:), &target))).collect(),
+        more: hidden(action_item(mtm, "and 0 more", sel!(openSessionsList:), &target)),
+        empty: info_item(mtm, "No warm caches"),
+        notifications_off: hidden(action_item(mtm, "Notifications Off…", sel!(openNotificationSettings:), &target)),
+    };
+    let open_sessions = action_item(mtm, "Open Sessions", sel!(openSessions:), &target);
+    let open_usage = action_item(mtm, "Open Usage", sel!(openUsage:), &target);
     let scan_now = action_item(mtm, "Scan Now", sel!(scanNow:), &target);
-    for entry in [
-        today.clone(),
-        tokens.clone(),
-        scanned.clone(),
-        NSMenuItem::separatorItem(mtm),
-        action_item(mtm, "Open Sessions", sel!(openSessions:), &target),
-        action_item(mtm, "Open Usage", sel!(openUsage:), &target),
-        scan_now.clone(),
-        NSMenuItem::separatorItem(mtm),
-        action_item(mtm, "Quit Agent Session Manager", sel!(quit:), &target),
-    ] {
+    let quit = action_item(mtm, "Quit Agent Session Manager", sel!(quit:), &target);
+    let mut entries = vec![today.clone(), tokens.clone(), scanned.clone(), NSMenuItem::separatorItem(mtm), info_item(mtm, "Warm Caches")];
+    entries.extend(warm.rows.iter().cloned());
+    entries.extend([warm.more.clone(), warm.empty.clone(), warm.notifications_off.clone(), NSMenuItem::separatorItem(mtm)]);
+    entries.extend([open_sessions.clone(), open_usage.clone(), scan_now.clone(), NSMenuItem::separatorItem(mtm), quit.clone()]);
+    for entry in entries {
         menu.addItem(&entry);
     }
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
-    cx.set_global(Resident { item, menu, today, tokens, scanned, scan_now, target });
+    cx.set_global(Resident {
+        item,
+        menu,
+        today,
+        tokens,
+        scanned,
+        open_sessions,
+        open_usage,
+        scan_now,
+        quit,
+        warm,
+        warm_wanted: RefCell::new(WarmMenu::default()),
+        warm_shown: RefCell::new(None),
+        target,
+    });
+}
+
+fn hidden(item: Retained<NSMenuItem>) -> Retained<NSMenuItem> {
+    item.setHidden(true);
+    item
 }
 
 /// A read-only line: greyed out, does nothing.
@@ -348,6 +432,40 @@ impl Resident {
         self.tokens.setTitle(&NSString::from_str(&view.tokens));
         self.scanned.setTitle(&NSString::from_str(&view.scanned));
         self.scan_now.setEnabled(!view.scanning);
+        *self.warm_wanted.borrow_mut() = view.warm.clone();
+        self.flush_warm();
+    }
+
+    /// Shows the Warm Caches group as wanted, unless a menu is open: then the menu closing asks
+    /// again (`ResidentCommand::MenuClosed`).
+    pub fn flush_warm(&self) {
+        if self.menu_open() {
+            return;
+        }
+        let wanted = self.warm_wanted.borrow();
+        if self.warm_shown.borrow().as_ref() == Some(&*wanted) {
+            return;
+        }
+        let items = &self.warm;
+        for (ix, item) in items.rows.iter().enumerate() {
+            match wanted.rows.get(ix) {
+                Some(row) => {
+                    item.setTitle(&NSString::from_str(&row.text));
+                    let id = NSString::from_str(&row.session_id);
+                    let id: &AnyObject = &id;
+                    // SAFETY: representedObject is any object; the item retains it.
+                    unsafe { item.setRepresentedObject(Some(id)) };
+                    item.setTag(isize::from(row.in_herdr));
+                    item.setHidden(false);
+                }
+                None => item.setHidden(true),
+            }
+        }
+        items.more.setTitle(&NSString::from_str(&wanted.more_label()));
+        items.more.setHidden(wanted.more == 0);
+        items.empty.setHidden(!wanted.rows.is_empty());
+        items.notifications_off.setHidden(!wanted.notifications_off);
+        *self.warm_shown.borrow_mut() = Some(wanted.clone());
     }
 
     /// Takes this one window off screen (`NSApp hide:` would hide the whole app, Sparkle's
@@ -403,14 +521,23 @@ impl Resident {
     /// Autoplay: what a click on a menu item does (the target sends the command).
     pub fn perform(&self, command: ResidentCommand) {
         let item = match command {
-            ResidentCommand::OpenSessions => OPEN_SESSIONS_ITEM,
-            ResidentCommand::OpenUsage => OPEN_USAGE_ITEM,
-            ResidentCommand::ScanNow => SCAN_NOW_ITEM,
-            ResidentCommand::Quit => QUIT_ITEM,
-            // not a menu item
-            ResidentCommand::Reopen => return,
+            ResidentCommand::OpenSessions => &self.open_sessions,
+            ResidentCommand::OpenUsage => &self.open_usage,
+            ResidentCommand::ScanNow => &self.scan_now,
+            ResidentCommand::Quit => &self.quit,
+            ResidentCommand::OpenSessionsList => &self.warm.more,
+            ResidentCommand::OpenNotificationSettings => &self.warm.notifications_off,
+            ResidentCommand::GoToSession(id) => match self.warm.rows.iter().find(|row| row.representedObject().and_then(|o| o.downcast_ref::<NSString>().map(|s| s.to_string())).as_deref() == Some(id.as_str())) {
+                Some(row) => row,
+                None => return,
+            },
+            // not menu items
+            ResidentCommand::Reopen | ResidentCommand::ShowMenu | ResidentCommand::MenuClosed => return,
         };
-        self.menu.performActionForItemAtIndex(item);
+        let index = self.menu.indexOfItem(item);
+        if index >= 0 {
+            self.menu.performActionForItemAtIndex(index);
+        }
     }
 }
 
@@ -429,6 +556,20 @@ pub fn bring_forward() {
     set_policy(&app, NSApplicationActivationPolicy::Regular);
     app.activate();
     println!("window: bring forward (active before: {was_active})");
+}
+
+/// Brings the terminal application herdr runs in to the front, after herdr switched panes. The
+/// click that asked for it was this app's, and macOS lets the app that got the user's input
+/// pass the front on. `false` when no such application runs.
+pub fn activate_terminal(hint: &TerminalHint) -> bool {
+    let app = match hint {
+        TerminalHint::Pid(pid) => NSRunningApplication::runningApplicationWithProcessIdentifier(*pid as i32),
+        TerminalHint::Bundle(id) => NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(id)).firstObject(),
+    };
+    let Some(app) = app else { return false };
+    let done = app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    println!("menu bar: activate terminal {hint:?} → {done}");
+    done
 }
 
 fn set_policy(app: &NSApplication, policy: NSApplicationActivationPolicy) {
@@ -520,11 +661,46 @@ mod tests {
         let mut scans = ScanRecord::default();
         scans.done(at(15, 53));
         let view = ResidentView::new(Some(&today(203.69, 0)), &scans, false);
-        assert_eq!(view, ResidentView { title: "$204".into(), today: "Today  $203.69".into(), tokens: "In 492.7M · Out 2.4M".into(), scanned: "Scanned 15:53".into(), scanning: false });
+        assert_eq!(view, ResidentView { title: "$204".into(), today: "Today  $203.69".into(), tokens: "In 492.7M · Out 2.4M".into(), scanned: "Scanned 15:53".into(), scanning: false, warm: WarmMenu::default() });
         let scanning = ResidentView::new(Some(&today(203.69, 0)), &scans, true);
         assert!(scanning.scanning);
         assert_eq!(scanning.scanned, "Scanning…");
         let no_ledger = ResidentView::new(None, &scans, false);
         assert_eq!((no_ledger.title.as_str(), no_ledger.today.as_str()), ("", "Today  —"));
+    }
+
+    #[test]
+    fn expiring_caches_are_counted_after_the_cost_and_listed_in_the_menu() {
+        use crate::reminder::MenuRow;
+        let scans = ScanRecord::default();
+        let warm = WarmMenu {
+            rows: vec![MenuRow { session_id: "a".into(), text: "⏳ alpha · Fix  8m · 152k".into(), in_herdr: true }],
+            more: 0,
+            notifications_off: false,
+        };
+        let view = ResidentView::new(Some(&today(203.69, 0)), &scans, false).with_warm(&warm, 2);
+        assert_eq!(view.title, "$204 ⏳2");
+        assert_eq!(view.warm, warm);
+        // the other writings of the cost are kept
+        let partial = ResidentView::new(Some(&today(0.0, 812)), &scans, false).with_warm(&warm, 1);
+        assert!(partial.title.ends_with(" ⏳1"), "{}", partial.title);
+        // no cost to show: the count alone
+        let none = ResidentView::new(None, &scans, false).with_warm(&warm, 3);
+        assert_eq!(none.title, "⏳3");
+        // none expiring: the title is as before, the list still shows
+        let quiet = ResidentView::new(Some(&today(203.69, 0)), &scans, false).with_warm(&warm, 0);
+        assert_eq!(quiet.title, "$204");
+        assert_eq!(quiet.warm.rows.len(), 1);
+    }
+
+    #[test]
+    fn refused_notifications_change_the_menu_not_the_title_or_the_rows() {
+        let scans = ScanRecord::default();
+        let on = WarmMenu { notifications_off: false, ..Default::default() };
+        let off = WarmMenu { notifications_off: true, ..Default::default() };
+        let (a, b) = (ResidentView::new(None, &scans, false).with_warm(&on, 1), ResidentView::new(None, &scans, false).with_warm(&off, 1));
+        assert_eq!(a.title, b.title);
+        assert_ne!(a, b, "the view differs, so the menu is pushed again");
+        assert!(b.warm.notifications_off);
     }
 }

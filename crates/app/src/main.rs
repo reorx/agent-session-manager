@@ -32,7 +32,11 @@ mod favorites;
 #[cfg(test)]
 mod keyboard_tests;
 mod launch;
+mod live;
+mod live_ui;
 mod model;
+mod notify_auth;
+mod reminder;
 mod resident;
 mod search;
 mod settings;
@@ -133,7 +137,7 @@ const STORE_GONE: &str = "cannot scan: the index is not open, restart the app";
 
 /// The first close of the window says what closing does now (`close_requested`).
 const RESIDENT_NOTICE: &str = "Agent Session Manager 会留在菜单栏继续记录用量。";
-const RESIDENT_NOTICE_DETAIL: &str = "要完全退出请按 ⌘Q。";
+const RESIDENT_NOTICE_DETAIL: &str = "要完全退出请按 ⌘Q。应用没开着就没有缓存提醒。";
 const RESIDENT_NOTICE_ANSWERS: [&str; 2] = ["好", "立即退出"];
 
 /// What the index is doing, shown in the middle of the status bar.
@@ -300,6 +304,8 @@ pub struct AppRoot {
     labels_bounds: Option<std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>>,
     _auto_scan: Task<()>,
     _menu_commands: Option<Task<()>>,
+    /// The cache reminder: what `asm-live` found, who was told, a session waited for (`live_ui.rs`).
+    live: crate::live_ui::LiveState,
     /// How the session table's toolbar was last laid out: rows of controls, all of them inside
     /// the window (the Usage tour reports it).
     session_toolbar: std::rc::Rc<std::cell::Cell<(usize, bool)>>,
@@ -321,6 +327,8 @@ pub struct AppPaths {
     pub db: PathBuf,
     pub state: PathBuf,
     pub favorites: agent_session_core::favorites::FavoritesDir,
+    /// The live thread (cache reminders): off unless the app itself switches it on.
+    pub live: crate::live::LiveConfig,
 }
 
 impl AppPaths {
@@ -333,7 +341,8 @@ impl AppPaths {
                 root: agent_session_core::config::favorites_dir(&default_db_path()).expect("read favorites config"),
                 trash: agent_session_core::favorites::Trash::from_env(),
                 from_env: agent_session_core::config::environment_override(),
-            }
+            },
+            live: crate::live::LiveConfig::from_env(),
         }
     }
 }
@@ -471,12 +480,14 @@ impl AppRoot {
             // back to the window after working elsewhere: show what happened meanwhile
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    this.poll_live_now();
                     this.roll_day(now_ms(), cx);
                     this.auto_scan("window activated", cx);
                 }
             }),
         ];
 
+        let (live_config, live_claude) = (paths.live.clone(), paths.claude.clone());
         let (store, events) = Store::spawn(paths.claude.clone(), paths.codex.clone(), paths.agy.clone(), paths.db.clone(), paths.favorites.clone());
         let pump = cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = events.recv().await {
@@ -601,6 +612,7 @@ impl AppRoot {
             labels_bounds: None,
             _auto_scan: auto_scan,
             _menu_commands: None,
+            live: Default::default(),
             session_toolbar: Default::default(),
             #[cfg(test)]
             selection_event_count: None,
@@ -611,6 +623,7 @@ impl AppRoot {
         };
         // a fresh window has no focus, and without one no key binding or menu action reaches the app
         this.focus_view(window, cx);
+        this.start_live(live_config, live_claude, window, cx);
         this.sync_resident(cx);
         // `main()` read the same variables to decide whether the app came to the front (launch.rs)
         this._autoplay = Tour::from_env().map(|tour| this.start_tour(tour, window, cx));
@@ -789,6 +802,7 @@ impl AppRoot {
             }
         }
         self.align_codex_hit(cx);
+        self.settle_pending_reveal(window, cx);
         self.sync_resident(cx);
         cx.notify();
     }
@@ -1050,6 +1064,7 @@ impl AppRoot {
     /// A scan ended (done, skipped or failed): the next automatic one may go after the gap.
     fn scan_ended(&mut self, cx: &App) {
         self.scan_in_flight = false;
+        self.live.scan_ends += 1;
         self.last_scan_done = Some(cx.background_executor().now());
     }
 
@@ -1093,7 +1108,8 @@ impl AppRoot {
     /// they changed (tests have no menu bar item: only `resident_view` changes).
     fn sync_resident(&mut self, cx: &mut Context<Self>) {
         let today = (self.usage_available == Some(true) || self.other_ledgers_have_calls()).then_some(&self.today);
-        let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight);
+        let (warm, expiring) = self.warm_menu(cx);
+        let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight).with_warm(&warm, expiring);
         if self.resident_view.as_ref() == Some(&view) {
             return;
         }
@@ -1171,7 +1187,9 @@ impl AppRoot {
     }
 
     pub(crate) fn on_resident_command(&mut self, command: ResidentCommand, window: &mut Window, cx: &mut Context<Self>) {
-        println!("menu bar: {command:?}");
+        if command != ResidentCommand::MenuClosed {
+            println!("menu bar: {command:?}");
+        }
         match command {
             ResidentCommand::OpenSessions => {
                 self.show_window(window, cx);
@@ -1184,6 +1202,11 @@ impl AppRoot {
             ResidentCommand::Reopen => self.show_window(window, cx),
             ResidentCommand::ScanNow => self.rescan(false, cx),
             ResidentCommand::Quit => self.quit(cx),
+            ResidentCommand::GoToSession(_)
+            | ResidentCommand::ShowMenu
+            | ResidentCommand::OpenSessionsList
+            | ResidentCommand::OpenNotificationSettings
+            | ResidentCommand::MenuClosed => self.on_live_command(command, window, cx),
         }
     }
 
