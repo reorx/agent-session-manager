@@ -90,7 +90,7 @@ Contents/
 
 **release**（macos-15，arm64）
 1. mise 装 `mise.toml` 里的 Rust，`make setup` 补 Metal Toolchain，`Swatinem/rust-cache` 缓存 `target/`
-2. `make test`、`make test-release` 与 `make test-dev`
+2. `make test` 与 `make test-release`。`make test-dev` 不在 CI 跑：它测的是开发用的脚本，不影响发出去的 app；而且它复制 `/bin/sleep` 当替身进程，在 CI 的 macOS 机器上替身一启动就被系统杀掉（v1.1.0 第一次发版就是因此失败的），只在本机跑
 3. 临时 keychain 导入 Developer ID Application 证书
 4. `make build-release VERSION=<tag> BUILD_NUMBER=<run number>`：`cargo build --release` → `bundle-app.sh` 拼 .app → `sign-app.sh` 由内到外重签全部嵌套代码（主程序和 Sparkle 的 Autoupdate、Updater.app、两个 XPC 服务、framework）→ `verify-app.sh` 逐个自查 Developer ID、hardened runtime、时间戳、无 `get-task-allow`，另查主程序含 arm64
 5. `make notarize-app dmg notarize`，公证两轮：
