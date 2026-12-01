@@ -187,7 +187,10 @@ pub fn local_terminal() -> Option<TerminalHint> {
     terminal_of(&process_table())
 }
 
-fn process_table() -> Vec<ProcInfo> {
+/// Every process of this Mac, whoever owns it: a terminal that starts its shells through `login`
+/// has a process of root's between the shell and the application, so the full BSD info
+/// (`bsd_info`, refused for other users' processes) cannot be used here.
+pub fn process_table() -> Vec<ProcInfo> {
     // SAFETY: the buffer holds `count` pids and proc_listallpids writes at most that many.
     let pids = unsafe {
         let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
@@ -202,16 +205,27 @@ fn process_table() -> Vec<ProcInfo> {
     pids.into_iter()
         .filter(|pid| *pid > 0)
         .filter_map(|pid| {
-            let info = bsd_info(pid as u32)?;
+            let info = short_info(pid)?;
             let path = exe_path(pid).unwrap_or_default();
             let name = path.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| comm_name(&info));
-            Some(ProcInfo { pid: pid as u32, ppid: info.pbi_ppid, name, path })
+            Some(ProcInfo { pid: pid as u32, ppid: info.pbsi_ppid, name, path })
         })
         .collect()
 }
 
-fn comm_name(info: &libc::proc_bsdinfo) -> String {
-    let bytes: Vec<u8> = info.pbi_comm.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+/// Parent and short name: what macOS tells of any user's process.
+fn short_info(pid: libc::pid_t) -> Option<libc::proc_bsdshortinfo> {
+    // SAFETY: `proc_bsdshortinfo` is plain data; proc_pidinfo fills at most the size we give it.
+    unsafe {
+        let mut info: libc::proc_bsdshortinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as i32;
+        let got = libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, &mut info as *mut _ as *mut c_void, size);
+        (got == size).then_some(info)
+    }
+}
+
+fn comm_name(info: &libc::proc_bsdshortinfo) -> String {
+    let bytes: Vec<u8> = info.pbsi_comm.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 

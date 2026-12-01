@@ -1200,7 +1200,11 @@ impl AppRoot {
                 self.show_window(window, cx);
                 self.set_view(MainView::Usage, window, cx);
             }
-            ResidentCommand::Reopen => self.show_window(window, cx),
+            ResidentCommand::Reopen => {
+                if !self.take_reopen_of_a_click(cx) {
+                    self.show_window(window, cx);
+                }
+            }
             ResidentCommand::ScanNow => self.rescan(false, cx),
             ResidentCommand::Quit => self.quit(cx),
             ResidentCommand::GoToSession(_)
@@ -2248,10 +2252,13 @@ fn main() {
     let app = gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::Explicit);
     let (menu, menu_commands) = async_channel::unbounded();
     // opened again from Finder or Spotlight: AppKit asks only while no window is visible. The
-    // user asked for the app just now: to the front here, not later in the GPUI task
+    // user asked for the app just now: to the front here, not later in the GPUI task. A reopen
+    // that a click on a notification brings is not such a request (`live_ui.rs`)
     let reopen = menu.clone();
-    app.on_reopen(move |_| {
-        resident::bring_forward();
+    app.on_reopen(move |cx| {
+        if !live_ui::reopen_is_a_clicks(cx) {
+            resident::bring_forward();
+        }
         let _ = reopen.try_send(ResidentCommand::Reopen);
     });
     // a scripted tour runs while someone may be typing elsewhere: all but the menu bar one leave

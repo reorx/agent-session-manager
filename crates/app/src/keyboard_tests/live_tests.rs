@@ -13,6 +13,7 @@ use serde_json::json;
 use super::*;
 use crate::live::{HerdrSetting, LiveConfig, LiveEvent};
 use crate::live_ui::{FOCUS_FAILED_NOTICE, NOT_IN_HERDR_NOTICE, SESSION_ENDED_NOTICE};
+use crate::notify_auth::{AuthEvent, AuthStatus};
 use agent_session_core::live::TerminalHint;
 use crate::resident::ResidentCommand;
 
@@ -205,6 +206,21 @@ fn click(cx: &mut TestAppContext, tag: &str, action: Option<&str>) {
     cx.run_until_parked();
 }
 
+/// Closes the window into the menu bar: the first close asks, and the window waits for the answer.
+fn hide_window(cx: &mut TestAppContext, rig: &Rig) {
+    close_like_the_red_button(cx, &rig.h);
+    if cx.has_pending_prompt() {
+        cx.simulate_prompt_answer("好");
+        cx.run_until_parked();
+    }
+    assert!(hidden(cx, &rig.h), "the window is in the menu bar");
+}
+
+fn pass(cx: &mut TestAppContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
 fn selected(cx: &mut TestAppContext, rig: &Rig) -> Option<String> {
     selected_id(cx, &rig.h)
 }
@@ -284,6 +300,7 @@ fn sessions_due_together_are_one_notification_and_clicking_it_opens_the_menu(cx:
     assert!(n.actions.is_empty());
     assert_eq!(n.body.lines().count(), 2, "{}", n.body);
     click(cx, &n.tag, None);
+    pass(cx, 1_000);
     assert_eq!(rig.effects(cx), ["menu"], "the menu bar menu comes up");
     assert!(rig.focus_log().is_empty(), "no pane was switched");
     // the menu lists both
@@ -359,6 +376,71 @@ fn the_terminal_herdr_runs_in_is_brought_forward_after_the_switch(cx: &mut TestA
     assert_eq!(rig.effects(cx), ["terminal Pid(42)", "terminal Bundle(\"com.googlecode.iterm2\")"]);
 }
 
+// A click on a notification activates the app, and with no window on screen macOS also asks it
+// to reopen, a moment after the click. That reopen is the click's, not the user asking for the
+// window; and a menu that opened before it would be closed by it.
+
+fn combined_tag() -> String {
+    "cache:many:1".to_owned()
+}
+
+#[gpui_kit::test]
+fn the_reopen_a_combined_notification_brings_leaves_the_window_hidden_and_the_menu_follows_it(cx: &mut TestAppContext) {
+    let rig = Rig::launch(cx, OFFSET_MS);
+    hide_window(cx, &rig);
+    click(cx, &combined_tag(), None);
+    pass(cx, 250);
+    assert!(rig.effects(cx).is_empty(), "not yet: the activation would close the menu");
+    menu_command(cx, &rig.h, ResidentCommand::Reopen);
+    assert!(hidden(cx, &rig.h), "the window stays where it was");
+    assert!(rig.effects(cx).is_empty(), "and the menu waits for the reopen to be over");
+    pass(cx, 300);
+    assert_eq!(rig.effects(cx), ["menu"]);
+    pass(cx, 5_000);
+    assert_eq!(rig.effects(cx), ["menu"], "once");
+}
+
+#[gpui_kit::test]
+fn the_menu_comes_up_on_its_own_when_the_click_brings_no_reopen(cx: &mut TestAppContext) {
+    // a window on screen is not asked to reopen
+    let rig = Rig::launch(cx, OFFSET_MS);
+    click(cx, &combined_tag(), None);
+    assert!(rig.effects(cx).is_empty());
+    pass(cx, 1_000);
+    assert_eq!(rig.effects(cx), ["menu"]);
+}
+
+#[gpui_kit::test]
+fn a_later_reopen_is_the_user_asking_for_the_window(cx: &mut TestAppContext) {
+    let rig = Rig::launch(cx, OFFSET_MS);
+    hide_window(cx, &rig);
+    // the click's reopen, then one from Finder right after
+    click(cx, &combined_tag(), None);
+    menu_command(cx, &rig.h, ResidentCommand::Reopen);
+    menu_command(cx, &rig.h, ResidentCommand::Reopen);
+    assert!(!hidden(cx, &rig.h), "only one reopen belongs to the click");
+    // a click that brought none does not hold on to the next one for ever
+    hide_window(cx, &rig);
+    click(cx, &combined_tag(), None);
+    pass(cx, 3_000);
+    menu_command(cx, &rig.h, ResidentCommand::Reopen);
+    assert!(!hidden(cx, &rig.h));
+}
+
+#[gpui_kit::test]
+fn the_reopen_a_session_notification_brings_does_not_cover_the_terminal(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    rig.set_panes(&[(S1, "w1:p7")]);
+    rig.start(Spec::idle(S1));
+    wait_for_notifications(cx, 1);
+    hide_window(cx, &rig);
+    let tag = shown(cx)[0].tag.to_string();
+    click(cx, &tag, None);
+    menu_command(cx, &rig.h, ResidentCommand::Reopen);
+    wait_for(cx, "the switch", |_| rig.focus_log().len() == 1);
+    assert!(hidden(cx, &rig.h), "herdr has the session: our window stays away");
+}
+
 /// A click that herdr could not serve: our window comes forward on the session, and says so.
 fn lands_with_the_failure_notice(cx: &mut TestAppContext, rig: &Rig) {
     wait_until(cx, &rig.h, "the notice", |app, _| app.notices.iter().any(|n| n.as_ref() == FOCUS_FAILED_NOTICE));
@@ -375,7 +457,7 @@ fn a_pane_that_cannot_be_switched_to_is_said_and_the_window_comes_forward(cx: &m
     rig.set_panes(&[(S1, "gone")]);
     rig.start(Spec::idle(S1));
     wait_for_notifications(cx, 1);
-    close_like_the_red_button(cx, &rig.h);
+    hide_window(cx, &rig);
     let tag = shown(cx)[0].tag.to_string();
     click(cx, &tag, None);
     lands_with_the_failure_notice(cx, &rig);
@@ -388,7 +470,7 @@ fn a_herdr_that_does_not_answer_is_said_and_the_window_comes_forward(cx: &mut Te
     rig.start(Spec::idle(S1));
     wait_for_notifications(cx, 1);
     std::fs::write(rig.herdr_dir().join("agents.json"), "no server running").unwrap();
-    close_like_the_red_button(cx, &rig.h);
+    hide_window(cx, &rig);
     let tag = shown(cx)[0].tag.to_string();
     click(cx, &tag, None);
     lands_with_the_failure_notice(cx, &rig);
@@ -403,7 +485,7 @@ fn a_click_on_a_session_outside_herdr_opens_the_table_on_it(cx: &mut TestAppCont
     rig.start(Spec::idle(S1));
     wait_for_notifications(cx, 1);
     // the window was hidden in the menu bar
-    close_like_the_red_button(cx, &rig.h);
+    hide_window(cx, &rig);
     let tag = shown(cx)[0].tag.to_string();
     click(cx, &tag, None);
     wait_until(cx, &rig.h, "the notice", |app, _| app.notices.iter().any(|n| n.as_ref() == NOT_IN_HERDR_NOTICE));
@@ -458,7 +540,7 @@ fn a_session_that_has_exited_lands_on_the_table_with_a_notice(cx: &mut TestAppCo
     child.kill().unwrap();
     child.wait().unwrap();
     let before = selected(cx, &rig);
-    close_like_the_red_button(cx, &rig.h);
+    hide_window(cx, &rig);
     click(cx, &tag, None);
     wait_until(cx, &rig.h, "the notice", |app, _| app.notices.iter().any(|n| n.as_ref() == SESSION_ENDED_NOTICE));
     assert!(!hidden(cx, &rig.h));
@@ -466,12 +548,39 @@ fn a_session_that_has_exited_lands_on_the_table_with_a_notice(cx: &mut TestAppCo
     wait_until(cx, &rig.h, "the menu to forget it", |app, _| app.resident_view.as_ref().is_some_and(|v| v.warm.rows.is_empty()));
 }
 
+fn auth(cx: &mut TestAppContext, rig: &Rig, event: AuthEvent) {
+    rig.h.app.update(cx, |app, cx| app.on_notification_auth(event, cx));
+    cx.run_until_parked();
+}
+
+fn says_off(cx: &mut TestAppContext, rig: &Rig) -> bool {
+    rig.h.app.read_with(cx, |app, _| app.resident_view.as_ref().is_some_and(|v| v.warm.notifications_off))
+}
+
+#[gpui_kit::test]
+fn a_question_not_answered_yet_is_not_notifications_off(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    rig.start(Spec::idle(S1));
+    wait_until(cx, &rig.h, "a row", |app, _| app.resident_view.as_ref().is_some_and(|v| !v.warm.rows.is_empty()));
+    auth(cx, &rig, AuthEvent::Status(AuthStatus::NotDetermined));
+    assert!(!says_off(cx, &rig));
+    // macOS says `Denied` while its question is still on screen (acceptance A2)
+    auth(cx, &rig, AuthEvent::Status(AuthStatus::Denied));
+    assert!(!says_off(cx, &rig), "the question is not answered");
+    auth(cx, &rig, AuthEvent::Answered);
+    auth(cx, &rig, AuthEvent::Status(AuthStatus::NotDetermined));
+    assert!(!says_off(cx, &rig));
+    auth(cx, &rig, AuthEvent::Status(AuthStatus::Denied));
+    assert!(says_off(cx, &rig));
+}
+
 #[gpui_kit::test]
 fn refused_notifications_are_said_in_the_menu_and_the_list_goes_on(cx: &mut TestAppContext) {
     let mut rig = Rig::launch(cx, OFFSET_MS);
     rig.start(Spec::idle(S1));
     wait_until(cx, &rig.h, "a row", |app, _| app.resident_view.as_ref().is_some_and(|v| !v.warm.rows.is_empty()));
-    rig.h.app.update(cx, |app, cx| app.on_notification_auth(true, cx));
+    auth(cx, &rig, AuthEvent::Answered);
+    auth(cx, &rig, AuthEvent::Status(AuthStatus::Denied));
     rig.h.app.read_with(cx, |app, _| {
         let menu = app.resident_view.as_ref().unwrap();
         assert!(menu.warm.notifications_off);
@@ -483,7 +592,7 @@ fn refused_notifications_are_said_in_the_menu_and_the_list_goes_on(cx: &mut Test
     assert_eq!(effects.len(), 1);
     assert!(effects[0].starts_with("open x-apple.systempreferences:com.apple.Notifications-Settings.extension?id="), "{effects:?}");
     // allowed later: the line goes
-    rig.h.app.update(cx, |app, cx| app.on_notification_auth(false, cx));
+    auth(cx, &rig, AuthEvent::Status(AuthStatus::Allowed));
     rig.h.app.read_with(cx, |app, _| assert!(!app.resident_view.as_ref().unwrap().warm.notifications_off));
 }
 
@@ -491,8 +600,8 @@ fn refused_notifications_are_said_in_the_menu_and_the_list_goes_on(cx: &mut Test
 fn the_permission_is_not_asked_of_a_binary_without_a_bundle(cx: &mut TestAppContext) {
     // the notification center aborts the process without a bundle: both calls must return first
     assert!(crate::notify_auth::bundle_id().is_none(), "the test binary is not an app bundle");
-    crate::notify_auth::request();
     let (tx, rx) = async_channel::unbounded();
+    crate::notify_auth::request(tx.clone());
     crate::notify_auth::query(tx);
     assert!(rx.try_recv().is_err());
     let _ = cx;
@@ -512,7 +621,7 @@ fn more_than_ten_sessions_are_ten_rows_and_a_count(cx: &mut TestAppContext) {
         assert_eq!(menu.warm.more_label(), "and 2 more");
     });
     // `and 2 more` opens the table
-    close_like_the_red_button(cx, &rig.h);
+    hide_window(cx, &rig);
     menu_command(cx, &rig.h, ResidentCommand::OpenSessionsList);
     assert!(!hidden(cx, &rig.h));
 }

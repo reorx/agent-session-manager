@@ -21,33 +21,58 @@ pub fn bundle_id() -> Option<String> {
     NSBundle::mainBundle().bundleIdentifier().map(|id| id.to_string())
 }
 
+/// What the user chose, as the system reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthStatus {
+    NotDetermined,
+    Denied,
+    /// Allowed, or one of the quieter ways of allowing.
+    Allowed,
+}
+
+/// What the app hears about the permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthEvent {
+    /// `request` came back: the question is no longer on screen.
+    Answered,
+    /// What `query` read.
+    Status(AuthStatus),
+}
+
 /// Shows the system's question once (macOS asks only the first time); later calls just return
-/// the answer it has.
-pub fn request() {
+/// the answer it has. `AuthEvent::Answered` comes on `tx` once the question is settled: until
+/// then macOS may already report `Denied`.
+pub fn request(tx: Sender<AuthEvent>) {
     if bundle_id().is_none() {
         return;
     }
-    let completion = RcBlock::new(|granted: Bool, error: *mut NSError| {
+    let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
         // SAFETY: when non-null, `error` is a valid NSError for the call.
         if let Some(error) = unsafe { error.as_ref() } {
             eprintln!("notifications: authorization failed: {}", error.localizedDescription());
         } else {
             println!("notifications: authorization {}", if granted.as_bool() { "granted" } else { "denied" });
         }
+        let _ = tx.try_send(AuthEvent::Answered);
     });
     UNUserNotificationCenter::currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &completion);
 }
 
-/// Asks what the user chose; the answer (`true` when notifications are denied) comes on `tx`
-/// from a system thread. Without a bundle nothing is sent.
-pub fn query(tx: Sender<bool>) {
+/// Asks what the user chose; the answer comes on `tx` from a system thread. Without a bundle
+/// nothing is sent.
+pub fn query(tx: Sender<AuthEvent>) {
     if bundle_id().is_none() {
         return;
     }
     let completion = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
         // SAFETY: the settings object is valid for the duration of the callback.
         let status = unsafe { settings.as_ref() }.authorizationStatus();
-        let _ = tx.try_send(status == UNAuthorizationStatus::Denied);
+        let status = match status {
+            UNAuthorizationStatus::NotDetermined => AuthStatus::NotDetermined,
+            UNAuthorizationStatus::Denied => AuthStatus::Denied,
+            _ => AuthStatus::Allowed,
+        };
+        let _ = tx.try_send(AuthEvent::Status(status));
     });
     UNUserNotificationCenter::currentNotificationCenter().getNotificationSettingsWithCompletionHandler(&completion);
 }

@@ -5,15 +5,17 @@
 //! sends snapshots. The decisions are `core::live::policy`'s and the words `reminder.rs`'s.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use agent_session_core::claude::paths::ClaudeDir;
 use agent_session_core::live::policy::{Reminders, Warm, warm};
 use agent_session_core::live::tail::TTL_1H_MS;
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{App, Context, Global, Task, Window};
 
 use crate::live::{Live, LiveConfig, LiveEvent, LiveRequest, Snapshot};
 use crate::reminder::{Shown, WarmMenu, command_for, notification};
 use crate::resident::{self, Resident, ResidentCommand};
+use crate::notify_auth::{AuthEvent, AuthStatus};
 use crate::{AppRoot, MainView, notify_auth};
 
 pub const NOT_IN_HERDR_NOTICE: &str = "这个会话不在 herdr 里，请到它所在的终端继续";
@@ -21,8 +23,25 @@ pub const SESSION_ENDED_NOTICE: &str = "这个会话已经退出";
 pub const FOCUS_FAILED_NOTICE: &str = "herdr 没能切换到这个会话，请到它所在的终端继续";
 /// How often the permission is read back at most.
 const AUTH_QUERY_GAP_MS: i64 = 60_000;
+/// A click on a notification activates the app and, with no window on screen, asks it to reopen,
+/// about a quarter of a second later (acceptance B4). A reopen this soon after is the click's.
+const REOPEN_AFTER_CLICK: Duration = Duration::from_secs(2);
+/// The menu opens this long after the click, so the activation does not close it, or this long
+/// after the click's reopen when one comes.
+const MENU_AFTER_CLICK: Duration = Duration::from_millis(800);
+const MENU_AFTER_REOPEN: Duration = Duration::from_millis(300);
 /// The default bundle id for the settings link when the app is not run from a bundle.
 const FALLBACK_BUNDLE_ID: &str = "com.reorx.agent-session-manager";
+
+/// Set from a click on a notification until the reopen it brings has come, or cannot any more.
+struct NotificationClick;
+
+impl Global for NotificationClick {}
+
+/// The reopen now being asked for is a notification click's: the user did not ask for the window.
+pub fn reopen_is_a_clicks(cx: &App) -> bool {
+    cx.has_global::<NotificationClick>()
+}
 
 /// A session the user asked to go to that the index may not have yet: the scan asked for it is
 /// the `scan_ends`-th to end.
@@ -43,12 +62,18 @@ pub struct LiveState {
     /// The user turned the app's notifications off (as last read back).
     pub notifications_off: bool,
     auth_requested: bool,
+    /// The system's question is settled: only then does a `Denied` mean the user said no.
+    auth_answered: bool,
     auth_checked_ms: Option<i64>,
     pub pending_reveal: Option<PendingReveal>,
     /// Scans that ended (done, skipped or failed) since the start.
     pub scan_ends: u64,
-    auth_tx: Option<async_channel::Sender<bool>>,
+    auth_tx: Option<async_channel::Sender<AuthEvent>>,
     tasks: Vec<Task<()>>,
+    /// Ends `NotificationClick` when no reopen came.
+    click_expiry: Option<Task<()>>,
+    /// The menu a notification asked for, waiting to open.
+    menu_due: Option<Task<()>>,
     /// What the app was asked to do outside its window, in order (a terminal to the front, the
     /// menu, the settings page): the test platform has none of them.
     #[cfg(test)]
@@ -66,7 +91,7 @@ impl AppRoot {
             println!("notification: {} · {:?} → {command:?}", response.tag, response.action_id);
             handle
                 .update(cx, |_, window, cx| {
-                    this.update(cx, |app, cx| app.on_resident_command(command, window, cx)).ok();
+                    this.update(cx, |app, cx| app.on_notification_click(command, window, cx)).ok();
                 })
                 .ok();
         });
@@ -89,13 +114,55 @@ impl AppRoot {
         let (tx, answers) = async_channel::unbounded();
         self.live.auth_tx = Some(tx);
         let auth = cx.spawn(async move |this, cx| {
-            while let Ok(denied) = answers.recv().await {
-                if this.update(cx, |this, cx| this.on_notification_auth(denied, cx)).is_err() {
+            while let Ok(event) = answers.recv().await {
+                if this.update(cx, |this, cx| this.on_notification_auth(event, cx)).is_err() {
                     break;
                 }
             }
         });
         self.live.tasks.extend([pump, auth]);
+    }
+
+    /// What a notification asks for, and a note of the click for the reopen it may bring.
+    fn on_notification_click(&mut self, command: ResidentCommand, window: &mut Window, cx: &mut Context<Self>) {
+        cx.set_global(NotificationClick);
+        self.live.click_expiry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REOPEN_AFTER_CLICK).await;
+            this.update(cx, |_, cx| forget_click(cx)).ok();
+        }));
+        self.on_resident_command(command, window, cx);
+    }
+
+    /// `true` when the reopen belongs to a notification click, which then is spent: the window
+    /// stays as it is, and a menu the click asked for opens once the reopen is over.
+    pub(crate) fn take_reopen_of_a_click(&mut self, cx: &mut Context<Self>) -> bool {
+        if !reopen_is_a_clicks(cx) {
+            return false;
+        }
+        println!("reopen: from a notification click, the window stays as it is");
+        forget_click(cx);
+        self.live.click_expiry = None;
+        if self.live.menu_due.is_some() {
+            self.open_menu_after(MENU_AFTER_REOPEN, cx);
+        }
+        true
+    }
+
+    /// Opens the menu bar menu after `wait`; a menu already waiting is replaced.
+    fn open_menu_after(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        self.live.menu_due = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.live.menu_due = None;
+                #[cfg(test)]
+                this.live.effects.push("menu".into());
+                // popped from the run loop, never inside this update
+                if let Some(resident) = cx.try_global::<Resident>() {
+                    resident.pop_up_later(None);
+                }
+            })
+            .ok();
+        }));
     }
 
     pub(crate) fn on_live_events(&mut self, batch: Vec<LiveEvent>, window: &mut Window, cx: &mut Context<Self>) {
@@ -124,7 +191,9 @@ impl AppRoot {
         // the question comes before the first notification would, or that one is lost
         if !self.live.auth_requested && self.live.warm.iter().any(|w| w.ttl_ms == TTL_1H_MS) {
             self.live.auth_requested = true;
-            notify_auth::request();
+            if let Some(tx) = self.live.auth_tx.clone() {
+                notify_auth::request(tx);
+            }
         }
         self.read_back_authorization(at);
         let due: Vec<(Warm, Shown)> = due
@@ -160,8 +229,20 @@ impl AppRoot {
         }
     }
 
-    /// What the system says about the app's notifications (`notify_auth::query`).
-    pub(crate) fn on_notification_auth(&mut self, denied: bool, cx: &mut Context<Self>) {
+    /// What the system says about the app's notifications (`notify_auth`).
+    pub(crate) fn on_notification_auth(&mut self, event: AuthEvent, cx: &mut Context<Self>) {
+        let status = match event {
+            AuthEvent::Status(status) => status,
+            AuthEvent::Answered => {
+                self.live.auth_answered = true;
+                // read what the user chose now, not at the next minute
+                if let Some(tx) = self.live.auth_tx.clone() {
+                    notify_auth::query(tx);
+                }
+                return;
+            }
+        };
+        let denied = status == AuthStatus::Denied && self.live.auth_answered;
         if denied != self.live.notifications_off {
             println!("notifications: {}", if denied { "off" } else { "on" });
             self.live.notifications_off = denied;
@@ -253,13 +334,7 @@ impl AppRoot {
     pub(crate) fn on_live_command(&mut self, command: ResidentCommand, window: &mut Window, cx: &mut Context<Self>) {
         match command {
             ResidentCommand::GoToSession(id) => self.go_to_session(&id, window, cx),
-            ResidentCommand::ShowMenu => {
-                #[cfg(test)]
-                self.live.effects.push("menu".into());
-                if let Some(resident) = cx.try_global::<Resident>() {
-                    resident.pop_up_later(None);
-                }
-            }
+            ResidentCommand::ShowMenu => self.open_menu_after(MENU_AFTER_CLICK, cx),
             ResidentCommand::OpenSessionsList => {
                 self.show_window(window, cx);
                 self.set_view(MainView::Sessions, window, cx);
@@ -279,5 +354,11 @@ impl AppRoot {
             }
             _ => {}
         }
+    }
+}
+
+fn forget_click(cx: &mut App) {
+    if cx.has_global::<NotificationClick>() {
+        cx.remove_global::<NotificationClick>();
     }
 }

@@ -1,8 +1,10 @@
 //! `live::procs`: pid files, whether their processes are alive, and the terminal of a herdr client.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use agent_session_core::live::procs::{LiveStatus, PidFile, ProcInfo, TerminalHint, is_alive, read_pid_files, start_time_ms, terminal_of};
+use agent_session_core::live::procs::{LiveStatus, PidFile, ProcInfo, TerminalHint, is_alive, process_table, read_pid_files, start_time_ms, terminal_of};
 
 fn fixture_sessions() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/live/sessions")
@@ -128,6 +130,62 @@ fn the_server_and_other_programs_called_something_like_herdr_are_not_clients() {
         proc(54480, 49859, "/Users/me/.local/bin/herdr-core"),
     ];
     assert_eq!(terminal_of(&procs), None);
+}
+
+// The real process table. A terminal that starts its shells through `login` (iTerm2,
+// Terminal.app) has a process owned by root between the shell and the application.
+
+#[test]
+fn the_ancestors_of_this_process_reach_pid_1_unbroken() {
+    let table = process_table();
+    let by_pid: HashMap<u32, &ProcInfo> = table.iter().map(|p| (p.pid, p)).collect();
+    let mut at = std::process::id();
+    let mut chain = vec![at];
+    while at != 1 {
+        let proc = by_pid.get(&at).unwrap_or_else(|| panic!("pid {at} is missing from the table, walked {chain:?}"));
+        at = proc.ppid;
+        chain.push(at);
+        assert!(chain.len() < 64, "{chain:?}");
+    }
+}
+
+#[test]
+fn processes_of_other_users_are_in_the_table() {
+    // launchd is root's: the test does not run as root
+    let table = process_table();
+    let launchd = table.iter().find(|p| p.pid == 1).expect("pid 1");
+    assert_eq!((launchd.ppid, launchd.name.as_str(), launchd.path.as_str()), (0, "launchd", "/sbin/launchd"));
+}
+
+#[test]
+fn no_running_parent_is_missing_from_the_table() {
+    let table = process_table();
+    let pids: HashSet<u32> = table.iter().map(|p| p.pid).collect();
+    // a parent that exited while the table was read does not count
+    let running = |pid: u32| start_time_ms(pid).is_some() || Command::new("/bin/ps").args(["-p", &pid.to_string()]).output().unwrap().status.success();
+    let broken: Vec<(u32, u32)> = table.iter().filter(|p| p.ppid > 0 && !pids.contains(&p.ppid) && running(p.ppid)).map(|p| (p.pid, p.ppid)).collect();
+    assert!(broken.is_empty(), "(child, parent) pairs that break the walk: {broken:?}");
+}
+
+#[test]
+fn a_process_between_with_nothing_but_its_parent_does_not_stop_the_walk() {
+    // no path could be read for it: only its short name and its parent are known
+    let mut login = proc(60, 50, "login");
+    login.path = String::new();
+    let procs = [
+        proc(1, 0, "/sbin/launchd"),
+        proc(50, 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
+        login,
+        proc(61, 60, "/bin/zsh"),
+        proc(62, 61, "/Users/me/.local/bin/herdr"),
+    ];
+    assert_eq!(terminal_of(&procs), Some(TerminalHint::Pid(50)));
+    // not in the table at all: the walk ends there rather than guess, and another client is tried
+    let broken = [procs[0].clone(), procs[1].clone(), procs[3].clone(), procs[4].clone()];
+    assert_eq!(terminal_of(&broken), None);
+    let mut two = broken.to_vec();
+    two.extend([proc(2555, 1, ITERM_SERVER), proc(2601, 2555, "/bin/zsh"), proc(2602, 2601, "/Users/me/.local/bin/herdr")]);
+    assert_eq!(terminal_of(&two), Some(TerminalHint::Bundle("com.googlecode.iterm2".into())));
 }
 
 #[test]

@@ -193,6 +193,9 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 主线程收到 `Snapshot`：算 `warm` 和到点的提醒（`Reminders::due`，每个缓存周期一次，只在内存里），第一次出现 1 小时 TTL 的热会话时请求通知授权，之后每分钟最多读回一次授权状态，发系统通知，再 `sync_resident`（菜单的 Warm Caches 段和标题的 `⏳N`）。
 
 - **`LiveConfig` 决定跑什么**（`AppPaths.live`）：默认 `enabled: false`、`herdr: Off`，只有 `AppPaths::from_env` 打开线程并读 `ASM_HERDR`、`ASM_LIVE_CLOCK_OFFSET_MS`。所以测试里不起线程，也不会执行真实的 herdr（`a_test_app_starts_no_live_thread_and_never_runs_herdr`）。
+- **点通知引起的重开不显示窗口**。点通知会激活应用，窗口不在屏幕上时 macOS 还会在约 0.25 秒后让应用重开（`on_reopen`）。点击处理时设一个全局标记（`NotificationClick`，2 秒后失效）：这期间的第一次重开既不 `bring_forward` 也不 `show_window`，否则会话在 herdr 里时我们的窗口会盖住终端。之后的重开照常。
+- **合并通知的菜单推迟打开**：点击后 800ms，期间来了重开就改为重开后 300ms；马上弹的菜单会被激活关掉。
+- **通知被关掉只在授权请求回来之后认**：授权框还没回答时系统就可能读出 `Denied`，所以要 `AuthEvent::Answered` 之后的 `Denied` 才显示 `Notifications Off…`；回来时立刻再读一次。
 - **`NotInHerdr`**：显示窗口、切到会话表。表里有行就 `reveal_session`；没有行且会话还活着，记 `pending_reveal` 并发一次非安静的扫描（不走有 30 秒节流的自动扫描）。`scan_ends` 数结束的扫描（完成、跳过、失败都算）：请求时正有扫描在跑，就等它后面那一次结束再选中，仍没有行只提示。`gone` 只提示「已经退出」。
 - **herdr 命令失败**（server 没起、超时、pane 切不过去）发 `FocusFailed`：和 `NotInHerdr` 一样打开会话表，提示换成「herdr 没能切换到这个会话…」。两条路都在这时才把窗口带到前台（`bring_forward`），因为菜单行记着「在 herdr 里」时点击当场没有带。
 - herdr 子进程和它的输出一起限时 3 秒：进程已经退出但派生出的进程还占着管道，也算超时。
