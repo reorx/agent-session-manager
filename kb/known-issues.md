@@ -2,6 +2,21 @@
 
 > 当前 app 已知、待后续处理的问题：缺陷、简化实现、未验收项、待建流程。只反映最新状态——解决了就删掉条目，经过记到 `kb/sessions/`。
 
+## 扫描：Codex 的 `config.toml` 链到 iCloud Drive 时，系统权限框会卡住整次扫描
+
+- **记录**：2026-12-01，缓存提醒第 1 期实机验收「另外发现」1（`tmp/2026-11-23-cache-expiry-reminder/p1-acceptance.md`，采样 `c-stuck-sample.txt`）。v1.1.0 起就有。
+- **现象**：
+  - `codex/paths.rs` 读 `<codex 根>/config.toml` 找 `sqlite_home`。本机的这个文件是链到 `~/Library/Mobile Documents/com~apple~CloudDocs/` 的软链接。
+  - 一个应用身份第一次读到它时，macOS 弹出「wants to access files managed by iCloud Drive」。`asm-store` 卡在 `open()` 上，一直等到有人回答。
+  - 卡住期间表格 0 行，状态停在 `indexing 0 / N files`。实测超过 13 分钟。
+- **影响**：
+  - 实测在开发包（新的 bundle id）上。
+  - 安装版问过没有、问的时候是否同样卡住，都没有查。
+  - 用户把 Codex 配置放进 iCloud 的话，首次启动就会表现为「应用不出数据」。
+- **处理方向**：
+  - 只有 Claude 的扫描不该等 Codex 的配置文件：读 `config.toml` 时设超时，或者把它挪出扫描的关键路径。卡住时按「没有 `sqlite_home`」走默认目录，并在状态栏提示。
+  - 先在安装版上确认会不会弹框。
+
 ## 会话表：被强杀的 agy 会话一直显示运行中
 
 - 记录：2026-11-25（agy P1 调研，`kb/sessions/2026-11-25-agy-p1-probe.md` 5.6 节；协调记录决定 13）
