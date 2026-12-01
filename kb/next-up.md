@@ -2,6 +2,18 @@
 
 > 接下来要做的事，按时间排。做完一项就删掉，结果记到条目指定的 kb 文档，这里不留记录。
 
+## 用户空闲时：缓存快过期提醒第 1 期的实机验收，过了就发版
+
+- 来源：2026-12-01 第 1 期代码完成（`kb/sessions/2026-12-01-cer-p1-dev.md`；交付和审阅在 `tmp/2026-11-23-cache-expiry-reminder/` 的 `p1-report.md`、`p1-code-review.md`）
+- **做法**：按 `tmp/2026-11-23-cache-expiry-reminder/p1-manual-checklist.md` 的 A–E 组逐项做。
+  - 会打扰用户：弹出开发包窗口和系统授权框、点通知、`herdr agent focus` 切换用户的 pane。要先问用户，用户在场时一起做；交给 herdr tab 里的 Sonnet 执行。
+  - D 组（空载 1 小时 CPU 增量 < 10 秒、30 分钟的节拍漂移）要等，但可以在后台跑。
+- **通过后**：
+  - 勾选计划里步骤 0、8、9、10，删掉本条；
+  - 更新 `kb/docs/product-prd.md` 和 README；
+  - 按 `kb/docs/release.md` 发版。
+- **不通过**：把问题记进 `kb/known-issues.md`，再派开发。
+
 ## 下一次发版时：验证每日自动检查的真实升级
 
 - 来源：2026-10-28 发布 1.0.0（`kb/docs/release.md`「发布后验收」）
