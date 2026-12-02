@@ -128,6 +128,7 @@ Branch、Tools、ID 不作为列，只在详情面板的 Metadata 里显示（�
 - **项目**：「Project ▾」下拉，按最近活动列出所有项目与各自 session 数，单选。待做：可搜索（真实数据上百个项目，目前靠滚动）、多选、worktree 聚合。
 - **隐藏项目**（✅）：把整个项目从表格里排除，用于探针 / 监控工具产生的噪音目录（真实数据里 CodexBar 的 `ClaudeProbe` 一个目录就有 2571 条 History，隐藏后 5484 行降到 2913 行）。三个入口：选中某项目后 Project 下拉顶部出现 `Hide “<项目>”`（隐藏后项目筛选自动回到 All）；选中一行后用 View 菜单的 "Hide Project of Selected Session"；或在表格行的右键菜单里选 `Hide Project “<项目>”`（作用于右键点中的那一行）。噪音项目往往不活跃、在下拉里排得很靠后（ClaudeProbe 排第 82），从表格行直接隐藏更快。已隐藏的项目列在 Project 下拉顶部的 Hidden 区，点一下恢复；按钮显示 `All · 1 hidden` 提示有行被排除。隐藏是全局排除（与"显示空 session"同级）：Project 总数与 Kind 计数都不含隐藏项目。持久化到 `state.json`。
 - **Kind**（✅）：「Kind ▾」下拉，位于 Updated 之后，多选 CLI / SDK / BG / History，每项右侧是该 Kind 的 session 数（口径与 Project 下拉一致：遵循"显示空 session"开关，不受项目 / 时间过滤影响）。按钮显示 `All`、选中项短名（如 `CLI, SDK, BG`）或 `None`（表格为空）。默认全选，不隐藏任何来源；真实数据里 History 占 83%，取消它后 5479 行降到 932 行。
+- Sessions 和 Usage 的 Kind 菜单首项都是 `Select all`。点击后勾选当前菜单列出的所有类别并收起菜单，已经全选时该项置灰。Sessions 在 Kind 右侧提供独立的 `Favorites only` 开关，实心星标表示正在筛选收藏。
 - **更多过滤**（⬜）：折叠面板，含最少 prompt 数（默认 ≥1 以过滤空 session，目前由 View 菜单开关控制）、使用过的工具、有 PR、有 subagent。
 - 条件持久化到下次启动（✅）；生效条件以 chip 展示可逐个移除、"Reset" 清空（⬜）。
 
@@ -270,6 +271,6 @@ M2 新增：`cmd-shift-r` 重建索引，Index 菜单（Scan for Changes / Rebui
 
 ## Session 收藏
 
-已实现（2026-10-26）。通过 Favorites 菜单、⌘D、行右键或详情星标保存会话快照，Kind 下拉的 Favorites only 可与其他过滤叠加。收藏副本优先显示，原会话被清理后仍能搜索与导出。取消收藏移至废纸篓；最后副本先确认。菜单支持显示、更换或恢复默认收藏目录，更换时迁移，重复 id 保留目标副本。
+已实现（2026-10-26）。通过 Favorites 菜单、⌘D、行右键或详情星标保存会话快照。Sessions 工具栏的 Favorites only 可与其他过滤叠加，再点一次恢复原筛选结果。收藏副本优先显示，原会话被清理后仍能搜索与导出。取消收藏移至废纸篓；最后副本先确认。菜单支持显示、更换或恢复默认收藏目录，更换时迁移，重复 id 保留目标副本。
 
 验收与数据规则见 [收藏方案](../plans/2026-10-26-favorites.md)。

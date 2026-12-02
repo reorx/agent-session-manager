@@ -13,7 +13,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
 
-use crate::model::{ActiveRange, DisplayMode, Filter, Kind, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, Source, entry_for, model_key, model_name, offered_kinds, offered_sources};
+use crate::model::{ActiveRange, DisplayMode, Filter, Kind, KindSet, MainView, ModelEntry, ProjectEntry, RangePreset, ScopeSet, Source, entry_for, model_key, model_name, offered_kinds, offered_sources};
 use crate::usage_view::{RANGE_BUTTONS, fmt_day_in};
 use agent_session_core::model::Provider;
 use agent_session_core::usage::UsageRange;
@@ -661,14 +661,25 @@ impl AppRoot {
         }
     }
 
-    fn kind_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    fn kind_dropdown(&self, id: &'static str, kinds: KindSet, offered: Vec<Kind>, counts: [usize; Kind::ALL.len()], cx: &Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity().downgrade();
-        let kinds = self.current_filter(cx).kinds;
-        let counts = self.kind_counts;
-        let offered = offered_kinds(&kinds, &counts);
-        let favorites_only = self.current_filter(cx).favorites_only;
-        move |menu, _, _| {
-            let mut menu = menu.min_w(px(160.));
+        trigger(id, "Kind", kinds.label(&offered).into(), cx).dropdown_menu(move |menu, _, _| {
+            let app = this.clone();
+            let choices = offered.clone();
+            let select_all = PopupMenuItem::element(|_, cx| {
+                menu_row("Select all".into(), "".into(), false, cx).debug_selector(|| "kind-select-all".into())
+            })
+            .disabled(offered.iter().all(|&kind| kinds.contains(kind)))
+            .on_click(move |_, _, cx| {
+                app.update(cx, |app, cx| {
+                    let mut filter = app.current_filter(cx);
+                    for &kind in &choices {
+                        filter.kinds.select(kind);
+                    }
+                    app.apply_filter(filter, cx);
+                }).ok();
+            });
+            let mut menu = menu.min_w(px(160.)).item(select_all).separator();
             for kind in offered.iter().copied() {
                 let this = this.clone();
                 let count = counts[kind as usize].to_string();
@@ -676,11 +687,8 @@ impl AppRoot {
                     this.update(cx, |app, cx| app.toggle_kind(kind, cx)).ok();
                 }));
             }
-            menu.separator().item(menu_item("★ Favorites only".into(), "".into(), false, favorites_only, {
-                let this = this.clone();
-                move |cx| { this.update(cx, |app, cx| app.toggle_favorites_only(cx)).ok(); }
-            }))
-        }
+            menu
+        })
     }
 
     /// All, Claude, Codex (and Antigravity when there is some, `offered_sources`), with the
@@ -703,13 +711,6 @@ impl AppRoot {
             }
             menu
         }
-    }
-
-    /// The Kind button's value: over the kinds its dropdown offers, so with Claude's sessions
-    /// only it reads as before Codex.
-    fn kind_label(&self, filter: &Filter) -> SharedString {
-        let offered = offered_kinds(&filter.kinds, &self.kind_counts);
-        format!("{}{}", filter.kinds.label(&offered), if filter.favorites_only { " · ★" } else { "" }).into()
     }
 
     fn model_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -832,7 +833,15 @@ impl AppRoot {
                 )
             })
             .children(filter.active.map(|range| self.active_tag(range, cx)))
-            .child(trigger("kind", "Kind", self.kind_label(&filter), cx).dropdown_menu(self.kind_menu(cx)))
+            .child(self.kind_dropdown("kind", filter.kinds, offered_kinds(&filter.kinds, &self.kind_counts), self.kind_counts, cx))
+            .child(
+                tool_button("favorites-only", filter.favorites_only, cx)
+                    .toggled(filter.favorites_only)
+                    .icon(if filter.favorites_only { IconName::StarFill } else { IconName::Star })
+                    .label("Favorites only")
+                    .tooltip("Show favorites only")
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_favorites_only(cx))),
+            )
             .child(trigger("model", "Model", model_label(&filter), cx).dropdown_menu(self.model_menu(cx)))
             .child(trigger("source", "Source", filter.source.label().into(), cx).dropdown_menu(self.source_menu(cx)))
             .child(
@@ -999,7 +1008,7 @@ impl AppRoot {
             })
             .child(separator().debug_selector(|| USAGE_SEPARATOR_SELECTOR.into()).when(!u.separator_shown.get(), |el| el.invisible()))
             .child(trigger("usage-project", "Project", project, cx).dropdown_menu(self.usage_project_menu(cx)))
-            .child(trigger("usage-kind", "Kind", filter.kinds.label(&usage_kinds(filter.source, &self.usage_view.kind_counts)).into(), cx).dropdown_menu(self.usage_kind_menu(cx)))
+            .child(self.kind_dropdown("usage-kind", filter.kinds, usage_kinds(filter.source, &u.kind_counts), u.kind_counts, cx))
             .child(div().debug_selector(|| USAGE_MODEL_SELECTOR.into()).child(trigger("usage-model", "Model", model_label(&filter), cx).dropdown_menu(self.usage_model_menu(cx))))
             .child(trigger("usage-source", "Source", filter.source.label().into(), cx).dropdown_menu(self.source_menu(cx)))
             .child(
@@ -1040,24 +1049,6 @@ impl AppRoot {
                 menu = menu.item(menu_item(choice.name.clone(), choice.count.to_string().into(), true, choice.checked, move |cx| {
                     let pick = pick.clone();
                     this.update(cx, |app, cx| app.set_project(Some(pick), cx)).ok();
-                }));
-            }
-            menu
-        }
-    }
-
-    /// Kinds of owners with usage, plus the standard Claude kinds.
-    fn usage_kind_menu(&self, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-        let this = cx.entity().downgrade();
-        let filter = self.current_filter(cx);
-        let counts = self.usage_view.kind_counts;
-        let offered = usage_kinds(filter.source, &counts);
-        move |menu, _, _| {
-            let mut menu = menu.min_w(px(160.));
-            for &kind in &offered {
-                let this = this.clone();
-                menu = menu.item(menu_item(kind.short().into(), counts[kind as usize].to_string().into(), true, filter.kinds.contains(kind), move |cx| {
-                    this.update(cx, |app, cx| app.toggle_kind(kind, cx)).ok();
                 }));
             }
             menu

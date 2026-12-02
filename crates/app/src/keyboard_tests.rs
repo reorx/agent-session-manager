@@ -483,11 +483,43 @@ fn command_d_favorites_and_unfavorites_and_filter_composes(cx: &mut TestAppConte
     h.app.update(cx, |app, cx| app.select_row(0, cx));
     press(cx, &h, "cmd-d");
     wait_until(cx, &h, "favorite", |app, _| app.selected.as_ref().is_some_and(|r| r.favorite));
-    h.app.update(cx, |app, cx| app.toggle_favorites_only(cx));
+    click_on(cx, &h, "toolbar-favorites-only");
     assert_eq!(h.app.read_with(cx, shown_rows), 1);
     press(cx, &h, "cmd-d");
     wait_until(cx, &h, "unfavorite", |app, cx| shown_rows(app, cx) == 0);
     assert!(!cx.has_pending_prompt());
+    click_on(cx, &h, "toolbar-favorites-only");
+    assert!(h.app.read_with(cx, shown_rows) > 1);
+}
+
+#[gpui_kit::test]
+fn select_all_kinds_only_changes_the_kinds_offered_in_the_menu(cx: &mut TestAppContext) {
+    use crate::model::{Kind, KindSet};
+    let h = start(cx, |dir| {
+        std::fs::write(dir.join("state.json"), r#"{"kinds":{"cli":false,"sdk":false,"exec":false},"favorites_only":true}"#).unwrap();
+    }, |dir| dir.join("index.sqlite"));
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    usage_on(cx, &h, september());
+    click_on(cx, &h, "toolbar-usage-kind");
+    click_on(cx, &h, "kind-select-all");
+    h.app.read_with(cx, |app, cx| {
+        let filter = app.current_filter(cx);
+        assert!(filter.kinds.contains(Kind::Cli) && filter.kinds.contains(Kind::Sdk));
+        assert!(!filter.kinds.contains(Kind::Exec), "Exec was not offered in Usage");
+        assert!(filter.favorites_only);
+    });
+    press(cx, &h, "ctrl-1");
+    click_on(cx, &h, "toolbar-kind");
+    click_on(cx, &h, "kind-select-all");
+    assert!(gpui_kit::VisualTestContext::from_window(h.window, cx).debug_bounds("kind-select-all").is_none());
+    h.app.read_with(cx, |app, cx| {
+        let filter = app.current_filter(cx);
+        assert_eq!(filter.kinds, KindSet::default());
+        assert!(filter.favorites_only);
+    });
+    click_on(cx, &h, "toolbar-kind");
+    click_on(cx, &h, "kind-select-all");
+    assert!(gpui_kit::VisualTestContext::from_window(h.window, cx).debug_bounds("kind-select-all").is_some(), "already selected: the disabled item leaves the menu open");
 }
 #[gpui_kit::test]
 fn changing_favorites_directory_moves_files_and_restores_focus(cx: &mut TestAppContext) {
@@ -1946,7 +1978,7 @@ fn the_session_toolbar_wraps_in_a_narrow_window_instead_of_running_off_it(cx: &m
     use gpui_kit::{VisualTestContext, px, size};
     let h = launch(cx);
     wait_until(cx, &h, "the ledger", usage_loaded);
-    let mut controls = vec!["toolbar-project", "toolbar-scope", "toolbar-range", "toolbar-kind", "toolbar-model", SEARCH_BOX_SELECTOR, "toolbar-regex", "toolbar-preview"];
+    let mut controls = vec!["toolbar-project", "toolbar-scope", "toolbar-range", "toolbar-kind", "toolbar-favorites-only", "toolbar-model", "toolbar-source", SEARCH_BOX_SELECTOR, "toolbar-regex", "toolbar-preview"];
     // (rows of controls, toolbar height)
     let check = |cx: &mut TestAppContext, controls: &[&'static str], what: &str, width: f32| -> (usize, f32) {
         let mut window = VisualTestContext::from_window(h.window, cx);

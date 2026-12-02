@@ -48,7 +48,7 @@ asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话�
 - 成本分析：主模型是花费最高的模型。Cost tab 和 `asm cost --model … --as …` 把主模型的 token 按另一个模型重新计价，其他模型原价。计价在 core `pricing.rs::price_tokens` / `cost.rs::compare`，app 用 `SessionRow.model_usage` 现算，不走后台请求
 - Context 窗口优先读 Claude 数据目录的 `cache/model-catalog/`，缺失时回退内置表；启动与扫描后重读，窗口变了刷新整表，不用重建索引
 - 缓存失效：读 Conversation 时由 core `claude/cache.rs::CacheTracker` 按接续的祖先调用比较，少读缓存 ≥ 10k token 记重建；请求记录提供原因和开始时间，缓存时长按丢失段计算，缺请求记录且其他原因不成立时退回不明。索引扫描时用同一个 `CacheTracker` 把结果存表（见 core 编码规则），`asm cache` 只查表、不读记录文件
-- 收藏的快照存到索引旁的 `favorites/claude/`、`favorites/codex/<thread-id>/`（带版本的自包含包，staging 后原子发布）；取消收藏是移到废纸篓
+- Sessions 工具栏的 `Favorites only` 独立于 Kind。两个视图共用 Kind 选择，`Select all` 只勾选当前菜单列出的类别。收藏的快照存到索引旁的 `favorites/claude/`、`favorites/codex/<thread-id>/`（带版本的自包含包，staging 后原子发布）；取消收藏是移到废纸篓
 - 导出 TXT：`asm transcript` 和界面共用 `transcript::read_transcript`（Codex 行走 `codex::conversation::read_transcript`，同一格式），输出是 XML 风格标签分隔的精简文本，不要求是标准 XML。CLI 的阅读选项（`--outline` / `--turns` / `--grep`）在 `transcript/reading.rs`，显示 `asm search` 搜的全部 item，不带选项时输出与完整导出逐字相同
 - 发布：打 `v*` tag 触发 GitHub Actions（构建、签名、公证、本仓库 Release、`reorx/homebrew-tap` 的 cask）。应用内更新用 Sparkle 2，`updater.rs` 运行时加载 bundle 里的 framework，debug 二进制没有更新器
 

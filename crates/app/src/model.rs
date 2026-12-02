@@ -853,6 +853,10 @@ impl Default for KindSet {
 }
 
 impl KindSet {
+    pub fn select(&mut self, kind: Kind) {
+        *self.flag_mut(kind) = true;
+    }
+
     pub fn contains(&self, kind: Kind) -> bool {
         *self.flag(kind)
     }

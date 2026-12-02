@@ -70,9 +70,9 @@ shot() { screencapture -x -o -l "$WID" "$OUT/$1.png"; }
 launch
 shot 1-initial
 click 700 14                                # title bar: a window launched from a script is not active yet, and its first click only activates it
-click 383 49;  shot 2-kind-menu             # open Kind dropdown (Project All, Scope Both, Updated Any time to its left)
-click 383 162; shot 3-kind-no-history       # untick "History" (4th item); the menu closes like Scope's
-click 383 49;  click 383 162                # tick it again: the remaining steps run on the default view
+click 530 49;  shot 2-kind-menu             # open Kind dropdown
+click 530 196; shot 3-kind-no-history       # untick History below Select all, CLI, SDK and BG
+click 530 49;  click 530 80                 # Select all restores the default view
 click 274 49;  shot 4-updated-menu          # open Updated dropdown (Project still "All")
 click 300 152; shot 5-updated-30-days       # pick "30 days" (4th item)
 click 54 49;   shot 6-project-menu          # open Project dropdown
@@ -109,9 +109,9 @@ launch
 click 700 14                                # title bar (activates the window)
 rclick 300 191; shot 21-row-menu            # right-click the 3rd row while the 1st stays selected: the menu is about the 3rd
 click 700 14                                # title bar: closes the menu
-click 383 49;  click 383 79                 # Kind: untick CLI (1st item); the menu closes after each pick
-click 383 49;  click 383 105                # untick SDK (2nd)
-click 383 49;  click 383 131                # untick BG (3rd): only history-only rows are left
+click 530 49;  click 530 114                # Kind: untick CLI below Select all
+click 530 49;  click 530 141                # untick SDK
+click 530 49;  click 530 169                # untick BG
 rclick 300 119; shot 22-history-row-menu    # right-click the 1st row: Favorite, Copy Resume, Reveal and Export disabled
 
 echo "screenshots written to $OUT"

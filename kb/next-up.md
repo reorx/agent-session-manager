@@ -10,7 +10,7 @@
 ## 下次改界面布局时：校对 `screenshot-clicks.sh` 的坐标
 
 - 来源：2026-11-17 usage-p4-drill 发现（`kb/sessions/2026-11-16-usage-p4-drill.md`「交给协调者（r1）」）
-- 第 3 期在工具栏加了 `Sessions | Usage` 切换后，脚本里写死的 x 坐标就偏了：现在 Project 在 164–270、Updated 在 381–523、Kind 在 529–614，脚本点的却是 54 / 274 / 383。要真点击才能校对，照 AGENTS.md「验收流程」的点击规则做。校对完删掉本条
+- 2026-12-02 已用开发版窗口核对 Kind、各类别和 Select all 的位置，见 `tmp/2026-12-02-fav-toggle/screenshots/`。Project、Updated 和自定义日期选择器仍沿用加入视图切换前的坐标，需要校对。校对完删掉本条
 
 ## 屏幕解锁后：Usage 抽屉的实机验收（截图和真点击）
 
