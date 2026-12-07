@@ -758,7 +758,7 @@ impl AppRoot {
                     }
                 }
                 StoreEvent::Exported { dest, result } => self.exported(&dest, result, window, cx),
-                StoreEvent::WeeklyReport { week, result } => self.on_weekly_report(week, result, window, cx),
+                StoreEvent::WeeklyReport { week, redact, result } => self.on_weekly_report(week, redact, result, window, cx),
                 StoreEvent::ConfirmUnfavorite { id, generation } => {
                     let message = match id.provider() {
                         agent_session_core::model::Provider::Agy => "Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。",
@@ -1129,7 +1129,7 @@ impl AppRoot {
     fn sync_resident(&mut self, cx: &mut Context<Self>) {
         let today = (self.usage_available == Some(true) || self.other_ledgers_have_calls()).then_some(&self.today);
         let (warm, expiring) = self.warm_menu(cx);
-        let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight).with_warm(&warm, expiring).with_weekly_reminder(self.weekly.reminder);
+        let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight).with_warm(&warm, expiring).with_weekly_reminder(self.weekly.reminder).with_weekly_making(self.weekly.making.iter().map(|(week, _)| week.as_str()));
         if self.resident_view.as_ref() == Some(&view) {
             return;
         }
@@ -1227,7 +1227,7 @@ impl AppRoot {
             ResidentCommand::ScanNow => self.rescan(false, cx),
             ResidentCommand::Quit => self.quit(cx),
             // the browser comes forward, not our window
-            ResidentCommand::OpenWeeklyReport(week) => self.weekly_report(week, cx),
+            ResidentCommand::OpenWeeklyReport(week) => self.weekly_report(week, window, cx),
             ResidentCommand::ToggleWeeklyReminder => self.toggle_weekly_reminder(cx),
             ResidentCommand::GoToSession(_)
             | ResidentCommand::ShowMenu

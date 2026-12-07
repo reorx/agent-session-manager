@@ -72,12 +72,17 @@ pub struct LiveState {
     tasks: Vec<Task<()>>,
     /// Ends `NotificationClick` when no reopen came.
     click_expiry: Option<Task<()>>,
+    /// Puts the Dock icon away again once a click is over (`keep_dock_icon_off`).
+    dock_after_click: Option<Task<()>>,
     /// The menu a notification asked for, waiting to open.
     menu_due: Option<Task<()>>,
     /// What the app was asked to do outside its window, in order (a terminal to the front, the
     /// menu, the settings page): the test platform has none of them.
     #[cfg(test)]
     pub effects: Vec<String>,
+    /// How often the Dock icon was put away again after a notification click (`keep_dock_icon_off`).
+    #[cfg(test)]
+    pub dock_icon_offs: usize,
 }
 
 impl AppRoot {
@@ -135,6 +140,11 @@ impl AppRoot {
             cx.background_executor().timer(REOPEN_AFTER_CLICK).await;
             this.update(cx, |_, cx| forget_click(cx)).ok();
         }));
+        // once the click's activation is surely over, whether or not a reopen came
+        self.live.dock_after_click = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REOPEN_AFTER_CLICK).await;
+            this.update(cx, |app, cx| app.keep_dock_icon_off("after a notification click", cx)).ok();
+        }));
         if let Some(command) = command {
             self.on_resident_command(command, window, cx);
         }
@@ -149,10 +159,34 @@ impl AppRoot {
         println!("reopen: from a notification click, the window stays as it is");
         forget_click(cx);
         self.live.click_expiry = None;
+        self.keep_dock_icon_off("the click's reopen", cx);
         if self.live.menu_due.is_some() {
             self.open_menu_after(MENU_AFTER_REOPEN, cx);
         }
         true
+    }
+
+    /// M5: a click on a notification activates the app, and with the window hidden macOS brought
+    /// the Dock icon back though nothing here asked for it (acceptance log: no `bring forward`,
+    /// no `window: shown` before the user's click on the icon). While the window stays hidden,
+    /// the Accessory policy is put back. A click that showed the window (a session the table
+    /// opens on) wants the Dock icon: nothing to do. Not while the menu bar menu is open (a
+    /// notification about several sessions opens it): changing the policy may close it.
+    pub(crate) fn keep_dock_icon_off(&mut self, when: &str, cx: &mut Context<Self>) {
+        if !self.window_hidden {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.live.dock_icon_offs += 1;
+        }
+        if let Some(resident) = cx.try_global::<Resident>() {
+            if resident.menu_open() {
+                println!("dock icon: {when}, left as it is while the menu is open");
+                return;
+            }
+            resident.dock_icon_off_again(when);
+        }
     }
 
     /// Opens the menu bar menu after `wait`; a menu already waiting is replaced.

@@ -61,13 +61,17 @@ pub fn script_safe(json: &str) -> String {
     out
 }
 
-/// Write the HTML to `out`, or to `reports/weekly-<week>.html` beside the index; the file is
-/// replaced whole.
+/// Write the HTML to `out`, or beside the index to `reports/weekly-<week>.html`, or
+/// `weekly-<week>-redacted.html` for a redacted report, so the one to share never replaces the
+/// one with the names (hiding the amounts alone keeps the name); the file is replaced whole.
 pub fn write_weekly_report(index_path: &Path, report: &WeeklyReport, out: Option<&Path>, custom_template: Option<&str>) -> Result<PathBuf> {
     let html = render_html(report, custom_template)?;
     let path = match out {
         Some(path) => path.to_path_buf(),
-        None => reports_dir(index_path).join(format!("weekly-{}.html", report.meta.iso_week)),
+        None => {
+            let suffix = if report.redacted { "-redacted" } else { "" };
+            reports_dir(index_path).join(format!("weekly-{}{suffix}.html", report.meta.iso_week))
+        }
     };
     write_file(&path, html.as_bytes())?;
     Ok(path)
@@ -207,5 +211,25 @@ mod tests {
         assert!(std::fs::read_to_string(&out).unwrap().contains(DATA_ELEMENT_ID));
         // no temporary file stays behind
         assert_eq!(std::fs::read_dir(out.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// A redacted report gets its own name, so it never replaces the one with the names in it
+    /// (and the one to share is told apart at a glance); a path given is used as it is.
+    #[test]
+    fn a_redacted_report_is_written_beside_the_plain_one_not_over_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("data").join("index-multi.sqlite");
+        let plain = write_weekly_report(&index, &report_with("t", "p"), None, None).unwrap();
+        let mut redacted = report_with("t", "p");
+        redacted.redacted = true;
+        let path = write_weekly_report(&index, &redacted, None, None).unwrap();
+        assert_eq!(path, tmp.path().join("data/reports/weekly-2026-W49-redacted.html"));
+        assert!(plain.exists() && path.exists(), "both stay");
+        // hiding the amounts alone does not rename it
+        let mut hidden = report_with("t", "p");
+        hidden.hide_cost = true;
+        assert_eq!(write_weekly_report(&index, &hidden, None, None).unwrap(), plain);
+        let out = tmp.path().join("share.html");
+        assert_eq!(write_weekly_report(&index, &redacted, Some(&out), None).unwrap(), out);
     }
 }

@@ -92,6 +92,14 @@ pub struct WeeklyReportMade {
     pub headline: String,
 }
 
+/// The id of the「生成中」notices in the window, one per week and redaction (`making_key`).
+struct MakingNotice;
+
+/// `2026-W49`, `2026-W49-redacted`.
+fn making_key(week: &str, redact: bool) -> String {
+    if redact { format!("{week}-redacted") } else { week.to_owned() }
+}
+
 /// What the app keeps of the weekly report besides `ViewState`'s three fields.
 pub struct WeeklyState {
     /// The clock the reports and the Usage menu's weeks are reckoned by (Unix ms): the real one,
@@ -105,11 +113,14 @@ pub struct WeeklyState {
     pub redact: bool,
     /// This launch may send the reminder: not under tests or a scripted tour (`LiveConfig`).
     pub allowed: bool,
-    /// Reports asked for and not answered yet.
-    pub pending: usize,
+    /// Reports asked for and not answered yet, in order: the week and whether it is redacted.
+    pub making: Vec<(String, bool)>,
     /// The reports a test asked the browser to open (the test platform opens nothing).
     #[cfg(test)]
     pub opened: Vec<PathBuf>,
+    /// The「生成中」notices withdrawn, by their key (the test can't read the window's toasts).
+    #[cfg(test)]
+    pub withdrawn: Vec<String>,
 }
 
 impl Default for WeeklyState {
@@ -120,9 +131,11 @@ impl Default for WeeklyState {
             last_week: None,
             redact: false,
             allowed: false,
-            pending: 0,
+            making: Vec::new(),
             #[cfg(test)]
             opened: Vec::new(),
+            #[cfg(test)]
+            withdrawn: Vec::new(),
         }
     }
 }
@@ -130,18 +143,52 @@ impl Default for WeeklyState {
 impl AppRoot {
     /// Makes the report of `week` (`None`: the week under way) on the reader thread; it opens in
     /// the default browser when made. The window is not brought forward.
-    pub(crate) fn weekly_report(&mut self, week: Option<String>, cx: &mut Context<Self>) {
+    /// The user sees at once that it is under way (the first report of a launch took 6.6 s in
+    /// acceptance): a notice in the window while it is on screen, which the answer replaces; the
+    /// menu bar item's title in any case (`sync_resident`), and no notification. The same week,
+    /// asked for again while it is being made, is not made twice.
+    pub(crate) fn weekly_report(&mut self, week: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let now = (self.weekly.clock)();
         let week = week.unwrap_or_else(|| iso_week_label(current_monday(now, &chrono::Local)));
-        println!("weekly report: {week} asked for{}", if self.weekly.redact { " (redacted)" } else { "" });
-        self.weekly.pending += 1;
-        self.store.weekly_report(week, self.weekly.redact, now);
+        let redact = self.weekly.redact;
+        let marked = if redact { " (redacted)" } else { "" };
+        let asked = (week.clone(), redact);
+        if self.weekly.making.contains(&asked) {
+            println!("weekly report: {week}{marked} is being made already");
+            return;
+        }
+        println!("weekly report: {week} asked for{marked}");
+        self.weekly.making.push(asked);
+        self.store.weekly_report(week.clone(), redact, now);
+        if !self.window_hidden {
+            self.say_making(&week, redact, window, cx);
+        }
+        self.sync_resident(cx);
         cx.notify();
     }
 
+    /// `2026-W49 周报生成中…`, kept until the answer withdraws it.
+    fn say_making(&mut self, week: &str, redact: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::{WindowExt, notification::Notification};
+        let message: SharedString = format!("{week} 周报生成中…{}", if redact { "（脱敏）" } else { "" }).into();
+        println!("notice: {message}");
+        #[cfg(test)]
+        self.notices.push(message.clone());
+        window.push_notification(Notification::info(message).id1::<MakingNotice>(making_key(week, redact)).autohide(false), cx);
+    }
+
     /// The reader thread's answer: the browser, or what went wrong, where the user can see it.
-    pub(crate) fn on_weekly_report(&mut self, week: String, result: Result<WeeklyReportMade, String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.weekly.pending = self.weekly.pending.saturating_sub(1);
+    pub(crate) fn on_weekly_report(&mut self, week: String, redact: bool, result: Result<WeeklyReportMade, String>, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt;
+        if let Some(ix) = self.weekly.making.iter().position(|(w, r)| *w == week && *r == redact) {
+            self.weekly.making.remove(ix);
+        }
+        // whether or not the window is still on screen: it may have been when this was asked for
+        let key = making_key(&week, redact);
+        window.remove_notification1::<MakingNotice>(key.clone(), cx);
+        #[cfg(test)]
+        self.weekly.withdrawn.push(key);
+        self.sync_resident(cx);
         match result {
             Ok(made) => {
                 println!("weekly report: {week} → {} · {}", made.path.display(), made.headline);

@@ -22,7 +22,7 @@ pub struct ReportArgs {
     /// Print the report's data as JSON instead of writing HTML
     #[arg(long, conflicts_with_all = ["open", "template"])]
     json: bool,
-    /// Where to write [default: reports/weekly-YYYY-Www.html beside the index]
+    /// Where to write [default: reports/weekly-YYYY-Www.html beside the index, weekly-YYYY-Www-redacted.html with --redact]
     #[arg(long, value_name = "PATH")]
     out: Option<PathBuf>,
     /// Open the written HTML in the default browser

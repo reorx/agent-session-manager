@@ -55,11 +55,23 @@ fn opened(cx: &mut TestAppContext, h: &Harness) -> Vec<std::path::PathBuf> {
 }
 
 fn wait_for_report(cx: &mut TestAppContext, h: &Harness, count: usize) {
-    wait_until(cx, h, "the report", |app, _| app.weekly.opened.len() >= count && app.weekly.pending == 0);
+    wait_until(cx, h, "the report", |app, _| app.weekly.opened.len() >= count && app.weekly.making.is_empty());
 }
 
 fn wait_for_answer(cx: &mut TestAppContext, h: &Harness) {
-    wait_until(cx, h, "the reader's answer", |app, _| app.weekly.pending == 0);
+    wait_until(cx, h, "the reader's answer", |app, _| app.weekly.making.is_empty());
+}
+
+/// Asks for a report as the menus do, and returns before the reader's answer can come (no
+/// `run_until_parked`): what the user sees at once.
+fn ask_for(cx: &mut TestAppContext, h: &Harness, week: Option<&str>) {
+    let app = h.app.clone();
+    let week = week.map(str::to_owned);
+    in_window(cx, h, |window, cx| app.update(cx, |app, cx| app.weekly_report(week, window, cx)));
+}
+
+fn dock_icon_offs(cx: &mut TestAppContext, h: &Harness) -> usize {
+    h.app.read_with(cx, |app, _| app.live.dock_icon_offs)
 }
 
 fn hide(cx: &mut TestAppContext, h: &Harness) {
@@ -163,11 +175,116 @@ fn a_report_that_fails_says_why_where_it_can_be_seen(cx: &mut TestAppContext) {
     cx.run_until_parked();
     menu_command(cx, &h, ResidentCommand::Reopen);
     assert!(hidden(cx, &h), "the click's reopen leaves the window hidden");
-    assert!(h.app.read_with(cx, |app, _| app.weekly.pending == 0));
+    assert!(h.app.read_with(cx, |app, _| app.weekly.making.is_empty()));
     // a reopen that is not the click's (Finder, later) shows it as before
     pass_ms(cx, 2_500);
     menu_command(cx, &h, ResidentCommand::Reopen);
     assert!(!hidden(cx, &h));
+}
+
+/// U1: a report asked for in the window says so at once, and its answer takes the notice's place.
+/// Asked again while it is being made, the same week is not made twice.
+#[gpui_kit::test]
+fn a_report_asked_for_says_it_is_being_made_until_its_answer_comes(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    press(cx, &h, "ctrl-2");
+    let (_, last, before) = this_week();
+    ask_for(cx, &h, Some(&last));
+    assert_eq!(notices(cx, &h).last().map(String::as_str), Some(format!("{last} 周报生成中…").as_str()), "said before the answer");
+    ask_for(cx, &h, Some(&last));
+    h.app.read_with(cx, |app, _| assert_eq!(app.weekly.making, [(last.clone(), false)], "asked once"));
+    assert_eq!(notices(cx, &h).iter().filter(|n| n.contains("生成中")).count(), 1, "{:?}", notices(cx, &h));
+    // a different week is a report of its own; the reader answers in order, so a second report
+    // of `last` would have been opened before it
+    ask_for(cx, &h, Some(&before));
+    wait_for_report(cx, &h, 2);
+    let names: Vec<String> = opened(cx, &h).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, [format!("weekly-{last}.html"), format!("weekly-{before}.html")]);
+    // each answer took its notice's place
+    h.app.read_with(cx, |app, _| assert_eq!(app.weekly.withdrawn, [last.clone(), before.clone()]));
+    let said = notices(cx, &h);
+    let opened_at = said.iter().position(|n| n.starts_with(&format!("{last} 周报已在浏览器打开"))).expect("the answer is said");
+    assert!(said[..opened_at].iter().any(|n| *n == format!("{last} 周报生成中…")));
+    // once made, the same week can be asked for again
+    ask_for(cx, &h, Some(&last));
+    wait_for_report(cx, &h, 3);
+}
+
+/// U1 with the window closed: the menu bar item says a report is being made, and no notification
+/// does; a second click on Open Weekly Report meanwhile asks for nothing more.
+#[gpui_kit::test]
+fn from_the_menu_bar_a_report_being_made_shows_on_the_item_not_in_a_notification(cx: &mut TestAppContext) {
+    let h = launch_noticed(cx);
+    cx.update(|cx| cx.set_app_identity("com.example.asm-test", "ASM Test"));
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    hide(cx, &h);
+    let said = notices(cx, &h).len();
+    let (this, _, _) = this_week();
+    ask_for(cx, &h, None);
+    ask_for(cx, &h, None);
+    h.app.read_with(cx, |app, _| {
+        let view = app.resident_view.as_ref().unwrap();
+        assert_eq!(view.weekly_making.as_deref(), Some(this.as_str()));
+        assert!(view.title.ends_with(" · Report…"), "{}", view.title);
+        assert_eq!(app.weekly.making.len(), 1, "asked once");
+    });
+    assert_eq!(notices(cx, &h).len(), said, "no notice for a window that is not on screen");
+    wait_for_report(cx, &h, 1);
+    assert!(weekly_notifications(cx).is_empty(), "no system notification either");
+    h.app.read_with(cx, |app, _| {
+        let view = app.resident_view.as_ref().unwrap();
+        assert_eq!(view.weekly_making, None, "gone with the answer");
+        assert!(!view.title.contains("Report"), "{}", view.title);
+    });
+    assert_eq!(opened(cx, &h).len(), 1);
+    assert!(hidden(cx, &h));
+}
+
+/// A redacted report has a file of its own beside the plain one.
+#[gpui_kit::test]
+fn a_redacted_report_does_not_replace_the_plain_one(cx: &mut TestAppContext) {
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    let (_, last, _) = this_week();
+    ask_for(cx, &h, Some(&last));
+    wait_for_report(cx, &h, 1);
+    h.app.update(cx, |app, cx| app.toggle_weekly_redact(cx));
+    ask_for(cx, &h, Some(&last));
+    wait_for_report(cx, &h, 2);
+    let reports = h._dir.path().join("reports");
+    assert_eq!(opened(cx, &h), [reports.join(format!("weekly-{last}.html")), reports.join(format!("weekly-{last}-redacted.html"))]);
+    assert!(std::fs::read_to_string(reports.join(format!("weekly-{last}.html"))).unwrap().contains(r#""redacted":false"#));
+}
+
+/// M5: a click on a notification activates the app, and macOS brought the Dock icon back with it
+/// though the window stayed hidden. While the window is hidden after a click (its reopen, and a
+/// moment later), the app puts the Accessory policy back; a click that shows the window leaves
+/// the Dock icon to it.
+#[gpui_kit::test]
+fn a_notification_click_that_leaves_the_window_hidden_keeps_the_dock_icon_off(cx: &mut TestAppContext) {
+    let h = launch_noticed(cx);
+    cx.update(|cx| cx.set_app_identity("com.example.asm-test", "ASM Test"));
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    hide(cx, &h);
+    cx.simulate_system_notification_response(SystemNotificationResponse { tag: WEEKLY_FAILED_TAG.into(), action_id: None });
+    cx.run_until_parked();
+    menu_command(cx, &h, ResidentCommand::Reopen);
+    assert!(hidden(cx, &h));
+    assert_eq!(dock_icon_offs(cx, &h), 1, "at the click's reopen");
+    pass_ms(cx, 2_500);
+    assert_eq!(dock_icon_offs(cx, &h), 2, "and once the click is over");
+    // a click whose reopen never comes is settled too
+    cx.simulate_system_notification_response(SystemNotificationResponse { tag: WEEKLY_FAILED_TAG.into(), action_id: None });
+    pass_ms(cx, 2_500);
+    assert_eq!(dock_icon_offs(cx, &h), 3);
+
+    // the window on screen: nothing to keep off
+    menu_command(cx, &h, ResidentCommand::OpenSessions);
+    assert!(!hidden(cx, &h));
+    cx.simulate_system_notification_response(SystemNotificationResponse { tag: WEEKLY_FAILED_TAG.into(), action_id: None });
+    pass_ms(cx, 2_500);
+    assert_eq!(dock_icon_offs(cx, &h), 3);
 }
 
 fn pass_ms(cx: &mut TestAppContext, ms: u64) {

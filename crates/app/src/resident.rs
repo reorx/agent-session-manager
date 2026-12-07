@@ -85,6 +85,8 @@ pub struct ResidentView {
     pub warm: WarmMenu,
     /// The check mark of `Friday Weekly Report Reminder`.
     pub weekly_reminder: bool,
+    /// The weeks whose reports are being made (`2026-W50`, or `2026-W50, 2026-W49`).
+    pub weekly_making: Option<String>,
 }
 
 impl ResidentView {
@@ -105,6 +107,7 @@ impl ResidentView {
             scanning,
             warm: WarmMenu::default(),
             weekly_reminder: false,
+            weekly_making: None,
         }
     }
 
@@ -113,6 +116,40 @@ impl ResidentView {
         self.weekly_reminder = on;
         self
     }
+
+    /// With the weekly reports being made, in the order asked (a week asked plain and redacted is
+    /// named once).
+    /// The item's title says so (`$204 · Report…`): seen at once after a click on Open Weekly
+    /// Report with the window closed, where no notification is sent for it (U1).
+    pub fn with_weekly_making<'a>(mut self, weeks: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut named: Vec<&str> = Vec::new();
+        for week in weeks {
+            if !named.contains(&week) {
+                named.push(week);
+            }
+        }
+        if named.is_empty() {
+            return self;
+        }
+        self.title = if self.title.is_empty() { MAKING_MARK.into() } else { format!("{} · {MAKING_MARK}", self.title) };
+        self.weekly_making = Some(named.join(", "));
+        self
+    }
+}
+
+/// After the menu bar item's title while a weekly report is being made.
+const MAKING_MARK: &str = "Report…";
+
+/// The `Open Weekly Report` item's title: what it does, or what is being made.
+pub fn open_weekly_title(view: &ResidentView) -> String {
+    match &view.weekly_making {
+        None => "Open Weekly Report".into(),
+        Some(weeks) if weeks.contains(',') => format!("Making Weekly Reports {weeks}…"),
+        Some(week) => format!("Making Weekly Report {week}…"),
+    }
+}
+
+impl ResidentView {
 
     /// With the Warm Caches group, and the hour-long caches in their last ten minutes (`expiring`)
     /// counted after the cost: `$204 ⏳2`.
@@ -467,6 +504,8 @@ impl Resident {
         self.scanned.setTitle(&NSString::from_str(&view.scanned));
         self.scan_now.setEnabled(!view.scanning);
         self.weekly_reminder.setState(if view.weekly_reminder { NSControlStateValueOn } else { NSControlStateValueOff });
+        // still clickable while a report is made: another click on the same week asks for nothing
+        self.open_weekly.setTitle(&NSString::from_str(&open_weekly_title(view)));
         *self.warm_wanted.borrow_mut() = view.warm.clone();
         self.flush_warm();
     }
@@ -517,6 +556,23 @@ impl Resident {
     /// the window. Before the activation, or the menu bar may not come back.
     pub fn show(&self) {
         self.set_dock_icon(true);
+    }
+
+    /// The Dock icon away again while the window is hidden, after a click on a notification
+    /// (`AppRoot::keep_dock_icon_off`). Logs the policy as the app has it and as the system has
+    /// it (`NSRunningApplication`), for the next run on a real Mac: which of the two the click
+    /// changed is not known (M5). When only the system's changed, setting the app's own value
+    /// again would do nothing (AppKit answers NO), so it goes through Regular first.
+    pub fn dock_icon_off_again(&self, when: &str) {
+        let mtm = MainThreadMarker::from(&*self.target);
+        let app = NSApplication::sharedApplication(mtm);
+        let ours = app.activationPolicy();
+        let system = NSRunningApplication::currentApplication().activationPolicy();
+        println!("dock icon: {when}, window hidden · app {ours:?} · system {system:?}");
+        if ours == NSApplicationActivationPolicy::Accessory && system != NSApplicationActivationPolicy::Accessory {
+            set_policy(&app, NSApplicationActivationPolicy::Regular);
+        }
+        set_policy(&app, NSApplicationActivationPolicy::Accessory);
     }
 
     fn set_dock_icon(&self, visible: bool) {
@@ -698,7 +754,7 @@ mod tests {
         let mut scans = ScanRecord::default();
         scans.done(at(15, 53));
         let view = ResidentView::new(Some(&today(203.69, 0)), &scans, false);
-        assert_eq!(view, ResidentView { title: "$204".into(), today: "Today  $203.69".into(), tokens: "In 492.7M · Out 2.4M".into(), scanned: "Scanned 15:53".into(), scanning: false, warm: WarmMenu::default(), weekly_reminder: false });
+        assert_eq!(view, ResidentView { title: "$204".into(), today: "Today  $203.69".into(), tokens: "In 492.7M · Out 2.4M".into(), scanned: "Scanned 15:53".into(), scanning: false, warm: WarmMenu::default(), weekly_reminder: false, weekly_making: None });
         let on = view.clone().with_weekly_reminder(true);
         assert!(on.weekly_reminder);
         assert_ne!(on, view, "the switch changes the view, so the menu's check mark is pushed again");
@@ -708,6 +764,28 @@ mod tests {
         assert_eq!(scanning.scanned, "Scanning…");
         let no_ledger = ResidentView::new(None, &scans, false);
         assert_eq!((no_ledger.title.as_str(), no_ledger.today.as_str()), ("", "Today  —"));
+    }
+
+    /// U1: a report asked for from the menu bar with the window closed shows as being made on the
+    /// item itself (no notification), and in its menu; it goes when the answer comes.
+    #[test]
+    fn a_report_being_made_shows_on_the_menu_bar_item_and_in_its_menu() {
+        let mut scans = ScanRecord::default();
+        scans.done(at(15, 53));
+        let view = ResidentView::new(Some(&today(203.69, 0)), &scans, false);
+        assert_eq!(open_weekly_title(&view), "Open Weekly Report");
+        let making = view.clone().with_weekly_making(["2026-W50"]);
+        assert_eq!(making.title, "$204 · Report…");
+        assert_eq!(making.weekly_making.as_deref(), Some("2026-W50"));
+        assert_eq!(open_weekly_title(&making), "Making Weekly Report 2026-W50…");
+        // plain and redacted of one week are one week; two weeks are both named
+        let two = view.clone().with_weekly_making(["2026-W50", "2026-W49", "2026-W50"]);
+        assert_eq!(open_weekly_title(&two), "Making Weekly Reports 2026-W50, 2026-W49…");
+        assert_eq!(view.clone().with_weekly_making([]), view, "nothing being made changes nothing");
+        // after the expiring caches, and alone without a ledger
+        let warm = ResidentView::new(Some(&today(203.69, 0)), &scans, false).with_warm(&WarmMenu::default(), 2).with_weekly_making(["2026-W50"]);
+        assert_eq!(warm.title, "$204 ⏳2 · Report…");
+        assert_eq!(ResidentView::new(None, &scans, false).with_weekly_making(["2026-W50"]).title, "Report…");
     }
 
     #[test]

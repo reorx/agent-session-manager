@@ -125,6 +125,24 @@ fn no_scan_reads_a_read_only_index_and_changes_no_database() {
 }
 
 #[test]
+fn a_redacted_report_has_its_own_file_beside_the_plain_one() {
+    let sb = Sandbox::new();
+    let reports = sb.data().join("reports");
+    let printed = |args: &[&str]| {
+        let out = sb.asm(&sb.data(), args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        PathBuf::from(String::from_utf8_lossy(&out.stdout).lines().next().unwrap())
+    };
+    assert_eq!(printed(&["report", "--week", "2026-W49"]), reports.join("weekly-2026-W49.html"));
+    assert_eq!(printed(&["report", "--week", "2026-W49", "--no-scan", "--redact"]), reports.join("weekly-2026-W49-redacted.html"));
+    let plain = std::fs::read_to_string(reports.join("weekly-2026-W49.html")).unwrap();
+    assert!(plain.contains("alpha"), "the plain one is not replaced by the redacted one");
+    // --out is where it goes, redacted or not
+    let page = sb.tmp.path().join("share.html");
+    assert_eq!(printed(&["report", "--week", "2026-W49", "--no-scan", "--redact", "--out", page.to_str().unwrap()]), page);
+}
+
+#[test]
 fn a_week_that_has_not_started_exits_as_an_invalid_option() {
     let sb = Sandbox::new();
     for args in [["--week", "9999-W52"], ["--date", "9999-01-04"]] {

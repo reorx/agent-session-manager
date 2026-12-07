@@ -199,10 +199,10 @@ pub(crate) fn menu_item(
 }
 
 /// `menu_item` with a debug selector (the tests click it).
-fn selected_menu_item(selector: &'static str, name: SharedString, hint: SharedString, checked: bool, on_click: impl Fn(&mut App) + 'static) -> PopupMenuItem {
+fn selected_menu_item(selector: &'static str, name: SharedString, hint: SharedString, checked: bool, on_click: impl Fn(&mut Window, &mut App) + 'static) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| menu_row(name.clone(), hint.clone(), true, cx).debug_selector(move || selector.into()))
         .checked(checked)
-        .on_click(move |_, _, cx| on_click(cx))
+        .on_click(move |_, window, cx| on_click(window, cx))
 }
 
 fn model_menu_item(
@@ -1070,7 +1070,7 @@ impl AppRoot {
         let this = cx.entity().downgrade();
         let clock = self.weekly.clock;
         let redact = self.weekly.redact;
-        let making = self.weekly.pending > 0;
+        let making = !self.weekly.making.is_empty();
         tool_button("usage-weekly", false, cx)
             .tooltip(if making { "Making the report…" } else { "Make a weekly report and open it in the browser" })
             .dropdown_caret(true)
@@ -1083,13 +1083,13 @@ impl AppRoot {
                 for choice in crate::weekly::WeekChoice::ALL {
                     let (this, week) = (this.clone(), choice.iso_week(this_monday));
                     let hint: SharedString = week.clone().into();
-                    menu = menu.item(selected_menu_item(choice.selector(), choice.label().into(), hint, false, move |cx| {
-                        this.update(cx, |app, cx| app.weekly_report(Some(week.clone()), cx)).ok();
+                    menu = menu.item(selected_menu_item(choice.selector(), choice.label().into(), hint, false, move |window, cx| {
+                        this.update(cx, |app, cx| app.weekly_report(Some(week.clone()), window, cx)).ok();
                     }));
                 }
                 let toggle = this.clone();
                 menu.separator()
-                    .item(selected_menu_item(crate::weekly::REDACT_SELECTOR, "Redact Names".into(), "".into(), redact, move |cx| {
+                    .item(selected_menu_item(crate::weekly::REDACT_SELECTOR, "Redact Names".into(), "".into(), redact, move |_, cx| {
                         toggle.update(cx, |app, cx| app.toggle_weekly_redact(cx)).ok();
                     }))
                     .label("Project names and session titles replaced")

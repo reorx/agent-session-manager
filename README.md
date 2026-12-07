@@ -30,9 +30,9 @@ Closing the window keeps the app in the menu bar, where it watches the Claude Co
 A one-week recap across Claude Code, Codex and agy (cost, projects, models, standout sessions, cache health, working rhythm), made from local data into a single HTML file that opens in your browser without a network.
 
 - In the Usage view, **Weekly Report** makes this week so far, last week or the week before. **Redact Names** replaces project names and session titles for sharing.
-- The menu bar menu has **Open Weekly Report** (this week), which leaves the window where it is.
+- The menu bar menu has **Open Weekly Report** (this week), which leaves the window where it is. While a report is being made, the menu bar item reads `Report…`.
 - On Friday from 17:30, if there were any calls this week, a notification offers the week's report once. Turn it off with **Friday Weekly Report Reminder** in the menu bar menu.
-- Reports are saved as `reports/weekly-YYYY-Www.html` in the app's data directory. To hide amounts, use `asm report --hide-cost` (below).
+- Reports are saved as `reports/weekly-YYYY-Www.html` in the app's data directory, redacted ones as `weekly-YYYY-Www-redacted.html` beside them. To hide amounts, use `asm report --hide-cost` (below).
 
 ## `asm` CLI and agent skill
 
@@ -61,7 +61,7 @@ asm report --open                       # this week's report across all sources,
 asm report --week 2026-W49 --redact --hide-cost   # a past week, safe to share
 ```
 
-- `asm report` writes `reports/weekly-YYYY-Www.html` beside the index: usage, projects, models,
+- `asm report` writes `reports/weekly-YYYY-Www.html` (with `--redact`, `weekly-YYYY-Www-redacted.html`) beside the index: usage, projects, models,
   standout sessions, cache health and your working rhythm for one ISO week, in a single file that
   opens without a network. `--redact` replaces project names, session titles and IDs, `--hide-cost`
   removes every amount, `--json` prints the data instead.

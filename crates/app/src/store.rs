@@ -93,8 +93,9 @@ pub enum StoreEvent {
     /// A TXT export (`Store::export`) was written to `dest`: the lines of the transcript that
     /// could not be parsed and were left out, or what went wrong.
     Exported { dest: PathBuf, result: Result<usize, String> },
-    /// The weekly report of `week` (`Store::weekly_report`) was written, or what went wrong.
-    WeeklyReport { week: String, result: Result<WeeklyReportMade, String> },
+    /// The weekly report of `week` (`Store::weekly_report`), redacted or not as asked, was
+    /// written, or what went wrong.
+    WeeklyReport { week: String, redact: bool, result: Result<WeeklyReportMade, String> },
     FavoriteChanged { id: String, favorite: bool },
     /// The favorite package (`generation`) of a Codex thread or an agy conversation is the last
     /// copy of it: taking it out needs a confirmation (`StoreRequest::UnfavoriteConfirmed`).
@@ -475,8 +476,9 @@ fn export(session_id: &SessionId, src: ExportSource, dest: PathBuf, codex: &Code
 }
 
 /// The weekly report of `week`, as of `now_ms`, from the ledgers beside `index` and the index
-/// itself (both opened read-only by core), written to `reports/weekly-<week>.html` beside it.
-/// Amounts are always shown: hiding them is `asm report --hide-cost` only (decision 6).
+/// itself (both opened read-only by core), written beside it: `reports/weekly-<week>.html`, or
+/// `weekly-<week>-redacted.html` (core `write_weekly_report`). Amounts are always shown: hiding
+/// them is `asm report --hide-cost` only (decision 6).
 fn weekly_report(week: String, redact: bool, now_ms: i64, index: Option<&std::path::Path>) -> StoreEvent {
     let started = Instant::now();
     let made = (|| {
@@ -486,8 +488,14 @@ fn weekly_report(week: String, redact: bool, now_ms: i64, index: Option<&std::pa
         let path = report::write_weekly_report(index, &report, None, None)?;
         Ok::<_, anyhow::Error>(WeeklyReportMade { path, headline: report::headline(&report) })
     })();
-    println!("weekly report: {week} made in {}ms", started.elapsed().as_millis());
-    StoreEvent::WeeklyReport { week, result: made.map_err(|e| format!("{e:#}")) }
+    println!("{}", report_timing(&week, made.is_ok(), started.elapsed().as_millis()));
+    StoreEvent::WeeklyReport { week, redact, result: made.map_err(|e| format!("{e:#}")) }
+}
+
+/// The log line of how long a report took: `made` only once it is written (the app logs the
+/// failure itself, with its reason).
+fn report_timing(week: &str, written: bool, ms: u128) -> String {
+    if written { format!("weekly report: {week} made in {ms}ms") } else { format!("weekly report: {week} not made, {ms}ms") }
 }
 
 /// Thread body: every failure becomes a `Failed` event instead of taking the thread down.
@@ -1023,7 +1031,7 @@ mod tests {
         std::iter::from_fn(|| events.try_recv().ok())
             .map(|e| match e {
                 StoreEvent::Conversation { seq, .. } => format!("conv {seq}"),
-                StoreEvent::WeeklyReport { week, result } => format!("weekly {week} {}", result.map_or_else(|e| e, |_| "ok".into())),
+                StoreEvent::WeeklyReport { week, result, .. } => format!("weekly {week} {}", result.map_or_else(|e| e, |_| "ok".into())),
                 other => format!("{other:?}"),
             })
             .collect()
@@ -1072,9 +1080,9 @@ mod tests {
         drop(requests);
         serve_reads(queue, newest(0, 0), event_tx, roots(no_codex()), Some(&index));
         let events: Vec<StoreEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        let [StoreEvent::WeeklyReport { week, result: Ok(made) }, StoreEvent::WeeklyReport { result: Err(error), .. }] = &events[..] else { panic!("{events:?}") };
+        let [StoreEvent::WeeklyReport { week, redact: true, result: Ok(made) }, StoreEvent::WeeklyReport { redact: false, result: Err(error), .. }] = &events[..] else { panic!("{events:?}") };
         assert_eq!(week, "2026-W37");
-        assert_eq!(made.path, dir.path().join("reports/weekly-2026-W37.html"));
+        assert_eq!(made.path, dir.path().join("reports/weekly-2026-W37-redacted.html"), "the redacted one has its own name");
         let html = std::fs::read_to_string(&made.path).unwrap();
         assert!(html.contains(r#""redacted":true"#), "made redacted");
         assert!(made.headline.starts_with("2026-W37"), "{}", made.headline);
@@ -1090,6 +1098,14 @@ mod tests {
         drop(requests);
         serve_reads(queue, newest(0, 0), event_tx, roots(no_codex()), None);
         assert!(matches!(events.try_recv(), Ok(StoreEvent::WeeklyReport { result: Err(_), .. })));
+    }
+
+    /// A report that could not be written was not made: the log says how long it took to give up
+    /// (acceptance: `made in …ms` came before `failed: write …`).
+    #[test]
+    fn the_timing_line_says_made_only_for_a_written_report() {
+        assert_eq!(report_timing("2026-W49", true, 812), "weekly report: 2026-W49 made in 812ms");
+        assert_eq!(report_timing("2026-W49", false, 3193), "weekly report: 2026-W49 not made, 3193ms");
     }
 
     /// What the reader thread knows when the newest requests are `table` and `usage` (0: none).

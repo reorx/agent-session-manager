@@ -1403,7 +1403,7 @@ asm report [--week YYYY-Www | --date YYYY-MM-DD] [--json] [--out PATH] [--open]
 | `--week YYYY-Www` | ISO week | the week of the current usage day | The week to report, e.g. `2026-W49` |
 | `--date YYYY-MM-DD` | date | — | Report the ISO week that holds this calendar date. Excludes `--week` |
 | `--json` | — | off | Print the report's data as one JSON object instead of writing HTML; with `--out` write it to that file. Excludes `--open` and `--template` |
-| `--out PATH` | file | `reports/weekly-YYYY-Www.html` beside the index | Where to write the HTML (or JSON); parent directories are created, an existing file is replaced |
+| `--out PATH` | file | `reports/weekly-YYYY-Www.html` beside the index; `weekly-YYYY-Www-redacted.html` with `--redact` | Where to write the HTML (or JSON); parent directories are created, an existing file is replaced. A redacted report's default name keeps it from replacing the one with names; `--hide-cost` alone does not change the name |
 | `--open` | — | off | Open the written HTML in the default browser |
 | `--redact` | — | off | Replace project names with `Project A`, `Project B`, … in order of weekly cost, session titles with `会话 N` and session IDs with `session-N` (short IDs are empty), so no name, path, prompt text or session ID is in the output |
 | `--hide-cost` | — | off | Remove every dollar amount (JSON money fields are `null`); tokens, shares and the leverage stay |
