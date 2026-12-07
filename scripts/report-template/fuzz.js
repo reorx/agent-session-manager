@@ -299,6 +299,8 @@
       hide_cost: r.chance(0.3),
     };
     if (report.hide_cost) hideAmounts(report);
+    else priceGaps(report, r);
+    if (report.redacted) redactIds(report, { n: 0 });
     // an older or broken writer: drop some keys altogether
     if (r.chance(0.15))
       for (const key of ['overview', 'rhythm', 'sessions', 'persona', 'meta', 'providers', 'days'])
@@ -314,10 +316,51 @@
       return;
     }
     if (!value || typeof value !== 'object') return;
+    let amounts = false;
     for (const key of Object.keys(value)) {
-      if (AMOUNT_KEYS.test(key) && typeof value[key] === 'number') value[key] = null;
-      else hideAmounts(value[key]);
+      if (AMOUNT_KEYS.test(key) && typeof value[key] === 'number') {
+        value[key] = null;
+        amounts = true;
+      } else hideAmounts(value[key]);
     }
+    if (amounts) value.partial_amounts = [];
+  }
+  // without --hide-cost: amounts no call could price (`null`), amounts that leave calls out
+  // (`partial_amounts`), and the shares of unknown amounts (`null`)
+  const SHARE_KEYS = /^(cost_share|share|claude_share|codex_share|agy_share|uncached_share)$/;
+  function priceGaps(value, r) {
+    if (Array.isArray(value)) {
+      value.forEach((v) => priceGaps(v, r));
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    const partial = [];
+    let amounts = false;
+    for (const key of Object.keys(value)) {
+      if (AMOUNT_KEYS.test(key) && typeof value[key] === 'number') {
+        amounts = true;
+        if (r.chance(0.1)) value[key] = null;
+        else if (r.chance(0.2)) {
+          if (r.chance(0.2)) value[key] = 0;
+          partial.push(key);
+        }
+      } else if (SHARE_KEYS.test(key) && r.chance(0.1)) value[key] = null;
+      else priceGaps(value[key], r);
+    }
+    if (amounts) value.partial_amounts = partial;
+  }
+  // --redact: no short ids, ids that only tell sessions apart
+  function redactIds(value, counter) {
+    if (Array.isArray(value)) {
+      value.forEach((v) => redactIds(v, counter));
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    if ('short_id' in value) {
+      value.short_id = '';
+      value.id = 'session-' + ++counter.n;
+    }
+    for (const key of Object.keys(value)) redactIds(value[key], counter);
   }
 
   // the deepest element past the window's edge, outside the tables that scroll (below 720px)
@@ -368,6 +411,12 @@
       const dollars = all.match(/.{0,30}\$\d.{0,30}/);
       if (dollars) fail('hidden amounts show ' + JSON.stringify(dollars[0]));
     }
+    // a lower bound is marked, and the page says what the mark means
+    if (/(\$[\d,]+(\.\d\d)?|<\$0\.01|<\$1)\*/.test(all) && !all.includes('带 * 的金额'))
+      fail('a * without its footnote');
+    // page 8 always shows the week's total: unknown, it is a `—` the footnote explains
+    const overview = report.overview;
+    if (!report.hide_cost && overview && overview.total_cost === null && !all.includes('— 表示')) fail('an unknown total without its footnote');
     if (window.__pwned) fail('injected script ran');
     if (app.querySelector('img, script, iframe, object, embed')) fail('injected element');
     if (app.querySelectorAll('section').length !== 8) fail('pages: ' + app.querySelectorAll('section').length);

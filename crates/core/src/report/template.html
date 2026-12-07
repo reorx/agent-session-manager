@@ -29,6 +29,7 @@ body{margin:0;background:#fff}
 .note{font-size:12px;line-height:1.6;color:#5C5C61}
 .empty{padding:16px 0;font-size:14px;color:#5C5C61;border-bottom:1px solid #E3E3E6}
 .sw{display:inline-block;flex:none;width:10px;height:10px}
+.msw{display:none}
 @media (max-width:720px){
 .sec{padding:28px 20px 36px!important}.hd{padding:14px 20px!important;flex-direction:column;align-items:flex-start!important;gap:4px}
 .g12{display:block!important}.g12>*+*{margin-top:14px}.g{grid-template-columns:repeat(2,minmax(0,1fr))!important}.g1{grid-template-columns:1fr!important;row-gap:20px!important}.g>*,.g1>*{grid-column:auto!important;border-left:0!important}
@@ -36,7 +37,8 @@ body{margin:0;background:#fff}
 .tw{overflow-x:auto}.tw>*{min-width:720px}.pr{grid-template-columns:28px 1fr 92px!important}
 .lr{grid-template-columns:20px 1fr 80px!important}.lr>:nth-child(4){grid-column:2/-1;text-align:left!important}
 section[data-cur="0"]{display:none}.bar{display:flex}.ds{display:none!important}
-.dg{column-gap:6px!important}.dv{font-size:11px!important}.dl{font-size:11px!important}
+.hg{grid-template-columns:repeat(4,minmax(0,1fr))!important}
+.dh,.dc{display:none!important}.dr{grid-template-columns:repeat(3,minmax(0,1fr))!important;row-gap:4px!important}.dd{grid-column:1/3}.dp{order:2;display:flex;gap:4px;align-items:center;text-align:left!important}.msw{display:inline-block!important}.dg{column-gap:6px!important}.dv{font-size:11px!important}.dl{font-size:11px!important}
 .ms{padding:12px 20px!important}.ft{padding:16px 20px 28px!important}.hd>*{text-align:left!important}
 }
 </style>
@@ -104,6 +106,28 @@ const dur = (mins) => {
   return hh === 0 ? mm + 'm' : mm === 0 ? hh + 'h' : hh + 'h ' + pad2(mm) + 'm';
 };
 const lev = (v) => fixed(nz(v), 2) + '×';
+
+// Amounts by the data contract: `null` is hidden (--hide-cost) or unknown (no call it covers
+// could be priced: `—`); a field its object lists in `partial_amounts` leaves calls out, a lower
+// bound marked `*`. `marks` records which of the two the page showed, for the footnote.
+let hidden = false;
+const marks = { partial: false, unknown: false };
+const partialOf = (o, field) => !hidden && arr(obj(o).partial_amounts).includes(field);
+function amt(o, field, whole) {
+  const v = obj(o)[field];
+  if (!isNum(v)) {
+    if (!hidden) marks.unknown = true;
+    return '—';
+  }
+  const partial = partialOf(o, field);
+  if (!partial) return whole ? money0(v) : money(v);
+  marks.partial = true;
+  if (Math.round(Math.abs(v) * 100) === 0) return '<$0.01*';
+  if (whole && Math.abs(v) < 0.5) return '<$1*';
+  return (whole ? money0(v) : money(v)) + '*';
+}
+// a share of cost: `—` when the amount it is of is unknown
+const share = (v) => (isNum(v) ? pct(v) : (hidden || (marks.unknown = true), '—'));
 // `10:00` → `上午 10 点`
 const clockWords = (hourStr) => {
   const h = parseInt(str(hourStr), 10);
@@ -169,14 +193,17 @@ function render(input) {
   const R = obj(input);
   const meta = obj(R.meta), o = obj(R.overview), t = obj(R.time_and_leverage);
   const H = R.hide_cost === true;
+  hidden = H;
+  marks.partial = false;
+  marks.unknown = false;
   const active = nz(o.total_calls) > 0;
   const providers = arr(R.providers).map(obj);
   const used = providers.filter((p) => nz(p.calls) > 0);
   const ctx = { R, meta, o, t, H, active, providers, used, missing: arr(meta.missing).map(str) };
   // who did the work: `三个 Agent`, or the one provider's name
   ctx.who = used.length === 1 ? str(used[0].name) : used.length > 1 ? (COUNT_WORDS[used.length] || used.length) + '个 Agent' : 'Agent';
-  // with every amount unknown (no prices), cost rankings say nothing
-  ctx.priced = !H && nz(o.total_cost) > 0;
+  // the week's cost is known (none of its calls lacks a price entirely)
+  ctx.costKnown = !H && isNum(o.total_cost);
 
   const app = document.getElementById('app');
   document.title = 'Agent Weekly Report · ' + (str(meta.iso_week) || '—');
@@ -235,7 +262,7 @@ function notices(c) {
     const bits = [];
     if (unpriced > 0) bits.push(int(unpriced) + ' 次调用的模型没有公开单价，没有计入金额');
     if (partial > 0) bits.push(int(partial) + ' 次调用只计了能定价的部分');
-    lines.push(bits.join('；') + '。总花费和各项占比因此偏低。');
+    lines.push(bits.join('；') + '。' + (c.H ? '各项花费占比因此只按能估价的部分算。' : '少算了的金额带 *，是下限；完全估不了价的写 —。'));
   }
   if (!lines.length) return null;
   return h('div', { class: 'ms', style: 'padding:14px 72px;border-bottom:1px solid ' + RULE + ';border-left:6px solid ' + ORANGE + ';font-size:13px;line-height:1.6' },
@@ -244,7 +271,11 @@ function notices(c) {
 
 function footer(c) {
   const bits = ['生成于 ' + (str(c.meta.generated_at) || '—'), '金额按各平台公开 API 单价估算，不等于订阅账单'];
-  return h('div', { class: 'ft note', style: 'padding:20px 72px 32px;border-top:1px solid ' + RULE }, bits.join(' · '));
+  const legend = [];
+  if (marks.partial) legend.push('带 * 的金额漏掉了没有公开单价或只能部分估价的调用，是下限（<$0.01* 指不到一分钱）。');
+  if (marks.unknown) legend.push('— 表示这部分调用都没有公开单价，估不了价；它的占比也写 —。');
+  return h('div', { class: 'ft note', style: 'padding:20px 72px 32px;border-top:1px solid ' + RULE },
+    legend.map((l) => h('div', { style: 'color:' + INK }, l)), h('div', null, bits.join(' · ')));
 }
 
 // ---------- 01 算力总览 ----------
@@ -254,18 +285,20 @@ function page1(c, i) {
   let title, big, unit = null;
   if (!active) {
     title = headline('h1', when + '，没有任何 Agent 调用记录。');
-    big = H ? '0' : money(o.total_cost);
+    big = H ? '0' : amt(o, 'total_cost');
     unit = H ? 'Tokens' : null;
-  } else if (H) {
+  } else if (H || !c.costKnown) {
+    // amounts hidden, or not one call could be priced: the tokens instead
     title = headline('h1', when + '，' + c.who + ' 一共吞吐了');
     big = tok(o.total_tokens);
     unit = 'Tokens';
   } else {
     title = headline('h1', when + '，' + c.who + ' 吞吐了 ' + tok(o.total_tokens) + ' Tokens，', br(), '折合 API 价格');
-    big = money(o.total_cost);
+    big = amt(o, 'total_cost');
   }
   // against the previous week: same elapsed time while in progress, the whole week once over
-  const wow = H ? o.wow_tokens_pct : o.wow_cost_pct;
+  const byTokens = H || (active && !c.costKnown);
+  const wow = byTokens ? o.wow_tokens_pct : o.wow_cost_pct;
   const since = c.meta.week_complete === false ? '上周同一时段' : '上周';
   let delta;
   if (isNum(wow)) {
@@ -273,9 +306,12 @@ function page1(c, i) {
     delta = h('div', { style: 'padding-bottom:18px' },
       h('div', { class: 'm n', style: 'font-size:20px;font-weight:700;color:' + BLUE }, more ? (wow > 0 ? '▲ ' : '▼ ') + fixed(Math.abs(wow), 1) + '%' : '持平'),
       h('div', { style: 'font-size:14px;color:' + GREY + ';margin-top:4px' },
-        (more ? '比' + since + more : '与' + since + '持平') + (H ? '（按 Token）' : '（' + money(o.prev_same_cost) + '）')));
+        (more ? '比' + since + more : '与' + since + '持平') + (byTokens ? '（按 Token）' : '（' + amt(o, 'prev_same_cost') + '）')));
   } else {
-    delta = h('div', { style: 'padding-bottom:18px;font-size:14px;color:' + GREY }, since + '没有' + (H ? '调用' : '花费') + '，不做比较');
+    // no change to show: nothing the week before, or a side the prices do not fully cover
+    const nothingBefore = byTokens || (o.prev_same_cost === 0 && !partialOf(o, 'prev_same_cost'));
+    delta = h('div', { style: 'padding-bottom:18px;font-size:14px;color:' + GREY },
+      nothingBefore ? since + '没有' + (byTokens ? '调用' : '花费') + '，不做比较' : '有调用只能部分估价或估不了价，花费不与' + since + '比较');
   }
 
   const parts = [['缓存读取', o.cache_read_tokens, BLUE], ['总输出', o.output_tokens, INK], ['缓存写入', o.cache_write_tokens, ORANGE], ['未命中输入', o.input_tokens, '#C7CFF5']];
@@ -295,7 +331,7 @@ function page1(c, i) {
   const big4 = { pad: 20, px: 40, size: 'md', top: 44 };
   const cacheCell = H
     ? ['缓存命中率', pct(hit), { sub: isNum(hit) ? '金额已隐藏' : '没有可拆分的输入', cellStyle: 'background:' + INK + ';color:#fff', labelStyle: 'color:#B4B4BB', subColor: '#C4C4C8' }]
-    : ['缓存红利', money(o.total_saved), { sub: isNum(hit) ? '命中率 ' + pct(hit) + '，靠缓存省下' : '没有缓存读取', cellStyle: 'background:' + INK + ';color:#fff', labelStyle: 'color:#B4B4BB', subColor: '#C4C4C8' }];
+    : ['缓存红利', amt(o, 'total_saved'), { sub: !isNum(hit) ? '没有缓存读取' : isNum(o.total_saved) ? '命中率 ' + pct(hit) + '，靠缓存省下' : '命中率 ' + pct(hit) + '，估不了价', cellStyle: 'background:' + INK + ';color:#fff', labelStyle: 'color:#B4B4BB', subColor: '#C4C4C8' }];
   const summary = strip([
     ['API 调用', int(nz(o.total_calls)), { sub: nProv > 0 ? nProv + ' 个平台在用' : '没有平台在用' }],
     ['并行杠杆', lev(t.leverage), { sub: '在场 ' + hrs(nz(t.human_wall_hours)) + ' → 工时 ' + hrs(nz(t.total_agent_hours)) }],
@@ -313,30 +349,61 @@ function page1(c, i) {
 function dailyChart(c) {
   const { H } = c;
   const days = arr(c.R.days).map(obj);
-  // amounts when shown, else the shares of the week's cost (the same proportions)
+  // amounts when shown, else the shares of the week's cost (the same proportions); the calls
+  // when no amount is known at all
   const seg = (d, key) => nz(H ? d[key + '_share'] : d[key]);
   const total = (d) => seg(d, 'claude') + seg(d, 'codex') + seg(d, 'agy');
-  const max = Math.max(0, ...days.map(total));
+  const byCalls = Math.max(0, ...days.map(total)) <= 0;
+  const max = Math.max(0, ...days.map((d) => (byCalls ? nz(d.calls) : total(d))));
   const n = Math.max(1, days.length);
   const px = (v) => (max > 0 ? Math.round((v / max) * 210) : 0) + 'px';
   const cols = 'display:grid;grid-template-columns:repeat(' + n + ',minmax(0,1fr));gap:20px';
   const legend = c.providers.map((p) => h('span', { style: 'display:flex;gap:6px;align-items:center' }, swatch(PROVIDER_COLOR[p.key] || GREY), str(p.name)));
+  // whole dollars, or cents in a week where every day is small
+  const whole = Math.max(0, ...days.map((d) => nz(d.cost))) >= 100;
+  const top = (d) => (byCalls ? int(nz(d.calls)) + ' 次' : H ? share(d.cost_share) : amt(d, 'cost', whole));
+  const bars = (d) => byCalls
+    ? [h('div', { style: 'height:' + px(nz(d.calls)) + ';background:#B4B4BB' })]
+    : [h('div', { style: 'height:' + px(seg(d, 'agy')) + ';background:' + ORANGE }),
+       h('div', { style: 'height:' + px(seg(d, 'codex')) + ';background:' + INK }),
+       h('div', { style: 'height:' + px(seg(d, 'claude')) + ';background:' + BLUE })];
+
+  // each day's amount by source, in words: the bars alone do not say it
+  const shown = days.filter((d) => !d.future);
+  const tcols = 'display:grid;grid-template-columns:1.2fr repeat(5,minmax(0,1fr));gap:12px';
+  const value = (d, key) => (H ? share(d[key + '_share']) : amt(d, key));
+  const right = (text, style) => h('div', { class: 'n', style: 'text-align:right;font-size:14px' + (style || '') }, text);
+  // on a phone each day takes two lines: date and total, then the three sources (class names
+  // in the stylesheet), so nothing has to scroll sideways
+  const source = (d, key, n) => h('div', { class: 'n dp', style: 'text-align:right;font-size:14px' },
+    h('span', { class: 'sw msw', style: 'background:' + [BLUE, INK, ORANGE][n] }), value(d, key));
+  const table = shown.length
+    ? h('div', { style: 'margin-top:28px;border-top:1px solid ' + INK },
+        h('div', { class: 'dh', style: tcols + ';padding:10px 0;border-bottom:1px solid ' + RULE },
+          k('日期'),
+          ['Claude Code', 'Codex', 'Antigravity'].map((name, n) => h('div', { class: 'k', style: 'display:flex;gap:6px;align-items:center;justify-content:flex-end' }, swatch([BLUE, INK, ORANGE][n]), name)),
+          h('div', { class: 'k', style: 'text-align:right' }, H ? '合计占比' : '合计'), h('div', { class: 'k', style: 'text-align:right' }, '调用')),
+        shown.map((d) => h('div', { class: 'dr', style: tcols + ';padding:10px 0;border-bottom:1px solid ' + RULE + ';align-items:baseline' },
+          h('div', { class: 'dd', style: 'font-size:14px' }, h('b', null, str(d.weekday)), ' ', h('span', { class: 'm', style: 'color:' + GREY }, str(d.label))),
+          source(d, 'claude', 0), source(d, 'codex', 1), source(d, 'agy', 2),
+          h('div', { class: 'n dt', style: 'text-align:right;font-size:14px;font-weight:700' }, H ? share(d.cost_share) : amt(d, 'cost')),
+          h('div', { class: 'n dc', style: 'text-align:right;font-size:14px;color:' + GREY }, int(nz(d.calls))))))
+    : null;
+
   return h('div', { style: 'margin-top:44px' },
     h('div', { class: 'wr', style: 'display:flex;justify-content:space-between;align-items:baseline;gap:8px' },
-      k((H ? '每日花费占比' : '每日花费') + ' · 按 ' + pad2(nz(c.meta.day_start_hour)) + ':00 分日'),
-      h('div', { class: 'wr', style: 'display:flex;gap:6px 18px;font-size:13px' }, legend)),
+      k((byCalls ? '每日调用' : H ? '每日花费占比' : '每日花费') + ' · 按 ' + pad2(nz(c.meta.day_start_hour)) + ':00 分日'),
+      byCalls ? null : h('div', { class: 'wr', style: 'display:flex;gap:6px 18px;font-size:13px' }, legend)),
     h('div', { class: 'dg', style: cols + ';margin-top:16px;border-bottom:1px solid ' + INK + ';height:250px;align-items:end' },
       days.map((d) => d.future
         ? h('div', { style: 'display:flex;flex-direction:column;align-items:stretch' },
             h('div', { class: 'dv', style: 'font-size:13px;color:#B4B4BB;margin-bottom:6px' }, '未到'))
         : h('div', { style: 'display:flex;flex-direction:column;align-items:stretch;min-width:0' },
-            h('div', { class: 'n dv', style: 'font-size:15px;font-weight:700;margin-bottom:6px' }, H ? pct(d.cost_share) : money0(d.cost)),
-            h('div', { style: 'height:' + px(seg(d, 'agy')) + ';background:' + ORANGE }),
-            h('div', { style: 'height:' + px(seg(d, 'codex')) + ';background:' + INK }),
-            h('div', { style: 'height:' + px(seg(d, 'claude')) + ';background:' + BLUE })))),
+            h('div', { class: 'n dv', style: 'font-size:15px;font-weight:700;margin-bottom:6px' }, top(d)), bars(d)))),
     h('div', { class: 'dg', style: cols + ';margin-top:8px' },
       days.map((d) => h('div', { class: 'dl', style: 'font-size:13px' + (d.future ? ';color:#B4B4BB' : '') },
-        h('b', null, str(d.weekday)), ' ', h('span', { class: 'm', style: 'color:' + (d.future ? '#B4B4BB' : GREY) }, str(d.label))))));
+        h('b', null, str(d.weekday)), ' ', h('span', { class: 'm', style: 'color:' + (d.future ? '#B4B4BB' : GREY) }, str(d.label))))),
+    table);
 }
 
 // ---------- 02 Agent 全景 ----------
@@ -376,7 +443,7 @@ function page2(c, i) {
       h('div', { class: 'k' }, '平台'), right(H ? '花费占比' : '花费'), right('调用'), right('会话'), right('陪伴时长'), right('干活时长'), right('命中率'), right('Token')),
     providers.map((p) => h('div', { style: cols + ';padding:16px 0;border-bottom:1px solid ' + RULE + ';align-items:baseline' },
       h('div', { style: 'display:flex;gap:10px;align-items:center;font-size:17px;font-weight:700' }, swatch(PROVIDER_COLOR[p.key] || GREY, 'width:12px;height:12px'), str(p.name)),
-      h('div', { class: 'n', style: 'text-align:right;font-size:17px;font-weight:700' }, H ? pct(nz(p.cost_share)) : money(p.cost)),
+      h('div', { class: 'n', style: 'text-align:right;font-size:17px;font-weight:700' }, H ? share(p.cost_share) : amt(p, 'cost')),
       h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, int(nz(p.calls)), sub(pct(nz(p.calls_share)))),
       h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, int(nz(p.sessions)), sub(pct(nz(p.sessions_share)))),
       h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, hrs(nz(p.wall_hours)), active && p.name === t.wall_longest_provider ? sub('陪伴最久', true) : null),
@@ -395,9 +462,9 @@ function page3(c, i) {
   const top = shown[0];
   let title;
   if (!top) title = headline('h2', '这一周，没有项目记录。');
-  else if (!(nz(o.total_cost) > 0) && !H) title = headline('h2', '这一周的调用都没有公开单价，', br(), '排不出项目花费。');
+  else if (!isNum(top.share) || (!H && !c.costKnown)) title = headline('h2', !H && !c.costKnown ? '这一周的调用都没有公开单价，' : '有调用没有公开单价，', br(), '排不出项目花费。');
   else {
-    const s = nz(top.share), name = hl(str(top.name));
+    const s = top.share, name = hl(str(top.name));
     if (s >= 99.95) title = headline('h2', '所有的钱，都花在了 ', name, '。');
     else if (s >= 90) title = headline('h2', '几乎所有的钱，都花在了 ', name, '。');
     else if (s >= 75) title = headline('h2', '四分之三以上的钱，花在了 ', name, '。');
@@ -408,8 +475,8 @@ function page3(c, i) {
   const body = [];
   if (top) {
     const cells = [];
-    if (!H) cells.push(['花费', money(top.cost)]);
-    cells.push(['占全周', pct(top.share)], ['会话 · 调用', int(nz(top.sessions)) + ' · ' + int(nz(top.calls))], ['Token', tok(nz(top.tokens))]);
+    if (!H) cells.push(['花费', amt(top, 'cost')]);
+    cells.push(['占全周', share(top.share)], ['会话 · 调用', int(nz(top.sessions)) + ' · ' + int(nz(top.calls))], ['Token', tok(nz(top.tokens))]);
     if (isNum(o.top3_projects_share)) cells.push(['前 3 名合计', pct(o.top3_projects_share)]);
     body.push(strip(cells));
   }
@@ -422,7 +489,8 @@ function page3(c, i) {
   body.push(h('div', { style: 'margin-top:16px;border-top:1px solid ' + INK },
     shown.length ? shown.map((p, n) => {
       const segs = arr(p.model_segments).map(obj);
-      const split = segs.filter((s) => nz(s.pct) >= 5).map((s) => str(s.label) + ' ' + (H ? pct(s.pct) : money(s.cost) + '（' + pct(s.pct) + '）')).join(' · ');
+      // every model's part in words: the narrow segments are hard to see, and touch has no hover
+      const split = segs.map((s) => str(s.label) + ' ' + (H ? pct(s.pct) : amt(s, 'cost') + '（' + pct(s.pct) + '）')).join(' · ');
       return h('div', { class: 'pr', style: 'display:grid;grid-template-columns:48px 1fr 160px;gap:16px;padding:16px 0;border-bottom:1px solid ' + RULE + ';align-items:center' },
         h('div', { class: 'm n', style: 'font-size:28px;font-weight:700;color:#C4C4C8' }, pad2(n + 1)),
         h('div', { style: 'min-width:0' },
@@ -430,11 +498,11 @@ function page3(c, i) {
             h('span', { class: 't', style: 'font-size:19px;font-weight:700' }, str(p.name)),
             h('span', { style: 'font-size:13px;color:' + GREY }, int(nz(p.sessions)) + ' 会话 · ' + int(nz(p.calls)) + ' 调用 · ' + tok(nz(p.tokens)))),
           h('div', { style: 'display:flex;height:12px;margin-top:8px;width:' + (topShare > 0 ? width(nz(p.share), topShare) : '100%') + (segs.length ? '' : ';background:#F3F3F5') },
-            segs.map((s) => h('div', { title: str(s.label) + ' ' + (H ? pct(s.pct) : money(s.cost)), style: 'width:' + width(nz(s.pct), 100) + ';background:' + color(s.color, RULE) }))),
+            segs.map((s) => h('div', { title: str(s.label) + ' ' + (H ? pct(s.pct) : amt(s, 'cost')), style: 'width:' + width(nz(s.pct), 100) + ';background:' + color(s.color, RULE) }))),
           split ? h('div', { style: 'font-size:12px;color:' + GREY + ';margin-top:6px' }, split) : null),
         h('div', { style: 'text-align:right' },
-          h('div', { class: 'n', style: 'font-size:19px;font-weight:700' }, H ? pct(p.share) : money(p.cost)),
-          h('div', { class: 'm', style: 'font-size:12px;color:' + GREY }, H ? '占全周' : pct(p.share))));
+          h('div', { class: 'n', style: 'font-size:19px;font-weight:700' }, H ? share(p.share) : amt(p, 'cost')),
+          h('div', { class: 'm', style: 'font-size:12px;color:' + GREY }, H ? '占全周' : share(p.share))));
     }) : emptyRow('本周没有项目。')));
   const others = arr(c.R.other_models).map(str);
   const notes = [];
@@ -452,9 +520,9 @@ function page4(c, i) {
   const top = models[0];
   let title;
   if (!top) title = headline('h2', '这一周，没有模型调用。');
-  else if (!(nz(o.total_cost) > 0) && !H) title = headline('h2', '这一周的调用都没有公开单价，', br(), '排不出模型花费。');
+  else if (!isNum(top.cost_share) || (!H && !c.costKnown)) title = headline('h2', !H && !c.costKnown ? '这一周的调用都没有公开单价，' : '有调用没有公开单价，', br(), '排不出模型花费。');
   else {
-    const s = nz(top.cost_share), name = str(top.label);
+    const s = top.cost_share, name = str(top.label);
     if (models.length === 1) title = headline('h2', '全周只用了 ', hl(name), br(), '这一个模型。');
     else if (s >= 40) title = headline('h2', name + ' 一个模型，', br(), '花掉了全周的 ' + pct(s) + '。');
     else title = headline('h2', name + ' 花得最多，', br(), '也只占全周的 ' + pct(s) + '。');
@@ -462,9 +530,9 @@ function page4(c, i) {
   const body = [];
   if (top) {
     const cells = [];
-    if (!H) cells.push(['花费 · ' + str(top.provider_name), money(top.cost)]);
+    if (!H) cells.push(['花费 · ' + str(top.provider_name), amt(top, 'cost')]);
     else cells.push(['平台', str(top.provider_name)]);
-    cells.push(['占全周', pct(top.cost_share)], ['调用', int(nz(top.calls))], ['输出 Token', tok(nz(top.output_tokens))]);
+    cells.push(['占全周', share(top.cost_share)], ['调用', int(nz(top.calls))], ['输出 Token', tok(nz(top.output_tokens))]);
     body.push(strip(cells));
     const topShare = nz(top.cost_share);
     const shade = (m) => { const l = legend.find((e) => e.label === m.label); return l ? color(l.color, GREY) : PROVIDER_TINT[m.provider] || '#B4B4BB'; };
@@ -473,7 +541,7 @@ function page4(c, i) {
         h('div', { class: 'm', style: 'font-size:14px;color:' + GREY }, pad2(n + 1)),
         h('div', { style: 'min-width:0' }, h('div', { class: 't', style: 'font-size:16px;font-weight:700' }, str(m.label)), h('div', { class: 'k', style: 'font-size:10px' }, str(m.provider_name))),
         h('div', { style: 'height:10px;background:#F3F3F5' }, h('div', { style: 'height:10px;width:' + width(nz(m.cost_share), topShare) + ';background:' + shade(m) })),
-        h('div', { class: 'n', style: 'text-align:right;font-size:16px;font-weight:700' }, H ? pct(m.cost_share) : money(m.cost)),
+        h('div', { class: 'n', style: 'text-align:right;font-size:16px;font-weight:700' }, H ? share(m.cost_share) : amt(m, 'cost')),
         h('div', { class: 'n', style: 'text-align:right;font-size:14px;color:' + GREY }, int(nz(m.calls)) + ' 次'),
         h('div', { class: 'n', style: 'text-align:right;font-size:14px;color:' + GREY }, tok(nz(m.output_tokens)) + ' 出')))));
   } else {
@@ -497,17 +565,17 @@ function page5(c, i) {
   let title;
   if (!a && !b) title = headline('h2', '这一周，没有会话记录。');
   else {
-    const first = a ? (H || !isNum(a.cost) ? '最贵的一条调用了 ' + int(nz(a.calls)) + ' 次，' : '最贵的一条 ' + money(a.cost) + '，') : '';
+    const first = a ? (H || !isNum(a.cost) ? '最贵的一条调用了 ' + int(nz(a.calls)) + ' 次，' : '最贵的一条 ' + amt(a, 'cost') + '，') : '';
     let second;
     if (!b) second = '';
+    else if (nz(b.span_hours) < 0.1) second = '每条会话都在几分钟内结束。';
     else if (a && a.id === b.id && a.provider === b.provider) second = '它也是跨度最长的一条（' + fixed(nz(b.span_hours), 1) + ' 小时）。';
-    else if (nz(b.span_hours) >= 0.1) second = '最长的一条跨了 ' + fixed(nz(b.span_hours), 1) + ' 小时。';
-    else second = '每条会话都在几分钟内结束。';
+    else second = '最长的一条跨了 ' + fixed(nz(b.span_hours), 1) + ' 小时。';
     title = headline('h2', first, first && second ? br() : null, second);
   }
   const fact = (label, value, span) => h('div', { style: span ? 'grid-column:span ' + span : null }, k(label), h('div', { class: 'n', style: 'font-size:18px;font-weight:700' }, value));
   const facts = (items) => h('div', { style: 'display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 12px;margin-top:18px;padding:16px 0;border-top:1px solid ' + INK + ';border-bottom:1px solid ' + INK }, items);
-  const who = (s) => h('div', { class: 'm t', style: 'font-size:12px;color:' + GREY + ';margin-top:4px' }, str(s.project) + ' · ' + str(s.short_id));
+  const who = (s) => h('div', { class: 'm t', style: 'font-size:12px;color:' + GREY + ';margin-top:4px' }, [str(s.project), str(s.short_id)].filter(Boolean).join(' · '));
   const heading = (s, label, accent, big, unit) => h('div', { style: 'border-top:4px solid ' + accent + ';padding-top:14px' },
     k(label + ' · No.1 · ' + str(s.provider_name), 'color:' + accent),
     h('div', { class: 'n lg fit', style: 'font-size:72px;font-weight:800;letter-spacing:-.04em;line-height:1.05;margin-top:8px' }, big,
@@ -521,19 +589,21 @@ function page5(c, i) {
 
   let left, right;
   if (a) {
+    // the amount, or the calls when it is hidden or unknown
+    const byCalls = H || !isNum(a.cost);
     const items = [];
-    if (!H) items.push(fact('调用', int(nz(a.calls))));
+    if (!byCalls) items.push(fact('调用', int(nz(a.calls))));
     items.push(fact('活跃', dur(a.active_mins)), fact('跨度', hrs(nz(a.span_hours))), fact('命中率', pct(a.hit_rate)));
     if (isNum(a.tools)) items.push(fact('工具调用', int(a.tools)));
     if (isNum(a.lines_added) || isNum(a.lines_removed)) items.push(fact('代码行', '+' + int(nz(a.lines_added)) + ' −' + int(nz(a.lines_removed))));
     left = h('div', { style: 'min-width:0' },
-      heading(a, '最烧钱', BLUE, H ? int(nz(a.calls)) : money(a.cost), H ? '次调用' : null),
+      heading(a, '最烧钱', BLUE, byCalls ? int(nz(a.calls)) : amt(a, 'cost'), byCalls ? '次调用' : null),
       facts(items),
-      costly.slice(1, 4).map((s, n) => runner(s, n, H ? int(nz(s.calls)) + ' 次' : money(s.cost))));
-  } else left = h('div', null, emptyRow('本周没有会话。'));
+      costly.slice(1, 4).map((s, n) => runner(s, n, H ? int(nz(s.calls)) + ' 次' : amt(s, 'cost'))));
+  } else left = h('div', null, emptyRow(b ? '本周没有可计价的会话。' : '本周没有会话。'));
   if (b) {
     const items = [fact('本周起止', str(b.start_str) + ' → ' + str(b.end_str), 2), fact('活跃', dur(b.active_mins)), fact('调用', int(nz(b.calls)))];
-    if (!H) items.push(fact('花费', money(b.cost)));
+    if (!H) items.push(fact('花费', amt(b, 'cost')));
     items.push(fact('命中率', pct(b.hit_rate)));
     right = h('div', { style: 'min-width:0' },
       heading(b, '最持久', INK, hrs(nz(b.span_hours))),
@@ -555,7 +625,7 @@ function page6(c, i) {
   if (!active) title = headline('h2', '这一周，没有缓存记录。');
   else if (!(nz(claude.calls) > 0)) title = headline('h2', '这一周没有 Claude Code 调用，', br(), '没有缓存重建可看。');
   else if (count === 0) title = headline('h2', '这一周，Claude Code 的缓存', br(), '一次也没有重建。');
-  else if (pricedRebuilds) title = headline('h2', '缓存重建了 ' + int(count) + ' 次，', br(), '多花了 ' + money(anatomy.rebuild_cost) + '。');
+  else if (pricedRebuilds) title = headline('h2', '缓存重建了 ' + int(count) + ' 次，', br(), '多花了 ' + amt(anatomy, 'rebuild_cost') + '。');
   else title = headline('h2', '缓存重建了 ' + int(count) + ' 次，', br(), '丢掉了 ' + tok(nz(anatomy.rebuild_dropped)) + ' 缓存 Token。');
 
   // the three lists behind tabs
@@ -563,13 +633,13 @@ function page6(c, i) {
   const tabs = [
     { name: '命中率最低',
       note: H ? '只看本周调用 ≥ 15 次、花费达到门槛的会话，命中率从低到高；右列为非缓存花费占比' : '只看本周调用 ≥ 15 次且花费 ≥ $2.00 的会话，命中率从低到高；右列为非缓存花费 / 总花费',
-      rows: arr(lists.lowest_hit_rate).map(obj).map((s) => [s.title, meta3(s, int(nz(s.calls)) + ' 次'), pct(s.hit_rate), H ? '非缓存 ' + pct(s.uncached_share) : money(s.uncached_cost) + ' / ' + money(s.cost)]) },
+      rows: arr(lists.lowest_hit_rate).map(obj).map((s) => [s.title, meta3(s, int(nz(s.calls)) + ' 次'), pct(s.hit_rate), H ? '非缓存 ' + share(s.uncached_share) : amt(s, 'uncached_cost') + ' / ' + amt(s, 'cost')]) },
     { name: '非缓存花费最高',
       note: H ? '按未命中输入 + 缓存写入的花费从高到低；蓝字为它占该会话花费的比例，右列为命中率' : '未命中输入 + 缓存写入的花费，从高到低；右列为占该会话花费比例与命中率',
-      rows: arr(lists.highest_non_cache).map(obj).map((s) => [s.title, meta3(s, H ? int(nz(s.calls)) + ' 次' : '总 ' + money(s.cost)), H ? pct(s.uncached_share) : money(s.uncached_cost), H ? '命中 ' + pct(s.hit_rate) : pct(s.uncached_share) + ' · ' + pct(s.hit_rate)]) },
+      rows: arr(lists.highest_non_cache).map(obj).map((s) => [s.title, meta3(s, H ? int(nz(s.calls)) + ' 次' : '总 ' + amt(s, 'cost')), H ? share(s.uncached_share) : amt(s, 'uncached_cost'), H ? '命中 ' + pct(s.hit_rate) : share(s.uncached_share) + ' · ' + pct(s.hit_rate)]) },
     { name: '重建失血榜',
       note: H ? '按缓存重建多花的钱从高到低（仅 Claude Code）；蓝字为重建次数，右列为丢弃的缓存 Token' : '缓存重建多花的钱，从高到低（仅 Claude Code）；右列为次数与丢弃 Token',
-      rows: arr(lists.top_rebuild_bleeders).map(obj).map((s) => [s.title, [str(s.project), arr(s.causes).map(str).join(', ')].filter(Boolean).join(' · '), H ? int(nz(s.rebuilds)) + ' 次' : money(s.rebuild_cost), H ? tok(nz(s.dropped)) : int(nz(s.rebuilds)) + ' 次 · ' + tok(nz(s.dropped))]) }];
+      rows: arr(lists.top_rebuild_bleeders).map(obj).map((s) => [s.title, [str(s.project), arr(s.causes).map(str).join(', ')].filter(Boolean).join(' · '), H ? int(nz(s.rebuilds)) + ' 次' : amt(s, 'rebuild_cost'), H ? tok(nz(s.dropped)) : int(nz(s.rebuilds)) + ' 次 · ' + tok(nz(s.dropped))]) }];
   const tabButtons = tabs.map((tab, n) => h('button', { class: 'tb', 'data-on': '0', onclick: () => pick(n) }, tab.name));
   const note = h('div', { class: 'note', style: 'margin:10px 0 4px' });
   const rows = h('div');
@@ -587,9 +657,10 @@ function page6(c, i) {
 
   // the rebuild causes
   const causes = arr(anatomy.causes).map(obj);
-  const byCost = causes.reduce((s, x) => s + nz(x.cost_share), 0) > 0 && !H;
+  // bar widths by the share of cost, as the column beside them says; by count when that is unknown
+  const byCost = causes.length > 0 && causes.every((x) => isNum(x.cost_share)) && causes.reduce((s, x) => s + x.cost_share, 0) > 0;
   const shareOf = (x) => (byCost ? nz(x.cost_share) : count > 0 ? (nz(x.count) / count) * 100 : 0);
-  const causeBlock = [k('重建原因 · 仅 Claude Code')];
+  const causeBlock = [k('重建原因 · 仅 Claude Code' + (causes.length && !byCost ? ' · 条宽按次数' : ''))];
   if (causes.length) {
     causeBlock.push(
       h('div', { style: 'display:flex;height:14px;margin-top:10px' }, causes.map((x, n) => h('div', { style: 'width:' + width(shareOf(x), 100) + ';background:' + CAUSE_COLORS[n % CAUSE_COLORS.length] }))),
@@ -597,7 +668,7 @@ function page6(c, i) {
         causes.map((x, n) => h('div', { style: 'display:grid;grid-template-columns:1fr 60px 80px;gap:8px;padding:10px 0;border-bottom:1px solid ' + (n === causes.length - 1 ? INK : RULE) + ';font-size:14px' },
           h('span', { style: 'display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;min-width:0' }, swatch(CAUSE_COLORS[n % CAUSE_COLORS.length], 'align-self:center'), h('b', null, str(x.label)), str(x.cause)),
           h('span', { class: 'n', style: 'text-align:right' }, int(nz(x.count)) + ' 次'),
-          h('span', { class: 'n', style: 'text-align:right;font-weight:700' }, H ? pct(x.cost_share) : money(x.cost))))));
+          h('span', { class: 'n', style: 'text-align:right;font-weight:700' }, H ? share(x.cost_share) : amt(x, 'cost'))))));
   } else {
     causeBlock.push(h('div', { style: 'margin-top:12px;border-top:1px solid ' + INK }, emptyRow('本周没有缓存重建。')));
   }
@@ -607,7 +678,9 @@ function page6(c, i) {
   // keep-warm
   const warm = obj(anatomy.keep_warm);
   const warmCalls = nz(warm.calls), idleCount = nz(warm.idle_bleed_count);
-  const idleText = int(idleCount) + ' 次' + (H ? '' : '、' + money(warm.idle_bleed_cost));
+  // the net saving's size (its sign is said in words), marked as the net is
+  const savedText = (v) => amt({ v: Math.abs(v), partial_amounts: partialOf(warm, 'saved_usd') ? ['v'] : [] }, 'v');
+  const idleText = int(idleCount) + ' 次' + (H ? '' : '、' + amt(warm, 'idle_bleed_cost'));
   let warmText;
   if (warmCalls === 0) {
     warmText = idleCount > 0
@@ -615,14 +688,14 @@ function page6(c, i) {
       : ['本周没有保温记录，也没有因超时失温的重建。'];
   } else {
     const saved = warm.saved_usd;
-    const net = !isNum(saved) ? '' : saved < 0 ? '扣掉这笔开销后反而多花 ' + money(-saved) + '。' : '扣掉这笔开销后净省 ' + money(saved) + '。';
-    warmText = [H ? '保温 ' + int(warmCalls) + ' 次，避免了 1 小时缓存的重新写入。' : '保温 ' + int(warmCalls) + ' 次共花 ' + money(warm.cost_usd) + '，避免了 1 小时缓存的重新写入，' + net,
+    const net = !isNum(saved) ? '' : saved < 0 ? '扣掉这笔开销后反而多花 ' + savedText(saved) + '。' : '扣掉这笔开销后净省 ' + savedText(saved) + '。';
+    warmText = [H ? '保温 ' + int(warmCalls) + ' 次，避免了 1 小时缓存的重新写入。' : '保温 ' + int(warmCalls) + ' 次共花 ' + amt(warm, 'cost_usd') + '，避免了 1 小时缓存的重新写入，' + net,
       idleCount > 0 ? ['仍有 ', h('b', null, idleText), ' 超时失温重建。'] : '没有因超时失温的重建。'];
   }
   const warmNums = [h('div', null, h('div', { class: 'n md', style: 'font-size:40px;font-weight:800' }, int(warmCalls) + ' 次'), h('div', { style: 'font-size:12px;color:' + GREY }, '保温调用'))];
   if (!H) {
     const saved = warm.saved_usd;
-    warmNums.push(h('div', { style: 'min-width:0' }, h('div', { class: 'n md fit', style: 'font-size:40px;font-weight:800' }, isNum(saved) ? money(Math.abs(saved)) : '—'), h('div', { style: 'font-size:12px;color:' + GREY }, nz(saved) < 0 ? '净多花' : '节省')));
+    warmNums.push(h('div', { style: 'min-width:0' }, h('div', { class: 'n md fit', style: 'font-size:40px;font-weight:800' }, isNum(saved) ? savedText(saved) : amt(warm, 'saved_usd')), h('div', { style: 'font-size:12px;color:' + GREY }, nz(saved) < 0 ? '净多花' : '节省')));
   }
   causeBlock.push(h('div', { style: 'margin-top:28px;border:2px solid ' + INK + ';padding:20px' },
     k('缓存保温 Keep-Warm', 'color:' + INK),
@@ -648,16 +721,16 @@ function page7(c, i) {
     const night = late ? '最晚一次是凌晨 ' + str(late.hour_min).replace(/^0(?=\d)/, '') + '。' : '凌晨 0 点到 ' + nz(c.meta.day_start_hour) + ' 点没有调用。';
     title = headline('h2', peakWords + '火力最猛，', br(), night);
   }
-  const chipValue = (hourStr, cost) => {
+  const chipValue = (hourStr, costField) => {
     const x = at(hourStr);
-    return str(hourStr) + ' · ' + (H ? int(nz(x && x.calls)) + ' 次' : money(cost));
+    return str(hourStr) + ' · ' + (H ? int(nz(x && x.calls)) + ' 次' : amt(r, costField));
   };
-  const chips = [['全天峰值', r.peak_hour, r.peak_cost], ['上午峰值', r.morning_peak_hour, r.morning_peak_cost], ['晚间峰值', r.evening_peak_hour, r.evening_peak_cost], ['最安静', r.quiet_hour, r.quiet_cost]]
-    .filter(([, hourStr]) => hourStr)
-    .map(([label, hourStr, cost]) => h('span', null, h('span', { class: 'k' }, label), ' ', h('b', { class: 'n' }, chipValue(hourStr, cost))));
+  const chips = [['全天峰值', 'peak'], ['上午峰值', 'morning_peak'], ['晚间峰值', 'evening_peak'], ['最安静', 'quiet']]
+    .filter(([, key]) => r[key + '_hour'])
+    .map(([label, key]) => h('span', null, h('span', { class: 'k' }, label), ' ', h('b', { class: 'n' }, chipValue(r[key + '_hour'], key + '_cost'))));
   if (active) {
     chips.push(h('span', null, h('span', { class: 'k' }, '凌晨 00–' + pad2(nz(c.meta.day_start_hour))), ' ',
-      h('b', { class: 'n' }, int(nz(r.late_night_calls)) + ' 次' + (H ? '' : ' · ' + money(r.late_night_cost)))));
+      h('b', { class: 'n' }, int(nz(r.late_night_calls)) + ' 次' + (H ? '' : ' · ' + amt(r, 'late_night_cost')))));
   }
   // bar heights: cost (or its share), calls when nothing could be priced
   const value = (x) => (H ? nz(x.cost_share) : nz(x.cost));
@@ -667,15 +740,24 @@ function page7(c, i) {
   const peak = parseInt(str(r.peak_hour), 10), evening = parseInt(str(r.evening_peak_hour), 10);
   const dayStart = nz(c.meta.day_start_hour);
   const shade = (hr) => (hr === peak ? BLUE : hr === evening ? ORANGE : hr < dayStart ? '#B4B4BB' : INK);
+  const hourValue = (x) => (H ? share(x.cost_share) : amt(x, 'cost'));
   const chart = h('div', { style: 'position:relative;margin-top:16px' },
     h('div', { style: 'position:absolute;left:0;top:0;width:' + width(dayStart, 24) + ';height:220px;background:repeating-linear-gradient(135deg,#F3F3F5 0 6px,#fff 6px 12px)' }),
     dayStart > 0 ? h('div', { class: 'k ds', style: 'position:absolute;left:6px;top:6px;font-size:10px' }, '00–' + pad2(dayStart - 1) + ':59 归前一天') : null,
     h('div', { style: 'position:relative;display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:4px;height:220px;align-items:end;border-bottom:1px solid ' + INK },
-      hours.map((x) => h('div', { title: pad2(nz(x.hour)) + ':00 · ' + (H ? pct(x.cost_share) : money(x.cost)) + ' · ' + int(nz(x.calls)) + ' 次',
+      hours.map((x) => h('div', { title: pad2(nz(x.hour)) + ':00 · ' + hourValue(x) + ' · ' + int(nz(x.calls)) + ' 次',
         style: 'height:' + (max > 0 && measure(x) > 0 ? Math.max(2, Math.round((measure(x) / max) * 200)) : 0) + 'px;background:' + shade(x.hour) }))),
     h('div', { style: 'display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:4px;margin-top:6px' },
-      hours.map((x) => h('div', { class: 'm', style: 'font-size:10px;color:' + GREY + ';text-align:center' }, nz(x.hour) % 3 === 0 ? pad2(nz(x.hour)) : ''))));
-  const body = [h('div', { style: 'display:flex;gap:10px 28px;margin-top:28px;font-size:13px;flex-wrap:wrap' }, chips), chart];
+      hours.map((x) => h('div', { class: 'm', style: 'font-size:10px;color:' + GREY + ';text-align:center;white-space:nowrap;overflow-wrap:normal' }, nz(x.hour) % 3 === 0 ? pad2(nz(x.hour)) : ''))));
+  // every hour in words: the bars alone do not give the amounts, and touch has no hover
+  const table = hours.length
+    ? h('div', { class: 'hg', style: 'display:grid;grid-template-columns:repeat(12,minmax(0,1fr));margin-top:20px;border-top:1px solid ' + INK },
+        hours.map((x) => h('div', { style: 'min-width:0;padding:8px 6px 8px 0;border-bottom:1px solid ' + RULE },
+          h('div', { class: 'm', style: 'display:flex;gap:4px;align-items:center;font-size:11px;color:' + GREY }, swatch(shade(x.hour), 'width:6px;height:6px'), pad2(nz(x.hour)) + ':00'),
+          h('div', { class: 'n', style: 'font-size:12px;font-weight:700;margin-top:2px' }, hourValue(x)),
+          h('div', { class: 'n', style: 'font-size:11px;color:' + GREY }, int(nz(x.calls)) + ' 次'))))
+    : null;
+  const body = [h('div', { style: 'display:flex;gap:10px 28px;margin-top:28px;font-size:13px;flex-wrap:wrap' }, chips), chart, table];
   if (late) {
     body.push(h('div', { class: 'wr', style: 'display:flex;gap:6px 16px;align-items:center;margin-top:20px;padding:14px 0;border-top:1px solid ' + INK + ';border-bottom:1px solid ' + INK + ';font-size:14px' },
       h('span', { class: 'k', style: 'color:' + INK }, '最晚熬夜呼出'), h('b', { class: 'n' }, str(late.time_str)),
@@ -707,7 +789,7 @@ function page8(c, i) {
   const dim = 'color:#B4B4BB';
   const cells = H
     ? [['API 调用', int(nz(o.total_calls))], ['总 Token', tok(nz(o.total_tokens))], ['缓存命中率', pct(o.hit_rate), { valueStyle: 'color:' + ORANGE }], ['Agent 工时', hrs(nz(t.total_agent_hours))], ['并行杠杆', lev(t.leverage)]]
-    : [['总花费', money(o.total_cost)], ['总 Token', tok(nz(o.total_tokens))], ['缓存省下', money0(o.total_saved), { valueStyle: 'color:' + ORANGE }], ['Agent 工时', hrs(nz(t.total_agent_hours))], ['并行杠杆', lev(t.leverage)]];
+    : [['总花费', amt(o, 'total_cost')], ['总 Token', tok(nz(o.total_tokens))], ['缓存省下', amt(o, 'total_saved', true), { valueStyle: 'color:' + ORANGE }], ['Agent 工时', hrs(nz(t.total_agent_hours))], ['并行杠杆', lev(t.leverage)]];
   const best = (label, v) => h('div', { style: 'min-width:0' }, k(label, dim), h('div', { class: 't', style: 'font-size:24px;font-weight:700;margin-top:4px' }, v ? str(v) : '—'));
   return section(i, null, [
     h('div', { class: 'm', style: 'font-size:13px;color:#B4B4BB' }, [str(meta.iso_week), shortDate(meta.week_start) + ' — ' + shortDate(meta.week_end), str(p.tag).toUpperCase()].filter(Boolean).join(' · ')),

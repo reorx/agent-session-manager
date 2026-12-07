@@ -8,16 +8,18 @@ tags:
 
 # wr-template：设计稿 version A 做成内置报告模板
 
-## 协调者摘要（wr-template）
+## 协调者摘要（wr-template，返工后）
 
-- 结果：任务完成。`crates/core/src/report/template.html` 换成 version A：单文件、原生 JS、不发任何网络请求，8 页全部由注入的数据渲染；手机宽度（≤ 720px）逐页翻看，效率体检三个页签、复制 Markdown 按钮都在。提交：本文件所在的提交（`git log -1 --format=%h -- kb/sessions/2026-12-07-wr-template.md`）。
-- 测试：`cargo test -p agent-session-core` 1014 通过 / 0 失败 / 22 忽略（新增 1 条：内置模板不含 `innerHTML` 等把字符串当 HTML 或代码的写法）。浏览器里的属性测试 `scripts/report-template/fuzz.sh`（新增）：固定种子 400 份随机报告 × 1280px / 390px，逐页逐页签检查，0 失败。
-- 四份报告（内置模板、数据副本、`--no-scan`）：W49、进行中的 W50、空周 W10、W49 `--redact --hide-cost`，在无头 Chromium 1280px 与 390px（8 页逐页）打开：无页面错误、无控制台输出、除文件本身和内嵌字体的 `data:` 外无请求、无横向溢出、无 `NaN` / `null` / `undefined`，隐藏金额那份没有任何 `$数字`。日志 `tmp/2026-12-07-weekly-report/wr-template/check.log`、`pages-check.log`；生成前后数据副本 sha1 不变。
-- **给用户看的 W49**：`tmp/2026-12-07-weekly-report/reports/weekly-2026-W49.html`（同目录还有另外三份）。
-- 截图：`tmp/2026-12-07-weekly-report/screenshots/`（四份报告的 1280 整页与 390 逐页）；与设计稿逐页对照的在 `screenshots/pages/`（`design-p*` / `w49-p*` 为 1280 各页，`compare-390-p*` 为手机版左设计稿右实现）。
-- 自己做的决定：大标题的规则、隐藏金额时各处的替代内容、补上的 PRD 数据项、对设计稿的几处修正（见下文「决定」「与设计稿的差异」）；没有改 `report/` 的数据与契约。
-- 未验证：复制 Markdown 按钮没有点（会写系统剪贴板），只确认了它存在、失败时有回退和提示；只测了无头 Chromium，没测 Safari / Firefox；`--open`。
-- 交给协调者：① 会话标题里带本机绝对路径（如 `你是 pf-c1-enter。读 /Users/…/brief…`），设计稿示例是缩写的 `…/tmp/…`，要不要在 core 生成标题时缩写家目录路径是产品问题（脱敏模式不受影响）；② `sessions.deepest_grind` 在 PRD 和设计稿里都没有位置，模板没有用；③ `AGENTS.md`、`kb/docs/` 如需记一句「改模板后跑 `scripts/report-template/fuzz.sh`」，由协调者定（脚本和模板头注释里已写）。
+- 结果：返工完成，提交是本文件最新所在的提交（`git log -1 --format=%h -- kb/sessions/2026-12-07-wr-template.md`；首轮是 `0d0b7e7`）。模板接上 `bb0dbd1` 的新契约：估不了价的金额写 `—`，`partial_amounts` 里的金额带 `*`（舍入为 0 的写 `<$0.01*`），页脚按页面实际出现的标记加脚注；可空占比写 `—`；脱敏时没有短 ID 不留「 · 」。
+- F1：第 1 页柱图下加每日明细（三个来源的金额、合计、调用），手机上每天两行（日期与合计、三个来源带色块），不横滑。F2：第 3 页项目行列出全部模型的金额与占比（不再只列 ≥ 5%）；第 7 页图下加 24 小时明细格（金额、调用；桌面 12 列、手机 4 列）。悬停提示保留，但不再是唯一入口。
+- S1：重建原因的条宽与右列都按花费占比（隐藏金额时也是），占比未知时条宽按次数并在标题注明。S4：最贵榜为空而最持久榜有数据时写「本周没有可计价的会话」。另修：两边有估不了价时环比写「有调用只能部分估价或估不了价，花费不与上周比较」，不再说「上周没有花费」。
+- 测试：`cargo test -p agent-session-core` 1027 通过 / 0 失败 / 22 忽略；`scripts/report-template/fuzz.sh` 400 份 × 1280 / 390 逐页 0 失败，生成器加了 `partial_amounts`、`null` 金额、`null` 占比、脱敏 ID，并检查「出现 `*` 必有脚注」「总额未知时必有 `—` 脚注」（100 份里 65 份出现 `*`）。
+- 报告（覆盖旧的）：`tmp/2026-12-07-weekly-report/reports/` 的四份真实数据报告，外加 wr-core 合成数据（`unpriced.py`）生成的全未定价 / 部分估价各两份（含脱敏）。8 份在 1280 与 390（逐页）检查同首轮：无页面错误、无请求、无溢出、无 `NaN` / `null` / `undefined`；数据副本 sha1 不变。日志 `wr-template/check.log`、`pages-check.log`、`fuzz.log`。
+- **给用户看的 W49**：`tmp/2026-12-07-weekly-report/reports/weekly-2026-W49.html`。
+- 新截图：`screenshots/pages/fix-w49-p*`（W49 各页）、`fix-part-p*` 与 `fix-part-footer.png`（部分估价，`*` 与脚注）、`fix-none-redact-p*`（全未定价 + 脱敏）；手机版 `screenshots/weekly-2026-W49-390-p1.png`、`-p7.png`。
+- 自己做的决定：每日明细与 24 小时明细的版式（沿用第 2 页的细线表格和第 7 页的色块）；最大一天不到 $100 时柱顶写到分；全周都估不了价时第 1 页大数字换成 Token、日柱按调用画。真实数据（W47–W50）没有未定价调用，`*` / `—` 只在合成数据上看过。
+- 未验证：同首轮（复制按钮、Safari / Firefox、`--open`）。
+- 交给协调者：首轮的 ①（标题里的家目录路径）②（`deepest_grind` 不显示）仍待定。
 
 ## 做了什么
 
@@ -75,3 +77,23 @@ tags:
 ## 临时文件
 
 `tmp/2026-12-07-weekly-report/`：`reports/`（四份 HTML，含真实项目名和标题，不进 git）、`screenshots/`、`design-shim/`、`wr-template/`（脚本、日志、属性测试的 harness）。无头浏览器会话已关闭，没有启动过 app。
+
+## 返工
+
+依据 `tmp/2026-12-07-weekly-report/tasks/wr-template-fix.md`：`kb/sessions/2026-12-07-wr-core.md`「返工 · 给 wr-template」、`kb/sessions/2026-12-07-wr-verify.md` F1 / F2、`kb/reviews/2026-12-07-wr-p1-review.md` S1 / S4。数据和契约以 `bb0dbd1` 为准，没有改 `report/` 的 Rust 代码。
+
+| 项 | 改法 |
+|---|---|
+| 新契约：金额 | 所有金额经 `amt(对象, 字段)`：`null` 且非隐藏写 `—`；字段在该对象的 `partial_amounts` 里加 `*`，值舍入为 0 写 `<$0.01*`（整数元的位置写 `<$1*`）。`marks` 记下页面实际用过哪种标记，页脚只解释出现过的（「带 * 的金额漏掉了……是下限」「— 表示……估不了价」）；顶部提示条同时说明 `*` 与 `—` |
+| 新契约：占比 | 成本占比经 `share()`，`null` 写 `—`；条形宽度按 0。项目、模型的大标题在头名占比未知或整周都估不了价时改说「排不出花费」 |
+| 新契约：环比 | `wow_cost_pct` 为 `null` 时区分：上期确为已知的 0 才说「上周没有花费」，否则说「有调用只能部分估价或估不了价，花费不与上周比较」；整周都估不了价时第 1 页按 Token 展示并按 Token 比较 |
+| 新契约：脱敏 | 会话来源行 `project · short_id` 去掉空项 |
+| F1 | 第 1 页柱图下加每日明细表。桌面是与第 2 页同款的细线表；手机（≤ 720px）每天两行，隐藏表头与调用列，金额前加来源色块，不横滑 |
+| F2 | 第 3 页项目行的文字列出全部模型分段（金额 + 项目内占比）；第 7 页加 24 小时明细格（钟点、金额或占比、调用次数，色块同柱色）。手机 4 列 |
+| S1 | 重建原因条宽按花费占比（与右列一致，隐藏金额时同样），只有占比未知时按次数，并在小标题加「条宽按次数」 |
+| S4（文案） | 最贵榜空、最持久榜不空时左栏写「本周没有可计价的会话。」 |
+| 顺带 | 最大一天不到 $100 时柱顶写到分（合成数据里 $0.05 的柱子原来写成 `$0`）；跨度不到 0.1 小时优先说「每条会话都在几分钟内结束」；缓存红利未知时副文案不再说「靠缓存省下」；手机上 24 小时横轴标签不再被拆成单个数字 |
+
+`scripts/report-template/fuzz.js`：`priceGaps` 在非隐藏的报告里随机把金额置 `null`、放进 `partial_amounts`（其中一部分值为 0）、把成本占比置 `null`；`redactIds` 模拟脱敏的 ID；`hideAmounts` 同时清空 `partial_amounts`。新增检查：出现带 `*` 的金额时页面必须有 `*` 的脚注；总额未知（第 8 页必然显示它）时必须有 `—` 的脚注。试过一条「行尾不能悬着 ·」的检查，随机数据里的空项目名、换行会误报，删掉了，脱敏时的空短 ID 在真实的脱敏报告上看过。
+
+合成数据：`python3 -I tmp/2026-12-07-weekly-report/wr-core/fix/unpriced.py tmp/2026-12-07-weekly-report/wr-template/synth`，再以 `ASM_CLAUDE_DIR` 指向其中的 `none` / `part`、Codex 与 agy 指向空目录生成 W49（所以这几份的提示条会说读不到 Antigravity 账本）。
