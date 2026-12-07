@@ -31,6 +31,8 @@ body{margin:0;background:#fff}
 .sw{display:inline-block;flex:none;width:10px;height:10px}
 .msw{display:none}
 .hx{display:none}.hw[data-crowd="1"] .hb{display:none}.hw[data-crowd="1"] .hx{display:flex}.hw:not([data-crowd="1"]) .hy{display:none}
+/* narrow desktop: the model rows' fixed columns need about 990px of window; the name and the bar give way */
+@media (min-width:721px) and (max-width:1000px){.mr{grid-template-columns:28px minmax(0,1.3fr) minmax(0,1fr) 96px 80px 72px!important;gap:10px!important}}
 @media (max-width:720px){
 .sec{padding:28px 20px 36px!important}.hd{padding:14px 20px!important;flex-direction:column;align-items:flex-start!important;gap:4px}
 .g12{display:block!important}.g12>*+*{margin-top:14px}.g{grid-template-columns:repeat(2,minmax(0,1fr))!important}.g1{grid-template-columns:1fr!important;row-gap:20px!important}.g>*,.g1>*{grid-column:auto!important;border-left:0!important}
@@ -537,7 +539,7 @@ function page4(c, i) {
     const topShare = nz(top.cost_share);
     const shade = (m) => { const l = legend.find((e) => e.label === m.label); return l ? color(l.color, GREY) : PROVIDER_TINT[m.provider] || '#B4B4BB'; };
     body.push(h('div', { class: 'tw', style: 'margin-top:28px;border-top:1px solid ' + INK },
-      models.map((m, n) => h('div', { style: 'display:grid;grid-template-columns:36px 200px 1fr 120px 100px 100px;gap:16px;padding:13px 0;border-bottom:1px solid ' + RULE + ';align-items:center' },
+      models.map((m, n) => h('div', { class: 'mr', style: 'display:grid;grid-template-columns:36px 200px 1fr 120px 100px 100px;gap:16px;padding:13px 0;border-bottom:1px solid ' + RULE + ';align-items:center' },
         h('div', { class: 'm', style: 'font-size:14px;color:' + GREY }, pad2(n + 1)),
         h('div', { style: 'min-width:0' }, h('div', { class: 't', style: 'font-size:16px;font-weight:700' }, str(m.label)), h('div', { class: 'k', style: 'font-size:10px' }, str(m.provider_name))),
         h('div', { style: 'height:10px;background:#F3F3F5' }, h('div', { style: 'height:10px;width:' + width(nz(m.cost_share), topShare) + ';background:' + shade(m) })),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Property test of the weekly report template (crates/core/src/report/template.html) in headless
-# Chromium (agent-browser): random reports from a fixed seed, at 1280px and 390px wide. For any
+# Chromium (agent-browser): random reports from a fixed seed, at 1280px, 760px (narrow desktop, no pager) and 390px wide. For any
 # data the page must not throw, show NaN / null / undefined, show a dollar amount when amounts are
 # hidden, run or create injected markup, or overflow sideways. Run it after changing the template.
 #
@@ -24,7 +24,7 @@ PY
 cleanup() { agent-browser --session "$SESSION" close >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 status=0
-for width in 1280 390; do
+for width in 1280 760 390; do
   agent-browser --session "$SESSION" set viewport "$width" 900 >/dev/null
   agent-browser --session "$SESSION" open "file://$OUT/harness.html" >/dev/null
   result=$(agent-browser --session "$SESSION" eval "window.__fuzz($SEED, $COUNT)")

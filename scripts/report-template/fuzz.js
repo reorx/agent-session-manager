@@ -449,6 +449,8 @@
     for (let n = 0; n < count; n++) check(gen(seed + n), seed + n, failures);
     return JSON.stringify({ runs: count, failures: failures.slice(0, 20), failed: failures.length });
   };
+  // one random report, for looking into a failure: __ASM_RENDER_REPORT__(__fuzzReport(seed))
+  window.__fuzzReport = gen;
   // the page's first render
   window.__ASM_REPORT__ = gen(1);
 })();
