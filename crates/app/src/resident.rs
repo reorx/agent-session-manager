@@ -1,7 +1,8 @@
 //! The menu bar item that keeps the app around once its window is closed: an icon and today's
 //! cost in the menu bar (and how many prompt caches are about to expire), a menu with today's
 //! numbers, the last scan, the sessions whose cache is still warm, Open Sessions, Open Usage,
-//! Scan Now and Quit. Closing the window only hides it (`AppRoot::close_requested`), so the store thread,
+//! Open Weekly Report (made and opened in the browser, the window left where it is), Scan Now,
+//! the Friday Weekly Report Reminder switch and Quit. Closing the window only hides it (`AppRoot::close_requested`), so the store thread,
 //! the automatic scans and everything on screen stay as they were.
 //!
 //! Neither GPUI nor gpui-component wraps `NSStatusItem`, so the item is built here with
@@ -30,7 +31,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use agent_session_core::live::TerminalHint;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication, NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
+    NSControlStateValueOff, NSControlStateValueOn, NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication, NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSString};
@@ -64,6 +65,12 @@ pub enum ResidentCommand {
     OpenNotificationSettings,
     /// The menu closed: what changed while it was open can be shown.
     MenuClosed,
+    /// Make a week's report and open it in the default browser, without bringing the window
+    /// forward: `None` is the week under way (`Open Weekly Report`), a week is the one a Friday
+    /// notification was about.
+    OpenWeeklyReport(Option<String>),
+    /// `Friday Weekly Report Reminder`: the switch of the Friday notification.
+    ToggleWeeklyReminder,
 }
 
 /// The menu bar button's title, the menu's three read-only lines and whether Scan Now is
@@ -76,6 +83,8 @@ pub struct ResidentView {
     pub scanned: String,
     pub scanning: bool,
     pub warm: WarmMenu,
+    /// The check mark of `Friday Weekly Report Reminder`.
+    pub weekly_reminder: bool,
 }
 
 impl ResidentView {
@@ -95,7 +104,14 @@ impl ResidentView {
             scanned: menu_scanned(scanning, scans),
             scanning,
             warm: WarmMenu::default(),
+            weekly_reminder: false,
         }
+    }
+
+    /// With the Friday reminder's switch as the user left it.
+    pub fn with_weekly_reminder(mut self, on: bool) -> Self {
+        self.weekly_reminder = on;
+        self
     }
 
     /// With the Warm Caches group, and the hour-long caches in their last ten minutes (`expiring`)
@@ -224,6 +240,17 @@ define_class!(
             self.send(ResidentCommand::OpenUsage);
         }
 
+        /// Not `bring_forward`: the report opens in the browser, the window stays where it is.
+        #[unsafe(method(openWeeklyReport:))]
+        fn open_weekly_report(&self, _sender: Option<&AnyObject>) {
+            self.send(ResidentCommand::OpenWeeklyReport(None));
+        }
+
+        #[unsafe(method(toggleWeeklyReminder:))]
+        fn toggle_weekly_reminder(&self, _sender: Option<&AnyObject>) {
+            self.send(ResidentCommand::ToggleWeeklyReminder);
+        }
+
         #[unsafe(method(scanNow:))]
         fn scan_now(&self, _sender: Option<&AnyObject>) {
             self.send(ResidentCommand::ScanNow);
@@ -313,7 +340,9 @@ pub struct Resident {
     scanned: Retained<NSMenuItem>,
     open_sessions: Retained<NSMenuItem>,
     open_usage: Retained<NSMenuItem>,
+    open_weekly: Retained<NSMenuItem>,
     scan_now: Retained<NSMenuItem>,
+    weekly_reminder: Retained<NSMenuItem>,
     quit: Retained<NSMenuItem>,
     warm: WarmItems,
     /// What the Warm Caches group should show; it is applied once no menu is open, so that rows
@@ -371,12 +400,15 @@ pub fn install(cx: &mut App, commands: Sender<ResidentCommand>) {
     };
     let open_sessions = action_item(mtm, "Open Sessions", sel!(openSessions:), &target);
     let open_usage = action_item(mtm, "Open Usage", sel!(openUsage:), &target);
+    let open_weekly = action_item(mtm, "Open Weekly Report", sel!(openWeeklyReport:), &target);
     let scan_now = action_item(mtm, "Scan Now", sel!(scanNow:), &target);
+    let weekly_reminder = action_item(mtm, "Friday Weekly Report Reminder", sel!(toggleWeeklyReminder:), &target);
     let quit = action_item(mtm, "Quit Agent Session Manager", sel!(quit:), &target);
     let mut entries = vec![today.clone(), tokens.clone(), scanned.clone(), NSMenuItem::separatorItem(mtm), info_item(mtm, "Warm Caches")];
     entries.extend(warm.rows.iter().cloned());
     entries.extend([warm.more.clone(), warm.empty.clone(), warm.notifications_off.clone(), NSMenuItem::separatorItem(mtm)]);
-    entries.extend([open_sessions.clone(), open_usage.clone(), scan_now.clone(), NSMenuItem::separatorItem(mtm), quit.clone()]);
+    entries.extend([open_sessions.clone(), open_usage.clone(), open_weekly.clone(), scan_now.clone(), NSMenuItem::separatorItem(mtm)]);
+    entries.extend([weekly_reminder.clone(), NSMenuItem::separatorItem(mtm), quit.clone()]);
     for entry in entries {
         menu.addItem(&entry);
     }
@@ -390,7 +422,9 @@ pub fn install(cx: &mut App, commands: Sender<ResidentCommand>) {
         scanned,
         open_sessions,
         open_usage,
+        open_weekly,
         scan_now,
+        weekly_reminder,
         quit,
         warm,
         warm_wanted: RefCell::new(WarmMenu::default()),
@@ -432,6 +466,7 @@ impl Resident {
         self.tokens.setTitle(&NSString::from_str(&view.tokens));
         self.scanned.setTitle(&NSString::from_str(&view.scanned));
         self.scan_now.setEnabled(!view.scanning);
+        self.weekly_reminder.setState(if view.weekly_reminder { NSControlStateValueOn } else { NSControlStateValueOff });
         *self.warm_wanted.borrow_mut() = view.warm.clone();
         self.flush_warm();
     }
@@ -523,6 +558,8 @@ impl Resident {
         let item = match command {
             ResidentCommand::OpenSessions => &self.open_sessions,
             ResidentCommand::OpenUsage => &self.open_usage,
+            ResidentCommand::OpenWeeklyReport(None) => &self.open_weekly,
+            ResidentCommand::ToggleWeeklyReminder => &self.weekly_reminder,
             ResidentCommand::ScanNow => &self.scan_now,
             ResidentCommand::Quit => &self.quit,
             ResidentCommand::OpenSessionsList => &self.warm.more,
@@ -532,7 +569,7 @@ impl Resident {
                 None => return,
             },
             // not menu items
-            ResidentCommand::Reopen | ResidentCommand::ShowMenu | ResidentCommand::MenuClosed => return,
+            ResidentCommand::Reopen | ResidentCommand::ShowMenu | ResidentCommand::MenuClosed | ResidentCommand::OpenWeeklyReport(Some(_)) => return,
         };
         let index = self.menu.indexOfItem(item);
         if index >= 0 {
@@ -661,7 +698,11 @@ mod tests {
         let mut scans = ScanRecord::default();
         scans.done(at(15, 53));
         let view = ResidentView::new(Some(&today(203.69, 0)), &scans, false);
-        assert_eq!(view, ResidentView { title: "$204".into(), today: "Today  $203.69".into(), tokens: "In 492.7M · Out 2.4M".into(), scanned: "Scanned 15:53".into(), scanning: false, warm: WarmMenu::default() });
+        assert_eq!(view, ResidentView { title: "$204".into(), today: "Today  $203.69".into(), tokens: "In 492.7M · Out 2.4M".into(), scanned: "Scanned 15:53".into(), scanning: false, warm: WarmMenu::default(), weekly_reminder: false });
+        let on = view.clone().with_weekly_reminder(true);
+        assert!(on.weekly_reminder);
+        assert_ne!(on, view, "the switch changes the view, so the menu's check mark is pushed again");
+        assert_eq!(ResidentView { weekly_reminder: false, ..on }, view, "and nothing else");
         let scanning = ResidentView::new(Some(&today(203.69, 0)), &scans, true);
         assert!(scanning.scanning);
         assert_eq!(scanning.scanned, "Scanning…");

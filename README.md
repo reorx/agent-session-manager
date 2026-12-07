@@ -25,6 +25,15 @@ Closing the window keeps the app in the menu bar, where it watches the Claude Co
 - macOS asks for notification permission the first time. If you decline, the menu shows **Notifications Off…**, which opens System Settings.
 - Reminders only work while the app is running, and only for Claude Code sessions on this Mac (not Codex, agy or remote machines). Sessions on a 5-minute cache are listed but not counted or notified.
 
+## Weekly report
+
+A one-week recap across Claude Code, Codex and agy (cost, projects, models, standout sessions, cache health, working rhythm), made from local data into a single HTML file that opens in your browser without a network.
+
+- In the Usage view, **Weekly Report** makes this week so far, last week or the week before. **Redact Names** replaces project names and session titles for sharing.
+- The menu bar menu has **Open Weekly Report** (this week), which leaves the window where it is.
+- On Friday from 17:30, if the week has any cost, a notification offers the week's report once. Turn it off with **Friday Weekly Report Reminder** in the menu bar menu.
+- Reports are saved as `reports/weekly-YYYY-Www.html` in the app's data directory. To hide amounts, use `asm report --hide-cost` (below).
+
 ## `asm` CLI and agent skill
 
 `asm` finds, reads and checks usage for local Claude Code, Codex and Antigravity CLI (`agy`)

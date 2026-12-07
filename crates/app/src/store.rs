@@ -18,8 +18,10 @@
 //! prompts of a history-only session from `history.jsonl`, and writes TXT exports. Conversation
 //! and history requests supersede each other like searches do (`seq`, see `search.rs`), but only
 //! within their `ReadLane`: the session table's detail panel and the Usage view's drawer each
-//! have their own newest read; exports all run. Its `Conversation` and `Exported` events go out
-//! on the same channel.
+//! have their own newest read; exports and weekly reports all run, in order, and supersede no
+//! read. Its `Conversation`, `Exported` and `WeeklyReport` events go out on the same channel.
+//! A weekly report opens the ledgers and the index read-only (core `report`), never this
+//! thread's way to the store's `Db`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +36,7 @@ use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side, snapshot};
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
 use agent_session_core::model::{AgyCall, CodexCall, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::report::{self, WeeklyReportOptions};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
 use agent_session_core::usage::CodexUsageUpdate;
@@ -46,6 +49,7 @@ use crate::actions::UNSUPPORTED;
 use crate::conversation::{self, ConversationView};
 use crate::model::SessionRow;
 use crate::search::CodexScope;
+use crate::weekly::WeeklyReportMade;
 
 pub enum StoreRequest {
     Favorite(SessionId),
@@ -89,6 +93,8 @@ pub enum StoreEvent {
     /// A TXT export (`Store::export`) was written to `dest`: the lines of the transcript that
     /// could not be parsed and were left out, or what went wrong.
     Exported { dest: PathBuf, result: Result<usize, String> },
+    /// The weekly report of `week` (`Store::weekly_report`) was written, or what went wrong.
+    WeeklyReport { week: String, result: Result<WeeklyReportMade, String> },
     FavoriteChanged { id: String, favorite: bool },
     /// The favorite package (`generation`) of a Codex thread or an agy conversation is the last
     /// copy of it: taking it out needs a confirmation (`StoreRequest::UnfavoriteConfirmed`).
@@ -173,11 +179,13 @@ enum ReadRequest {
     AgyPrompts { lane: ReadLane, seq: u64, session_id: SessionId, matcher: Option<Matcher>, why: String },
     Refused { lane: ReadLane, seq: u64, session_id: SessionId, reason: String },
     Export { session_id: SessionId, src: ExportSource, dest: PathBuf },
+    /// The weekly report of `week` (`2026-W49`) as of `now_ms`, written beside the index.
+    WeeklyReport { week: String, redact: bool, now_ms: i64 },
 }
 
 impl ReadRequest {
     /// Requests for a detail panel have a lane and a `seq`; a newer one of the lane supersedes
-    /// them. Exports have none.
+    /// them. Exports and weekly reports have none: they always run and supersede nothing.
     fn lane_and_seq(&self) -> Option<(ReadLane, u64)> {
         match self {
             ReadRequest::Conversation { lane, seq, .. }
@@ -187,7 +195,7 @@ impl ReadRequest {
             | ReadRequest::Agy { lane, seq, .. }
             | ReadRequest::AgyPrompts { lane, seq, .. }
             | ReadRequest::Refused { lane, seq, .. } => Some((*lane, *seq)),
-            ReadRequest::Export { .. } => None,
+            ReadRequest::Export { .. } | ReadRequest::WeeklyReport { .. } => None,
         }
     }
 }
@@ -286,6 +294,13 @@ impl Store {
     pub fn export(&self, session_id: SessionId, src: ExportSource, dest: PathBuf) {
         self.reads.send(ReadRequest::Export { session_id, src, dest }).ok();
     }
+
+    /// Make the weekly report of `week` as of `now_ms` on the reader thread (read-only on the
+    /// ledgers and the index) and write it to `reports/` beside the index. Never superseded, and
+    /// supersedes no read: the answer is `WeeklyReport`.
+    pub fn weekly_report(&self, week: String, redact: bool, now_ms: i64) {
+        self.reads.send(ReadRequest::WeeklyReport { week, redact, now_ms }).ok();
+    }
 }
 
 /// The data roots the reader thread reads conversations and exports from.
@@ -307,6 +322,7 @@ fn serve_reads(requests: mpsc::Receiver<ReadRequest>, newest: Arc<Newest>, event
             let event = match request.lane_and_seq() {
                 None => match request {
                     ReadRequest::Export { session_id, src, dest } => export(&session_id, src, dest, &roots.codex),
+                    ReadRequest::WeeklyReport { week, redact, now_ms } => weekly_report(week, redact, now_ms, index),
                     _ => continue,
                 },
                 Some((lane, seq)) if last_of[lane.ix()] != Some(ix) || newest.is_stale(lane, seq) => continue,
@@ -397,7 +413,7 @@ fn read(request: ReadRequest, roots: &Roots, index: Option<&std::path::Path>) ->
             built = Built::CodexPrompts;
             (seq, session_id, String::new(), matcher, conversation)
         }
-        ReadRequest::Export { .. } => unreachable!("exports are not read for the detail panel"),
+        ReadRequest::Export { .. } | ReadRequest::WeeklyReport { .. } => unreachable!("exports and reports are not read for the detail panel"),
     };
     let read = started.elapsed();
     let conversation = conversation.map(|conv| {
@@ -456,6 +472,22 @@ fn export(session_id: &SessionId, src: ExportSource, dest: PathBuf, codex: &Code
         Ok(export.skipped_lines)
     });
     StoreEvent::Exported { dest, result: result.map_err(|e| format!("{e:#}")) }
+}
+
+/// The weekly report of `week`, as of `now_ms`, from the ledgers beside `index` and the index
+/// itself (both opened read-only by core), written to `reports/weekly-<week>.html` beside it.
+/// Amounts are always shown: hiding them is `asm report --hide-cost` only (decision 6).
+fn weekly_report(week: String, redact: bool, now_ms: i64, index: Option<&std::path::Path>) -> StoreEvent {
+    let started = Instant::now();
+    let made = (|| {
+        let index = index.ok_or_else(|| anyhow!("this reader has no index"))?;
+        let opts = WeeklyReportOptions { week: Some(week.clone()), date: None, now_ms, redact, hide_cost: false };
+        let report = report::build_weekly_report(index, &opts)?;
+        let path = report::write_weekly_report(index, &report, None, None)?;
+        Ok::<_, anyhow::Error>(WeeklyReportMade { path, headline: report::headline(&report) })
+    })();
+    println!("weekly report: {week} made in {}ms", started.elapsed().as_millis());
+    StoreEvent::WeeklyReport { week, result: made.map_err(|e| format!("{e:#}")) }
 }
 
 /// Thread body: every failure becomes a `Failed` event instead of taking the thread down.
@@ -980,6 +1012,84 @@ mod tests {
         let conversations: Vec<(u64, &str)> = seen.iter().filter(|e| matches!(e, StoreEvent::Conversation { .. })).map(|e| { let (seq, id, _) = conversation_of(e); (seq, id) }).collect();
         assert_eq!(conversations.last(), Some(&(new, S2)));
         assert!(conversations[..conversations.len() - 1].iter().all(|(seq, _)| *seq == old), "{conversations:?}");
+    }
+
+    fn conversation_request(lane: ReadLane, seq: u64, id: &str) -> ReadRequest {
+        ReadRequest::Conversation { lane, seq, session_id: SessionId::claude(id), path: transcript(id), project_path: ALPHA.into(), matcher: None }
+    }
+
+    /// What the reader answered, in order: `conv <seq>` or `weekly <week> ok|<error>`.
+    fn answered(events: &Receiver<StoreEvent>) -> Vec<String> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .map(|e| match e {
+                StoreEvent::Conversation { seq, .. } => format!("conv {seq}"),
+                StoreEvent::WeeklyReport { week, result } => format!("weekly {week} {}", result.map_or_else(|e| e, |_| "ok".into())),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A report request is never superseded by a detail read, and supersedes none: queued between
+    /// two reads of the table's panel, the report and the newer read are answered; queued after
+    /// the panel's newest read, both are answered.
+    #[test]
+    fn a_weekly_report_neither_supersedes_nor_is_superseded_by_detail_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("index.sqlite");
+        let now = chrono::Utc::now().timestamp_millis();
+        let report = |week: &str| ReadRequest::WeeklyReport { week: week.into(), redact: false, now_ms: now };
+
+        let (requests, queue) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        requests.send(conversation_request(ReadLane::Table, 1, S1)).unwrap();
+        requests.send(report("2026-W37")).unwrap();
+        requests.send(conversation_request(ReadLane::Table, 2, S2)).unwrap();
+        drop(requests);
+        serve_reads(queue, newest(2, 0), event_tx, roots(no_codex()), Some(&index));
+        assert_eq!(answered(&events), ["weekly 2026-W37 ok", "conv 2"]);
+
+        let (requests, queue) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        requests.send(conversation_request(ReadLane::Table, 3, S1)).unwrap();
+        requests.send(report("2026-W37")).unwrap();
+        requests.send(report("2026-W36")).unwrap();
+        drop(requests);
+        serve_reads(queue, newest(3, 0), event_tx, roots(no_codex()), Some(&index));
+        assert_eq!(answered(&events), ["conv 3", "weekly 2026-W37 ok", "weekly 2026-W36 ok"], "every report is made");
+    }
+
+    /// The report is written beside the index (`reports/`), read-only on the ledgers and the
+    /// index: their files are not created by it. A week that cannot be made says why.
+    #[test]
+    fn a_weekly_report_is_written_beside_the_index_or_says_why_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("index.sqlite");
+        let now = chrono::Utc::now().timestamp_millis();
+        let (requests, queue) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        requests.send(ReadRequest::WeeklyReport { week: "2026-W37".into(), redact: true, now_ms: now }).unwrap();
+        requests.send(ReadRequest::WeeklyReport { week: "2026-W99".into(), redact: false, now_ms: now }).unwrap();
+        drop(requests);
+        serve_reads(queue, newest(0, 0), event_tx, roots(no_codex()), Some(&index));
+        let events: Vec<StoreEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let [StoreEvent::WeeklyReport { week, result: Ok(made) }, StoreEvent::WeeklyReport { result: Err(error), .. }] = &events[..] else { panic!("{events:?}") };
+        assert_eq!(week, "2026-W37");
+        assert_eq!(made.path, dir.path().join("reports/weekly-2026-W37.html"));
+        let html = std::fs::read_to_string(&made.path).unwrap();
+        assert!(html.contains(r#""redacted":true"#), "made redacted");
+        assert!(made.headline.starts_with("2026-W37"), "{}", made.headline);
+        assert!(error.contains("2026-W99"), "{error}");
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["reports"], "no index or ledger was made");
+
+        // a reader without an index (tests of other panels) refuses instead of guessing a place
+        let (requests, queue) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        requests.send(ReadRequest::WeeklyReport { week: "2026-W37".into(), redact: false, now_ms: now }).unwrap();
+        drop(requests);
+        serve_reads(queue, newest(0, 0), event_tx, roots(no_codex()), None);
+        assert!(matches!(events.try_recv(), Ok(StoreEvent::WeeklyReport { result: Err(_), .. })));
     }
 
     /// What the reader thread knows when the newest requests are `table` and `usage` (0: none).

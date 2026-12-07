@@ -44,6 +44,8 @@ fi
 wake-screen
 
 export ASM_STATE="$OUT/state.json"
+# launched without a tour: the Friday weekly report reminder (on by default) must not go out
+export ASM_NO_WEEKLY_REMINDER=1
 : > "$OUT/app.log"
 PID=
 trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null || true' EXIT

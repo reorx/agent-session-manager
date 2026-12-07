@@ -1192,6 +1192,9 @@ fn saved_state(h: &Harness) -> crate::settings::ViewState {
 #[cfg(test)]
 mod live_tests;
 
+#[cfg(test)]
+mod weekly_tests;
+
 #[gpui_kit::test]
 fn closing_the_window_hides_it_and_keeps_the_app_running(cx: &mut TestAppContext) {
     let h = launch_noticed(cx);

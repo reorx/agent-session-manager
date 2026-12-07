@@ -82,6 +82,13 @@ pub struct ViewState {
     /// and keeps the rest of the file (`lenient_source`).
     #[serde(deserialize_with = "lenient_source")]
     pub source: Source,
+    /// The Friday evening notification of the week's report. On by default, also for a file
+    /// written before it existed (the user's decision, weekly report brief decision 5).
+    pub weekly_report_reminder: bool,
+    /// The ISO week (`2026-W49`) the Friday notification was last sent for: once a week.
+    pub last_weekly_reminder_week: Option<String>,
+    /// Reports made by the app replace project names and session titles (`--redact`).
+    pub weekly_report_redact: bool,
 }
 
 /// `source` as saved, or `All` for a value this version has no source for: one unknown name
@@ -116,6 +123,9 @@ impl Default for ViewState {
             usage_custom_range: None,
             usage_metric: Metric::default(),
             source: Source::default(),
+            weekly_report_reminder: true,
+            last_weekly_reminder_week: None,
+            weekly_report_redact: false,
         }
     }
 }
@@ -183,6 +193,9 @@ mod tests {
             usage_custom_range: Some((NaiveDate::from_ymd_opt(2026, 11, 2).unwrap(), NaiveDate::from_ymd_opt(2026, 11, 8).unwrap())),
             usage_metric: Metric::HitRate,
             source: Source::Codex,
+            weekly_report_reminder: false,
+            last_weekly_reminder_week: Some("2026-W49".into()),
+            weekly_report_redact: true,
         };
         state.save(&path).unwrap();
         assert_eq!(ViewState::load(&path), state);
@@ -222,6 +235,29 @@ mod tests {
         assert_eq!(state.usage_custom_range, None);
         assert_eq!(state.usage_metric, Metric::Cost);
         assert_eq!(state.source, Source::All, "a file written before the Source filter shows both sources");
+        assert!(state.weekly_report_reminder, "a file written before the weekly report: the Friday reminder is on");
+        assert_eq!(state.last_weekly_reminder_week, None);
+        assert!(!state.weekly_report_redact);
+    }
+
+    /// Decision 5: the reminder is on unless the file says off; an explicit `false` stays off.
+    #[test]
+    fn the_weekly_reminder_is_on_unless_turned_off() {
+        assert!(ViewState::default().weekly_report_reminder);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        // the 1.3.0 file as it is on disk
+        std::fs::write(&path, r#"{"mode":"Title","view":"Usage","usage_range":"Days7","source":"Codex","resident_notice_shown":true}"#).unwrap();
+        let old = ViewState::load(&path);
+        assert!(old.weekly_report_reminder && !old.weekly_report_redact && old.last_weekly_reminder_week.is_none());
+        assert_eq!((old.source, old.view, old.resident_notice_shown), (Source::Codex, MainView::Usage, true), "the rest of the file as before");
+        std::fs::write(&path, r#"{"weekly_report_reminder":false,"last_weekly_reminder_week":"2026-W50","weekly_report_redact":true}"#).unwrap();
+        let off = ViewState::load(&path);
+        assert!(!off.weekly_report_reminder && off.weekly_report_redact);
+        assert_eq!(off.last_weekly_reminder_week.as_deref(), Some("2026-W50"));
+        off.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""last_weekly_reminder_week": "2026-W50""#), "{text}");
     }
 
     /// The `state.json` of 1.0 as it is on disk: everything else it saved restores as before, the

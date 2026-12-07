@@ -75,7 +75,7 @@ impl Rig {
             |_| {},
             |dir| dir.join("index.sqlite"),
             default_agy,
-            move |dir| LiveConfig { enabled: true, herdr: HerdrSetting::Path(dir.join("bin/herdr")), poll_interval: Duration::from_millis(40), clock_offset_ms: offset_ms },
+            move |dir| LiveConfig { enabled: true, herdr: HerdrSetting::Path(dir.join("bin/herdr")), poll_interval: Duration::from_millis(40), clock_offset_ms: offset_ms, weekly_reminder: false },
         );
         // notifications are only delivered by an app with an identity
         cx.update(|cx| cx.set_app_identity("com.example.asm-test", "ASM Test"));

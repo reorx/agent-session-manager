@@ -41,13 +41,18 @@ pub struct LiveConfig {
     pub herdr: HerdrSetting,
     pub poll_interval: Duration,
     /// Added to the clock the thread reads (ms): puts a session's cache window nearer its end
-    /// without waiting for it (`ASM_LIVE_CLOCK_OFFSET_MS`).
+    /// without waiting for it (`ASM_LIVE_CLOCK_OFFSET_MS`). The Friday weekly report reminder
+    /// reads the same clock (the snapshot's `at_ms`).
     pub clock_offset_ms: i64,
+    /// This launch may send the Friday weekly report reminder (when the user's switch is on).
+    /// Off by default and for a scripted tour (`AppPaths::from_env`): the switch is on by
+    /// default, and neither a test nor a screenshot run may post a notification.
+    pub weekly_reminder: bool,
 }
 
 impl Default for LiveConfig {
     fn default() -> Self {
-        LiveConfig { enabled: false, herdr: HerdrSetting::Off, poll_interval: POLL_INTERVAL, clock_offset_ms: 0 }
+        LiveConfig { enabled: false, herdr: HerdrSetting::Off, poll_interval: POLL_INTERVAL, clock_offset_ms: 0, weekly_reminder: false }
     }
 }
 
@@ -60,7 +65,7 @@ impl LiveConfig {
             None => HerdrSetting::Auto,
         };
         let clock_offset_ms = std::env::var("ASM_LIVE_CLOCK_OFFSET_MS").ok().and_then(|v| v.replace('_', "").trim().parse().ok()).unwrap_or(0);
-        LiveConfig { enabled: true, herdr, poll_interval: POLL_INTERVAL, clock_offset_ms }
+        LiveConfig { enabled: true, herdr, poll_interval: POLL_INTERVAL, clock_offset_ms, weekly_reminder: true }
     }
 
     /// Now (Unix ms) on the thread's clock.
@@ -247,6 +252,7 @@ mod tests {
         assert_eq!(config.herdr, HerdrSetting::Off);
         assert!(config.herdr().is_none(), "Off does not even look for the binary");
         assert_eq!(config.clock_offset_ms, 0);
+        assert!(!config.weekly_reminder, "no Friday notification from a bare configuration");
     }
 
     #[test]

@@ -208,7 +208,39 @@ impl AppRoot {
             cx.show_system_notification(notification);
         }
         self.live.snapshot = Some(snapshot);
+        self.check_weekly_reminder(at, cx);
         self.sync_resident(cx);
+    }
+
+    /// The Friday evening notification of the week's report, on the live thread's clock (`now_ms`,
+    /// `ASM_LIVE_CLOCK_OFFSET_MS` included), once a week (`weekly::reminder_due`). Only a launch
+    /// that allows it sends it (`LiveConfig::weekly_reminder`: not tests, not tours). An app bundle
+    /// asks for the permission first and sends at the next beat once the question is settled, or
+    /// the first notification would be lost while the question is on screen.
+    pub(crate) fn check_weekly_reminder(&mut self, now_ms: i64, cx: &mut Context<Self>) {
+        if !self.weekly.allowed || !self.weekly.reminder {
+            return;
+        }
+        // this week so far, from Monday 4:00: the ledgers as the status bar's Today reads them
+        let monday = crate::weekly::current_monday(now_ms, &chrono::Local);
+        let mut week = None;
+        let mut totals = || *week.get_or_insert_with(|| crate::usage_data::today_totals(&self.usage, &self.codex_usage, &self.agy_usage, monday, now_ms, &chrono::Local));
+        let Some(iso_week) = crate::weekly::reminder_due(now_ms, &chrono::Local, true, self.weekly.last_week.as_deref(), || totals().known_cost()) else { return };
+        let cost = totals().marked_cost(agent_session_core::format::fmt_usd);
+        if notify_auth::bundle_id().is_some() && !self.live.auth_answered {
+            if !self.live.auth_requested {
+                self.live.auth_requested = true;
+                if let Some(tx) = self.live.auth_tx.clone() {
+                    notify_auth::request(tx);
+                }
+            }
+            return;
+        }
+        let notification = crate::reminder::weekly_notification(&iso_week, &cost);
+        println!("notify: {} · {} · {}", notification.tag, notification.title, notification.body);
+        cx.show_system_notification(notification);
+        self.weekly.last_week = Some(iso_week);
+        self.persist(cx);
     }
 
     /// Looks at the sessions now rather than at the next beat (the window came back).

@@ -340,7 +340,8 @@ before=$(count '^menu bar: ScanNow$')
 # ESTIMATED, not measured: on 3-menu.png of 2026-11-16 Open Sessions was 101, Open Usage 125 and
 # Scan Now 148 points below the menu's top-left corner. The Warm Caches group since added above
 # them (its heading, `No warm caches` and one more separator) is about 58 points: 159 / 183 / 206.
-if menu_step 3-menu && [ "${RESIDENT_CLICK:-0}" = 1 ] && click_item "Scan Now" 206; then
+# Open Weekly Report (2026-12-07) sits between Open Usage and Scan Now, one row (~23 points): 229.
+if menu_step 3-menu && [ "${RESIDENT_CLICK:-0}" = 1 ] && click_item "Scan Now" 229; then
   step wait-scan
   clicked ScanNow "$before"
 else

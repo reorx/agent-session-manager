@@ -198,6 +198,13 @@ pub(crate) fn menu_item(
         .on_click(move |_, _, cx| on_click(cx))
 }
 
+/// `menu_item` with a debug selector (the tests click it).
+fn selected_menu_item(selector: &'static str, name: SharedString, hint: SharedString, checked: bool, on_click: impl Fn(&mut App) + 'static) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| menu_row(name.clone(), hint.clone(), true, cx).debug_selector(move || selector.into()))
+        .checked(checked)
+        .on_click(move |_, _, cx| on_click(cx))
+}
+
 fn model_menu_item(
     model: &str,
     name: SharedString,
@@ -1017,6 +1024,7 @@ impl AppRoot {
                     .ml_auto()
                     .gap(px(6.))
                     .child(div().flex_none().text_size(px(11.)).text_color(style::muted()).child(as_of))
+                    .child(self.weekly_report_button(cx))
                     .child(
                         tool_button("usage-rescan", false, cx)
                             .w(px(26.))
@@ -1053,6 +1061,36 @@ impl AppRoot {
             }
             menu
         }
+    }
+
+    /// `Weekly Report ▾`: this week so far, last week, the week before (each made on the reader
+    /// thread and opened in the browser), then the Redact switch. No Hide Cost here: that is
+    /// `asm report --hide-cost` only (decision 6). `Weekly Report…` while a report is being made.
+    fn weekly_report_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let this_monday = crate::weekly::current_monday(crate::now_ms(), &chrono::Local);
+        let redact = self.weekly.redact;
+        let making = self.weekly.pending > 0;
+        tool_button("usage-weekly", false, cx)
+            .tooltip(if making { "Making the report…" } else { "Make a weekly report and open it in the browser" })
+            .dropdown_caret(true)
+            .child(div().text_size(px(12.)).child(if making { "Weekly Report…" } else { "Weekly Report" }))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let mut menu = menu.min_w(px(220.));
+                for choice in crate::weekly::WeekChoice::ALL {
+                    let (this, week) = (this.clone(), choice.iso_week(this_monday));
+                    let hint: SharedString = week.clone().into();
+                    menu = menu.item(selected_menu_item(choice.selector(), choice.label().into(), hint, false, move |cx| {
+                        this.update(cx, |app, cx| app.weekly_report(Some(week.clone()), cx)).ok();
+                    }));
+                }
+                let toggle = this.clone();
+                menu.separator()
+                    .item(selected_menu_item(crate::weekly::REDACT_SELECTOR, "Redact Names".into(), "".into(), redact, move |cx| {
+                        toggle.update(cx, |app, cx| app.toggle_weekly_redact(cx)).ok();
+                    }))
+                    .label("Project names and session titles replaced")
+            })
     }
 
     /// Every model in the ledger and its calls: Usage filters each call by its own model.

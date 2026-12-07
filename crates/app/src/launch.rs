@@ -85,6 +85,14 @@ impl Tour {
     }
 }
 
+/// Whether this launch may send the Friday weekly report reminder (`LiveConfig::weekly_reminder`):
+/// not under a scripted tour, and not when `ASM_NO_WEEKLY_REMINDER` is set (any value; the
+/// screenshot scripts that launch without a tour set it). The reminder is on by default, so a
+/// screenshot run on a Friday evening would otherwise post one.
+pub(crate) fn weekly_reminder_allowed(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    var("ASM_NO_WEEKLY_REMINDER").is_none() && Tour::from_vars(var).is_none()
+}
+
 /// In front with the keys, or behind whatever the user is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Launch {
@@ -149,6 +157,28 @@ mod tests {
 
     fn bounds() -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)))
+    }
+
+    fn weekly(vars: &[(&str, &str)]) -> bool {
+        let vars: HashMap<String, OsString> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+        weekly_reminder_allowed(|name| vars.get(name).cloned())
+    }
+
+    #[test]
+    fn only_a_plain_launch_may_send_the_friday_reminder() {
+        assert!(weekly(&[]), "a person's launch");
+        assert!(weekly(&[("ASM_DB", "/tmp/x/index.sqlite"), ("ASM_LIVE_CLOCK_OFFSET_MS", "-259200000"), ("ASM_USAGE_AUTOPLAY", "")]), "an empty gate is no tour");
+        for vars in [
+            &[("ASM_NO_WEEKLY_REMINDER", "1")][..],
+            &[("ASM_NO_WEEKLY_REMINDER", "")],
+            &[("ASM_SPIKE_AUTOPLAY", "1")],
+            &[("ASM_DETAIL_AUTOPLAY", "1")],
+            &[("ASM_AGY_AUTOPLAY", "read")],
+            &[("ASM_USAGE_VIEW_AUTOPLAY", "/tmp/gate")],
+            &[("ASM_RESIDENT_AUTOPLAY", "/tmp/gate")],
+        ] {
+            assert!(!weekly(vars), "{vars:?}");
+        }
     }
 
     #[test]

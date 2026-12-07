@@ -51,6 +51,7 @@ mod usage_chart;
 mod usage_data;
 mod usage_drawer;
 mod usage_view;
+mod weekly;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -307,6 +308,8 @@ pub struct AppRoot {
     _menu_commands: Option<Task<()>>,
     /// The cache reminder: what `asm-live` found, who was told, a session waited for (`live_ui.rs`).
     live: crate::live_ui::LiveState,
+    /// The weekly report: its saved switches and the reports asked for (`weekly.rs`).
+    weekly: crate::weekly::WeeklyState,
     /// How the session table's toolbar was last laid out: rows of controls, all of them inside
     /// the window (the Usage tour reports it).
     session_toolbar: std::rc::Rc<std::cell::Cell<(usize, bool)>>,
@@ -343,7 +346,8 @@ impl AppPaths {
                 trash: agent_session_core::favorites::Trash::from_env(),
                 from_env: agent_session_core::config::environment_override(),
             },
-            live: crate::live::LiveConfig::from_env(),
+            // a scripted tour (screenshots) never sends the Friday reminder
+            live: crate::live::LiveConfig { weekly_reminder: launch::weekly_reminder_allowed(|name| std::env::var_os(name)), ..crate::live::LiveConfig::from_env() },
         }
     }
 }
@@ -525,6 +529,13 @@ impl AppRoot {
         let auto_scan = Self::spawn_auto_scan(cx);
         let usage_view = UsageState::new(&saved, usage_picker, cx.focus_handle());
         let usage_drawer = UsageDrawer::new(drawer_resizable);
+        let weekly = crate::weekly::WeeklyState {
+            reminder: saved.weekly_report_reminder,
+            last_week: saved.last_weekly_reminder_week.clone(),
+            redact: saved.weekly_report_redact,
+            allowed: live_config.weekly_reminder,
+            ..Default::default()
+        };
 
         let mut this = Self {
             claude: paths.claude,
@@ -614,6 +625,7 @@ impl AppRoot {
             _auto_scan: auto_scan,
             _menu_commands: None,
             live: Default::default(),
+            weekly,
             session_toolbar: Default::default(),
             #[cfg(test)]
             selection_event_count: None,
@@ -743,6 +755,7 @@ impl AppRoot {
                     }
                 }
                 StoreEvent::Exported { dest, result } => self.exported(&dest, result, window, cx),
+                StoreEvent::WeeklyReport { week, result } => self.on_weekly_report(week, result, window, cx),
                 StoreEvent::ConfirmUnfavorite { id, generation } => {
                     let message = match id.provider() {
                         agent_session_core::model::Provider::Agy => "Antigravity 已不再保存这段对话的日志。取消收藏会把快照移到废纸篓。",
@@ -1010,6 +1023,9 @@ impl AppRoot {
             usage_custom_range: self.usage_view.custom,
             usage_metric: self.usage_view.metric,
             source: delegate.filter().source,
+            weekly_report_reminder: self.weekly.reminder,
+            last_weekly_reminder_week: self.weekly.last_week.clone(),
+            weekly_report_redact: self.weekly.redact,
         }
     }
 
@@ -1110,7 +1126,7 @@ impl AppRoot {
     fn sync_resident(&mut self, cx: &mut Context<Self>) {
         let today = (self.usage_available == Some(true) || self.other_ledgers_have_calls()).then_some(&self.today);
         let (warm, expiring) = self.warm_menu(cx);
-        let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight).with_warm(&warm, expiring);
+        let view = ResidentView::new(today, &self.scan_record, self.scan_in_flight).with_warm(&warm, expiring).with_weekly_reminder(self.weekly.reminder);
         if self.resident_view.as_ref() == Some(&view) {
             return;
         }
@@ -1207,6 +1223,9 @@ impl AppRoot {
             }
             ResidentCommand::ScanNow => self.rescan(false, cx),
             ResidentCommand::Quit => self.quit(cx),
+            // the browser comes forward, not our window
+            ResidentCommand::OpenWeeklyReport(week) => self.weekly_report(week, cx),
+            ResidentCommand::ToggleWeeklyReminder => self.toggle_weekly_reminder(cx),
             ResidentCommand::GoToSession(_)
             | ResidentCommand::ShowMenu
             | ResidentCommand::OpenSessionsList

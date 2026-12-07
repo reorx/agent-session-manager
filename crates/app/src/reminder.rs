@@ -192,10 +192,40 @@ pub fn notification(due: &[(Warm, Shown)], at_ms: i64) -> Option<SystemNotificat
     }
 }
 
+/// The tag of the Friday notification: `weekly-report:<ISO week>`; anything after another colon
+/// is for later versions.
+const WEEKLY_TAG: &str = "weekly-report";
+/// The tag of the notice that a report made from the menu bar failed (no window to say it in).
+pub const WEEKLY_FAILED_TAG: &str = "weekly-report-failed";
+const FAILURE_CHARS: usize = 200;
+
+/// The Friday evening notification: the week's report can be looked at. `cost` is the week's
+/// cost so far as the menu bar writes it (`$4,591.82`, `$12.30*`).
+pub fn weekly_notification(iso_week: &str, cost: &str) -> SystemNotification {
+    SystemNotification {
+        tag: format!("{WEEKLY_TAG}:{iso_week}").into(),
+        title: format!("{iso_week} 周报已就绪").into(),
+        body: format!("本周 API 等值花费 {cost} · 点按生成并在浏览器打开").into(),
+        actions: Vec::new(),
+    }
+}
+
+/// A report asked for while the window was off screen could not be made.
+pub fn weekly_failed_notification(iso_week: &str, error: &str) -> SystemNotification {
+    SystemNotification { tag: WEEKLY_FAILED_TAG.into(), title: format!("{iso_week} 周报生成失败").into(), body: truncate(error, FAILURE_CHARS).into(), actions: Vec::new() }
+}
+
+/// The week a Friday notification is about.
+fn parse_weekly_tag(tag: &str) -> Option<String> {
+    let rest = tag.strip_prefix(WEEKLY_TAG)?.strip_prefix(':')?;
+    let week = rest.split(':').next()?;
+    agent_session_core::report::time::parse_iso_week(week).map(|_| week.to_owned())
+}
+
 /// What a click on a notification (its body or a button) asks for. A single session goes to the
-/// session; a combined one opens the menu bar menu, which lists them all.
+/// session; a combined one opens the menu bar menu, which lists them all; the Friday one makes
+/// the week's report and opens it in the browser.
 pub fn command_for(response: &SystemNotificationResponse) -> Option<ResidentCommand> {
-    let tag = parse_tag(&response.tag)?;
     let clicked = match response.action_id.as_deref() {
         // the notification itself (macOS names its default action `com.apple.UNNotificationDefaultActionIdentifier`)
         None => true,
@@ -204,7 +234,10 @@ pub fn command_for(response: &SystemNotificationResponse) -> Option<ResidentComm
     if !clicked {
         return None;
     }
-    Some(match tag {
+    if let Some(week) = parse_weekly_tag(&response.tag) {
+        return Some(ResidentCommand::OpenWeeklyReport(Some(week)));
+    }
+    Some(match parse_tag(&response.tag)? {
         Tag::Session { id, .. } => ResidentCommand::GoToSession(id),
         Tag::Many { .. } => ResidentCommand::ShowMenu,
     })
@@ -360,5 +393,40 @@ mod tests {
         }
         assert_eq!(command_for(&response(one, Some("dismiss-all"))), None);
         assert_eq!(command_for(&response("something-else".into(), None)), None);
+    }
+
+    #[test]
+    fn the_weekly_notification_names_its_week_and_cost() {
+        let n = weekly_notification("2026-W49", "$4,591.82");
+        assert_eq!(n.tag, "weekly-report:2026-W49");
+        assert_eq!(n.title, "2026-W49 周报已就绪");
+        assert_eq!(n.body, "本周 API 等值花费 $4,591.82 · 点按生成并在浏览器打开");
+        assert!(n.actions.is_empty());
+        assert_eq!(parse_tag(&n.tag), None, "not a cache tag");
+    }
+
+    #[test]
+    fn a_click_on_the_weekly_notification_opens_that_weeks_report() {
+        let response = |tag: &str, action: Option<&str>| SystemNotificationResponse { tag: tag.to_owned().into(), action_id: action.map(Into::into) };
+        let tag = weekly_notification("2026-W49", "$1.00").tag.to_string();
+        for action in [None, Some("default"), Some("com.apple.UNNotificationDefaultActionIdentifier")] {
+            assert_eq!(command_for(&response(&tag, action)), Some(ResidentCommand::OpenWeeklyReport(Some("2026-W49".into()))), "{action:?}");
+        }
+        assert_eq!(command_for(&response(&tag, Some("com.apple.UNNotificationDismissActionIdentifier"))), None);
+        // a week that is not one, a failure notice and a tag of a later version do nothing
+        for tag in ["weekly-report:", "weekly-report:2026-W99", "weekly-report:soon", WEEKLY_FAILED_TAG] {
+            assert_eq!(command_for(&response(tag, None)), None, "{tag}");
+        }
+        assert_eq!(command_for(&response("weekly-report:2026-W01:extra", None)), Some(ResidentCommand::OpenWeeklyReport(Some("2026-W01".into()))));
+    }
+
+    #[test]
+    fn a_failed_report_is_a_notification_that_says_why() {
+        let n = weekly_failed_notification("2026-W49", "open index: no such file\nmore");
+        assert_eq!(n.tag, WEEKLY_FAILED_TAG);
+        assert_eq!(n.title, "2026-W49 周报生成失败");
+        assert_eq!(n.body, "open index: no such file more");
+        let long = weekly_failed_notification("2026-W49", &"x".repeat(400));
+        assert!(long.body.chars().count() <= 201, "{}", long.body.len());
     }
 }
