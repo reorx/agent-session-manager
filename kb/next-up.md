@@ -2,6 +2,11 @@
 
 > 接下来要做的事，按时间排。做完一项就删掉，结果记到条目指定的 kb 文档，这里不留记录。
 
+## 2026-12-11（周五）17:30 之后：看周报提醒
+
+- 来源：2026-12-07 周报实机验收没做周五提醒那组（`kb/known-issues.md`）
+- 装着发布版的本机在应用开着时应收到一次「2026-W50 周报已就绪」通知，点它在浏览器打开 W50 周报且主窗口不出现、Dock 图标不回来；之后当天不再来第二条。通过后删掉本条和 known-issues 里的对应条目（Dock 图标那条只在图标确实没回来时删），结果记进 `kb/sessions/2026-12-07-wr-accept.md`
+
 ## 下一次发版时：验证每日自动检查的真实升级
 
 - 来源：2026-10-28 发布 1.0.0（`kb/docs/release.md`「发布后验收」）
@@ -10,7 +15,7 @@
 ## 下次改界面布局时：校对 `screenshot-clicks.sh` 的坐标
 
 - 来源：2026-11-17 usage-p4-drill 发现（`kb/sessions/2026-11-16-usage-p4-drill.md`「交给协调者（r1）」）
-- 2026-12-02 已用开发版窗口核对 Kind、各类别和 Select all 的位置，见 `tmp/2026-12-02-fav-toggle/screenshots/`。Project、Updated 和自定义日期选择器仍沿用加入视图切换前的坐标，需要校对。校对完删掉本条
+- 2026-12-02 已用开发版窗口核对 Kind、各类别和 Select all 的位置，见 `tmp/2026-12-02-fav-toggle/screenshots/`。Project、Updated 和自定义日期选择器仍沿用加入视图切换前的坐标，需要校对。菜单栏多了周报两行后，`screenshot-resident.sh` 里 Scan Now 的点击偏移按估算从 206 改成 229，`RESIDENT_CLICK=1` 时同样要实测。校对完删掉本条
 
 ## 屏幕解锁后：Usage 抽屉的实机验收（截图和真点击）
 

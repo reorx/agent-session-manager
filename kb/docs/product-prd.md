@@ -1,6 +1,6 @@
 ---
 created: 2026-09-15
-updated: 2026-11-20
+updated: 2026-12-07
 tags:
   - prd
   - product
@@ -60,6 +60,7 @@ tags:
 | 常驻菜单栏 | ✅ | 2026-11-16：启动后菜单栏有一个图标和今天的费用（取整到美元）；红色按钮和 `⌘W` 只隐藏窗口，Dock 图标随之消失，应用留在菜单栏继续扫描；菜单里有今天的费用、In / Out、上次扫描的时刻，Open Sessions、Open Usage、Scan Now、Quit；从 Finder 重开时窗口和关掉前一样。见 4.10 与 `../plans/2026-11-16-usage-stats/menubar-resident.md` |
 | 缓存快过期提醒 | ✅ 提醒与跳回 / ⬜ 保温 | 2026-12-01（第 1 期，v1.2.0）：应用开着时（窗口关着也行）每 15 秒看一次本机运行中的 Claude Code 交互会话。1 小时缓存、闲着、上下文 ≥ 5 万 token 的会话剩 10 分钟时发一次系统通知，几个同时到点合成一条；菜单栏标题追加 `⏳N`，菜单多一段 Warm Caches。点通知或菜单行回到会话：在 herdr 里就切到那个 pane 并把终端带到前台，不在就打开会话表选中它。实机验收大部分通过；终端带到前台、点合并通知弹菜单两项修过后没有实机复验，点通知跳到 herdr 会话、ET 远端客户端也没在实机上做过（用户决定，使用中有问题再修）。第 2 期保温未开始。见 4.12 与 `../plans/2026-11-23-cache-expiry-reminder/` |
 | Usage 视图 | ✅ | 2026-11-16：`⌃2` / 工具栏 `Usage` 切到用量视图：范围（Today / Yesterday / 7 / 30 days / This month / Last month / Custom），和会话表共用 Project / Kind / Model 过滤；五张指标卡（Cost / In / Out / Calls / Sessions，与上一段时间对比）；按小时 / 按天的柱状图（按模型堆叠，可切 Cost / In / Out / Hit rate，按小时时叠前一天的虚线框和现在线，按天时有 7 日均线，悬停看明细，点一天的柱子看它的小时）；钱花在哪（按 token 种类）、按模型、按项目（点一行按项目过滤）、费用最高的 session；Usage 开着时每分钟扫描一次。2026-11-16 第 4 期：项目行和 Sessions 卡的 `↗` 列出这段时间里有调用的 session（工具栏 `Active …` 标签）。2026-11-19：点费用最高的 session 在 Usage 右侧的抽屉里打开它（详情头部加 Metadata / Conversation / Cost 三个 tab，和会话表的详情面板同一个组件），点抽屉的标题才回会话表并选中。见 4.11、`../plans/2026-11-16-usage-stats/usage-view.md` 与 `usage-drilldown.md` |
+| 每周周报 | ✅ | 2026-12-07：按 ISO 周（本地周一 04:00 起）把三种来源的用量做成一份 8 页的离线 HTML 周报（算力总览、Agent 与时长、项目、模型、会话之最、缓存效率与保温、24 小时节律、人格名片与 Markdown 摘要），桌面逐页下滚、手机逐页翻看。入口是 Usage 工具栏的 `Weekly Report`（本周至今 / 上周 / 上上周，可勾脱敏）、菜单栏 `Open Weekly Report`、周五 17:30 后的系统提醒（默认开，菜单栏可关）和 `asm report`（`--hide-cost` 只在这里）。点生成立刻提示生成中，生成后用默认浏览器打开。周五提醒没有在实机上验证过。见 `../plans/2026-12-04-weekly-report.md` |
 | 快捷键与菜单 | ✅ 部分 | 退出、`cmd-w` 关窗（留在菜单栏）、`ctrl-1` / `ctrl-2` 切换会话表与 Usage、折叠详情面板、`cmd-f`、`cmd-1..4`、`cmd-shift-r` 重建索引、`cmd-c` / `cmd-shift-c` 复制 ID / resume 命令、`[` / `]` 按回合跳转；File 菜单的 Close Window；View 菜单可显示 / 隐藏没有 prompt 的空 session；表格行有右键菜单。启动后和窗口重开后焦点在表格上，不需要先点击就能用快捷键 |
 | 设置与状态持久化 | ✅ 视图状态 / ⬜ 设置页 | 项目与时间过滤（含自定义区间）、排序、Preview 模式、空 session 开关、详情面板开合、选中行存 `state.json`，下次启动恢复 |
 | 安装与自动更新 | ✅ | 2026-10-28 发布 1.0：Homebrew cask（`brew install --cask reorx/tap/agent-session-manager`）或 GitHub Release 的 dmg，Apple Silicon、macOS 14 起，Developer ID 签名并经 Apple 公证；应用内每天检查一次更新（也可菜单 Check for Updates…），用户确认后安装并重启；About 面板显示版本。见 `release.md` |

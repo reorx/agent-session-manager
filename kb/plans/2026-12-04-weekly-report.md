@@ -341,9 +341,9 @@ Agent Session Manager 目前已经在日常统计与诊断中沉淀了覆盖 Cla
 
 **Stage 2：App 入口 + 菜单栏 + 周五通知**
 
-- [ ] 6. 在 `crates/app/src/settings.rs` 扩展 `ViewState`；在 `crates/app/src/store.rs` 的 `asm-reader` 线程实现 `GenerateWeeklyReport` 与 `StoreEvent::WeeklyReportReady`。
-- [ ] 7. 在 `crates/app/src/usage_view.rs` 工具栏接入 `Weekly Report` 下拉菜单与脱敏选项，以及通知/错误反馈。
-- [ ] 8. 在 `crates/app/src/resident.rs`、`reminder.rs`、`live_ui.rs`、`main.rs` 接入菜单栏 `Open Weekly Report`、周五提醒开关与通知触发；运行 `cargo test -p agent-session-manager` 并在开发包（`make dev-bundle`）上完成实机验收。
+- [x] 6. 在 `crates/app/src/settings.rs` 扩展 `ViewState`；在 `crates/app/src/store.rs` 的 `asm-reader` 线程实现 `GenerateWeeklyReport` 与 `StoreEvent::WeeklyReportReady`。
+- [x] 7. 在 `crates/app/src/usage_view.rs` 工具栏接入 `Weekly Report` 下拉菜单与脱敏选项，以及通知/错误反馈。
+- [x] 8. 在 `crates/app/src/resident.rs`、`reminder.rs`、`live_ui.rs`、`main.rs` 接入菜单栏 `Open Weekly Report`、周五提醒开关与通知触发；运行 `cargo test -p agent-session-manager` 并在开发包（`make dev-bundle`）上完成实机验收。
 
 ### 测试与验证
 
@@ -370,3 +370,11 @@ Agent Session Manager 目前已经在日常统计与诊断中沉淀了覆盖 Cla
 2. 隐藏美元金额只保留 CLI 参数 `--hide-cost`，桌面端菜单和报告页面都不加开关。
 3. 模板用设计稿 version A（`tmp/2026-12-07-weekly-report-design/project/`，未进 git）。
 4. 生成的 HTML 内嵌 Inter 与 JetBrains Mono，打开时不联网；字体文件不进 git，构建时按固定版本与校验和下载，正式发版缺字体即失败。
+
+### 实施中的变化（2026-12-07）
+
+- 脱敏版默认写 `weekly-YYYY-Www-redacted.html`，不覆盖原版（上文数据变动里的路径只指未脱敏版）。
+- 周五提醒的条件是本周至少 1 次调用，不看花费。
+- 还没开始的周直接报错；`--no-scan` 不建也不写任何数据库；脱敏产物不带会话 ID。
+- 验收后：点生成立刻提示生成中；第 7 页金额标在柱顶，手机上点开看每小时明细；会话标题里的家目录路径不缩写（用户定）。
+- 步骤 8 的实机验收只做了工具栏和菜单栏部分，周五提醒那组没做（`kb/known-issues.md`）。
