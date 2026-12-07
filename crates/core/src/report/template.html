@@ -6,39 +6,765 @@
 <title>Agent Weekly Report</title>
 <style>
 /*__ASM_FONT_FACES__*/
-body { font-family: 'Inter', -apple-system, 'PingFang SC', sans-serif; max-width: 960px; margin: 32px auto; padding: 0 16px; color: #141414; background: #fff; }
-h2 { border-top: 1px solid #e3e3e6; padding-top: 16px; }
-pre { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+/* Version A ("报刊式"): white paper, oversized numbers, heavy rules. Below 720px the pages are
+   shown one at a time with a pager. Everything is drawn from window.__ASM_REPORT__; the page
+   loads nothing from the network. After changing it run scripts/report-template/fuzz.sh. */
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:#fff}
+#app{width:100%;max-width:1280px;margin:0 auto;background:#fff;color:#141414;font-family:'Inter','PingFang SC','Hiragino Sans GB',system-ui,sans-serif;overflow-wrap:anywhere}
+.m{font-family:'JetBrains Mono',ui-monospace,'PingFang SC',monospace;letter-spacing:.02em}
+.n{font-variant-numeric:tabular-nums}
+.k{font-family:'JetBrains Mono',ui-monospace,'PingFang SC',monospace;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#5C5C61}
+.tb{background:none;border:0;border-bottom:2px solid transparent;padding:10px 0;margin-right:28px;font:600 15px 'Inter','PingFang SC',sans-serif;color:#5C5C61;cursor:pointer;min-height:44px}
+.tb[data-on="1"]{color:#141414;border-bottom-color:#141414}
+.bar{display:none}
+.nb{min-width:44px;min-height:44px;border:2px solid #141414;background:#fff;color:#141414;font:700 18px 'Inter',sans-serif;cursor:pointer}
+.nb:disabled{opacity:.25;cursor:default}
+.h{margin:0;font-size:44px;line-height:1.15;font-weight:700;letter-spacing:-.02em;overflow-wrap:anywhere}
+.hl{color:#2340D8}
+.t{overflow-wrap:anywhere}
+.fit{white-space:nowrap;min-width:0;max-width:100%}
+.g>*,.g1>*{min-width:0}
+.ell{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.note{font-size:12px;line-height:1.6;color:#5C5C61}
+.empty{padding:16px 0;font-size:14px;color:#5C5C61;border-bottom:1px solid #E3E3E6}
+.sw{display:inline-block;flex:none;width:10px;height:10px}
+@media (max-width:720px){
+.sec{padding:28px 20px 36px!important}.hd{padding:14px 20px!important;flex-direction:column;align-items:flex-start!important;gap:4px}
+.g12{display:block!important}.g12>*+*{margin-top:14px}.g{grid-template-columns:repeat(2,minmax(0,1fr))!important}.g1{grid-template-columns:1fr!important;row-gap:20px!important}.g>*,.g1>*{grid-column:auto!important;border-left:0!important}
+.h{font-size:28px!important}.xl{font-size:60px!important}.lg{font-size:48px!important}.md{font-size:26px!important}.sm{font-size:20px!important}.wr{flex-wrap:wrap}
+.tw{overflow-x:auto}.tw>*{min-width:720px}.pr{grid-template-columns:28px 1fr 92px!important}
+.lr{grid-template-columns:20px 1fr 80px!important}.lr>:nth-child(4){grid-column:2/-1;text-align:left!important}
+section[data-cur="0"]{display:none}.bar{display:flex}.ds{display:none!important}
+.dg{column-gap:6px!important}.dv{font-size:11px!important}.dl{font-size:11px!important}
+.ms{padding:12px 20px!important}.ft{padding:16px 20px 28px!important}.hd>*{text-align:left!important}
+}
 </style>
 </head>
 <body>
 <!--__ASM_REPORT_DATA__-->
-<h1 id="title">Agent Weekly Report</h1>
-<main id="pages"></main>
+<div id="app"></div>
 <script>
-// A placeholder template: every page's data as text. The designed template replaces this file.
 (() => {
-  const report = window.__ASM_REPORT__;
-  document.getElementById('title').textContent = `Agent Weekly Report · ${report.meta.iso_week} (${report.meta.period_label})`;
-  const pages = [
-    ['摘要', report.persona.summary_markdown],
-    ['01 算力总览', [report.overview, report.days]],
-    ['02 Agent 全景', [report.time_and_leverage, report.providers]],
-    ['03 主战场项目', [report.projects, report.project_model_legend, report.other_models]],
-    ['04 主力模型', report.models],
-    ['05 殿堂级会话', [report.sessions.most_expensive, report.sessions.longest_span, report.sessions.deepest_grind]],
-    ['06 效率体检', [report.sessions.lowest_hit_rate, report.sessions.highest_non_cache, report.sessions.top_rebuild_bleeders, report.cache_anatomy]],
-    ['07 作息与产出', [report.rhythm, report.craft]],
-    ['08 人格名片', report.persona],
-  ];
-  const main = document.getElementById('pages');
-  for (const [heading, data] of pages) {
-    const h = document.createElement('h2');
-    h.textContent = heading;
-    const pre = document.createElement('pre');
-    pre.textContent = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-    main.append(h, pre);
+'use strict';
+
+// ---------- colours (the design's) ----------
+const BLUE = '#2340D8', INK = '#141414', ORANGE = '#F0A23B', GREY = '#5C5C61', RULE = '#E3E3E6';
+const PROVIDER_COLOR = { claude: BLUE, codex: INK, agy: ORANGE };
+// models outside the legend: a light shade of their provider's colour
+const PROVIDER_TINT = { claude: '#C7CFF5', codex: '#B4B4BB', agy: '#F7CC8A' };
+const CAUSE_COLORS = [INK, BLUE, ORANGE, '#8EA0EE', '#77777D', '#C7CFF5', '#F7CC8A', '#B4B4BB'];
+const PAGE_NAMES = ['算力总览', 'Agent 全景', '主战场项目', '主力模型', '殿堂级会话', '效率体检', '作息与产出', '人格名片'];
+const SOURCE_NAMES = { claude_ledger: 'Claude Code 用量账本', codex_ledger: 'Codex 用量账本', agy_ledger: 'Antigravity 用量账本', index: '会话索引' };
+const COUNT_WORDS = ['零', '一', '两', '三', '四', '五'];
+
+// ---------- values ----------
+const isNum = (v) => typeof v === 'number' && isFinite(v);
+const nz = (v) => (isNum(v) ? v : 0);
+const arr = (v) => (Array.isArray(v) ? v : []);
+const obj = (v) => (v && typeof v === 'object' ? v : {});
+const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+const pad2 = (n) => String(n).padStart(2, '0');
+const color = (c, fallback) => (typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c) ? c : fallback);
+const width = (part, whole) => (whole > 0 ? Math.max(0, Math.min(100, (part / whole) * 100)).toFixed(2) + '%' : '0%');
+
+// ---------- formats (the same as the Markdown summary's) ----------
+const fixed = (v, d) => { const s = v.toFixed(d); return /^-0(\.0+)?$/.test(s) ? s.slice(1) : s; };
+const group = (n) => Math.round(Math.abs(n)).toLocaleString('en-US');
+const money = (v) => {
+  if (!isNum(v)) return '—';
+  const cents = Math.round(Math.abs(v) * 100);
+  const whole = Math.floor(cents / 100).toLocaleString('en-US');
+  return (v < 0 && cents > 0 ? '-' : '') + '$' + whole + '.' + pad2(cents % 100);
+};
+const money0 = (v) => (isNum(v) ? (v <= -0.5 ? '-' : '') + '$' + group(v) : '—');
+const int = (v) => (isNum(v) ? (v <= -0.5 ? '-' : '') + group(v) : '—');
+const pct = (v) => (isNum(v) ? fixed(v, 1) + '%' : '—');
+const hrs = (v) => (isNum(v) ? fixed(v, 1) + 'h' : '—');
+const tok = (v) => {
+  if (!isNum(v)) return '—';
+  const n = Math.max(0, v);
+  if (n >= 999950000) return (n / 1e9).toFixed(2) + 'B';
+  if (n >= 999500) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1000) return (n / 1e3).toFixed(0) + 'K';
+  return String(Math.round(n));
+};
+// counts that are not tokens: `1.92M`, `48.3K`, `512`
+const compact = (v) => {
+  if (!isNum(v)) return '—';
+  const n = Math.max(0, v);
+  if (n >= 999995) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 99950) return (n / 1e3).toFixed(0) + 'K';
+  if (n >= 10000) return (n / 1e3).toFixed(1) + 'K';
+  return group(n);
+};
+const dur = (mins) => {
+  if (!isNum(mins)) return '—';
+  const m = Math.max(0, Math.round(mins)), hh = Math.floor(m / 60), mm = m % 60;
+  return hh === 0 ? mm + 'm' : mm === 0 ? hh + 'h' : hh + 'h ' + pad2(mm) + 'm';
+};
+const lev = (v) => fixed(nz(v), 2) + '×';
+// `10:00` → `上午 10 点`
+const clockWords = (hourStr) => {
+  const h = parseInt(str(hourStr), 10);
+  if (!(h >= 0 && h < 24)) return null;
+  const [part, n] = h < 6 ? ['凌晨', h] : h < 12 ? ['上午', h] : h === 12 ? ['中午', 12] : h < 18 ? ['下午', h - 12] : ['晚上', h - 12];
+  return part + ' ' + n + ' 点';
+};
+const shortDate = (date) => str(date).slice(5).replace('-', '.');
+
+// ---------- DOM: text only ever goes in as text nodes ----------
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value == null || value === false) continue;
+    if (key === 'style') el.style.cssText = value;
+    else if (key === 'class') el.className = value;
+    else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
+    else el.setAttribute(key, String(value));
   }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid == null || kid === false || kid === '') continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const br = () => h('br');
+const hl = (text) => h('span', { class: 'hl' }, text);
+const swatch = (c, extra) => h('span', { class: 'sw', style: 'background:' + c + (extra ? ';' + extra : '') });
+const k = (text, style) => h('div', { class: 'k', style }, text);
+
+// one cell of a ruled strip of numbers
+function cell(i, label, value, opts) {
+  const o = opts || {};
+  const v = (o.pad || 18) + 'px', x = (o.padX || o.pad || 18) + 'px';
+  const first = i === 0;
+  return h('div', { style: (first ? 'padding:' + v + ' ' + x + ' ' + v + ' 0' : 'padding:' + v + ' ' + x + ';border-left:1px solid ' + (o.rule || RULE)) + (o.cellStyle ? ';' + o.cellStyle : '') },
+    k(label, o.labelStyle),
+    h('div', { class: 'n fit ' + (o.size == null ? 'sm' : o.size), style: 'font-size:' + (o.px || 30) + 'px;font-weight:700;margin-top:6px' + (o.valueStyle ? ';' + o.valueStyle : '') }, value),
+    o.sub ? h('div', { style: 'font-size:13px;color:' + (o.subColor || GREY) }, o.sub) : null);
+}
+function strip(cells, opts) {
+  const o = opts || {};
+  return h('div', { class: 'g', style: 'display:grid;grid-template-columns:repeat(' + cells.length + ',minmax(0,1fr));margin-top:' + (o.top || 32) + 'px;border-top:1px solid ' + (o.line || INK) + ';border-bottom:1px solid ' + (o.line || INK) },
+    cells.map(([label, value, more], i) => cell(i, label, value, Object.assign({}, o, more || {}))));
+}
+
+function section(index, headline, body, dark) {
+  return h('section', { class: 'sec', 'data-page': index, 'data-cur': '1', style: 'padding:56px 72px ' + (index === 7 ? 72 : 64) + 'px' + (index > 0 ? ';border-top:4px solid ' + INK : '') + (dark ? ';background:' + INK + ';color:#fff' : '') },
+    h('div', { class: 'g12', style: 'display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px' },
+      h('div', { style: 'grid-column:span 2' },
+        h('div', { class: 'm', style: 'font-size:13px;font-weight:700' }, pad2(index + 1) + ' / 08'),
+        k(PAGE_NAMES[index], 'margin-top:6px' + (dark ? ';color:#B4B4BB' : ''))),
+      h('div', { style: 'grid-column:span 10;min-width:0' }, headline, body)));
+}
+const headline = (level, ...parts) => h(level, { class: 'h' }, parts);
+const emptyRow = (text) => h('div', { class: 'empty' }, text);
+
+// ---------- the report ----------
+let state = { page: 0, tab: 0 };
+
+function render(input) {
+  state.page = 0;
+  const R = obj(input);
+  const meta = obj(R.meta), o = obj(R.overview), t = obj(R.time_and_leverage);
+  const H = R.hide_cost === true;
+  const active = nz(o.total_calls) > 0;
+  const providers = arr(R.providers).map(obj);
+  const used = providers.filter((p) => nz(p.calls) > 0);
+  const ctx = { R, meta, o, t, H, active, providers, used, missing: arr(meta.missing).map(str) };
+  // who did the work: `三个 Agent`, or the one provider's name
+  ctx.who = used.length === 1 ? str(used[0].name) : used.length > 1 ? (COUNT_WORDS[used.length] || used.length) + '个 Agent' : 'Agent';
+  // with every amount unknown (no prices), cost rankings say nothing
+  ctx.priced = !H && nz(o.total_cost) > 0;
+
+  const app = document.getElementById('app');
+  document.title = 'Agent Weekly Report · ' + (str(meta.iso_week) || '—');
+  const pages = [page1, page2, page3, page4, page5, page6, page7, page8].map((page, i) => page(ctx, i));
+  const dots = PAGE_NAMES.map(() => h('span', { style: 'flex:1;height:3px;background:' + RULE }));
+  const pageLabel = h('div', { class: 'm', style: 'font-size:12px;color:' + GREY });
+  const pageNo = h('span', { class: 'm', style: 'font-size:13px' });
+  const prev = h('button', { class: 'nb', 'aria-label': '上一页', onclick: () => go(-1) }, '←');
+  const next = h('button', { class: 'nb', 'aria-label': '下一页', onclick: () => go(1), style: 'background:' + INK + ';color:#fff' }, '→');
+  function show() {
+    const p = state.page;
+    pages.forEach((s, i) => s.setAttribute('data-cur', i === p ? '1' : '0'));
+    dots.forEach((d, i) => { d.style.background = i <= p ? INK : RULE; });
+    pageLabel.textContent = pad2(p + 1) + ' / 08 · ' + PAGE_NAMES[p];
+    pageNo.textContent = (p + 1) + ' / 8';
+    prev.disabled = p === 0;
+    next.disabled = p === 7;
+    fitAll();
+  }
+  function go(d) {
+    state.page = Math.min(7, Math.max(0, state.page + d));
+    show();
+    window.scrollTo(0, 0);
+  }
+
+  app.replaceChildren(...[
+    header(ctx),
+    notices(ctx),
+    h('div', { class: 'bar', style: 'flex-direction:column;gap:10px;padding:12px 20px;border-bottom:1px solid ' + RULE },
+      h('div', { style: 'display:flex;gap:4px' }, dots), pageLabel),
+    pages,
+    h('div', { class: 'bar', style: 'justify-content:space-between;align-items:center;padding:16px 20px 28px;border-top:1px solid ' + RULE }, prev, pageNo, next),
+    footer(ctx)].flat().filter(Boolean));
+  show();
+}
+
+function header(c) {
+  const meta = c.meta;
+  const parts = [str(meta.iso_week) || '—', str(meta.period_label), '用量日从本地 ' + pad2(nz(meta.day_start_hour)) + ':00 起算'];
+  if (meta.week_complete === false) parts.push('进行中，截至 ' + str(meta.generated_at));
+  if (c.R.redacted === true) parts.push('已脱敏');
+  if (c.H) parts.push('金额已隐藏');
+  return h('header', { class: 'hd', style: 'display:flex;justify-content:space-between;align-items:center;gap:8px 24px;padding:28px 72px;border-bottom:4px solid ' + INK },
+    h('div', { class: 'm', style: 'font-size:13px;font-weight:700;flex:none' }, 'AGENT SESSION MANAGER — WEEKLY'),
+    h('div', { class: 'm', style: 'font-size:13px;color:' + GREY + ';text-align:right' }, parts.filter(Boolean).join(' · ')));
+}
+
+// data sources that could not be read, and amounts that undercount
+function notices(c) {
+  const lines = [];
+  if (c.missing.length) {
+    lines.push('读不到：' + c.missing.map((m) => SOURCE_NAMES[m] || m).join('、') + '。它们的数字按 0 计，这份报告不完整。');
+  }
+  const unpriced = nz(c.o.unpriced_calls), partial = nz(c.o.partial_calls);
+  if (unpriced > 0 || partial > 0) {
+    const bits = [];
+    if (unpriced > 0) bits.push(int(unpriced) + ' 次调用的模型没有公开单价，没有计入金额');
+    if (partial > 0) bits.push(int(partial) + ' 次调用只计了能定价的部分');
+    lines.push(bits.join('；') + '。总花费和各项占比因此偏低。');
+  }
+  if (!lines.length) return null;
+  return h('div', { class: 'ms', style: 'padding:14px 72px;border-bottom:1px solid ' + RULE + ';border-left:6px solid ' + ORANGE + ';font-size:13px;line-height:1.6' },
+    lines.map((l) => h('div', null, l)));
+}
+
+function footer(c) {
+  const bits = ['生成于 ' + (str(c.meta.generated_at) || '—'), '金额按各平台公开 API 单价估算，不等于订阅账单'];
+  return h('div', { class: 'ft note', style: 'padding:20px 72px 32px;border-top:1px solid ' + RULE }, bits.join(' · '));
+}
+
+// ---------- 01 算力总览 ----------
+function page1(c, i) {
+  const { o, t, H, active } = c;
+  const when = c.meta.week_complete === false ? '本周至今' : '这一周';
+  let title, big, unit = null;
+  if (!active) {
+    title = headline('h1', when + '，没有任何 Agent 调用记录。');
+    big = H ? '0' : money(o.total_cost);
+    unit = H ? 'Tokens' : null;
+  } else if (H) {
+    title = headline('h1', when + '，' + c.who + ' 一共吞吐了');
+    big = tok(o.total_tokens);
+    unit = 'Tokens';
+  } else {
+    title = headline('h1', when + '，' + c.who + ' 吞吐了 ' + tok(o.total_tokens) + ' Tokens，', br(), '折合 API 价格');
+    big = money(o.total_cost);
+  }
+  // against the previous week: same elapsed time while in progress, the whole week once over
+  const wow = H ? o.wow_tokens_pct : o.wow_cost_pct;
+  const since = c.meta.week_complete === false ? '上周同一时段' : '上周';
+  let delta;
+  if (isNum(wow)) {
+    const more = wow > 0.05 ? '多' : wow < -0.05 ? '少' : null;
+    delta = h('div', { style: 'padding-bottom:18px' },
+      h('div', { class: 'm n', style: 'font-size:20px;font-weight:700;color:' + BLUE }, more ? (wow > 0 ? '▲ ' : '▼ ') + fixed(Math.abs(wow), 1) + '%' : '持平'),
+      h('div', { style: 'font-size:14px;color:' + GREY + ';margin-top:4px' },
+        (more ? '比' + since + more : '与' + since + '持平') + (H ? '（按 Token）' : '（' + money(o.prev_same_cost) + '）')));
+  } else {
+    delta = h('div', { style: 'padding-bottom:18px;font-size:14px;color:' + GREY }, since + '没有' + (H ? '调用' : '花费') + '，不做比较');
+  }
+
+  const parts = [['缓存读取', o.cache_read_tokens, BLUE], ['总输出', o.output_tokens, INK], ['缓存写入', o.cache_write_tokens, ORANGE], ['未命中输入', o.input_tokens, '#C7CFF5']];
+  const sum = parts.reduce((s, p) => s + nz(p[1]), 0);
+  const tokens = h('div', { style: 'margin-top:40px' },
+    h('div', { style: 'display:flex;justify-content:space-between;align-items:baseline;gap:8px' },
+      k('Token 构成 · ' + int(nz(o.total_tokens))), k(sum > 0 ? '缓存读取占 ' + pct((nz(o.cache_read_tokens) / sum) * 100) : '没有 Token')),
+    h('div', { style: 'display:flex;height:14px;margin-top:10px;border:1px solid ' + INK },
+      parts.map(([, v, col]) => h('div', { style: 'width:' + width(nz(v), sum) + ';background:' + col }))),
+    h('div', { class: 'g', style: 'display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:24px;margin-top:14px' },
+      parts.map(([label, v, col]) => h('div', null,
+        h('div', { style: 'display:flex;gap:8px;align-items:center' }, swatch(col), h('span', { class: 'k' }, label)),
+        h('div', { class: 'n', style: 'font-size:22px;font-weight:700;margin-top:4px' }, tok(nz(v)))))));
+
+  const nProv = nz(o.active_providers_count);
+  const hit = o.hit_rate;
+  const big4 = { pad: 20, px: 40, size: 'md', top: 44 };
+  const cacheCell = H
+    ? ['缓存命中率', pct(hit), { sub: isNum(hit) ? '金额已隐藏' : '没有可拆分的输入', cellStyle: 'background:' + INK + ';color:#fff', labelStyle: 'color:#B4B4BB', subColor: '#C4C4C8' }]
+    : ['缓存红利', money(o.total_saved), { sub: isNum(hit) ? '命中率 ' + pct(hit) + '，靠缓存省下' : '没有缓存读取', cellStyle: 'background:' + INK + ';color:#fff', labelStyle: 'color:#B4B4BB', subColor: '#C4C4C8' }];
+  const summary = strip([
+    ['API 调用', int(nz(o.total_calls)), { sub: nProv > 0 ? nProv + ' 个平台在用' : '没有平台在用' }],
+    ['并行杠杆', lev(t.leverage), { sub: '在场 ' + hrs(nz(t.human_wall_hours)) + ' → 工时 ' + hrs(nz(t.total_agent_hours)) }],
+    ['活跃范围', [int(nz(o.total_projects)), ' ', h('span', { style: 'font-size:20px' }, '项目')], { sub: int(nz(o.total_sessions)) + ' 个独立会话' }],
+    cacheCell], big4);
+
+  return section(i, title, [
+    h('div', { class: 'wr', style: 'display:flex;align-items:flex-end;gap:0 28px;margin-top:8px' },
+      h('div', { class: 'n xl fit', style: 'font-size:136px;line-height:1;font-weight:800;letter-spacing:-.05em' }, big,
+        unit ? h('span', { style: 'font-size:.3em;letter-spacing:0;margin-left:.2em' }, unit) : null),
+      delta),
+    tokens, summary, dailyChart(c)]);
+}
+
+function dailyChart(c) {
+  const { H } = c;
+  const days = arr(c.R.days).map(obj);
+  // amounts when shown, else the shares of the week's cost (the same proportions)
+  const seg = (d, key) => nz(H ? d[key + '_share'] : d[key]);
+  const total = (d) => seg(d, 'claude') + seg(d, 'codex') + seg(d, 'agy');
+  const max = Math.max(0, ...days.map(total));
+  const n = Math.max(1, days.length);
+  const px = (v) => (max > 0 ? Math.round((v / max) * 210) : 0) + 'px';
+  const cols = 'display:grid;grid-template-columns:repeat(' + n + ',minmax(0,1fr));gap:20px';
+  const legend = c.providers.map((p) => h('span', { style: 'display:flex;gap:6px;align-items:center' }, swatch(PROVIDER_COLOR[p.key] || GREY), str(p.name)));
+  return h('div', { style: 'margin-top:44px' },
+    h('div', { class: 'wr', style: 'display:flex;justify-content:space-between;align-items:baseline;gap:8px' },
+      k((H ? '每日花费占比' : '每日花费') + ' · 按 ' + pad2(nz(c.meta.day_start_hour)) + ':00 分日'),
+      h('div', { class: 'wr', style: 'display:flex;gap:6px 18px;font-size:13px' }, legend)),
+    h('div', { class: 'dg', style: cols + ';margin-top:16px;border-bottom:1px solid ' + INK + ';height:250px;align-items:end' },
+      days.map((d) => d.future
+        ? h('div', { style: 'display:flex;flex-direction:column;align-items:stretch' },
+            h('div', { class: 'dv', style: 'font-size:13px;color:#B4B4BB;margin-bottom:6px' }, '未到'))
+        : h('div', { style: 'display:flex;flex-direction:column;align-items:stretch;min-width:0' },
+            h('div', { class: 'n dv', style: 'font-size:15px;font-weight:700;margin-bottom:6px' }, H ? pct(d.cost_share) : money0(d.cost)),
+            h('div', { style: 'height:' + px(seg(d, 'agy')) + ';background:' + ORANGE }),
+            h('div', { style: 'height:' + px(seg(d, 'codex')) + ';background:' + INK }),
+            h('div', { style: 'height:' + px(seg(d, 'claude')) + ';background:' + BLUE })))),
+    h('div', { class: 'dg', style: cols + ';margin-top:8px' },
+      days.map((d) => h('div', { class: 'dl', style: 'font-size:13px' + (d.future ? ';color:#B4B4BB' : '') },
+        h('b', null, str(d.weekday)), ' ', h('span', { class: 'm', style: 'color:' + (d.future ? '#B4B4BB' : GREY) }, str(d.label))))));
+}
+
+// ---------- 02 Agent 全景 ----------
+function page2(c, i) {
+  const { o, t, H, active, providers } = c;
+  const title = active
+    ? headline('h2', '你在场 ' + fixed(nz(t.human_wall_hours), 1) + ' 小时，', br(), (c.used.length === 1 ? c.who : 'Agent') + ' 一共干了 ' + fixed(nz(t.total_agent_hours), 1) + ' 小时。')
+    : headline('h2', '这一周，没有 Agent 上岗。');
+  const at = str(t.peak_concurrency_at).split(' ');
+  const peakWhen = t.peak_concurrency_at ? at[0] + (t.peak_concurrency_weekday ? '（' + str(t.peak_concurrency_weekday) + '）' : '') + (at[1] ? ' ' + at[1] : '') : '没有并发';
+  const numbers = strip([
+    ['规模', nz(o.active_providers_count) + ' · ' + int(nz(o.total_sessions)) + ' · ' + int(nz(o.total_calls)), { sub: '平台 · 会话 · 调用' }],
+    ['并行杠杆', lev(t.leverage), { sub: hrs(nz(t.total_agent_hours)) + ' ÷ ' + hrs(nz(t.human_wall_hours)) }],
+    ['多线并行率', pct(t.multi_session_pct), { sub: '5 分钟桶内 ≥ 2 个会话' }],
+    ['峰值并发', nz(t.peak_concurrency) + ' 路', { sub: peakWhen }]], { top: 36 });
+
+  // call shares: wide segments carry their label, the narrow ones are named underneath
+  const labeled = c.used.filter((p) => nz(p.calls_share) >= 12);
+  const narrow = c.used.filter((p) => nz(p.calls_share) < 12);
+  const distribution = active
+    ? [h('div', { style: 'display:flex;height:44px;margin-top:10px;overflow:hidden' },
+        c.used.map((p) => {
+          const wide = nz(p.calls_share) >= 12;
+          return h('div', { style: 'flex:0 1 ' + width(nz(p.calls_share), 100) + ';min-width:0;background:' + (PROVIDER_COLOR[p.key] || GREY) + ';color:' + (p.key === 'agy' ? INK : '#fff') + ';display:flex;align-items:center;padding-left:' + (wide ? 12 : 0) + 'px;font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden' },
+            wide ? str(p.name) + ' ' + pct(p.calls_share) : '');
+        })),
+      h('div', { style: 'display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 16px;font-size:13px;color:' + GREY + ';margin-top:6px' },
+        h('span', null, labeled.length ? labeled.map((p) => int(nz(p.calls))).join(' · ') + ' 次' : ''),
+        h('span', null, narrow.map((p) => str(p.name) + ' ' + int(nz(p.calls)) + ' 次 · ' + pct(p.calls_share)).join(' · ')))]
+    : [h('div', { style: 'height:44px;margin-top:10px;background:#F3F3F5' }), h('div', { class: 'note', style: 'margin-top:6px' }, '本周没有调用')];
+
+  const cols = 'display:grid;grid-template-columns:1.4fr repeat(7,minmax(0,1fr));gap:12px';
+  const right = (text, style) => h('div', { class: 'k', style: 'text-align:right' + (style || '') }, text);
+  const sub = (text, accent) => h('div', { style: 'font-size:12px;' + (accent ? 'color:' + BLUE + ';font-weight:600' : 'color:' + GREY) }, text);
+  const table = h('div', { class: 'tw', style: 'margin-top:40px;border-top:1px solid ' + INK },
+    h('div', { style: cols + ';padding:12px 0;border-bottom:1px solid ' + RULE },
+      h('div', { class: 'k' }, '平台'), right(H ? '花费占比' : '花费'), right('调用'), right('会话'), right('陪伴时长'), right('干活时长'), right('命中率'), right('Token')),
+    providers.map((p) => h('div', { style: cols + ';padding:16px 0;border-bottom:1px solid ' + RULE + ';align-items:baseline' },
+      h('div', { style: 'display:flex;gap:10px;align-items:center;font-size:17px;font-weight:700' }, swatch(PROVIDER_COLOR[p.key] || GREY, 'width:12px;height:12px'), str(p.name)),
+      h('div', { class: 'n', style: 'text-align:right;font-size:17px;font-weight:700' }, H ? pct(nz(p.cost_share)) : money(p.cost)),
+      h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, int(nz(p.calls)), sub(pct(nz(p.calls_share)))),
+      h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, int(nz(p.sessions)), sub(pct(nz(p.sessions_share)))),
+      h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, hrs(nz(p.wall_hours)), active && p.name === t.wall_longest_provider ? sub('陪伴最久', true) : null),
+      h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, hrs(nz(p.agent_hours)), active && p.name === t.agent_hours_longest_provider ? sub('干活最多', true) : null),
+      h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, pct(p.hit_rate)),
+      h('div', { class: 'n', style: 'text-align:right;font-size:15px' }, tok(nz(p.tokens))))));
+
+  return section(i, title, [numbers, k('调用次数分布', 'margin-top:40px'), distribution, table]);
+}
+
+// ---------- 03 主战场项目 ----------
+function page3(c, i) {
+  const { o, H } = c;
+  const projects = arr(c.R.projects).map(obj);
+  const shown = projects.slice(0, 6);
+  const top = shown[0];
+  let title;
+  if (!top) title = headline('h2', '这一周，没有项目记录。');
+  else if (!(nz(o.total_cost) > 0) && !H) title = headline('h2', '这一周的调用都没有公开单价，', br(), '排不出项目花费。');
+  else {
+    const s = nz(top.share), name = hl(str(top.name));
+    if (s >= 99.95) title = headline('h2', '所有的钱，都花在了 ', name, '。');
+    else if (s >= 90) title = headline('h2', '几乎所有的钱，都花在了 ', name, '。');
+    else if (s >= 75) title = headline('h2', '四分之三以上的钱，花在了 ', name, '。');
+    else if (s >= 50) title = headline('h2', '一半以上的钱，花在了 ', name, '。');
+    else if (s >= 40) title = headline('h2', '将近一半的钱，花在了 ', name, '。');
+    else title = headline('h2', '花得最多的项目是 ', name, '，', br(), '也只占全周的 ' + pct(s) + '。');
+  }
+  const body = [];
+  if (top) {
+    const cells = [];
+    if (!H) cells.push(['花费', money(top.cost)]);
+    cells.push(['占全周', pct(top.share)], ['会话 · 调用', int(nz(top.sessions)) + ' · ' + int(nz(top.calls))], ['Token', tok(nz(top.tokens))]);
+    if (isNum(o.top3_projects_share)) cells.push(['前 3 名合计', pct(o.top3_projects_share)]);
+    body.push(strip(cells));
+  }
+  const legend = arr(c.R.project_model_legend).map(obj);
+  if (legend.length) {
+    body.push(h('div', { style: 'display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:32px;font-size:13px' },
+      legend.map((l) => h('span', { style: 'display:flex;gap:6px;align-items:center' }, swatch(color(l.color, RULE), 'outline:1px solid rgba(0,0,0,.12)'), str(l.label), ' ', h('span', { class: 'm', style: 'color:' + GREY }, pct(l.share))))));
+  }
+  const topShare = top ? nz(top.share) : 0;
+  body.push(h('div', { style: 'margin-top:16px;border-top:1px solid ' + INK },
+    shown.length ? shown.map((p, n) => {
+      const segs = arr(p.model_segments).map(obj);
+      const split = segs.filter((s) => nz(s.pct) >= 5).map((s) => str(s.label) + ' ' + (H ? pct(s.pct) : money(s.cost) + '（' + pct(s.pct) + '）')).join(' · ');
+      return h('div', { class: 'pr', style: 'display:grid;grid-template-columns:48px 1fr 160px;gap:16px;padding:16px 0;border-bottom:1px solid ' + RULE + ';align-items:center' },
+        h('div', { class: 'm n', style: 'font-size:28px;font-weight:700;color:#C4C4C8' }, pad2(n + 1)),
+        h('div', { style: 'min-width:0' },
+          h('div', { style: 'display:flex;flex-wrap:wrap;gap:2px 12px;align-items:baseline' },
+            h('span', { class: 't', style: 'font-size:19px;font-weight:700' }, str(p.name)),
+            h('span', { style: 'font-size:13px;color:' + GREY }, int(nz(p.sessions)) + ' 会话 · ' + int(nz(p.calls)) + ' 调用 · ' + tok(nz(p.tokens)))),
+          h('div', { style: 'display:flex;height:12px;margin-top:8px;width:' + (topShare > 0 ? width(nz(p.share), topShare) : '100%') + (segs.length ? '' : ';background:#F3F3F5') },
+            segs.map((s) => h('div', { title: str(s.label) + ' ' + (H ? pct(s.pct) : money(s.cost)), style: 'width:' + width(nz(s.pct), 100) + ';background:' + color(s.color, RULE) }))),
+          split ? h('div', { style: 'font-size:12px;color:' + GREY + ';margin-top:6px' }, split) : null),
+        h('div', { style: 'text-align:right' },
+          h('div', { class: 'n', style: 'font-size:19px;font-weight:700' }, H ? pct(p.share) : money(p.cost)),
+          h('div', { class: 'm', style: 'font-size:12px;color:' + GREY }, H ? '占全周' : pct(p.share))));
+    }) : emptyRow('本周没有项目。')));
+  const others = arr(c.R.other_models).map(str);
+  const notes = [];
+  if (legend.length) notes.push('按模型名拆分；图例只列全周占比 ≥ 3% 的前 6 个模型' + (others.length ? '，其余（' + others.join('、') + '）合并为「其他」' : '') + '。');
+  if (nz(o.total_projects) > shown.length) notes.push('本周共 ' + int(nz(o.total_projects)) + ' 个项目，这里列出前 ' + shown.length + ' 名。');
+  if (notes.length) body.push(h('div', { class: 'note', style: 'margin-top:12px' }, notes.join('')));
+  return section(i, title, body);
+}
+
+// ---------- 04 主力模型 ----------
+function page4(c, i) {
+  const { o, H } = c;
+  const models = arr(c.R.models).map(obj).slice(0, 7);
+  const legend = arr(c.R.project_model_legend).map(obj);
+  const top = models[0];
+  let title;
+  if (!top) title = headline('h2', '这一周，没有模型调用。');
+  else if (!(nz(o.total_cost) > 0) && !H) title = headline('h2', '这一周的调用都没有公开单价，', br(), '排不出模型花费。');
+  else {
+    const s = nz(top.cost_share), name = str(top.label);
+    if (models.length === 1) title = headline('h2', '全周只用了 ', hl(name), br(), '这一个模型。');
+    else if (s >= 40) title = headline('h2', name + ' 一个模型，', br(), '花掉了全周的 ' + pct(s) + '。');
+    else title = headline('h2', name + ' 花得最多，', br(), '也只占全周的 ' + pct(s) + '。');
+  }
+  const body = [];
+  if (top) {
+    const cells = [];
+    if (!H) cells.push(['花费 · ' + str(top.provider_name), money(top.cost)]);
+    else cells.push(['平台', str(top.provider_name)]);
+    cells.push(['占全周', pct(top.cost_share)], ['调用', int(nz(top.calls))], ['输出 Token', tok(nz(top.output_tokens))]);
+    body.push(strip(cells));
+    const topShare = nz(top.cost_share);
+    const shade = (m) => { const l = legend.find((e) => e.label === m.label); return l ? color(l.color, GREY) : PROVIDER_TINT[m.provider] || '#B4B4BB'; };
+    body.push(h('div', { class: 'tw', style: 'margin-top:28px;border-top:1px solid ' + INK },
+      models.map((m, n) => h('div', { style: 'display:grid;grid-template-columns:36px 200px 1fr 120px 100px 100px;gap:16px;padding:13px 0;border-bottom:1px solid ' + RULE + ';align-items:center' },
+        h('div', { class: 'm', style: 'font-size:14px;color:' + GREY }, pad2(n + 1)),
+        h('div', { style: 'min-width:0' }, h('div', { class: 't', style: 'font-size:16px;font-weight:700' }, str(m.label)), h('div', { class: 'k', style: 'font-size:10px' }, str(m.provider_name))),
+        h('div', { style: 'height:10px;background:#F3F3F5' }, h('div', { style: 'height:10px;width:' + width(nz(m.cost_share), topShare) + ';background:' + shade(m) })),
+        h('div', { class: 'n', style: 'text-align:right;font-size:16px;font-weight:700' }, H ? pct(m.cost_share) : money(m.cost)),
+        h('div', { class: 'n', style: 'text-align:right;font-size:14px;color:' + GREY }, int(nz(m.calls)) + ' 次'),
+        h('div', { class: 'n', style: 'text-align:right;font-size:14px;color:' + GREY }, tok(nz(m.output_tokens)) + ' 出')))));
+  } else {
+    body.push(h('div', { style: 'margin-top:28px;border-top:1px solid ' + INK }, emptyRow('本周没有模型调用。')));
+  }
+  const craft = obj(c.R.craft);
+  const bigNum = (text, extra) => h('div', { class: 'n lg fit', style: 'font-size:64px;font-weight:800;letter-spacing:-.03em;line-height:1' + (extra || '') }, text);
+  body.push(h('div', { class: 'g1', style: 'display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin-top:40px;align-items:end' },
+    h('div', null, k('全周输出'), bigNum(tok(nz(o.output_tokens))), h('div', { style: 'font-size:13px;color:' + GREY + ';margin-top:6px' }, 'Tokens，所有模型合计')),
+    h('div', { style: 'border-left:1px solid ' + INK + ';padding-left:20px' }, bigNum(int(nz(craft.novel_equivalents)), ';color:' + BLUE), h('div', { style: 'font-size:13px;color:' + GREY + ';margin-top:6px' }, '部长篇小说（每部约 25 万 Token）')),
+    h('div', { style: 'border-left:1px solid ' + INK + ';padding-left:20px' }, bigNum(compact(nz(craft.code_line_equivalents))), h('div', { style: 'font-size:13px;color:' + GREY + ';margin-top:6px' }, '行源代码（每行约 30 Token）'))));
+  return section(i, title, body);
+}
+
+// ---------- 05 殿堂级会话 ----------
+function page5(c, i) {
+  const { H } = c;
+  const lists = obj(c.R.sessions);
+  const costly = arr(lists.most_expensive).map(obj), long = arr(lists.longest_span).map(obj);
+  const a = costly[0], b = long[0];
+  let title;
+  if (!a && !b) title = headline('h2', '这一周，没有会话记录。');
+  else {
+    const first = a ? (H || !isNum(a.cost) ? '最贵的一条调用了 ' + int(nz(a.calls)) + ' 次，' : '最贵的一条 ' + money(a.cost) + '，') : '';
+    let second;
+    if (!b) second = '';
+    else if (a && a.id === b.id && a.provider === b.provider) second = '它也是跨度最长的一条（' + fixed(nz(b.span_hours), 1) + ' 小时）。';
+    else if (nz(b.span_hours) >= 0.1) second = '最长的一条跨了 ' + fixed(nz(b.span_hours), 1) + ' 小时。';
+    else second = '每条会话都在几分钟内结束。';
+    title = headline('h2', first, first && second ? br() : null, second);
+  }
+  const fact = (label, value, span) => h('div', { style: span ? 'grid-column:span ' + span : null }, k(label), h('div', { class: 'n', style: 'font-size:18px;font-weight:700' }, value));
+  const facts = (items) => h('div', { style: 'display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 12px;margin-top:18px;padding:16px 0;border-top:1px solid ' + INK + ';border-bottom:1px solid ' + INK }, items);
+  const who = (s) => h('div', { class: 'm t', style: 'font-size:12px;color:' + GREY + ';margin-top:4px' }, str(s.project) + ' · ' + str(s.short_id));
+  const heading = (s, label, accent, big, unit) => h('div', { style: 'border-top:4px solid ' + accent + ';padding-top:14px' },
+    k(label + ' · No.1 · ' + str(s.provider_name), 'color:' + accent),
+    h('div', { class: 'n lg fit', style: 'font-size:72px;font-weight:800;letter-spacing:-.04em;line-height:1.05;margin-top:8px' }, big,
+      unit ? h('span', { style: 'font-size:.33em;letter-spacing:0;margin-left:.2em' }, unit) : null),
+    h('div', { class: 't', style: 'font-size:15px;font-weight:600;margin-top:8px;line-height:1.45' }, str(s.title)),
+    who(s));
+  const runner = (s, n, value, sub) => h('div', { style: 'display:grid;grid-template-columns:28px 1fr auto;gap:12px;padding:12px 0;border-bottom:1px solid ' + RULE + ';align-items:baseline' },
+    h('div', { class: 'm', style: 'font-size:13px;color:' + GREY }, pad2(n + 2)),
+    h('div', { style: 'min-width:0' }, h('div', { class: 'ell', style: 'font-size:14px;font-weight:600' }, str(s.title)), h('div', { class: 'm ell', style: 'font-size:11px;color:' + GREY }, str(s.project) + ' · ' + str(s.provider_name))),
+    h('div', { class: 'n', style: 'font-size:15px;font-weight:700;text-align:right' }, value, sub ? h('div', { style: 'font-size:11px;font-weight:400;color:' + GREY }, sub) : null));
+
+  let left, right;
+  if (a) {
+    const items = [];
+    if (!H) items.push(fact('调用', int(nz(a.calls))));
+    items.push(fact('活跃', dur(a.active_mins)), fact('跨度', hrs(nz(a.span_hours))), fact('命中率', pct(a.hit_rate)));
+    if (isNum(a.tools)) items.push(fact('工具调用', int(a.tools)));
+    if (isNum(a.lines_added) || isNum(a.lines_removed)) items.push(fact('代码行', '+' + int(nz(a.lines_added)) + ' −' + int(nz(a.lines_removed))));
+    left = h('div', { style: 'min-width:0' },
+      heading(a, '最烧钱', BLUE, H ? int(nz(a.calls)) : money(a.cost), H ? '次调用' : null),
+      facts(items),
+      costly.slice(1, 4).map((s, n) => runner(s, n, H ? int(nz(s.calls)) + ' 次' : money(s.cost))));
+  } else left = h('div', null, emptyRow('本周没有会话。'));
+  if (b) {
+    const items = [fact('本周起止', str(b.start_str) + ' → ' + str(b.end_str), 2), fact('活跃', dur(b.active_mins)), fact('调用', int(nz(b.calls)))];
+    if (!H) items.push(fact('花费', money(b.cost)));
+    items.push(fact('命中率', pct(b.hit_rate)));
+    right = h('div', { style: 'min-width:0' },
+      heading(b, '最持久', INK, hrs(nz(b.span_hours))),
+      facts(items),
+      long.slice(1, 4).map((s, n) => runner(s, n, hrs(nz(s.span_hours)), '活跃 ' + dur(s.active_mins))));
+  } else right = h('div', null);
+  return section(i, title, h('div', { class: 'g1', style: 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:40px;margin-top:36px' }, left, right));
+}
+
+// ---------- 06 效率体检 ----------
+function page6(c, i) {
+  const { H, active } = c;
+  const anatomy = obj(c.R.cache_anatomy);
+  const lists = obj(c.R.sessions);
+  const claude = c.providers.find((p) => p.key === 'claude') || {};
+  const count = nz(anatomy.rebuild_count);
+  const pricedRebuilds = !H && nz(anatomy.rebuild_cost) > 0;
+  let title;
+  if (!active) title = headline('h2', '这一周，没有缓存记录。');
+  else if (!(nz(claude.calls) > 0)) title = headline('h2', '这一周没有 Claude Code 调用，', br(), '没有缓存重建可看。');
+  else if (count === 0) title = headline('h2', '这一周，Claude Code 的缓存', br(), '一次也没有重建。');
+  else if (pricedRebuilds) title = headline('h2', '缓存重建了 ' + int(count) + ' 次，', br(), '多花了 ' + money(anatomy.rebuild_cost) + '。');
+  else title = headline('h2', '缓存重建了 ' + int(count) + ' 次，', br(), '丢掉了 ' + tok(nz(anatomy.rebuild_dropped)) + ' 缓存 Token。');
+
+  // the three lists behind tabs
+  const meta3 = (s, last) => [str(s.provider_name), str(s.project), last].filter(Boolean).join(' · ');
+  const tabs = [
+    { name: '命中率最低',
+      note: H ? '只看本周调用 ≥ 15 次、花费达到门槛的会话，命中率从低到高；右列为非缓存花费占比' : '只看本周调用 ≥ 15 次且花费 ≥ $2.00 的会话，命中率从低到高；右列为非缓存花费 / 总花费',
+      rows: arr(lists.lowest_hit_rate).map(obj).map((s) => [s.title, meta3(s, int(nz(s.calls)) + ' 次'), pct(s.hit_rate), H ? '非缓存 ' + pct(s.uncached_share) : money(s.uncached_cost) + ' / ' + money(s.cost)]) },
+    { name: '非缓存花费最高',
+      note: H ? '按未命中输入 + 缓存写入的花费从高到低；蓝字为它占该会话花费的比例，右列为命中率' : '未命中输入 + 缓存写入的花费，从高到低；右列为占该会话花费比例与命中率',
+      rows: arr(lists.highest_non_cache).map(obj).map((s) => [s.title, meta3(s, H ? int(nz(s.calls)) + ' 次' : '总 ' + money(s.cost)), H ? pct(s.uncached_share) : money(s.uncached_cost), H ? '命中 ' + pct(s.hit_rate) : pct(s.uncached_share) + ' · ' + pct(s.hit_rate)]) },
+    { name: '重建失血榜',
+      note: H ? '按缓存重建多花的钱从高到低（仅 Claude Code）；蓝字为重建次数，右列为丢弃的缓存 Token' : '缓存重建多花的钱，从高到低（仅 Claude Code）；右列为次数与丢弃 Token',
+      rows: arr(lists.top_rebuild_bleeders).map(obj).map((s) => [s.title, [str(s.project), arr(s.causes).map(str).join(', ')].filter(Boolean).join(' · '), H ? int(nz(s.rebuilds)) + ' 次' : money(s.rebuild_cost), H ? tok(nz(s.dropped)) : int(nz(s.rebuilds)) + ' 次 · ' + tok(nz(s.dropped))]) }];
+  const tabButtons = tabs.map((tab, n) => h('button', { class: 'tb', 'data-on': '0', onclick: () => pick(n) }, tab.name));
+  const note = h('div', { class: 'note', style: 'margin:10px 0 4px' });
+  const rows = h('div');
+  function pick(n) {
+    state.tab = n;
+    tabButtons.forEach((b, m) => b.setAttribute('data-on', m === n ? '1' : '0'));
+    note.textContent = tabs[n].note;
+    rows.replaceChildren(...(tabs[n].rows.length ? tabs[n].rows.map((r, m) => h('div', { class: 'lr', style: 'display:grid;grid-template-columns:24px 1fr 96px 88px;gap:12px;padding:12px 0;border-bottom:1px solid ' + RULE + ';align-items:baseline' },
+      h('div', { class: 'm', style: 'font-size:13px;color:' + GREY }, String(m + 1)),
+      h('div', { style: 'min-width:0' }, h('div', { class: 'ell', style: 'font-size:14px;font-weight:600' }, str(r[0])), h('div', { class: 'm ell', style: 'font-size:11px;color:' + GREY }, r[1])),
+      h('div', { class: 'n', style: 'text-align:right;font-size:15px;font-weight:700;color:' + BLUE }, r[2]),
+      h('div', { class: 'n', style: 'text-align:right;font-size:13px;color:' + GREY }, r[3]))) : [emptyRow('本周没有符合条件的会话。')]));
+  }
+  pick(Math.min(state.tab, 2));
+
+  // the rebuild causes
+  const causes = arr(anatomy.causes).map(obj);
+  const byCost = causes.reduce((s, x) => s + nz(x.cost_share), 0) > 0 && !H;
+  const shareOf = (x) => (byCost ? nz(x.cost_share) : count > 0 ? (nz(x.count) / count) * 100 : 0);
+  const causeBlock = [k('重建原因 · 仅 Claude Code')];
+  if (causes.length) {
+    causeBlock.push(
+      h('div', { style: 'display:flex;height:14px;margin-top:10px' }, causes.map((x, n) => h('div', { style: 'width:' + width(shareOf(x), 100) + ';background:' + CAUSE_COLORS[n % CAUSE_COLORS.length] }))),
+      h('div', { style: 'margin-top:12px;border-top:1px solid ' + INK },
+        causes.map((x, n) => h('div', { style: 'display:grid;grid-template-columns:1fr 60px 80px;gap:8px;padding:10px 0;border-bottom:1px solid ' + (n === causes.length - 1 ? INK : RULE) + ';font-size:14px' },
+          h('span', { style: 'display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;min-width:0' }, swatch(CAUSE_COLORS[n % CAUSE_COLORS.length], 'align-self:center'), h('b', null, str(x.label)), str(x.cause)),
+          h('span', { class: 'n', style: 'text-align:right' }, int(nz(x.count)) + ' 次'),
+          h('span', { class: 'n', style: 'text-align:right;font-weight:700' }, H ? pct(x.cost_share) : money(x.cost))))));
+  } else {
+    causeBlock.push(h('div', { style: 'margin-top:12px;border-top:1px solid ' + INK }, emptyRow('本周没有缓存重建。')));
+  }
+  const dropped = '共丢弃 ' + tok(nz(anatomy.rebuild_dropped)) + ' 缓存 Token' + (nz(anatomy.unpriced_rebuilds) > 0 ? '；其中 ' + int(anatomy.unpriced_rebuilds) + ' 次没有公开单价，没有计入金额' : '');
+  causeBlock.push(h('div', { class: 'note', style: 'margin-top:8px' }, dropped));
+
+  // keep-warm
+  const warm = obj(anatomy.keep_warm);
+  const warmCalls = nz(warm.calls), idleCount = nz(warm.idle_bleed_count);
+  const idleText = int(idleCount) + ' 次' + (H ? '' : '、' + money(warm.idle_bleed_cost));
+  let warmText;
+  if (warmCalls === 0) {
+    warmText = idleCount > 0
+      ? ['本周没有保温记录。同期因超时失温重建 ', h('b', null, idleText), '，这是开启保温后能挽回的上限参考。']
+      : ['本周没有保温记录，也没有因超时失温的重建。'];
+  } else {
+    const saved = warm.saved_usd;
+    const net = !isNum(saved) ? '' : saved < 0 ? '扣掉这笔开销后反而多花 ' + money(-saved) + '。' : '扣掉这笔开销后净省 ' + money(saved) + '。';
+    warmText = [H ? '保温 ' + int(warmCalls) + ' 次，避免了 1 小时缓存的重新写入。' : '保温 ' + int(warmCalls) + ' 次共花 ' + money(warm.cost_usd) + '，避免了 1 小时缓存的重新写入，' + net,
+      idleCount > 0 ? ['仍有 ', h('b', null, idleText), ' 超时失温重建。'] : '没有因超时失温的重建。'];
+  }
+  const warmNums = [h('div', null, h('div', { class: 'n md', style: 'font-size:40px;font-weight:800' }, int(warmCalls) + ' 次'), h('div', { style: 'font-size:12px;color:' + GREY }, '保温调用'))];
+  if (!H) {
+    const saved = warm.saved_usd;
+    warmNums.push(h('div', { style: 'min-width:0' }, h('div', { class: 'n md fit', style: 'font-size:40px;font-weight:800' }, isNum(saved) ? money(Math.abs(saved)) : '—'), h('div', { style: 'font-size:12px;color:' + GREY }, nz(saved) < 0 ? '净多花' : '节省')));
+  }
+  causeBlock.push(h('div', { style: 'margin-top:28px;border:2px solid ' + INK + ';padding:20px' },
+    k('缓存保温 Keep-Warm', 'color:' + INK),
+    h('div', { style: 'display:flex;gap:32px;margin-top:10px' }, warmNums),
+    h('div', { style: 'font-size:13px;line-height:1.55;margin-top:12px;padding-top:12px;border-top:1px solid ' + RULE }, warmText)));
+
+  return section(i, title, h('div', { class: 'g12', style: 'display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;margin-top:36px' },
+    h('div', { style: 'grid-column:span 7;min-width:0' }, h('div', { class: 'wr', style: 'display:flex;border-bottom:1px solid ' + INK }, tabButtons), note, rows),
+    h('div', { style: 'grid-column:span 5;min-width:0' }, causeBlock)));
+}
+
+// ---------- 07 作息与产出 ----------
+function page7(c, i) {
+  const { H, active } = c;
+  const r = obj(c.R.rhythm);
+  const hours = arr(r.hours).map(obj);
+  const at = (hourStr) => hours.find((x) => x.hour === parseInt(str(hourStr), 10));
+  const late = r.latest_night ? obj(r.latest_night) : null;
+  let title;
+  const peakWords = clockWords(r.peak_hour);
+  if (!active || !peakWords) title = headline('h2', '这一周，没有作息记录。');
+  else {
+    const night = late ? '最晚一次是凌晨 ' + str(late.hour_min).replace(/^0(?=\d)/, '') + '。' : '凌晨 0 点到 ' + nz(c.meta.day_start_hour) + ' 点没有调用。';
+    title = headline('h2', peakWords + '火力最猛，', br(), night);
+  }
+  const chipValue = (hourStr, cost) => {
+    const x = at(hourStr);
+    return str(hourStr) + ' · ' + (H ? int(nz(x && x.calls)) + ' 次' : money(cost));
+  };
+  const chips = [['全天峰值', r.peak_hour, r.peak_cost], ['上午峰值', r.morning_peak_hour, r.morning_peak_cost], ['晚间峰值', r.evening_peak_hour, r.evening_peak_cost], ['最安静', r.quiet_hour, r.quiet_cost]]
+    .filter(([, hourStr]) => hourStr)
+    .map(([label, hourStr, cost]) => h('span', null, h('span', { class: 'k' }, label), ' ', h('b', { class: 'n' }, chipValue(hourStr, cost))));
+  if (active) {
+    chips.push(h('span', null, h('span', { class: 'k' }, '凌晨 00–' + pad2(nz(c.meta.day_start_hour))), ' ',
+      h('b', { class: 'n' }, int(nz(r.late_night_calls)) + ' 次' + (H ? '' : ' · ' + money(r.late_night_cost)))));
+  }
+  // bar heights: cost (or its share), calls when nothing could be priced
+  const value = (x) => (H ? nz(x.cost_share) : nz(x.cost));
+  const byCalls = Math.max(0, ...hours.map(value)) <= 0;
+  const measure = (x) => (byCalls ? nz(x.calls) : value(x));
+  const max = Math.max(0, ...hours.map(measure));
+  const peak = parseInt(str(r.peak_hour), 10), evening = parseInt(str(r.evening_peak_hour), 10);
+  const dayStart = nz(c.meta.day_start_hour);
+  const shade = (hr) => (hr === peak ? BLUE : hr === evening ? ORANGE : hr < dayStart ? '#B4B4BB' : INK);
+  const chart = h('div', { style: 'position:relative;margin-top:16px' },
+    h('div', { style: 'position:absolute;left:0;top:0;width:' + width(dayStart, 24) + ';height:220px;background:repeating-linear-gradient(135deg,#F3F3F5 0 6px,#fff 6px 12px)' }),
+    dayStart > 0 ? h('div', { class: 'k ds', style: 'position:absolute;left:6px;top:6px;font-size:10px' }, '00–' + pad2(dayStart - 1) + ':59 归前一天') : null,
+    h('div', { style: 'position:relative;display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:4px;height:220px;align-items:end;border-bottom:1px solid ' + INK },
+      hours.map((x) => h('div', { title: pad2(nz(x.hour)) + ':00 · ' + (H ? pct(x.cost_share) : money(x.cost)) + ' · ' + int(nz(x.calls)) + ' 次',
+        style: 'height:' + (max > 0 && measure(x) > 0 ? Math.max(2, Math.round((measure(x) / max) * 200)) : 0) + 'px;background:' + shade(x.hour) }))),
+    h('div', { style: 'display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:4px;margin-top:6px' },
+      hours.map((x) => h('div', { class: 'm', style: 'font-size:10px;color:' + GREY + ';text-align:center' }, nz(x.hour) % 3 === 0 ? pad2(nz(x.hour)) : ''))));
+  const body = [h('div', { style: 'display:flex;gap:10px 28px;margin-top:28px;font-size:13px;flex-wrap:wrap' }, chips), chart];
+  if (late) {
+    body.push(h('div', { class: 'wr', style: 'display:flex;gap:6px 16px;align-items:center;margin-top:20px;padding:14px 0;border-top:1px solid ' + INK + ';border-bottom:1px solid ' + INK + ';font-size:14px' },
+      h('span', { class: 'k', style: 'color:' + INK }, '最晚熬夜呼出'), h('b', { class: 'n' }, str(late.time_str)),
+      h('span', { class: 't' }, str(late.provider_name) + ' · ' + str(late.project)),
+      h('span', { class: 'ell', style: 'color:' + GREY + ';flex:1;min-width:0' }, str(late.title))));
+  }
+  const craft = obj(c.R.craft);
+  const noIndex = c.missing.includes('index');
+  const count = (v) => (noIndex ? '—' : int(nz(v)));
+  const bigCount = (label, v) => h('div', { style: 'min-width:0' }, k(label), h('div', { class: 'n md fit', style: 'font-size:48px;font-weight:800;letter-spacing:-.03em' }, count(v)));
+  body.push(h('div', { class: 'g', style: 'display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:24px;margin-top:36px' },
+    bigCount('工具调用', craft.tool_uses), bigCount('用户指令', craft.user_messages), bigCount('Subagent 派发', craft.subagents),
+    h('div', { style: 'min-width:0' }, k('Claude 代码行'),
+      h('div', { class: 'n fit', style: 'font-size:28px;font-weight:800;margin-top:10px;color:' + BLUE }, noIndex ? '—' : '+' + int(nz(craft.lines_added))),
+      h('div', { class: 'n fit', style: 'font-size:20px;font-weight:700;color:' + GREY }, noIndex ? '' : '−' + int(nz(craft.lines_removed))))));
+  body.push(h('div', { class: 'note', style: 'margin-top:12px' }, noIndex
+    ? '会话索引读不到，没有工程产出数据。'
+    : '工程产出来自会话索引：本周有调用的会话，各自从开始到现在的累计（不只是本周新增）。代码行只算 Claude Code；Codex 不记工具调用次数。'));
+  return section(i, title, body);
+}
+
+// ---------- 08 人格名片 ----------
+function page8(c, i) {
+  const { o, t, H, meta } = c;
+  const p = obj(c.R.persona);
+  const markdown = str(p.summary_markdown);
+  const copyButton = h('button', { style: 'min-height:44px;padding:0 20px;border:2px solid ' + INK + ';background:' + INK + ';color:#fff;font:600 14px \'Inter\',\'PingFang SC\',sans-serif;cursor:pointer;flex:none' }, '复制 Markdown');
+  copyButton.addEventListener('click', () => copy(markdown, copyButton));
+  const dim = 'color:#B4B4BB';
+  const cells = H
+    ? [['API 调用', int(nz(o.total_calls))], ['总 Token', tok(nz(o.total_tokens))], ['缓存命中率', pct(o.hit_rate), { valueStyle: 'color:' + ORANGE }], ['Agent 工时', hrs(nz(t.total_agent_hours))], ['并行杠杆', lev(t.leverage)]]
+    : [['总花费', money(o.total_cost)], ['总 Token', tok(nz(o.total_tokens))], ['缓存省下', money0(o.total_saved), { valueStyle: 'color:' + ORANGE }], ['Agent 工时', hrs(nz(t.total_agent_hours))], ['并行杠杆', lev(t.leverage)]];
+  const best = (label, v) => h('div', { style: 'min-width:0' }, k(label, dim), h('div', { class: 't', style: 'font-size:24px;font-weight:700;margin-top:4px' }, v ? str(v) : '—'));
+  return section(i, null, [
+    h('div', { class: 'm', style: 'font-size:13px;color:#B4B4BB' }, [str(meta.iso_week), shortDate(meta.week_start) + ' — ' + shortDate(meta.week_end), str(p.tag).toUpperCase()].filter(Boolean).join(' · ')),
+    h('div', { class: 'lg fit', style: 'font-size:96px;font-weight:800;letter-spacing:-.03em;line-height:1.05;margin-top:12px' }, str(p.title) || '—'),
+    h('div', { style: 'font-size:20px;line-height:1.5;color:#DCDCE0;margin-top:14px' }, str(p.desc)),
+    p.rule ? h('div', { class: 'm', style: 'font-size:12px;color:#8A8A90;margin-top:6px' }, '判定：' + str(p.rule)) : null,
+    strip(cells, { top: 40, line: '#fff', rule: '#3A3A3E', px: 28, size: '', pad: 18, padX: 16, labelStyle: dim }),
+    h('div', { class: 'g1', style: 'display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin-top:28px' },
+      best('最燃项目', p.top_project), best('主力模型', p.top_model), best('主力花费 Agent', p.top_provider)),
+    h('div', { style: 'margin-top:40px;background:#fff;color:' + INK + ';padding:24px' },
+      h('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:12px' }, k('Markdown 摘要', 'color:' + INK), copyButton),
+      h('pre', { class: 'm t', style: 'margin:16px 0 0;font-size:13px;line-height:1.7;white-space:pre-wrap' }, markdown))], true);
+}
+
+function copy(text, button) {
+  const done = (ok) => {
+    button.textContent = ok ? '已复制' : '复制失败，请手动选择';
+    setTimeout(() => { button.textContent = '复制 Markdown'; }, 2000);
+  };
+  const fallback = () => {
+    const area = h('textarea', { style: 'position:fixed;top:0;left:0;opacity:0' });
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    area.remove();
+    done(ok);
+  };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => done(true), fallback);
+  else fallback();
+}
+
+// Big numbers shrink until they fit their column (long amounts, narrow screens), down to a third
+// of their size; whatever still does not fit wraps.
+function fitAll() {
+  for (const el of document.querySelectorAll('#app .fit')) {
+    if (el.dataset.base === undefined) el.dataset.base = el.style.fontSize;
+    el.style.removeProperty('font-size');
+    el.style.removeProperty('white-space');
+    el.style.fontSize = el.dataset.base;
+    if (!el.offsetParent) continue;
+    let size = parseFloat(getComputedStyle(el).fontSize);
+    const floor = Math.max(12, size / 3);
+    const over = () => el.scrollWidth > el.clientWidth + 1;
+    for (let n = 0; n < 40 && over() && size > floor; n++) {
+      size = Math.max(floor, size * 0.92);
+      el.style.setProperty('font-size', size.toFixed(1) + 'px', 'important');
+    }
+    if (over()) el.style.setProperty('white-space', 'normal', 'important');
+  }
+}
+
+window.__ASM_RENDER_REPORT__ = render;
+render(window.__ASM_REPORT__);
+window.addEventListener('resize', fitAll);
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitAll);
 })();
 </script>
 </body>

@@ -166,6 +166,19 @@ mod tests {
         render_html(&report_with("t", "p"), None).unwrap();
     }
 
+    /// Titles, project and model names are untrusted: the built-in template puts every value in
+    /// as a text node, so nothing in it parses strings as HTML or code. (The behaviour for any
+    /// data is checked in a browser by `scripts/report-template/fuzz.sh`.)
+    #[test]
+    fn the_built_in_template_never_parses_data_as_markup_or_code() {
+        for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "setTimeout('", "setTimeout(\"", "javascript:"] {
+            assert!(!DEFAULT_TEMPLATE.contains(sink), "{sink}");
+        }
+        // the eight pages, and the hook the browser check renders through
+        assert!(DEFAULT_TEMPLATE.contains("window.__ASM_RENDER_REPORT__ = render"));
+        assert!(DEFAULT_TEMPLATE.contains("[page1, page2, page3, page4, page5, page6, page7, page8]"));
+    }
+
     /// When the build had the fonts (`make fonts`), the rules inline both families with their
     /// licence, and nothing in them can end the `<style>` element.
     #[test]
