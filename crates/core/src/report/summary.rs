@@ -36,9 +36,9 @@ pub(crate) fn persona(report: &WeeklyReport) -> Persona {
 /// The parts of the persona that name projects, models and amounts.
 pub(crate) fn fill(persona: &mut Persona, report: &WeeklyReport) {
     let active = report.overview.total_calls > 0;
-    // the provider that cost the most; a tie goes to the first listed
+    // the provider that cost the most (a tie goes to the first listed); none when no cost is known
     persona.top_provider = active
-        .then(|| report.providers.iter().filter(|p| p.calls > 0))
+        .then(|| report.providers.iter().filter(|p| p.calls > 0 && p.cost_share.is_some()))
         .and_then(|providers| {
             providers.fold(None::<&super::types::ProviderStats>, |best, p| match best {
                 Some(b) if b.cost_share >= p.cost_share => Some(b),
@@ -67,23 +67,30 @@ fn summary_markdown(persona: &Persona, report: &WeeklyReport) -> String {
     }
     let time = &report.time_and_leverage;
     lines.push(format!("- **人设**: {} ({:.2}× 并行杠杆)", persona.title, time.leverage));
+    let marked = &overview.partial_amounts;
     lines.push(format!(
         "- **总算力**: {}{} Tokens · {} API 调用",
-        overview.total_cost.map(|c| format!("{} · ", usd(c))).unwrap_or_default(),
+        shown(overview.total_cost, marked, "total_cost").map(|c| format!("{c} · ")).unwrap_or_default(),
         tokens(overview.total_tokens),
         thousands(overview.total_calls)
     ));
-    let saved = overview.total_saved.map(|s| format!("省下 {}", usd(s)));
+    let saved = shown(overview.total_saved, marked, "total_saved").map(|s| format!("省下 {s}"));
     let hit = overview.hit_rate.map(|h| format!("命中率 {h:.1}%"));
     let cache: Vec<String> = [hit, saved].into_iter().flatten().collect();
     if !cache.is_empty() {
         lines.push(format!("- **缓存红利**: {}", cache.join("，")));
     }
     if let Some(project) = report.projects.first() {
-        lines.push(format!("- **主力项目**: {} ({}{:.1}%)", project.name, amount_prefix(project.cost), project.share));
+        let facts: Vec<String> = [shown(project.cost, &project.partial_amounts, "cost"), project.share.map(|s| format!("{s:.1}%"))]
+            .into_iter()
+            .flatten()
+            .collect();
+        let facts = if facts.is_empty() { String::new() } else { format!(" ({})", facts.join(", ")) };
+        lines.push(format!("- **主力项目**: {}{facts}", project.name));
     }
     if let Some(model) = report.models.first() {
-        lines.push(format!("- **主力模型**: {} ({}{} calls)", model.label, amount_prefix(model.cost), thousands(model.calls)));
+        let cost = shown(model.cost, &model.partial_amounts, "cost").map(|c| format!("{c}, ")).unwrap_or_default();
+        lines.push(format!("- **主力模型**: {} ({cost}{} calls)", model.label, thousands(model.calls)));
     }
     let longest = |name: &Option<String>, hours: fn(&super::types::ProviderStats) -> f64| {
         let provider = report.providers.iter().find(|p| Some(&p.name) == name.as_ref())?;
@@ -95,7 +102,7 @@ fn summary_markdown(persona: &Persona, report: &WeeklyReport) -> String {
         lines.push(format!("- **时间之王**: 干活时长 {agent} / 陪伴时长 {wall}"));
     }
     if let Some(session) = report.sessions.most_expensive.first() {
-        let cost = session.cost.map(|c| format!(" ({})", usd(c))).unwrap_or_default();
+        let cost = shown(session.cost, &session.partial_amounts, "cost").map(|c| format!(" ({c})")).unwrap_or_default();
         lines.push(format!("- **最贵会话**: {}{cost}", session.title));
     }
     if let Some(session) = report.sessions.longest_span.first() {
@@ -109,8 +116,15 @@ fn summary_markdown(persona: &Persona, report: &WeeklyReport) -> String {
     lines.join("\n")
 }
 
-fn amount_prefix(cost: Usd) -> String {
-    cost.map(|c| format!("{}, ", usd(c))).unwrap_or_default()
+/// The amount as text, with `*` when `marked` names `field` (`<$0.01*` when what is known rounds
+/// to nothing, as the Usage view writes it); `None` when hidden or unknown.
+pub(crate) fn shown(amount: Usd, marked: &[&str], field: &str) -> Option<String> {
+    let marked = marked.contains(&field);
+    amount.map(|a| match marked {
+        true if a == 0.0 => "<$0.01*".into(),
+        true => format!("{}*", usd(a)),
+        false => usd(a),
+    })
 }
 
 /// `$4,508.12`.
@@ -155,6 +169,15 @@ pub(crate) fn duration(minutes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_amount_is_starred_and_under_a_cent_says_so() {
+        assert_eq!(shown(Some(1.5), &["cost"], "cost").as_deref(), Some("$1.50*"));
+        assert_eq!(shown(Some(0.0), &["cost"], "cost").as_deref(), Some("<$0.01*"));
+        assert_eq!(shown(Some(0.0), &[], "cost").as_deref(), Some("$0.00"));
+        assert_eq!(shown(Some(1.5), &["saved"], "cost").as_deref(), Some("$1.50"));
+        assert_eq!(shown(None, &["cost"], "cost"), None);
+    }
 
     #[test]
     fn numbers_read_as_the_report_shows_them() {

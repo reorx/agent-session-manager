@@ -14,7 +14,7 @@ mod types;
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use chrono::{Local, NaiveDate, TimeZone};
 
 pub use redact::apply_redaction;
@@ -41,12 +41,22 @@ pub fn build_weekly_report(index_path: &Path, opts: &WeeklyReportOptions) -> Res
     build_weekly_report_in(index_path, opts, &Local)
 }
 
-/// `build_weekly_report` in the time zone `tz`.
-pub fn build_weekly_report_in<T: TimeZone>(index_path: &Path, opts: &WeeklyReportOptions, tz: &T) -> Result<WeeklyReport> {
+/// The Monday of the week `opts` ask for. Fails when `week` names no ISO week, or the week has
+/// not started: there is nothing to report before its Monday 04:00.
+pub fn report_week<T: TimeZone>(opts: &WeeklyReportOptions, tz: &T) -> Result<NaiveDate> {
     let monday = match &opts.week {
-        Some(week) => time::parse_iso_week(week).ok_or_else(|| anyhow!("not an ISO week such as 2026-W49: {week}"))?,
+        Some(week) => time::parse_iso_week(week).ok_or_else(|| anyhow!("invalid week {week}: expected an ISO week such as 2026-W49"))?,
         None => time::monday_of(opts.date.unwrap_or_else(|| usage_day(opts.now_ms, tz))),
     };
+    if time::week_span(monday, tz).from_ms > opts.now_ms {
+        bail!("week {} has not started", time::iso_week_label(monday));
+    }
+    Ok(monday)
+}
+
+/// `build_weekly_report` in the time zone `tz`.
+pub fn build_weekly_report_in<T: TimeZone>(index_path: &Path, opts: &WeeklyReportOptions, tz: &T) -> Result<WeeklyReport> {
+    let monday = report_week(opts, tz)?;
     let week = time::week_span(monday, tz);
     let elapsed = time::elapsed_span(week, opts.now_ms);
     let (previous_same, previous_full) = time::previous_spans(monday, opts.now_ms, tz);
@@ -61,7 +71,7 @@ pub fn build_weekly_report_in<T: TimeZone>(index_path: &Path, opts: &WeeklyRepor
 /// The one line `asm report` prints after the path: week, cost, tokens, calls, sessions.
 pub fn headline(report: &WeeklyReport) -> String {
     let o = &report.overview;
-    let cost = o.total_cost.map(|c| format!("{} · ", summary::usd(c))).unwrap_or_default();
+    let cost = summary::shown(o.total_cost, &o.partial_amounts, "total_cost").map(|c| format!("{c} · ")).unwrap_or_default();
     format!(
         "{} · {cost}{} tokens · {} calls · {} sessions",
         report.meta.iso_week,

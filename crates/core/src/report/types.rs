@@ -1,14 +1,18 @@
 //! The weekly report's data contract (`schema_version` 1), what `asm report --json` prints and
-//! what the HTML template reads from `window.__ASM_REPORT__`. Dollar amounts are rounded to
-//! cents and are `null` when hidden (`--hide-cost`); shares and rates are percentages (0–100)
-//! rounded to one decimal; hours have one decimal; `null` also stands for "nothing to compute
-//! it from" (an empty week, no previous spend).
+//! what the HTML template reads from `window.__ASM_REPORT__`. Dollar amounts (`Usd`) are
+//! rounded to cents; shares and rates are percentages (0–100) rounded to one decimal; hours have
+//! one decimal; `null` also stands for "nothing to compute it from" (an empty week, no previous
+//! spend). A share of cost is `null` when the amount it is of is unknown.
 
 use serde::Serialize;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Dollars; `None` when hidden or not known.
+/// Dollars, by the Usage view's rule. `null` with `hide_cost: true` is hidden. `null` without it
+/// is unknown: no call the amount covers could be priced (or the part that could is nothing). An
+/// amount named in its object's `partial_amounts` leaves some calls out, unpriced or priced in
+/// part: it is a lower bound (the net `keep_warm.saved_usd` is only incomplete), shown with `*` (a marked `0.0` is less than a cent). No call at all
+/// is a known `0.0`. `--hide-cost` empties every `partial_amounts`.
 pub type Usd = Option<f64>;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -101,6 +105,8 @@ pub struct Overview {
     pub unpriced_calls: u64,
     /// Calls priced only in part: the amounts include what could be priced.
     pub partial_calls: u64,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -132,7 +138,7 @@ pub struct ProviderStats {
     /// `Claude Code`, `Codex`, `Antigravity`.
     pub name: String,
     pub cost: Usd,
-    pub cost_share: f64,
+    pub cost_share: Option<f64>,
     pub calls: u64,
     pub calls_share: f64,
     pub sessions: u64,
@@ -143,6 +149,8 @@ pub struct ProviderStats {
     pub saved: Usd,
     pub tokens: u64,
     pub output_tokens: u64,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -159,12 +167,14 @@ pub struct DayStats {
     pub agy: Usd,
     pub calls: u64,
     /// Shares of the week's total cost, for bars without amounts.
-    pub cost_share: f64,
-    pub claude_share: f64,
-    pub codex_share: f64,
-    pub agy_share: f64,
+    pub cost_share: Option<f64>,
+    pub claude_share: Option<f64>,
+    pub codex_share: Option<f64>,
+    pub agy_share: Option<f64>,
     /// The day has not begun yet.
     pub future: bool,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -173,7 +183,7 @@ pub struct ProjectStats {
     pub name: String,
     pub cost: Usd,
     /// Share of the week's cost.
-    pub share: f64,
+    pub share: Option<f64>,
     pub calls: u64,
     pub sessions: u64,
     pub tokens: u64,
@@ -182,6 +192,8 @@ pub struct ProjectStats {
     pub agy: Usd,
     /// In the legend's order, only the models with a cost.
     pub model_segments: Vec<Segment>,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -191,6 +203,8 @@ pub struct Segment {
     pub cost: Usd,
     /// Share of the project's cost.
     pub pct: f64,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -212,11 +226,13 @@ pub struct ModelStats {
     /// `Opus 5.5`, `GPT-6.2-sol`, `Gemini 4 Neon`.
     pub label: String,
     pub cost: Usd,
-    pub cost_share: f64,
+    pub cost_share: Option<f64>,
     pub calls: u64,
     pub calls_share: f64,
     pub tokens: u64,
     pub output_tokens: u64,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 /// The five longest lists of sessions, at most 5 each.
@@ -263,6 +279,8 @@ pub struct SessionRecord {
     /// `12/02 06:45`, first and last call in the week.
     pub start_str: String,
     pub end_str: String,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -282,6 +300,8 @@ pub struct RebuildSession {
     pub cause_labels: Vec<String>,
     pub session_cost: Usd,
     pub hit_rate: Option<f64>,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -293,6 +313,8 @@ pub struct CacheAnatomy {
     pub unpriced_rebuilds: u64,
     pub causes: Vec<CauseStats>,
     pub keep_warm: KeepWarm,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -305,7 +327,9 @@ pub struct CauseStats {
     pub written: u64,
     pub cost: Usd,
     /// Share of `rebuild_cost`.
-    pub cost_share: f64,
+    pub cost_share: Option<f64>,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -317,6 +341,8 @@ pub struct KeepWarm {
     pub saved_usd: Usd,
     pub idle_bleed_count: u64,
     pub idle_bleed_cost: Usd,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -340,6 +366,8 @@ pub struct Rhythm {
     pub late_night_cost: Usd,
     /// The call latest in the night (closest to 04:00); `None` when there was none.
     pub latest_night: Option<LatestNight>,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -347,7 +375,9 @@ pub struct HourStats {
     pub hour: u32,
     pub calls: u64,
     pub cost: Usd,
-    pub cost_share: f64,
+    pub cost_share: Option<f64>,
+    /// The amounts here that leave calls out (see `Usd`).
+    pub partial_amounts: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

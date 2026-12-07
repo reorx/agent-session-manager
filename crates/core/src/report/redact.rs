@@ -1,5 +1,5 @@
-//! Making a report safe to hand on: project names and session titles replaced (`redact`), and
-//! every dollar amount removed (`hide_cost`). Both change the report's structure, so what is
+//! Making a report safe to hand on: project names and session titles replaced and session ids
+//! removed (`redact`), and every dollar amount removed (`hide_cost`). Both change the report's structure, so what is
 //! written to a file never holds what they removed.
 
 use std::collections::HashMap;
@@ -50,10 +50,15 @@ fn redact_names(report: &mut WeeklyReport) {
             *name = labels.get(name.as_str()).cloned().unwrap_or_else(|| "Project".into());
         }
     };
-    let mut titles: HashMap<(String, String), String> = HashMap::new();
-    let mut title = |provider: &str, id: &str, title: &mut String| {
-        let n = titles.len() + 1;
-        *title = titles.entry((provider.to_string(), id.to_string())).or_insert_with(|| format!("会话 {n}")).clone();
+    // one number per session, wherever it is listed: its title, and an id that still tells it
+    // apart from the others
+    let mut numbers: HashMap<(String, String), usize> = HashMap::new();
+    let mut session = |provider: &str, id: &mut String, short_id: &mut String, title: &mut String| {
+        let next = numbers.len() + 1;
+        let n = *numbers.entry((provider.to_string(), id.clone())).or_insert(next);
+        *title = format!("会话 {n}");
+        *id = format!("session-{n}");
+        short_id.clear();
     };
 
     for p in &mut report.projects {
@@ -69,16 +74,16 @@ fn redact_names(report: &mut WeeklyReport) {
     ] {
         for s in list {
             project(&mut s.project);
-            title(&s.provider, &s.id, &mut s.title);
+            session(&s.provider, &mut s.id, &mut s.short_id, &mut s.title);
         }
     }
     for s in &mut lists.top_rebuild_bleeders {
         project(&mut s.project);
-        title(&s.provider, &s.id, &mut s.title);
+        session(&s.provider, &mut s.id, &mut s.short_id, &mut s.title);
     }
     if let Some(night) = &mut report.rhythm.latest_night {
         project(&mut night.project);
-        title(&night.provider, &night.id, &mut night.title);
+        session(&night.provider, &mut night.id, &mut night.short_id, &mut night.title);
     }
     for name in &mut report.project_order {
         project(name);
@@ -88,20 +93,26 @@ fn redact_names(report: &mut WeeklyReport) {
 fn hide_amounts(report: &mut WeeklyReport) {
     let o = &mut report.overview;
     (o.total_cost, o.total_saved, o.prev_same_cost, o.prev_full_cost) = (None, None, None, None);
+    o.partial_amounts.clear();
     for p in &mut report.providers {
         (p.cost, p.saved) = (None, None);
+        p.partial_amounts.clear();
     }
     for d in &mut report.days {
         (d.cost, d.claude, d.codex, d.agy) = (None, None, None, None);
+        d.partial_amounts.clear();
     }
     for p in &mut report.projects {
         (p.cost, p.claude, p.codex, p.agy) = (None, None, None, None);
         for s in &mut p.model_segments {
             s.cost = None;
+            s.partial_amounts.clear();
         }
+        p.partial_amounts.clear();
     }
     for m in &mut report.models {
         m.cost = None;
+        m.partial_amounts.clear();
     }
     let lists = &mut report.sessions;
     for list in [
@@ -113,22 +124,29 @@ fn hide_amounts(report: &mut WeeklyReport) {
     ] {
         for s in list {
             (s.cost, s.uncached_cost, s.saved) = (None, None, None);
+            s.partial_amounts.clear();
         }
     }
     for s in &mut lists.top_rebuild_bleeders {
         (s.rebuild_cost, s.session_cost) = (None, None);
+        s.partial_amounts.clear();
     }
     let cache = &mut report.cache_anatomy;
     cache.rebuild_cost = None;
+    cache.partial_amounts.clear();
     for c in &mut cache.causes {
         c.cost = None;
+        c.partial_amounts.clear();
     }
     let warm = &mut cache.keep_warm;
     (warm.cost_usd, warm.saved_usd, warm.idle_bleed_cost) = (None, None, None);
+    warm.partial_amounts.clear();
     let r = &mut report.rhythm;
     (r.peak_cost, r.morning_peak_cost, r.evening_peak_cost, r.quiet_cost, r.late_night_cost) = (None, None, None, None, None);
+    r.partial_amounts.clear();
     for h in &mut r.hours {
         h.cost = None;
+        h.partial_amounts.clear();
     }
 }
 
@@ -151,11 +169,11 @@ mod tests {
     /// full so that a new field cannot be added without deciding what redaction does with it.
     fn report(names: &Names) -> WeeklyReport {
         let money = Some(MONEY);
-        let session = |i: usize| SessionRecord {
+        let session = |i: usize| SessionRecord { partial_amounts: vec!["cost"],
             provider: "claude".into(),
             provider_name: "Claude Code".into(),
-            id: format!("id-{i}"),
-            short_id: format!("id-{i}"),
+            id: format!("ZQID-{i}-full"),
+            short_id: format!("ZQID-{i}"),
             project: names.projects[i % names.projects.len()].clone(),
             title: names.titles[i % names.titles.len()].clone(),
             cost: money,
@@ -177,7 +195,7 @@ mod tests {
         let mut report = WeeklyReport {
             schema_version: SCHEMA_VERSION,
             meta: Meta { iso_week: "2026-W49".into(), week_start: "2026-11-30".into(), week_end: "2026-12-04".into(), ..Default::default() },
-            overview: Overview {
+            overview: Overview { partial_amounts: vec!["cost"],
                 total_cost: money,
                 total_saved: money,
                 total_tokens: 1234,
@@ -205,11 +223,11 @@ mod tests {
                 agent_hours_longest_provider: Some("Claude Code".into()),
                 ..Default::default()
             },
-            providers: vec![ProviderStats {
+            providers: vec![ProviderStats { partial_amounts: vec!["cost"],
                 key: "claude".into(),
                 name: "Claude Code".into(),
                 cost: money,
-                cost_share: 100.0,
+                cost_share: Some(100.0),
                 calls: 7,
                 calls_share: 100.0,
                 sessions: 4,
@@ -221,7 +239,7 @@ mod tests {
                 tokens: 1234,
                 output_tokens: 4,
             }],
-            days: vec![DayStats {
+            days: vec![DayStats { partial_amounts: vec!["cost"],
                 date: "2026-11-30".into(),
                 label: "11/30".into(),
                 weekday: "周一".into(),
@@ -230,37 +248,37 @@ mod tests {
                 codex: money,
                 agy: money,
                 calls: 7,
-                cost_share: 100.0,
-                claude_share: 100.0,
-                codex_share: 0.0,
-                agy_share: 0.0,
+                cost_share: Some(100.0),
+                claude_share: Some(100.0),
+                codex_share: Some(0.0),
+                agy_share: Some(0.0),
                 future: false,
             }],
             projects: names
                 .projects
                 .iter()
-                .map(|name| ProjectStats {
+                .map(|name| ProjectStats { partial_amounts: vec!["cost"],
                     name: name.clone(),
                     cost: money,
-                    share: 50.0,
+                    share: Some(50.0),
                     calls: 1,
                     sessions: 1,
                     tokens: 1,
                     claude: money,
                     codex: money,
                     agy: money,
-                    model_segments: vec![Segment { label: "Opus 5.5".into(), color: "#000".into(), cost: money, pct: 100.0 }],
+                    model_segments: vec![Segment { partial_amounts: vec!["cost"], label: "Opus 5.5".into(), color: "#000".into(), cost: money, pct: 100.0 }],
                 })
                 .collect(),
             project_model_legend: vec![],
             other_models: vec![],
-            models: vec![ModelStats {
+            models: vec![ModelStats { partial_amounts: vec!["cost"],
                 provider: "claude".into(),
                 provider_name: "Claude Code".into(),
                 model_key: "claude-opus-5-5".into(),
                 label: "Opus 5.5".into(),
                 cost: money,
-                cost_share: 100.0,
+                cost_share: Some(100.0),
                 calls: 7,
                 calls_share: 100.0,
                 tokens: 1,
@@ -272,11 +290,11 @@ mod tests {
                 deepest_grind: list(),
                 lowest_hit_rate: list(),
                 highest_non_cache: list(),
-                top_rebuild_bleeders: vec![RebuildSession {
+                top_rebuild_bleeders: vec![RebuildSession { partial_amounts: vec!["cost"],
                     provider: "claude".into(),
                     provider_name: "Claude Code".into(),
-                    id: "id-1".into(),
-                    short_id: "id-1".into(),
+                    id: "ZQID-1-full".into(),
+                    short_id: "ZQID-b1".into(),
                     project: names.projects[0].clone(),
                     title: names.titles[1 % names.titles.len()].clone(),
                     rebuild_cost: money,
@@ -289,16 +307,16 @@ mod tests {
                     hit_rate: Some(1.0),
                 }],
             },
-            cache_anatomy: CacheAnatomy {
+            cache_anatomy: CacheAnatomy { partial_amounts: vec!["cost"],
                 rebuild_count: 2,
                 rebuild_cost: money,
                 rebuild_dropped: 3,
                 unpriced_rebuilds: 0,
-                causes: vec![CauseStats { cause: "idle".into(), label: "超时失温".into(), count: 2, dropped: 3, written: 4, cost: money, cost_share: 100.0 }],
-                keep_warm: KeepWarm { calls: 1, cost_usd: money, saved_usd: money, idle_bleed_count: 2, idle_bleed_cost: money },
+                causes: vec![CauseStats { partial_amounts: vec!["cost"], cause: "idle".into(), label: "超时失温".into(), count: 2, dropped: 3, written: 4, cost: money, cost_share: Some(100.0) }],
+                keep_warm: KeepWarm { partial_amounts: vec!["cost"], calls: 1, cost_usd: money, saved_usd: money, idle_bleed_count: 2, idle_bleed_cost: money },
             },
-            rhythm: Rhythm {
-                hours: vec![HourStats { hour: 10, calls: 7, cost: money, cost_share: 100.0 }],
+            rhythm: Rhythm { partial_amounts: vec!["cost"],
+                hours: vec![HourStats { partial_amounts: vec!["cost"], hour: 10, calls: 7, cost: money, cost_share: Some(100.0) }],
                 peak_hour: Some("10:00".into()),
                 peak_cost: money,
                 morning_peak_hour: Some("10:00".into()),
@@ -317,8 +335,8 @@ mod tests {
                     provider_name: "Claude Code".into(),
                     project: names.projects[names.projects.len() - 1].clone(),
                     title: names.titles[names.titles.len() - 1].clone(),
-                    id: "id-night".into(),
-                    short_id: "id-night".into(),
+                    id: "ZQID-night".into(),
+                    short_id: "ZQID-n".into(),
                 }),
             },
             craft: Craft::default(),
@@ -403,6 +421,34 @@ mod tests {
                 assert!(!json.contains(SENTINEL) && !markdown.contains('$'));
             }
         }
+    }
+
+    #[test]
+    fn hiding_costs_leaves_no_partial_mark() {
+        let names = Names { projects: vec!["p".into()], titles: vec!["t".into()] };
+        let mut r = report(&names);
+        assert!(text(&r).contains(r#""partial_amounts":["cost"]"#));
+        apply_redaction(&mut r, false, true);
+        let json = text(&r);
+        assert_eq!(json.matches("\"partial_amounts\":[]").count(), json.matches("\"partial_amounts\"").count(), "{json}");
+    }
+
+    #[test]
+    fn redaction_removes_session_ids_and_still_tells_sessions_apart() {
+        let names = Names { projects: vec!["ZQp".into()], titles: vec!["ZQt".into()] };
+        let mut r = report(&names);
+        apply_redaction(&mut r, true, false);
+        assert!(!text(&r).contains("ZQID"), "{}", text(&r));
+        let lists = &r.sessions;
+        let ids: Vec<&str> = lists.most_expensive.iter().map(|s| s.id.as_str()).collect();
+        // the page tells the same session from another by its id
+        assert_eq!(ids, lists.longest_span.iter().map(|s| s.id.as_str()).collect::<Vec<_>>());
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.len(), "{ids:?}");
+        assert!(lists.most_expensive.iter().all(|s| s.short_id.is_empty()));
+        // without --redact they stay
+        let mut r = report(&names);
+        apply_redaction(&mut r, false, true);
+        assert_eq!(r.sessions.most_expensive[0].short_id, "ZQID-0");
     }
 
     #[test]

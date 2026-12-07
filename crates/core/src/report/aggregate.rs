@@ -91,6 +91,47 @@ fn apportion(values: &[f64]) -> Vec<f64> {
     parts.into_iter().map(|c| c as f64 / 100.0 + 0.0).collect()
 }
 
+/// `value` (the rounded `sum`) as an amount of calls of which `gaps` were not priced complete:
+/// unknown when that left nothing, else named in `partial` when any was left out (the Usage
+/// view's rule).
+fn amount(field: &'static str, sum: f64, value: Usd, gaps: u64, partial: &mut Vec<&'static str>) -> Usd {
+    if gaps == 0 {
+        return value;
+    }
+    if sum == 0.0 {
+        return None;
+    }
+    partial.push(field);
+    value
+}
+
+/// `part` of `whole` in percent, unknown when the amount it is of is.
+fn share(of: Usd, part: f64, whole: f64) -> Option<f64> {
+    of.map(|_| pct(part, whole))
+}
+
+/// A cost and how many of its calls it leaves out in whole or in part.
+#[derive(Clone, Copy, Debug, Default)]
+struct Part {
+    usd: f64,
+    gaps: u64,
+}
+
+impl Part {
+    fn add(&mut self, c: &Call) {
+        self.usd += c.usd.unwrap_or(0.0);
+        self.gaps += u64::from(c.usd.is_none() || c.partial);
+    }
+
+    fn sum<'a>(parts: impl IntoIterator<Item = &'a Part>) -> Part {
+        parts.into_iter().fold(Part::default(), |a, b| Part { usd: a.usd + b.usd, gaps: a.gaps + b.gaps })
+    }
+
+    fn amount(self, field: &'static str, partial: &mut Vec<&'static str>) -> Usd {
+        amount(field, self.usd, money(self.usd), self.gaps, partial)
+    }
+}
+
 /// Sums over a set of calls.
 #[derive(Clone, Debug, Default)]
 struct Sum {
@@ -124,6 +165,15 @@ impl Sum {
             self.split_read += c.cache_read;
             self.split_input += c.input + c.cache_write + c.cache_read;
         }
+    }
+
+    fn gaps(&self) -> u64 {
+        self.unpriced + self.partial
+    }
+
+    /// A sum over these calls' amounts, rounded.
+    fn amount(&self, field: &'static str, sum: f64, partial: &mut Vec<&'static str>) -> Usd {
+        amount(field, sum, money(sum), self.gaps(), partial)
     }
 
     fn of<'a>(calls: impl IntoIterator<Item = &'a Call>) -> Sum {
@@ -169,8 +219,8 @@ impl Session {
 struct Project {
     sum: Sum,
     sessions: BTreeSet<SessionKey>,
-    by_provider: [f64; 3],
-    by_model: BTreeMap<String, f64>,
+    by_provider: [Part; 3],
+    by_model: BTreeMap<String, Part>,
 }
 
 /// The week being reported.
@@ -287,12 +337,18 @@ pub(crate) fn aggregate<T: TimeZone>(loaded: &Loaded, window: &Window<T>) -> Wee
         let session = (slot(c.provider), c.owner.clone());
         let project = projects.entry(sessions[&session].project.clone()).or_default();
         project.sum.add(c);
-        let usd = c.usd.unwrap_or(0.0);
-        project.by_provider[slot(c.provider)] += usd;
-        *project.by_model.entry(c.label.clone()).or_default() += usd;
+        project.by_provider[slot(c.provider)].add(c);
+        project.by_model.entry(c.label.clone()).or_default().add(c);
         project.sessions.insert(session);
     }
-    let names = project_names(&projects.keys().cloned().collect());
+    // a rebuilt session the ledger has no call of still names its project
+    let rebuilt: BTreeSet<String> = loaded
+        .rebuilds
+        .iter()
+        .map(|r| project_path(loaded.meta.get(&(Provider::Claude, r.session.clone()))))
+        .filter(|path| !projects.contains_key(path))
+        .collect();
+    let names = project_names(&projects.keys().chain(&rebuilt).cloned().collect());
     let mut ranked_projects: Vec<(&String, &Project)> = projects.iter().collect();
     ranked_projects.sort_by(|a, b| b.1.sum.usd.total_cmp(&a.1.sum.usd).then(b.1.sum.calls.cmp(&a.1.sum.calls)).then(a.0.cmp(b.0)));
 
@@ -300,12 +356,19 @@ pub(crate) fn aggregate<T: TimeZone>(loaded: &Loaded, window: &Window<T>) -> Wee
     let time_and_leverage = time_and_leverage(&calls, &sessions, tz);
     let providers = providers(&calls, &sessions, &total);
 
-    let records: Vec<(usize, SessionRecord, f64)> = sessions
+    let records: Vec<Ranked> = sessions
         .iter()
         .map(|((provider, id), s)| {
             let provider = PROVIDERS[*provider];
-            let record = session_record(loaded, provider, id, s, &names, tz);
-            (slot(provider), record, s.sum.usd)
+            Ranked {
+                provider: slot(provider),
+                record: session_record(loaded, provider, id, s, &names, tz),
+                usd: s.sum.usd,
+                uncached_usd: s.sum.uncached_usd,
+                hit: (s.sum.split_input > 0).then(|| s.sum.split_read as f64 / s.sum.split_input as f64),
+                span_ms: s.span_ms(),
+                active_ms: time::active_ms(&s.times),
+            }
         })
         .collect();
 
@@ -315,17 +378,22 @@ pub(crate) fn aggregate<T: TimeZone>(loaded: &Loaded, window: &Window<T>) -> Wee
     let report_projects: Vec<ProjectStats> = ranked_projects
         .iter()
         .take(PROJECTS_SHOWN)
-        .map(|(path, p)| ProjectStats {
-            name: names[*path].clone(),
-            cost: money(p.sum.usd),
-            share: pct(p.sum.usd, total.usd),
-            calls: p.sum.calls,
-            sessions: p.sessions.len() as u64,
-            tokens: p.sum.tokens(),
-            claude: money(p.by_provider[0]),
-            codex: money(p.by_provider[1]),
-            agy: money(p.by_provider[2]),
-            model_segments: legend.segments(p),
+        .map(|(path, p)| {
+            let mut partial = Vec::new();
+            let cost = p.sum.amount("cost", p.sum.usd, &mut partial);
+            ProjectStats {
+                name: names[*path].clone(),
+                cost,
+                share: share(cost, p.sum.usd, total.usd),
+                calls: p.sum.calls,
+                sessions: p.sessions.len() as u64,
+                tokens: p.sum.tokens(),
+                claude: p.by_provider[0].amount("claude", &mut partial),
+                codex: p.by_provider[1].amount("codex", &mut partial),
+                agy: p.by_provider[2].amount("agy", &mut partial),
+                model_segments: legend.segments(p),
+                partial_amounts: partial,
+            }
         })
         .collect();
 
@@ -336,9 +404,10 @@ pub(crate) fn aggregate<T: TimeZone>(loaded: &Loaded, window: &Window<T>) -> Wee
     let change = |now: f64, before: f64| (before > 0.0).then(|| round1((now - before) / before * 100.0));
     let top3: f64 = ranked_projects.iter().take(3).map(|(_, p)| p.sum.usd).sum();
 
+    let mut partial = Vec::new();
     let overview = Overview {
-        total_cost: money(total.usd),
-        total_saved: money(total.saved),
+        total_cost: total.amount("total_cost", total.usd, &mut partial),
+        total_saved: total.amount("total_saved", total.saved, &mut partial),
         total_tokens: total.tokens(),
         input_tokens: total.input,
         cache_write_tokens: total.cache_write,
@@ -349,14 +418,16 @@ pub(crate) fn aggregate<T: TimeZone>(loaded: &Loaded, window: &Window<T>) -> Wee
         total_projects: projects.len() as u64,
         active_providers_count: providers.iter().filter(|p| p.calls > 0).count() as u32,
         hit_rate: total.hit_rate(),
-        prev_same_cost: money(same.usd),
-        prev_full_cost: money(full.usd),
-        wow_cost_pct: change(total.usd, same.usd),
+        prev_same_cost: same.amount("prev_same_cost", same.usd, &mut partial),
+        prev_full_cost: full.amount("prev_full_cost", full.usd, &mut partial),
+        // no change against or of a subtotal, as the Usage view
+        wow_cost_pct: change(total.usd, same.usd).filter(|_| total.gaps() == 0 && same.gaps() == 0),
         wow_calls_pct: change(total.calls as f64, same.calls as f64),
         wow_tokens_pct: change(total.tokens() as f64, same.tokens() as f64),
         top3_projects_share: (total.usd > 0.0).then(|| pct(top3, total.usd)),
         unpriced_calls: total.unpriced,
         partial_calls: total.partial,
+        partial_amounts: partial,
     };
 
     let last_used = calls.iter().map(|c| usage_day(c.ts, tz)).max();
@@ -378,7 +449,12 @@ pub(crate) fn aggregate<T: TimeZone>(loaded: &Loaded, window: &Window<T>) -> Wee
         persona: Persona::default(),
         redacted: false,
         hide_cost: false,
-        project_order: ranked_projects.iter().map(|(path, _)| names[*path].clone()).collect(),
+        project_order: ranked_projects
+            .iter()
+            .map(|(path, _)| *path)
+            .chain(&rebuilt)
+            .map(|path| names[path].clone())
+            .collect(),
     }
 }
 
@@ -437,11 +513,13 @@ fn providers(calls: &[&Call], sessions: &BTreeMap<SessionKey, Session>, total: &
         .map(|((&provider, sum), cost)| {
             let own: Vec<&Session> = sessions.iter().filter(|(k, _)| k.0 == slot(provider)).map(|(_, s)| s).collect();
             let times: Vec<i64> = calls.iter().filter(|c| c.provider == provider).map(|c| c.ts).collect();
+            let mut partial = Vec::new();
+            let cost = amount("cost", sum.usd, Some(cost), sum.gaps(), &mut partial);
             ProviderStats {
                 key: key(provider).into(),
                 name: name(provider).into(),
-                cost: Some(cost),
-                cost_share: pct(sum.usd, total.usd),
+                cost,
+                cost_share: share(cost, sum.usd, total.usd),
                 calls: sum.calls,
                 calls_share: pct(sum.calls as f64, total.calls as f64),
                 sessions: own.len() as u64,
@@ -449,9 +527,10 @@ fn providers(calls: &[&Call], sessions: &BTreeMap<SessionKey, Session>, total: &
                 wall_hours: hours(time::active_ms(&times)),
                 agent_hours: hours(own.iter().map(|s| time::active_ms(&s.times)).sum()),
                 hit_rate: sum.hit_rate(),
-                saved: money(sum.saved),
+                saved: sum.amount("saved", sum.saved, &mut partial),
                 tokens: sum.tokens(),
                 output_tokens: sum.output,
+                partial_amounts: partial,
             }
         })
         .collect()
@@ -459,34 +538,40 @@ fn providers(calls: &[&Call], sessions: &BTreeMap<SessionKey, Session>, total: &
 
 fn days<T: TimeZone>(calls: &[&Call], window: &Window<T>, last_used: Option<NaiveDate>, total: f64) -> Vec<DayStats> {
     let dates = time::trend_days(window.monday, last_used);
-    let mut usd = vec![[0.0f64; 3]; dates.len()];
+    let mut parts = vec![[Part::default(); 3]; dates.len()];
     let mut count = vec![0u64; dates.len()];
     for c in calls {
         let day = (usage_day(c.ts, &window.tz) - window.monday).num_days();
         if let Some(i) = usize::try_from(day).ok().filter(|&i| i < dates.len()) {
-            usd[i][slot(c.provider)] += c.usd.unwrap_or(0.0);
+            parts[i][slot(c.provider)].add(c);
             count[i] += 1;
         }
     }
-    let rounded = apportion(&usd.iter().flatten().copied().collect::<Vec<_>>());
+    let rounded = apportion(&parts.iter().flatten().map(|p| p.usd).collect::<Vec<_>>());
     dates
         .iter()
         .enumerate()
         .map(|(i, &date)| {
-            let part = &rounded[i * 3..i * 3 + 3];
+            let cents = &rounded[i * 3..i * 3 + 3];
+            let day = Part::sum(&parts[i]);
+            let mut partial = Vec::new();
+            let cost = amount("cost", day.usd, money(cents.iter().sum()), day.gaps, &mut partial);
+            let [claude, codex, agy] = [(0, "claude"), (1, "codex"), (2, "agy")]
+                .map(|(p, field)| amount(field, parts[i][p].usd, Some(cents[p]), parts[i][p].gaps, &mut partial));
             DayStats {
                 date: date.to_string(),
                 label: date.format("%m/%d").to_string(),
                 weekday: weekday(date),
-                cost: money(part.iter().sum()),
-                claude: Some(part[0]),
-                codex: Some(part[1]),
-                agy: Some(part[2]),
+                cost,
+                claude,
+                codex,
+                agy,
                 calls: count[i],
-                cost_share: pct(usd[i].iter().sum(), total),
-                claude_share: pct(usd[i][0], total),
-                codex_share: pct(usd[i][1], total),
-                agy_share: pct(usd[i][2], total),
+                cost_share: share(cost, day.usd, total),
+                claude_share: share(claude, parts[i][0].usd, total),
+                codex_share: share(codex, parts[i][1].usd, total),
+                agy_share: share(agy, parts[i][2].usd, total),
+                partial_amounts: partial,
                 future: day_start_ms(date, &window.tz) > window.now_ms,
             }
         })
@@ -533,11 +618,16 @@ impl Legend {
         self.entries
             .iter()
             .filter_map(|entry| {
-                let usd: f64 = match entry.provider {
-                    Some(_) => project.by_model.get(&entry.label).copied().unwrap_or(0.0),
-                    None => project.by_model.iter().filter(|(label, _)| !named.contains(label.as_str())).map(|(_, usd)| usd).sum(),
+                let part = match entry.provider {
+                    Some(_) => project.by_model.get(&entry.label).copied().unwrap_or_default(),
+                    None => Part::sum(project.by_model.iter().filter(|(label, _)| !named.contains(label.as_str())).map(|(_, p)| p)),
                 };
-                (usd > 0.0).then(|| Segment { label: entry.label.clone(), color: entry.color.clone(), cost: money(usd), pct: pct(usd, project.sum.usd) })
+                (part.usd > 0.0).then(|| {
+                    let mut partial = Vec::new();
+                    let cost = part.amount("cost", &mut partial);
+                    let pct = pct(part.usd, project.sum.usd);
+                    Segment { label: entry.label.clone(), color: entry.color.clone(), cost, pct, partial_amounts: partial }
+                })
             })
             .collect()
     }
@@ -553,17 +643,22 @@ fn models(calls: &[&Call], total: &Sum) -> Vec<ModelStats> {
     ranked
         .into_iter()
         .take(MODELS_SHOWN)
-        .map(|((provider, model_key), (label, sum))| ModelStats {
-            provider: key(PROVIDERS[provider]).into(),
-            provider_name: name(PROVIDERS[provider]).into(),
-            model_key: model_key.into(),
-            label: label.into(),
-            cost: money(sum.usd),
-            cost_share: pct(sum.usd, total.usd),
-            calls: sum.calls,
-            calls_share: pct(sum.calls as f64, total.calls as f64),
-            tokens: sum.tokens(),
-            output_tokens: sum.output,
+        .map(|((provider, model_key), (label, sum))| {
+            let mut partial = Vec::new();
+            let cost = sum.amount("cost", sum.usd, &mut partial);
+            ModelStats {
+                provider: key(PROVIDERS[provider]).into(),
+                provider_name: name(PROVIDERS[provider]).into(),
+                model_key: model_key.into(),
+                label: label.into(),
+                cost,
+                cost_share: share(cost, sum.usd, total.usd),
+                calls: sum.calls,
+                calls_share: pct(sum.calls as f64, total.calls as f64),
+                tokens: sum.tokens(),
+                output_tokens: sum.output,
+                partial_amounts: partial,
+            }
         })
         .collect()
 }
@@ -580,6 +675,10 @@ fn session_record<T: TimeZone>(
     let index = loaded.index.get(&key_of);
     let sum = &session.sum;
     let lines = index.filter(|_| provider == Provider::Claude);
+    let mut partial = Vec::new();
+    let cost = sum.amount("cost", sum.usd, &mut partial);
+    let uncached_cost = sum.amount("uncached_cost", sum.uncached_usd, &mut partial);
+    let saved = sum.amount("saved", sum.saved, &mut partial);
     SessionRecord {
         provider: key(provider).into(),
         provider_name: name(provider).into(),
@@ -587,10 +686,10 @@ fn session_record<T: TimeZone>(
         short_id: short_id(id),
         project: project_name(names, &session.project),
         title: title_of(loaded.meta.get(&key_of), id),
-        cost: money(sum.usd),
-        uncached_cost: money(sum.uncached_usd),
-        uncached_share: (sum.usd > 0.0).then(|| pct(sum.uncached_usd, sum.usd)),
-        saved: money(sum.saved),
+        cost,
+        uncached_cost,
+        uncached_share: uncached_cost.filter(|_| sum.usd > 0.0).map(|_| pct(sum.uncached_usd, sum.usd)),
+        saved,
         calls: sum.calls,
         hit_rate: sum.hit_rate(),
         span_hours: hours(session.span_ms()),
@@ -602,6 +701,7 @@ fn session_record<T: TimeZone>(
         lines_removed: lines.and_then(|i| i.lines_removed),
         start_str: session.times.iter().min().map(|&ts| month_day_time(ts, tz)).unwrap_or_default(),
         end_str: session.times.iter().max().map(|&ts| month_day_time(ts, tz)).unwrap_or_default(),
+        partial_amounts: partial,
     }
 }
 
@@ -609,27 +709,36 @@ fn project_name(names: &HashMap<String, String>, path: &str) -> String {
     names.get(path).cloned().unwrap_or_else(|| UNKNOWN_PROJECT.into())
 }
 
-/// `records`: `(provider slot, record, unrounded cost)`.
-fn session_lists(records: Vec<(usize, SessionRecord, f64)>, bleeders: Vec<RebuildSession>) -> SessionLists {
+/// A session record with the values it is ranked by, before rounding.
+struct Ranked {
+    provider: usize,
+    record: SessionRecord,
+    usd: f64,
+    uncached_usd: f64,
+    /// 0–1.
+    hit: Option<f64>,
+    span_ms: i64,
+    active_ms: i64,
+}
+
+fn session_lists(records: Vec<Ranked>, bleeders: Vec<RebuildSession>) -> SessionLists {
     use std::cmp::Ordering;
-    let top = |keep: &dyn Fn(&(usize, SessionRecord, f64)) -> bool,
-               order: &dyn Fn(&(usize, SessionRecord, f64), &(usize, SessionRecord, f64)) -> Ordering|
-     -> Vec<SessionRecord> {
-        let mut chosen: Vec<_> = records.iter().filter(|r| keep(r)).collect();
-        chosen.sort_by(|a, b| order(a, b).then(a.0.cmp(&b.0)).then_with(|| a.1.id.cmp(&b.1.id)));
-        chosen.into_iter().take(LIST_LEN).map(|r| r.1.clone()).collect()
+    let top = |keep: &dyn Fn(&Ranked) -> bool, order: &dyn Fn(&Ranked, &Ranked) -> Ordering| -> Vec<SessionRecord> {
+        let mut chosen: Vec<&Ranked> = records.iter().filter(|r| keep(r)).collect();
+        chosen.sort_by(|a, b| order(a, b).then(a.provider.cmp(&b.provider)).then_with(|| a.record.id.cmp(&b.record.id)));
+        chosen.into_iter().take(LIST_LEN).map(|r| r.record.clone()).collect()
     };
-    let amount = |usd: Usd| usd.unwrap_or(0.0);
+    let hit = |r: &Ranked| r.hit.unwrap_or(0.0);
     SessionLists {
-        most_expensive: top(&|r| r.2 > 0.0, &|a, b| b.2.total_cmp(&a.2)),
-        longest_span: top(&|_| true, &|a, b| b.1.span_hours.total_cmp(&a.1.span_hours).then(b.2.total_cmp(&a.2))),
-        deepest_grind: top(&|_| true, &|a, b| b.1.active_mins.cmp(&a.1.active_mins).then(b.2.total_cmp(&a.2))),
+        most_expensive: top(&|r| r.usd > 0.0, &|a, b| b.usd.total_cmp(&a.usd)),
+        longest_span: top(&|_| true, &|a, b| b.span_ms.cmp(&a.span_ms).then(b.usd.total_cmp(&a.usd))),
+        deepest_grind: top(&|_| true, &|a, b| b.active_ms.cmp(&a.active_ms).then(b.usd.total_cmp(&a.usd))),
         lowest_hit_rate: top(
-            &|r| r.1.calls >= LOW_HIT_CALLS && r.2 >= LOW_HIT_USD && r.1.hit_rate.is_some(),
-            &|a, b| amount(a.1.hit_rate).total_cmp(&amount(b.1.hit_rate)).then(b.2.total_cmp(&a.2)),
+            &|r| r.record.calls >= LOW_HIT_CALLS && r.usd >= LOW_HIT_USD && r.hit.is_some(),
+            &|a, b| hit(a).total_cmp(&hit(b)).then(b.usd.total_cmp(&a.usd)),
         ),
-        highest_non_cache: top(&|r| amount(r.1.uncached_cost) > 0.0, &|a, b| {
-            amount(b.1.uncached_cost).total_cmp(&amount(a.1.uncached_cost)).then(b.2.total_cmp(&a.2))
+        highest_non_cache: top(&|r| r.uncached_usd > 0.0, &|a, b| {
+            b.uncached_usd.total_cmp(&a.uncached_usd).then(b.usd.total_cmp(&a.usd))
         }),
         top_rebuild_bleeders: bleeders,
     }
@@ -689,31 +798,45 @@ fn cache_anatomy(loaded: &Loaded) -> CacheAnatomy {
     let total: f64 = causes.iter().map(|c| c.1.usd).sum();
     let idle = causes.iter().position(|c| c.0 == "idle");
     let warm = keep_warm::find(&loaded.keep_warm, &loaded.main_thread);
+    let unpriced: u64 = causes.iter().map(|c| c.1.unpriced).sum();
+    let (mut partial, mut warm_partial) = (Vec::new(), Vec::new());
+    let rebuild_cost = amount("rebuild_cost", total, money(total), unpriced, &mut partial);
+    let idle_bleed_cost = match idle {
+        Some(i) => amount("idle_bleed_cost", causes[i].1.usd, Some(costs[i]), causes[i].1.unpriced, &mut warm_partial),
+        None => Some(0.0),
+    };
     CacheAnatomy {
         rebuild_count: causes.iter().map(|c| c.1.count).sum(),
-        rebuild_cost: money(total),
+        rebuild_cost,
         rebuild_dropped: causes.iter().map(|c| c.1.dropped).sum(),
-        unpriced_rebuilds: causes.iter().map(|c| c.1.unpriced).sum(),
+        unpriced_rebuilds: unpriced,
         causes: causes
             .iter()
             .zip(&costs)
-            .map(|((cause, r), &cost)| CauseStats {
-                cause: cause.clone(),
-                label: cause_label(cause),
-                count: r.count,
-                dropped: r.dropped,
-                written: r.written,
-                cost: Some(cost),
-                cost_share: pct(r.usd, total),
+            .map(|((cause, r), &cost)| {
+                let mut partial = Vec::new();
+                let cost = amount("cost", r.usd, Some(cost), r.unpriced, &mut partial);
+                CauseStats {
+                    cause: cause.clone(),
+                    label: cause_label(cause),
+                    count: r.count,
+                    dropped: r.dropped,
+                    written: r.written,
+                    cost,
+                    cost_share: share(cost, r.usd, total),
+                    partial_amounts: partial,
+                }
             })
             .collect(),
         keep_warm: KeepWarm {
             calls: warm.calls,
-            cost_usd: money(warm.cost),
-            saved_usd: money(warm.saved),
+            cost_usd: amount("cost_usd", warm.cost, money(warm.cost), warm.unpriced, &mut warm_partial),
+            saved_usd: amount("saved_usd", warm.saved, money(warm.saved), warm.unpriced, &mut warm_partial),
             idle_bleed_count: idle.map_or(0, |i| causes[i].1.count),
-            idle_bleed_cost: Some(idle.map_or(0.0, |i| costs[i])),
+            idle_bleed_cost,
+            partial_amounts: warm_partial,
         },
+        partial_amounts: partial,
     }
 }
 
@@ -733,6 +856,10 @@ fn bleeders(loaded: &Loaded, sessions: &BTreeMap<SessionKey, Session>, names: &H
             let meta = loaded.meta.get(&(Provider::Claude, id.to_string()));
             let path = session.map(|s| s.project.clone()).unwrap_or_else(|| project_path(meta));
             let causes: Vec<String> = by_cause(loaded.rebuilds.iter().filter(|b| b.session == id)).into_iter().map(|c| c.0).collect();
+            let mut partial = Vec::new();
+            let rebuild_cost = amount("rebuild_cost", r.usd, money(r.usd), r.unpriced, &mut partial);
+            // a session the ledger has no call of: what it cost is not known
+            let session_cost = session.and_then(|s| s.sum.amount("session_cost", s.sum.usd, &mut partial));
             RebuildSession {
                 provider: key(Provider::Claude).into(),
                 provider_name: name(Provider::Claude).into(),
@@ -740,14 +867,15 @@ fn bleeders(loaded: &Loaded, sessions: &BTreeMap<SessionKey, Session>, names: &H
                 short_id: short_id(id),
                 project: project_name(names, &path),
                 title: title_of(meta, id),
-                rebuild_cost: money(r.usd),
+                rebuild_cost,
                 rebuilds: r.count,
                 unpriced_rebuilds: r.unpriced,
                 dropped: r.dropped,
                 cause_labels: causes.iter().map(|c| cause_label(c)).collect(),
                 causes,
-                session_cost: money(session.map_or(0.0, |s| s.sum.usd)),
+                session_cost,
                 hit_rate: session.and_then(|s| s.sum.hit_rate()),
+                partial_amounts: partial,
             }
         })
         .collect()
@@ -761,20 +889,23 @@ fn rhythm<T: TimeZone>(
     total: f64,
     tz: &T,
 ) -> Rhythm {
-    let mut usd = [0.0f64; 24];
+    let mut parts = [Part::default(); 24];
     let mut count = [0u64; 24];
     // the call latest in the night: by clock time, then by date
     let mut latest: Option<(chrono::NaiveTime, i64, &Call)> = None;
     for &c in calls {
         let at = local(c.ts, tz);
         let hour = at.hour() as usize;
-        usd[hour] += c.usd.unwrap_or(0.0);
+        parts[hour].add(c);
         count[hour] += 1;
         if at.hour() < DAY_START_HOUR && latest.is_none_or(|(time, ts, _)| (at.time(), c.ts) > (time, ts)) {
             latest = Some((at.time(), c.ts, c));
         }
     }
+    let usd = parts.map(|p| p.usd);
     let costs = apportion(&usd);
+    // an hour whose calls could not be priced: not known to be cheap
+    let unknown = |h: usize| parts[h].gaps > 0 && parts[h].usd == 0.0;
     let label = |h: usize| format!("{h:02}:00");
     let busier = |a: usize, b: usize| usd[a].total_cmp(&usd[b]).then(count[a].cmp(&count[b]));
     // the first hour wins a tie
@@ -784,13 +915,25 @@ fn rhythm<T: TimeZone>(
             _ => Some(h),
         })
     };
-    let quiet = (!calls.is_empty()).then(|| {
-        (1..24).fold(0, |best, h| if busier(h, best).is_lt() { h } else { best })
-    });
+    let quiet = (0..24)
+        .filter(|&h| !calls.is_empty() && !unknown(h))
+        .fold(None, |best: Option<usize>, h| match best {
+            Some(b) if !busier(h, b).is_lt() => Some(b),
+            _ => Some(h),
+        });
     let day_peak = peak(0..=23);
     let morning = peak(6..=12);
     let evening = peak(18..=23);
-    let cost_of = |h: Option<usize>| Some(h.map_or(0.0, |h| costs[h]));
+    let mut partial = Vec::new();
+    // no such hour: nothing was spent in the range
+    let mut cost_of = |field, h: Option<usize>| match h {
+        Some(h) => amount(field, parts[h].usd, Some(costs[h]), parts[h].gaps, &mut partial),
+        None => Some(0.0),
+    };
+    let peak_cost = cost_of("peak_cost", day_peak);
+    let morning_peak_cost = cost_of("morning_peak_cost", morning);
+    let evening_peak_cost = cost_of("evening_peak_cost", evening);
+    let quiet_cost = cost_of("quiet_cost", quiet);
     let latest_night = latest.map(|(_, ts, c)| {
         let meta = loaded.meta.get(&(c.provider, c.owner.clone()));
         let at = local(ts, tz);
@@ -808,21 +951,28 @@ fn rhythm<T: TimeZone>(
         }
     });
     let night = 0..DAY_START_HOUR as usize;
+    let late = Part::sum(&parts[night.clone()]);
+    let late_night_cost = amount("late_night_cost", late.usd, money(costs[night.clone()].iter().sum()), late.gaps, &mut partial);
     Rhythm {
         hours: (0..24)
-            .map(|h| HourStats { hour: h as u32, calls: count[h], cost: Some(costs[h]), cost_share: pct(usd[h], total) })
+            .map(|h| {
+                let mut partial = Vec::new();
+                let cost = amount("cost", usd[h], Some(costs[h]), parts[h].gaps, &mut partial);
+                HourStats { hour: h as u32, calls: count[h], cost, cost_share: share(cost, usd[h], total), partial_amounts: partial }
+            })
             .collect(),
         peak_hour: day_peak.map(label),
-        peak_cost: cost_of(day_peak),
+        peak_cost,
         morning_peak_hour: morning.map(label),
-        morning_peak_cost: cost_of(morning),
+        morning_peak_cost,
         evening_peak_hour: evening.map(label),
-        evening_peak_cost: cost_of(evening),
+        evening_peak_cost,
         quiet_hour: quiet.map(label),
-        quiet_cost: cost_of(quiet),
+        quiet_cost,
         late_night_calls: count[night.clone()].iter().sum(),
-        late_night_cost: money(costs[night].iter().sum()),
+        late_night_cost,
         latest_night,
+        partial_amounts: partial,
     }
 }
 

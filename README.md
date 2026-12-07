@@ -54,7 +54,7 @@ asm report --week 2026-W49 --redact --hide-cost   # a past week, safe to share
 
 - `asm report` writes `reports/weekly-YYYY-Www.html` beside the index: usage, projects, models,
   standout sessions, cache health and your working rhythm for one ISO week, in a single file that
-  opens without a network. `--redact` replaces project names and session titles, `--hide-cost`
+  opens without a network. `--redact` replaces project names, session titles and IDs, `--hide-cost`
   removes every amount, `--json` prints the data instead.
 - The first command builds the CLI's own index (`index-cli-multi.sqlite` in the app's data directory,
   under a minute). The app and CLI share favorites.

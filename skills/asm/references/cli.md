@@ -1405,13 +1405,13 @@ asm report [--week YYYY-Www | --date YYYY-MM-DD] [--json] [--out PATH] [--open]
 | `--json` | — | off | Print the report's data as one JSON object instead of writing HTML; with `--out` write it to that file. Excludes `--open` and `--template` |
 | `--out PATH` | file | `reports/weekly-YYYY-Www.html` beside the index | Where to write the HTML (or JSON); parent directories are created, an existing file is replaced |
 | `--open` | — | off | Open the written HTML in the default browser |
-| `--redact` | — | off | Replace project names with `Project A`, `Project B`, … in order of weekly cost and session titles with `会话 N`, so no name, path or prompt text is in the output |
+| `--redact` | — | off | Replace project names with `Project A`, `Project B`, … in order of weekly cost, session titles with `会话 N` and session IDs with `session-N` (short IDs are empty), so no name, path, prompt text or session ID is in the output |
 | `--hide-cost` | — | off | Remove every dollar amount (JSON money fields are `null`); tokens, shares and the leverage stay |
 | `--template PATH` | file | built-in | Render with this HTML template instead of the built-in one. It needs the data marker `<!--__ASM_REPORT_DATA__-->` once; the font marker `/*__ASM_FONT_FACES__*/` is optional |
-| `--no-scan` | — | off | Do not refresh the index first (a never-scanned index is still built) |
+| `--no-scan` | — | off | Do not refresh the index first and write no database: report what the index and ledgers hold now. One that does not exist is not created; it is listed in `meta.missing` |
 
 The week runs from Monday 04:00 to the next Monday 04:00, local time (the Usage view's day).
-A week in progress covers what happened until now; it is compared with the previous week over
+A week that has not started (its Monday 04:00 is still ahead) is refused. A week in progress covers what happened until now; it is compared with the previous week over
 the same elapsed time. Usage comes from the three usage ledgers next to the index, session
 titles, projects, tool and line counts and Claude's cache rebuilds from the index; both are
 opened read-only. The refresh before it (skipped by `--no-scan`) is the same scan every
@@ -1426,11 +1426,18 @@ Without `--json`, prints the path of the written file and one summary line:
 2026-W49 · $4,508.12 · 11.68B tokens · 71,648 calls · 602 sessions
 ```
 
+Amounts follow the Usage view. In the JSON a money field that is `null` while `hide_cost` is
+`false` is unknown: no call it covers could be priced. A field named in its object's
+`partial_amounts` array leaves some calls out (unpriced, or priced in part), so it is a lower
+bound (the net `keep_warm.saved_usd` is only incomplete), written with `*` (`<$0.01*` when it rounds to `0.0`). A share of an unknown cost is `null`,
+and `overview.wow_cost_pct` is `null` when either side is partial or unknown. A week without calls
+costs a known `0.0`.
+
 With `--hide-cost` the summary line has no amount. The JSON is `schema_version: 1`; its types
 are `crates/core/src/report/types.rs`.
 
 Exit codes: 0; 1 when the report cannot be built or written, or the template has no data
-marker; 2 on invalid options or an invalid week or date.
+marker; 2 on invalid options, an invalid week or date, or a week that has not started.
 
 ### asm stats
 

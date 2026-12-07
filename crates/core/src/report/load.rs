@@ -122,23 +122,53 @@ fn read(path: &Path, name: &str, out: &mut Loaded, reader: impl FnOnce(&Connecti
 }
 
 /// A connection that cannot write. A WAL database whose `-shm` file is gone cannot be opened
-/// with `SQLITE_OPEN_READ_ONLY`; then it is opened read-write with `query_only` (as
-/// `Db::open_read_only`).
+/// with `SQLITE_OPEN_READ_ONLY`; then it is opened read-write with `query_only` set before any
+/// statement (as `Db::open_read_only`). Where nothing can be written beside the database (a
+/// read-only directory) neither works: with no write-ahead log to read, nobody is writing it, and
+/// it is opened as immutable.
 fn open_read_only(path: &Path) -> Result<Connection> {
-    let attempt = |flags: OpenFlags| -> rusqlite::Result<Connection> {
-        let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        db.busy_timeout(BUSY_TIMEOUT)?;
-        db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
-        Ok(db)
+    let first = match probed(path, OpenFlags::SQLITE_OPEN_READ_ONLY, false) {
+        Err(e) if cannot_write_beside(&e) => e,
+        result => return Ok(result?),
     };
-    match attempt(OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) => {
-            let db = attempt(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-            db.execute_batch("PRAGMA query_only = ON;")?;
-            Ok(db)
-        }
-        result => Ok(result?),
+    match probed(path, OpenFlags::SQLITE_OPEN_READ_WRITE, true) {
+        Err(e) if cannot_write_beside(&e) => {}
+        result => return Ok(result?),
     }
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > 0) {
+        return Err(first.into());
+    }
+    Ok(probed(Path::new(&immutable_uri(path)), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI, false)?)
+}
+
+fn cannot_write_beside(error: &rusqlite::Error) -> bool {
+    matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly))
+}
+
+/// Opened and read once, so that a database that cannot be read fails here.
+fn probed(path: &Path, flags: OpenFlags, query_only: bool) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    if query_only {
+        db.execute_batch("PRAGMA query_only = ON;")?;
+    }
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+    Ok(db)
+}
+
+/// `path` as an SQLite URI: what a URI reads as its own syntax is percent-encoded.
+fn immutable_uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'/' | b'.' | b'-' | b'_' => uri.push(byte as char),
+            b if b.is_ascii_alphanumeric() => uri.push(b as char),
+            b => uri.push_str(&format!("%{b:02X}")),
+        }
+    }
+    uri + "?immutable=1"
 }
 
 /// `query`'s rows, none when a table or column it names does not exist.
@@ -172,7 +202,8 @@ fn read_claude(db: &Connection, usage: Span, week: Span, out: &mut Loaded) -> Re
         db,
         "SELECT session_id, agent, model, ts, input, cache_write_5m, cache_write_1h, cache_read, output, web_search, fast
          FROM responses WHERE ts >= ?1 AND ts < ?2",
-        params![usage.from_ms, usage.until_ms],
+        // past the end: a keep-warm prompt just before it may be answered after it
+        params![usage.from_ms, usage.until_ms + KEEP_WARM_REACH_MS],
         |r| {
             let tokens = Tokens {
                 input: u(r.get(4)?),
@@ -187,13 +218,20 @@ fn read_claude(db: &Connection, usage: Span, week: Span, out: &mut Loaded) -> Re
         },
     )?;
     for (session, agent, response) in responses {
+        if agent.is_empty() && week.from_ms <= response.ts && response.ts < week.until_ms + KEEP_WARM_REACH_MS {
+            out.main_thread.entry(session.clone()).or_default().push(response.clone());
+        }
+        // what is past the end is only there to answer a keep-warm prompt
+        if response.ts >= usage.until_ms {
+            continue;
+        }
         let t = response.tokens;
         let long = t.input_total() > LONG_PROMPT;
         let cost = pricing::price(&response.model).map(|price| priced(price, &t, response.fast, long));
         let model_key = pricing::normalize(&response.model).to_string();
         out.calls.push(Call {
             provider: Provider::Claude,
-            owner: session.clone(),
+            owner: session,
             ts: response.ts,
             label: pricing::display_name(&model_key),
             model_key,
@@ -207,9 +245,6 @@ fn read_claude(db: &Connection, usage: Span, week: Span, out: &mut Loaded) -> Re
             output: t.output,
             split: true,
         });
-        if agent.is_empty() && week.from_ms <= response.ts && response.ts < week.until_ms + KEEP_WARM_REACH_MS {
-            out.main_thread.entry(session).or_default().push(response);
-        }
     }
     let sessions = rows(
         db,
@@ -464,4 +499,34 @@ fn merge_meta(ledger: &mut SessionMeta, index: SessionMeta) {
     ledger.title = set(index.title).or(ledger_title);
     ledger.project_path = set(index.project_path).or(ledger.project_path.take());
     ledger.first_prompt = set(index.first_prompt).or(ledger.first_prompt.take());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A WAL database with nothing beside it in a directory nothing can be written to, under
+    /// names a URI would misread.
+    #[test]
+    fn a_database_in_a_read_only_directory_opens_and_refuses_writes() {
+        for name in ["plain", "with space", "q?uery #frag %41", "中文 & ="] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("db.sqlite");
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (n); INSERT INTO t VALUES (7);").unwrap();
+            drop(db);
+            assert!(!dir.join("db.sqlite-wal").exists());
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let opened = open_read_only(&path).map(|db| {
+                let n: i64 = db.query_row("SELECT n FROM t", [], |r| r.get(0)).unwrap();
+                (n, db.execute("INSERT INTO t VALUES (8)", []).is_err())
+            });
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(opened.map_err(|e| e.to_string()), Ok((7, true)), "{name}");
+        }
+    }
 }

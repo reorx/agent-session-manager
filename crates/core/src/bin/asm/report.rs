@@ -37,38 +37,40 @@ pub struct ReportArgs {
     /// Render with this HTML template instead of the built-in one
     #[arg(long, value_name = "PATH")]
     template: Option<PathBuf>,
-    /// Do not refresh the index first
+    /// Do not refresh the index first: write no database at all
     #[arg(long)]
     no_scan: bool,
 }
 
 impl App {
     pub(crate) fn report(&mut self, args: ReportArgs) -> Result<()> {
-        if let Some(week) = args.week.as_deref().filter(|w| report::time::parse_iso_week(w).is_none()) {
-            return Err(usage(format!("invalid --week {week}: expected an ISO week such as 2026-W49")));
-        }
+        let options = WeeklyReportOptions {
+            week: args.week.clone(),
+            date: args.date,
+            now_ms: now_ms(),
+            redact: args.redact,
+            hide_cost: args.hide_cost,
+        };
+        // a week that is no ISO week or has not started: refused before anything is touched
+        report::report_week(&options, &chrono::Local).map_err(usage)?;
         let json = args.json;
-        let result = self.write_report(args);
+        let result = self.write_report(args, &options);
         self.fail_as_json(json, result)
     }
 
-    fn write_report(&mut self, args: ReportArgs) -> Result<()> {
+    fn write_report(&mut self, args: ReportArgs, options: &WeeklyReportOptions) -> Result<()> {
         // read before the scan: a wrong path fails at once
         let template = args
             .template
             .as_ref()
             .map(|path| std::fs::read_to_string(path).with_context(|| format!("read {}", path.display())).map_err(plain))
             .transpose()?;
-        // brings the index up to date; the report itself reads it read-only
-        drop(self.open_db_refreshed(!args.no_scan)?);
-        let options = WeeklyReportOptions {
-            week: args.week,
-            date: args.date,
-            now_ms: now_ms(),
-            redact: args.redact,
-            hide_cost: args.hide_cost,
-        };
-        let data = report::build_weekly_report(&self.db_path, &options).map_err(plain)?;
+        // brings the index up to date; the report itself reads it read-only, so with --no-scan
+        // nothing opens it for writing (`open_db` would create, rebuild or salvage)
+        if !args.no_scan {
+            drop(self.open_db_refreshed(true)?);
+        }
+        let data = report::build_weekly_report(&self.db_path, options).map_err(plain)?;
         if args.json {
             return self.report_json(&data, args.out);
         }

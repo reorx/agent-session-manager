@@ -14,6 +14,8 @@ pub(crate) struct Found {
     pub calls: u64,
     pub cost: f64,
     pub saved: f64,
+    /// Answers by a model without a price: not in `cost` or `saved`.
+    pub unpriced: u64,
 }
 
 pub(crate) fn find(prompts: &[(String, i64)], responses: &HashMap<String, Vec<ClaudeResponse>>) -> Found {
@@ -30,7 +32,10 @@ pub(crate) fn find(prompts: &[(String, i64)], responses: &HashMap<String, Vec<Cl
             continue;
         }
         found.calls += 1;
-        let Some(price) = pricing::price(&answer.model) else { continue };
+        let Some(price) = pricing::price(&answer.model) else {
+            found.unpriced += 1;
+            continue;
+        };
         let long = answer.tokens.input_total() > LONG_PROMPT;
         let cost = pricing::price_tokens(&price, &answer.tokens, answer.fast, long).total();
         let rewrite = Tokens { cache_write_1h: answer.tokens.cache_read, ..Default::default() };

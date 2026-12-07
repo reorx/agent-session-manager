@@ -603,19 +603,246 @@ fn redaction_options_reach_the_built_report() {
     assert_eq!(report.projects[0].name, "Project A");
     assert_eq!(report.overview.total_cost, None);
     assert!(report.overview.total_tokens > 0);
-    assert!(report.projects[0].share > 0.0);
+    assert!(report.projects[0].share.unwrap() > 0.0);
+}
+
+const UNPRICED: &str = "claude-unreleased-9";
+
+#[test]
+fn a_week_without_any_price_has_no_amounts_and_the_summary_shows_no_zero_dollars() {
+    let d = Data::new();
+    d.claude_session("a", Some(ALPHA), "t");
+    d.claude_call("a", "", at(12, 1, 10, 0), UNPRICED, [1_000, 0, 5_000, 1_000]);
+    d.index_session("a", ALPHA, "t", (1, 1, 0), None);
+    d.cache_break("a", at(12, 1, 10, 0), "idle", None, 10, 10);
+    d.message("a", at(12, 1, 10, 0) - 1_000, "[asm keep-warm]");
+    let report = d.report();
+    let o = &report.overview;
+    assert_eq!((o.unpriced_calls, o.total_tokens), (1, 7_000));
+    assert_eq!((o.total_cost, o.total_saved, o.top3_projects_share), (None, None, None));
+    // no call at all is a known zero
+    assert_eq!((o.prev_same_cost, o.prev_full_cost), (Some(0.0), Some(0.0)));
+    let claude = &report.providers[0];
+    assert_eq!((claude.cost, claude.saved, claude.cost_share), (None, None, None));
+    assert_eq!((report.providers[1].cost, report.providers[1].cost_share), (Some(0.0), Some(0.0)));
+    let day = &report.days[1];
+    assert_eq!((day.cost, day.claude, day.codex, day.cost_share, day.claude_share), (None, None, Some(0.0), None, None));
+    assert_eq!(report.days[0].cost, Some(0.0));
+    let project = &report.projects[0];
+    assert_eq!((project.cost, project.claude, project.codex, project.share), (None, None, Some(0.0), None));
+    assert_eq!((report.models[0].cost, report.models[0].cost_share), (None, None));
+    let session = &report.sessions.longest_span[0];
+    assert_eq!((session.cost, session.uncached_cost, session.saved, session.uncached_share), (None, None, None, None));
+    assert!(report.sessions.most_expensive.is_empty() && report.project_model_legend.is_empty());
+    let a = &report.cache_anatomy;
+    assert_eq!((a.rebuild_count, a.rebuild_cost, a.causes[0].cost, a.causes[0].cost_share), (1, None, None, None));
+    assert_eq!((a.keep_warm.calls, a.keep_warm.cost_usd, a.keep_warm.saved_usd, a.keep_warm.idle_bleed_cost), (1, None, None, None));
+    let bleeder = &report.sessions.top_rebuild_bleeders[0];
+    assert_eq!((bleeder.rebuild_cost, bleeder.session_cost), (None, None));
+    let r = &report.rhythm;
+    assert_eq!((r.peak_cost, r.morning_peak_cost, r.hours[10].cost, r.hours[10].cost_share), (None, None, None, None));
+    assert_eq!(r.hours[11].cost, Some(0.0));
+    assert_eq!((r.evening_peak_cost, r.late_night_cost), (Some(0.0), Some(0.0)));
+    assert_eq!(report.persona.top_provider, None);
+    let markdown = &report.persona.summary_markdown;
+    assert!(!markdown.contains('$') && !markdown.contains("(0.0%") && !markdown.contains(", 0.0%"), "{markdown}");
+    // nothing here is "priced in part": there is no amount to mark
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(partial_marks(&json).is_empty(), "{:?}", partial_marks(&json));
+}
+
+/// Every `partial_amounts` entry of a report, as `path.field`.
+fn partial_marks(value: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    match key.as_str() {
+                        "partial_amounts" => {
+                            for field in child.as_array().unwrap() {
+                                let field = field.as_str().unwrap();
+                                // in these fixtures what is marked is a positive amount of the same object
+                                assert!(map[field].as_f64().is_some_and(|v| v > 0.0), "{path}.{field}: {}", map[field]);
+                                out.push(format!("{path}.{field}"));
+                            }
+                        }
+                        _ => walk(child, &format!("{path}.{key}"), out),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().enumerate().for_each(|(i, v)| walk(v, &format!("{path}[{i}]"), out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, "", &mut out);
+    out.sort();
+    out
 }
 
 #[test]
-fn unpriced_models_are_counted_and_never_priced_at_zero_silently() {
+fn amounts_that_leave_calls_out_are_marked_as_partial() {
+    let d = Data::new();
+    d.claude_session("a", Some(ALPHA), "mixed");
+    d.claude_session("b", Some(BETA), "priced");
+    d.claude_call("a", "", at(12, 1, 10, 0), OPUS, [10_000, 0, 5_000, 1_000]);
+    d.claude_call("a", "", at(12, 1, 10, 1), UNPRICED, [10_000, 0, 5_000, 1_000]);
+    d.claude_call("b", "", at(12, 2, 15, 0), OPUS, [1_000, 0, 0, 100]);
+    d.claude_call("b", "", at(11, 24, 15, 0), OPUS, [1_000, 0, 0, 100]);
+    d.index_session("a", ALPHA, "mixed", (0, 0, 0), None);
+    d.cache_break("a", at(12, 1, 10, 0), "idle", Some(1.0), 10, 10);
+    d.cache_break("a", at(12, 1, 10, 1), "idle", None, 10, 10);
+    d.cache_break("a", at(12, 1, 10, 1), "compaction", None, 10, 10);
+    let report = d.report();
+    let marks = partial_marks(&serde_json::to_value(&report).unwrap());
+    let has = |m: &str| marks.contains(&m.to_string());
+    for mark in [
+        ".overview.total_cost",
+        ".overview.total_saved",
+        ".providers[0].cost",
+        ".providers[0].saved",
+        ".days[1].cost",
+        ".days[1].claude",
+        ".projects[0].cost",
+        ".projects[0].claude",
+        ".sessions.most_expensive[0].cost",
+        ".sessions.most_expensive[0].uncached_cost",
+        ".cache_anatomy.rebuild_cost",
+        ".cache_anatomy.causes[0].cost",
+        ".cache_anatomy.keep_warm.idle_bleed_cost",
+        ".sessions.top_rebuild_bleeders[0].rebuild_cost",
+        ".sessions.top_rebuild_bleeders[0].session_cost",
+        ".rhythm.hours[10].cost",
+        ".rhythm.peak_cost",
+        ".rhythm.morning_peak_cost",
+    ] {
+        assert!(has(mark), "{mark} not in {marks:#?}");
+    }
+    // groups of priced calls only are not marked
+    for mark in [".days[2].cost", ".projects[1].cost", ".models[0].cost", ".sessions.most_expensive[1].cost", ".rhythm.hours[15].cost"] {
+        assert!(!has(mark), "{mark}");
+    }
+    // the unpriced model and cause are unknown, not zero
+    let unpriced = report.models.iter().find(|m| m.model_key == "claude-unreleased-9").unwrap();
+    assert_eq!((unpriced.cost, unpriced.cost_share), (None, None));
+    let compaction = report.cache_anatomy.causes.iter().find(|c| c.cause == "compaction").unwrap();
+    assert_eq!(compaction.cost, None);
+    // no change against or of a subtotal, as the Usage view
+    assert!(report.overview.prev_same_cost.unwrap() > 0.0);
+    assert_eq!(report.overview.wow_cost_pct, None);
+    assert!(report.overview.wow_calls_pct.is_some());
+    let markdown = &report.persona.summary_markdown;
+    let total = report.overview.total_cost.unwrap();
+    assert!(markdown.contains(&format!("${total:.2}* · ")), "{markdown}");
+    assert!(markdown.contains("**最贵会话**: mixed ($") && markdown.contains("*)"), "{markdown}");
+
+    // hidden amounts leave nothing to mark
+    let opts = WeeklyReportOptions { week: Some(WEEK.into()), now_ms: at(12, 20, 12, 0), hide_cost: true, ..Default::default() };
+    let hidden = build_weekly_report_in(&d.index, &opts, &tz()).unwrap();
+    assert!(partial_marks(&serde_json::to_value(&hidden).unwrap()).is_empty());
+    assert!(hidden.hide_cost && !hidden.persona.summary_markdown.contains('*') || !hidden.persona.summary_markdown.contains('$'));
+}
+
+#[test]
+fn a_codex_call_priced_in_part_leaves_its_unknown_amounts_unknown() {
+    let d = Data::new();
+    d.codex_thread("t", "t", ALPHA, "split missing");
+    d.codex_call("t", at(12, 1, 10, 0), "gpt-6.2-sol", 100_000, 90_000, 2_000);
+    let db = Connection::open(codex_ledger_path(&d.index)).unwrap();
+    db.execute("UPDATE responses SET cached = NULL, cache_write = NULL", []).unwrap();
+    drop(db);
+    let report = d.report();
+    assert_eq!(report.overview.partial_calls, 1);
+    // the output is priced, the input is not
+    assert!(report.overview.total_cost.unwrap() > 0.0);
+    let session = &report.sessions.most_expensive[0];
+    assert_eq!((session.uncached_cost, session.saved), (None, None));
+    let marks = partial_marks(&serde_json::to_value(&report).unwrap());
+    assert!(marks.contains(&".overview.total_cost".to_string()), "{marks:?}");
+}
+
+#[test]
+fn rankings_compare_the_values_before_rounding() {
+    let d = Data::new();
+    for id in ["hit-low", "hit-high", "span-long", "span-short"] {
+        d.claude_session(id, Some(ALPHA), id);
+    }
+    // both show 50.0%: the lower one is cheaper
+    for i in 0..15 {
+        d.claude_call("hit-low", "", at(12, 1, 10, i), OPUS, [40_001, 0, 39_999, 0]);
+    }
+    for i in 0..20 {
+        d.claude_call("hit-high", "", at(12, 2, 10, i), OPUS, [39_999, 0, 40_001, 0]);
+    }
+    // both spans show 1.0h: the longer one is cheaper
+    d.claude_call("span-long", "", at(12, 3, 10, 0), OPUS, [10, 0, 0, 10]);
+    d.claude_call("span-long", "", at(12, 3, 11, 2), OPUS, [10, 0, 0, 10]);
+    d.claude_call("span-short", "", at(12, 3, 14, 0), OPUS, [9_000, 0, 0, 10]);
+    d.claude_call("span-short", "", at(12, 3, 15, 0), OPUS, [9_000, 0, 0, 10]);
+    let report = d.report();
+    let ids = |list: &[agent_session_core::report::SessionRecord]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&report.sessions.lowest_hit_rate), ["hit-low", "hit-high"]);
+    let longest = ids(&report.sessions.longest_span);
+    let place = |ids: &[String], id: &str| ids.iter().position(|i| i == id).unwrap();
+    assert!(place(&longest, "span-long") < place(&longest, "span-short"), "{longest:?}");
+
+    let d = Data::new();
+    for id in ["uncached-more", "uncached-less", "active-more", "active-less"] {
+        d.claude_session(id, Some(ALPHA), id);
+    }
+    // $0.2004 and $0.2000 of uncached input both show $0.20
+    d.claude_call("uncached-more", "", at(12, 1, 10, 0), OPUS, [50_100, 0, 0, 0]);
+    d.claude_call("uncached-less", "", at(12, 1, 11, 0), OPUS, [50_000, 0, 0, 9_000]);
+    // 5m20s and 5m10s of work both show 5 minutes
+    d.claude_call("active-more", "", at(12, 2, 10, 0), OPUS, [1, 0, 0, 1]);
+    d.claude_call("active-more", "", at(12, 2, 10, 0) + 290_000, OPUS, [1, 0, 0, 1]);
+    d.claude_call("active-less", "", at(12, 2, 12, 0), OPUS, [500, 0, 0, 1]);
+    d.claude_call("active-less", "", at(12, 2, 12, 0) + 280_000, OPUS, [500, 0, 0, 1]);
+    let report = d.report();
+    assert_eq!(report.sessions.highest_non_cache[0].id, "uncached-more");
+    assert_eq!(report.sessions.deepest_grind[0].id, "active-more");
+}
+
+#[test]
+fn a_week_that_has_not_started_is_refused() {
+    let d = sample();
+    let build = |opts: WeeklyReportOptions| build_weekly_report_in(&d.index, &opts, &tz());
+    let week = |week: &str, now: i64| build(WeeklyReportOptions { week: Some(week.into()), now_ms: now, ..Default::default() });
+    let error = week("2026-W50", at(12, 7, 3, 59)).unwrap_err().to_string();
+    assert!(error.contains("2026-W50") && error.contains("not started"), "{error}");
+    assert!(week("2026-W50", at(12, 7, 4, 0)).is_ok());
+    assert!(week("9999-W52", at(12, 7, 4, 0)).is_err());
+    let by_date = WeeklyReportOptions { date: NaiveDate::from_ymd_opt(2026, 12, 14), now_ms: at(12, 7, 4, 0), ..Default::default() };
+    assert!(build(by_date).is_err());
+}
+
+#[test]
+fn a_keep_warm_answer_after_the_week_ends_is_still_its_answer() {
     let d = Data::new();
     d.claude_session("a", Some(ALPHA), "t");
-    d.claude_call("a", "", at(12, 1, 10, 0), "claude-unreleased-9", [1_000, 0, 0, 1_000]);
+    d.index_session("a", ALPHA, "t", (0, 0, 0), None);
+    d.message("a", at(12, 7, 3, 59), "[asm keep-warm]");
+    d.claude_call("a", "", at(12, 7, 4, 0) + 30_000, OPUS, [100, 0, 50_000, 10]);
     let report = d.report();
-    assert_eq!(report.overview.unpriced_calls, 1);
-    assert_eq!(report.overview.total_cost, Some(0.0));
-    assert_eq!(report.overview.total_tokens, 2_000);
-    assert!(report.project_model_legend.is_empty());
+    assert_eq!(report.cache_anatomy.keep_warm.calls, 1);
+    // the answer itself belongs to the next week
+    assert_eq!(report.overview.total_calls, 0);
+}
+
+#[test]
+fn rebuild_bleeders_keep_their_project_without_the_claude_ledger() {
+    let d = sample();
+    d.cache_break("c1", at(11, 30, 10, 5), "idle", Some(1.0), 1, 1);
+    std::fs::remove_file(ledger_path(&d.index)).unwrap();
+    let report = d.report();
+    let bleeder = &report.sessions.top_rebuild_bleeders[0];
+    assert_eq!(bleeder.project, "alpha");
+    // nothing is known of what the session cost
+    assert_eq!(bleeder.session_cost, None);
+    let opts = WeeklyReportOptions { week: Some(WEEK.into()), now_ms: at(12, 20, 12, 0), redact: true, ..Default::default() };
+    let redacted = build_weekly_report_in(&d.index, &opts, &tz()).unwrap();
+    let label = &redacted.sessions.top_rebuild_bleeders[0].project;
+    assert!(label.starts_with("Project ") && label.len() > "Project ".len(), "{label}");
 }
 
 #[test]
