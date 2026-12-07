@@ -15,9 +15,9 @@ Antigravity CLI（`agy`）本机会话接入已完成（2026-11-27，`kb/plans/2
 
 实机验收大部分通过。没通过的两项（终端带不到前台、点合并通知后菜单秒关）在 `6dcfb49` 修了，用户决定不复验，以收尾处理；点通知跳到 herdr 会话、ET 远端客户端也没在实机上做过。用户使用中报问题时，先查这几处。通知要 bundle，开发时用 `make dev-bundle`；实机清单在 `tmp/2026-11-23-cache-expiry-reminder/p1-manual-checklist.md`（会弹窗、会切换 herdr pane，要等用户空闲时一起做）。第 2 期保温（`keep-warm.md`）未开始，计划是第 1 期用过一段时间再做。
 
-每周周报（`kb/plans/2026-12-04-weekly-report.md`）已完成（2026-12-07，`kb/sessions/2026-12-07-wr-*.md`）：core `report/` 只读三份用量账本和索引，算出 8 页的 `WeeklyReport`（JSON，`schema_version: 1`），注入单文件 HTML 模板（设计稿 version A），打开时不联网；入口是 `asm report`、Usage 工具栏的 `Weekly Report` 菜单、菜单栏项和默认开启的周五 17:30 提醒。金额是 `null` 时区分「隐藏」（`hide_cost`）和「估不了价」；脱敏版另存为 `weekly-<周>-redacted.html`。周五提醒整条链路没在实机上验证过，见 `kb/known-issues.md`。
+每周周报（`kb/plans/2026-12-04-weekly-report.md`）已完成（2026-12-07，`kb/sessions/2026-12-07-wr-*.md`）：core `report/` 只读三份用量账本和索引，算出 8 页的 `WeeklyReport`（JSON，`schema_version: 1`），注入单文件 HTML 模板（设计稿 version A），打开时不联网；入口是 `asm report`、Usage 工具栏的 `Weekly Report` 菜单、菜单栏项和默认开启的周五 17:30 提醒。金额是 `null` 时区分「隐藏」（`hide_cost`）和「估不了价」；脱敏版另存为 `weekly-<周>-redacted.html`。随 v1.4.0 发布（2026-12-07）。周五提醒整条链路没在实机上验证过，见 `kb/known-issues.md`。
 
-M0–M4 和 1.0、1.1.0、1.2.0 发布已完成；本机用的是 `/Applications` 里的正式版，每个功能验收后按 `kb/docs/release.md` 发版。下一个里程碑是 M5（主要剩实时监听、subagent 查看、设置页；打包和图标已随 1.0 做完），定义在 `kb/plans/2026-09-08-agent-session-manager-prd.md` §3（开发任务的总入口，需求 R1–R13 也在里面；§2 架构未随实现更新）。各功能的实现状态在 `kb/docs/product-prd.md` §2，未解决的问题在 `kb/known-issues.md`。
+M0–M4 和 1.0 至 1.4.0 的发布已完成；本机用的是 `/Applications` 里的正式版，每个功能验收后按 `kb/docs/release.md` 发版。下一个里程碑是 M5（主要剩实时监听、subagent 查看、设置页；打包和图标已随 1.0 做完），定义在 `kb/plans/2026-09-08-agent-session-manager-prd.md` §3（开发任务的总入口，需求 R1–R13 也在里面；§2 架构未随实现更新）。各功能的实现状态在 `kb/docs/product-prd.md` §2，未解决的问题在 `kb/known-issues.md`。
 
 用量统计（`kb/plans/2026-11-16-usage-stats/`，四期）已完成（2026-11-17）：用量账本（含状态栏 Today、4:00 分日、自动扫描，真实账本已从索引备份导入）、常驻菜单栏、Usage 视图、从 Usage 下钻回会话表。
 
