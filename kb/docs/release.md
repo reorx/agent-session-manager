@@ -69,6 +69,7 @@ make release VERSION=1.1.0 NOTES=tmp/2026-12-01-release/notes.md             # �
 | v1.1.0 | 2026-12-01 | 4 | 首个多来源版本：Codex、Antigravity CLI 与 Claude Code 混排，三种来源都能阅读、搜索、收藏、计费；常驻菜单栏与 Usage 视图；`asm` CLI（从源码装）；从 1.0 升级时删掉旧索引。第一次跑（构建号 3）因 CI 上的 `make test-dev` 失败，删 tag 重发 |
 | v1.2.0 | 2026-12-01 | 5 | 缓存快过期提醒第 1 期：Claude Code 会话的 1 小时缓存剩 10 分钟时发通知，菜单栏 `⏳N` 与 Warm Caches，点击跳回 herdr pane 或会话表。验收后修的两项没有实机复验（用户决定） |
 | v1.3.0 | 2026-12-02 | 6 | Sessions 在 Kind 旁新增独立的 Favorites only 开关。Sessions 和 Usage 的 Kind 菜单首项 Select all 可一次勾选当前菜单的全部类别。 |
+| v1.4.0 | 2026-12-07 | 7 | 每周周报：`asm report`、Usage 工具栏与菜单栏入口、默认开启的周五 17:30 提醒（提醒链路没有实机验证过）。首个内嵌字体的版本 |
 
 ## 产物
 
