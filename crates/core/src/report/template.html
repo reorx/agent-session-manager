@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Weekly Report</title>
+<style>
+/*__ASM_FONT_FACES__*/
+body { font-family: 'Inter', -apple-system, 'PingFang SC', sans-serif; max-width: 960px; margin: 32px auto; padding: 0 16px; color: #141414; background: #fff; }
+h2 { border-top: 1px solid #e3e3e6; padding-top: 16px; }
+pre { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<!--__ASM_REPORT_DATA__-->
+<h1 id="title">Agent Weekly Report</h1>
+<main id="pages"></main>
+<script>
+// A placeholder template: every page's data as text. The designed template replaces this file.
+(() => {
+  const report = window.__ASM_REPORT__;
+  document.getElementById('title').textContent = `Agent Weekly Report · ${report.meta.iso_week} (${report.meta.period_label})`;
+  const pages = [
+    ['摘要', report.persona.summary_markdown],
+    ['01 算力总览', [report.overview, report.days]],
+    ['02 Agent 全景', [report.time_and_leverage, report.providers]],
+    ['03 主战场项目', [report.projects, report.project_model_legend, report.other_models]],
+    ['04 主力模型', report.models],
+    ['05 殿堂级会话', [report.sessions.most_expensive, report.sessions.longest_span, report.sessions.deepest_grind]],
+    ['06 效率体检', [report.sessions.lowest_hit_rate, report.sessions.highest_non_cache, report.sessions.top_rebuild_bleeders, report.cache_anatomy]],
+    ['07 作息与产出', [report.rhythm, report.craft]],
+    ['08 人格名片', report.persona],
+  ];
+  const main = document.getElementById('pages');
+  for (const [heading, data] of pages) {
+    const h = document.createElement('h2');
+    h.textContent = heading;
+    const pre = document.createElement('pre');
+    pre.textContent = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    main.append(h, pre);
+  }
+})();
+</script>
+</body>
+</html>

@@ -15,7 +15,10 @@ setup: ## Install the Rust toolchain (mise) and the Metal Toolchain if missing
 	mise install
 	@xcrun -sdk macosx metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
-build: ## Debug build of all crates
+fonts: ## Download the fonts the weekly report embeds (pinned, sha256-checked) into assets/fonts/vendor/; a build without them still works
+	@scripts/fetch-fonts.sh || echo 'fonts: not downloaded, reports of this build use system fonts (release builds require them)' >&2
+
+build: fonts ## Debug build of all crates
 	cargo build --workspace
 
 run: ## Launch the existing debug binary on the dev data directory, replacing a running debug instance (never the installed app)
@@ -33,13 +36,13 @@ dev-autoplay: build run-autoplay ## Build and launch with the scripted interacti
 dev-bundle: build ## Wrap the debug binary into tmp/dev-bundle/Agent Session Manager Dev.app (own bundle id and dev data, ad-hoc signed; not launched): notifications need a bundle
 	scripts/release/bundle-app.sh --dev "$(BIN)" "tmp/dev-bundle/Agent Session Manager Dev.app" 0.0.0 0
 
-release-bin: ## Release build of the app binary (no bundle)
+release-bin: fonts ## Release build of the app binary (no bundle)
 	cargo build --release -p $(APP)
 
 check: ## Type-check without producing binaries
 	cargo check --workspace --all-targets
 
-test: ## Run all tests
+test: fonts ## Run all tests
 	cargo test --workspace
 
 clippy: ## Run clippy on all targets
@@ -87,10 +90,10 @@ screenshot-agy: build ## Tour Antigravity (agy) conversations: Source = Antigrav
 bin: ## Print the path of the debug binary
 	@echo "$(BIN)"
 
-asm: ## Run the asm CLI (release build) on the dev data directory, e.g. make asm ARGS="list -d 7"
+asm: fonts ## Run the asm CLI (release build) on the dev data directory, e.g. make asm ARGS="list -d 7"
 	@scripts/dev/asm.sh $(ARGS)
 
-install-cli: ## Build a release asm and copy it to ~/.local/bin/asm (PREFIX=DIR for DIR/bin); a copy, so run it again after updating
+install-cli: fonts ## Build a release asm and copy it to ~/.local/bin/asm (PREFIX=DIR for DIR/bin); a copy, so run it again after updating
 	@cargo build --release -p $(CORE) --bin asm -q
 	@mkdir -p "$(PREFIX)/bin"
 	install -m 755 "$(TARGET_DIR)/release/asm" "$(PREFIX)/bin/asm"
@@ -112,8 +115,9 @@ SPARKLE_KEY_BACKUP := $(HOME)/Sync/apple-developer/sparkle/agent-session-manager
 VERSION ?= 0.0.0
 BUILD_NUMBER ?= 0
 
-build-release: ## Release .app (cargo build, bundle, sign, verify); VERSION / BUILD_NUMBER / FEED_URL
-	cargo build --release -p $(APP)
+build-release: ## Release .app (report fonts, cargo build, bundle, sign, verify); VERSION / BUILD_NUMBER / FEED_URL
+	scripts/fetch-fonts.sh
+	ASM_REQUIRE_FONTS=1 cargo build --release -p $(APP)
 	scripts/release/bundle-app.sh "$(TARGET_DIR)/release/$(APP)" "$(RELEASE_APP)" $(VERSION) $(BUILD_NUMBER)
 	scripts/release/sign-app.sh "$(RELEASE_APP)"
 	scripts/release/verify-app.sh "$(RELEASE_APP)"
@@ -147,5 +151,5 @@ release-local: build-release ## The whole release chain locally into dist/releas
 clean: ## Remove this project's build artifacts only (the target dir is shared across projects)
 	cargo clean -p $(APP) -p $(CORE)
 
-.PHONY: help setup build dev-bundle run run-autoplay dev dv dev-autoplay release-bin check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident test-screenshot-agy bin asm install-cli parity icon clean \
+.PHONY: help setup fonts build dev-bundle run run-autoplay dev dv dev-autoplay release-bin check test clippy fmt screenshot screenshot-clicks screenshot-search screenshot-detail screenshot-cost screenshot-codex screenshot-agy screenshot-usage screenshot-usage-view screenshot-resident test-screenshot-resident test-screenshot-agy bin asm install-cli parity icon clean \
 	build-release notarize-app dmg notarize appcast test-release test-dev release release-local

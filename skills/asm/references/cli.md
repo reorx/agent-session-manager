@@ -11,7 +11,7 @@ Commands come in two groups:
 
 - **For agents**: `search`, `session`, `projects`, `cache`, `cost`, and `transcript` with its reading options.
   They print compact plain text meant to be read as is, and `--json` where noted.
-- **For people and parity checks**: `search-old`, `session-old`, `list`, `stats`,
+- **For people and parity checks**: `search-old`, `session-old`, `list`, `report`, `stats`,
   `index`, `favorite`, `unfavorite`, `favorites-dir`. `list`, `search-old` and `session-old`
   print exactly what the reference script `claude_session_search.py` prints (compared byte for
   byte by `scripts/compare-with-python.sh`), so their output never changes.
@@ -1387,6 +1387,50 @@ the largest differences. Lookup errors use the same JSON contract as `session`.
 
 `--as`, `--compare` and `--windows` exclude each other. `--windows` and `--json` also exclude
 each other. Exit codes are 0 on success, 1 on lookup/price/runtime errors, and 2 on invalid options.
+
+### asm report
+
+Build one ISO week's report across Claude Code, Codex and Antigravity CLI as a single HTML file
+(opening it needs no network) or as JSON.
+
+```
+asm report [--week YYYY-Www | --date YYYY-MM-DD] [--json] [--out PATH] [--open]
+           [--redact] [--hide-cost] [--template PATH] [--no-scan]
+```
+
+| Option | Values | Default | Meaning |
+|---|---|---|---|
+| `--week YYYY-Www` | ISO week | the week of the current usage day | The week to report, e.g. `2026-W49` |
+| `--date YYYY-MM-DD` | date | — | Report the ISO week that holds this calendar date. Excludes `--week` |
+| `--json` | — | off | Print the report's data as one JSON object instead of writing HTML; with `--out` write it to that file. Excludes `--open` and `--template` |
+| `--out PATH` | file | `reports/weekly-YYYY-Www.html` beside the index | Where to write the HTML (or JSON); parent directories are created, an existing file is replaced |
+| `--open` | — | off | Open the written HTML in the default browser |
+| `--redact` | — | off | Replace project names with `Project A`, `Project B`, … in order of weekly cost and session titles with `会话 N`, so no name, path or prompt text is in the output |
+| `--hide-cost` | — | off | Remove every dollar amount (JSON money fields are `null`); tokens, shares and the leverage stay |
+| `--template PATH` | file | built-in | Render with this HTML template instead of the built-in one. It needs the data marker `<!--__ASM_REPORT_DATA__-->` once; the font marker `/*__ASM_FONT_FACES__*/` is optional |
+| `--no-scan` | — | off | Do not refresh the index first (a never-scanned index is still built) |
+
+The week runs from Monday 04:00 to the next Monday 04:00, local time (the Usage view's day).
+A week in progress covers what happened until now; it is compared with the previous week over
+the same elapsed time. Usage comes from the three usage ledgers next to the index, session
+titles, projects, tool and line counts and Claude's cache rebuilds from the index; both are
+opened read-only. The refresh before it (skipped by `--no-scan`) is the same scan every
+command runs, so cache rebuilds and titles are current. Unlike the commands for agents, the
+report counts the current session too. A missing ledger or a missing column counts as nothing;
+a week without any call is a valid, empty report.
+
+Without `--json`, prints the path of the written file and one summary line:
+
+```
+/Users/me/Library/Application Support/dev.reorx.AgentSessionManager/reports/weekly-2026-W49.html
+2026-W49 · $4,508.12 · 11.68B tokens · 71,648 calls · 602 sessions
+```
+
+With `--hide-cost` the summary line has no amount. The JSON is `schema_version: 1`; its types
+are `crates/core/src/report/types.rs`.
+
+Exit codes: 0; 1 when the report cannot be built or written, or the template has no data
+marker; 2 on invalid options or an invalid week or date.
 
 ### asm stats
 

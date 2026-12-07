@@ -123,3 +123,9 @@ pub fn codex_ledger_path(index: &Path) -> PathBuf {
 pub fn agy_ledger_path(index: &Path) -> PathBuf {
     index.with_file_name("usage-ledger-agy.sqlite")
 }
+
+/// Where the weekly reports are written (`report`): beside the index, so the installed app's and
+/// a development build's stay apart.
+pub fn reports_dir(index: &Path) -> PathBuf {
+    index.with_file_name("reports")
+}

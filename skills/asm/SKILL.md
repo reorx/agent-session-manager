@@ -47,7 +47,9 @@ answered by a full-text index in tens of milliseconds over all time. Tool kinds 
 scan the source conversation instead (default range the last 30 days).
 
 `list`, `stats`, `index`, `search-old`, `session-old` and the favorite commands are for
-people and parity checks; you do not need them. Every option, default, output line and JSON
+people and parity checks; you do not need them. `asm report [--week YYYY-Www]` writes a week's
+usage across all sources as an HTML page: run it only when the user asks for their weekly report
+(`--redact --hide-cost` when it is to be shared). Every option, default, output line and JSON
 field is in [references/cli.md](references/cli.md): about 1,500 lines, so read only the section
 you need.
 

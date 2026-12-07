@@ -553,7 +553,7 @@ fn has_index_table(source: &Connection, table: &str) -> Result<bool> {
 }
 
 /// `responses` columns `call_at` reads, in its order.
-const CALL_COLUMNS: &str = "thread_id, response_id, session_id, turn_id, root_turn_id, seq, turn_seq, ordinal, ts, model, model_from, \
+pub(crate) const CALL_COLUMNS: &str = "thread_id, response_id, session_id, turn_id, root_turn_id, seq, turn_seq, ordinal, ts, model, model_from, \
      input, cached, cache_write, output, reasoning, total, window, matched";
 
 /// The index's `codex_calls` columns in `CALL_COLUMNS`' order (the thread is its row key, read

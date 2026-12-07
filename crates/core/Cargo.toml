@@ -38,3 +38,6 @@ assert_cmd = "2.2"
 chrono-tz = "0.10.4"
 predicates = "3.1"
 tempfile = "3.27"
+
+[build-dependencies]
+base64 = "0.22"

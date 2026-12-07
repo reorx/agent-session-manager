@@ -3,3 +3,6 @@
 /dist
 .DS_Store
 /.build
+
+# fonts the weekly report embeds, downloaded by scripts/fetch-fonts.sh
+/assets/fonts/vendor/

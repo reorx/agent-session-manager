@@ -22,6 +22,7 @@ mod cache;
 mod manage;
 mod old;
 mod projects;
+mod report;
 mod search;
 mod session;
 #[cfg(test)]
@@ -103,6 +104,8 @@ enum Cmd {
     SearchOld(old::SearchArgs),
     /// What sessions cost (priced from token usage, subagents included) and how full their context got
     Cost(cost::CostArgs),
+    /// One ISO week's report across every source, as a self-contained HTML file or JSON
+    Report(report::ReportArgs),
     /// Index statistics
     Stats { #[command(flatten)] source: agent::ProviderArgs },
 }
@@ -191,6 +194,7 @@ fn main() -> ExitCode {
         Cmd::Cost(args) => app.cost(args),
         Cmd::Stats { source } => app.stats(source),
         Cmd::Cache(args) => app.cache(args),
+        Cmd::Report(args) => app.report(args),
         Cmd::Favorite { id, source } => app.favorite(&id, source, false, false),
         Cmd::Unfavorite { id, yes, source } => app.favorite(&id, source, true, yes),
         Cmd::FavoritesDir { path, reset } => app.favorites_dir(path, reset),

@@ -42,7 +42,7 @@ make release VERSION=1.1.0 NOTES=tmp/2026-12-01-release/notes.md             # �
 | 4 核对 | Release 上有 dmg、`SHA256SUMS`、`appcast.xml`；homebrew job 成功；tap 里 cask 的版本等于这次的版本 | 几秒 |
 | 5 装到本机 | 安装版在运行就先让它退出（给它的 bundle id 发 Apple Event `quit`，等于菜单 Quit，也是 cask 的 `uninstall quit` 用的办法；不发按键）；`brew update`；没装过 `brew install --cask reorx/tap/agent-session-manager`，装过 `brew upgrade --cask --greedy reorx/tap/agent-session-manager`；再核对 `/Applications/Agent Session Manager.app` 的版本、`spctl` 显示 `source=Notarized Developer ID`、`codesign --verify --deep --strict` | 约 1 分钟 |
 | 6 启动 | `open -a` 打开安装版，确认进程起来。**会弹出窗口**，所以只在真发版时做，dry-run 和测试都不做 | 几秒 |
-| 7 装 `asm` | 在 tag 对应的提交上 `make install-cli`，重装 `~/.local/bin/asm`，确认它是新写的 | 约 1 分钟 |
+| 7 装 `asm` | 在 tag 对应的提交上 `ASM_REQUIRE_FONTS=1 make install-cli`，重装 `~/.local/bin/asm`，确认它是新写的 | 约 1 分钟 |
 | 8 总结 | 版本、构建号、Release 链接、安装位置、`asm` 路径，和下面要做的事 | |
 
 用户的数据目录不动：安装版独占 `~/Library/Application Support/dev.reorx.AgentSessionManager/`；开发版（`make dev`、`make asm`、截图命令）用 `…AgentSessionManager.dev/`，所以发版装上后，开发版和安装版互不影响。
@@ -51,7 +51,7 @@ make release VERSION=1.1.0 NOTES=tmp/2026-12-01-release/notes.md             # �
 
 - 第 1 步失败：什么都没改，照提示修了再跑。
 - 第 2 步 push 失败：tag 只在本地，按提示重推或 `git tag -d vX.Y.Z`。
-- 第 3 步 CI 失败：按下面「失败了怎么办」处理（重跑、或删 tag 重打）。**只有 homebrew job 失败**时，在 Actions 页面 Re-run failed jobs，然后重跑第 4 步以后：因为 tag 已存在，`make release` 会拒绝，手动做 `brew update && brew upgrade --cask --greedy reorx/tap/agent-session-manager`，再 `make install-cli`。
+- 第 3 步 CI 失败：按下面「失败了怎么办」处理（重跑、或删 tag 重打）。**只有 homebrew job 失败**时，在 Actions 页面 Re-run failed jobs，然后重跑第 4 步以后：因为 tag 已存在，`make release` 会拒绝，手动做 `brew update && brew upgrade --cask --greedy reorx/tap/agent-session-manager`，再 `ASM_REQUIRE_FONTS=1 make install-cli`。
 - 第 5 步之后失败（装不上、版本不对、Gatekeeper 不认）：Release 已经发布，不要重打 tag。看 `brew` 的输出，修好后手动完成剩下的步骤。发布后发现问题发新的 patch 版本。
 
 **发版后要更新**：
@@ -87,15 +87,24 @@ Contents/
 - dmg 文件名用 `AgentSessionManager-<version>.dmg`：GitHub 会把 Release 资源名里的空格换成点，所以不能用带空格的 app 名
 - 所有名字、最低系统、架构、Sparkle 公钥集中在 `scripts/release/config.sh`；workflow 的 `env` 重复了 `DMG_NAME` 和 `CASK_TOKEN`
 
+## 周报字体
+
+周报 HTML（`asm report`，core `report/`）内嵌 Inter 和 JetBrains Mono（latin 子集的可变字重 woff2，SIL OFL 1.1），打开时不联网。中文用系统的苹方，不内嵌。
+
+- 字体文件和 base64 不进 git。`scripts/fetch-fonts.sh`（`make fonts`）按固定版本的 URL 和 sha256 下载到 `assets/fonts/vendor/`（已 gitignore）；文件已在且校验一致时不联网。换版本要同时改脚本里的版本号和四个 sha256
+- `crates/core/build.rs` 把它们连同版权与 OFL 全文写成 `@font-face` CSS，编进二进制（app 和 `asm`）
+- 没有字体时开发构建和测试照常通过（`cargo:warning`，报告用系统字体）；`ASM_REQUIRE_FONTS=1` 时构建失败。`make build-release`（CI 和 `release-local` 都经过它）和 `publish.sh` 装 `asm` 的那一步设了它，所以发出去的版本一定带字体
+- `make build` / `dev` / `asm` / `install-cli` / `release-bin` / `test` 会先下载（失败只提示）；直接跑 `cargo build` 不会下载
+
 ## CI 流程
 
 `.github/workflows/release.yml` 有两个 job：
 
 **release**（macos-15，arm64）
 1. mise 装 `mise.toml` 里的 Rust，`make setup` 补 Metal Toolchain，`Swatinem/rust-cache` 缓存 `target/`
-2. `make test` 与 `make test-release`。`make test-dev` 不在 CI 跑：它测的是开发用的脚本，不影响发出去的 app；而且它复制 `/bin/sleep` 当替身进程，在 CI 的 macOS 机器上替身一启动就被系统杀掉（v1.1.0 第一次发版就是因此失败的），只在本机跑
+2. `make test`（先下载周报字体）与 `make test-release`。`make test-dev` 不在 CI 跑：它测的是开发用的脚本，不影响发出去的 app；而且它复制 `/bin/sleep` 当替身进程，在 CI 的 macOS 机器上替身一启动就被系统杀掉（v1.1.0 第一次发版就是因此失败的），只在本机跑
 3. 临时 keychain 导入 Developer ID Application 证书
-4. `make build-release VERSION=<tag> BUILD_NUMBER=<run number>`：`cargo build --release` → `bundle-app.sh` 拼 .app → `sign-app.sh` 由内到外重签全部嵌套代码（主程序和 Sparkle 的 Autoupdate、Updater.app、两个 XPC 服务、framework）→ `verify-app.sh` 逐个自查 Developer ID、hardened runtime、时间戳、无 `get-task-allow`，另查主程序含 arm64
+4. `make build-release VERSION=<tag> BUILD_NUMBER=<run number>`：`scripts/fetch-fonts.sh` → `ASM_REQUIRE_FONTS=1 cargo build --release` → `bundle-app.sh` 拼 .app → `sign-app.sh` 由内到外重签全部嵌套代码（主程序和 Sparkle 的 Autoupdate、Updater.app、两个 XPC 服务、framework）→ `verify-app.sh` 逐个自查 Developer ID、hardened runtime、时间戳、无 `get-task-allow`，另查主程序含 arm64
 5. `make notarize-app dmg notarize`，公证两轮：
    - app 打 zip 公证，票据钉进 app。Homebrew 装的是从 dmg 里拷出来的 app，只钉 dmg 的话装好的 app 没票据，离线首次启动会被 Gatekeeper 拦
    - 用已带票据的 app 打 dmg → 签 dmg → 公证 → staple → 终验：挂载后对 app 评估要求 `source=Notarized Developer ID`，且 app 自带票据
@@ -166,14 +175,14 @@ brew upgrade --cask --greedy reorx/tap/agent-session-manager
 ## 本地出包
 
 ```sh
-make build-release     # .app：cargo build、拼 bundle、签名、自查
+make build-release     # .app：下载周报字体、cargo build、拼 bundle、签名、自查
 make notarize-app      # 公证 app 并钉票据（凭据从 ~/Sync/apple-developer/secrets.env 读）
 make dmg               # → dist/release/AgentSessionManager-<version>.dmg
 make notarize          # 签 dmg + 公证 + staple + 终验
 make appcast           # 对最终 dmg 签名，生成 dist/release/appcast.xml（默认用私钥备份文件，不弹钥匙串）
 make release-local     # 以上步骤连跑，不上传、不改 tap
 make release-local VERSION=0.9.0 BUILD_NUMBER=1   # 指定版本号和构建号
-make test-release      # 发布脚本的行为测试，不碰钥匙串、网络和签名
+make test-release      # 发布脚本的行为测试，不碰钥匙串、网络和签名（含周报字体缺失时发版构建失败）
 ```
 
 需要本机钥匙串里有 Developer ID Application 证书和 `~/Sync/apple-developer/secrets.env`。产物在 `dist/release/`（`release-local` 会先清空 `dist/release/`）。
@@ -213,4 +222,5 @@ Sparkle 的分发核对：下载 Release 上的三个文件，核对 appcast 的
 - `scripts/release/`：`config.sh`、`bundle-app.sh`、`list-code.sh`、`sign-app.sh`、`verify-app.sh`、`make-dmg.sh`、`notarize.sh`、`render-appcast.sh`、`sparkle-tools.sh`、`render-cask.sh`、`release-notes.sh`、`publish.sh`（`make release`）、`version.sh`、`test-release.sh`
 - `scripts/dev/`：开发版的数据目录（`env.sh`）、`make run` 只杀开发二进制（`kill-dev-app.sh`）、`run-app.sh`、`asm.sh`、行为测试 `test-dev.sh`
 - `crates/app/src/updater.rs`
+- `scripts/fetch-fonts.sh`、`crates/core/build.rs`：周报字体
 - `Makefile`：`release`（发版）/ `test-dev` / `build-release` / `notarize-app` / `dmg` / `notarize` / `appcast` / `test-release` / `release-local`

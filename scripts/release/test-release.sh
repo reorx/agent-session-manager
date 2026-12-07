@@ -395,6 +395,25 @@ new_repo
 run_publish 1.1.0 CODESIGN_FAIL=1; [[ "$rc" -ne 0 ]] || fail 'accepted a failed codesign verification'
 echo 'PASS: a failed run, missing Release files, a failed homebrew job, a stale cask, a wrong installed version or a failed Gatekeeper / codesign check stops the run before the next step'
 
+# --- the weekly report's fonts: downloaded by checksum, required by release builds
+if FONTS_DIR="$work/fonts" FONTS_BASE_URL="file://$work/nowhere" scripts/fetch-fonts.sh >/dev/null 2>&1; then fail 'fetch-fonts succeeded without a source'; fi
+mkdir -p "$work/cdn/@fontsource-variable/inter@5.3.1/files"
+printf 'not the font' > "$work/cdn/@fontsource-variable/inter@5.3.1/files/inter-latin-wght-normal.woff2"
+if out=$(FONTS_DIR="$work/fonts" FONTS_BASE_URL="file://$work/cdn" scripts/fetch-fonts.sh 2>&1); then fail 'fetch-fonts accepted a wrong checksum'; fi
+grep -q 'sha256' <<< "$out" || fail "fetch-fonts does not name the checksum: $out"
+[[ -z "$(ls -A "$work/fonts")" ]] || fail 'fetch-fonts left a file it had rejected'
+echo 'PASS: fetch-fonts fails without a source or with a wrong checksum and keeps nothing'
+
+if ASM_REQUIRE_FONTS=1 ASM_FONTS_DIR="$work/fonts" cargo build -q -p agent-session-core --lib >/dev/null 2>"$work/fonts.log"; then fail 'built without fonts although they are required'; fi
+grep -q 'report fonts are missing' "$work/fonts.log" || { cat "$work/fonts.log" >&2; fail 'the build failed for another reason'; }
+plan=$(make -n build-release)
+grep -q '^scripts/fetch-fonts.sh$' <<< "$plan" && grep -q 'ASM_REQUIRE_FONTS=1 cargo build --release' <<< "$plan" || fail "build-release does not require the fonts: $plan"
+plan=$(make -n release-local)
+grep -q 'ASM_REQUIRE_FONTS=1 cargo build --release' <<< "$plan" || fail 'release-local does not require the fonts'
+grep -q 'ASM_REQUIRE_FONTS=1 make install-cli' scripts/release/publish.sh || fail 'the released asm does not require the fonts'
+grep -q 'run: make build-release' .github/workflows/release.yml || fail 'CI does not build through build-release'
+echo 'PASS: release builds (CI, release-local, the installed asm) fail without the report fonts'
+
 # --- upgrading from 1.0: its usage is kept, its index deleted, the Codex and agy databases created (three sources)
 cargo test -q -p agent-session-core --test upgrade_from_1_0 >/dev/null 2>"$work/upgrade.log" || { cat "$work/upgrade.log" >&2; fail 'the upgrade from 1.0 test failed'; }
 echo 'PASS: upgrading from 1.0 keeps its usage, deletes its index and creates the Codex and agy databases (crates/core/tests/upgrade_from_1_0.rs)'

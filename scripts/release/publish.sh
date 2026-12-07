@@ -283,7 +283,7 @@ install_asm() {
     [[ "$(git rev-parse HEAD)" == "$(git rev-list -n1 "$TAG")" ]] || die "HEAD is not the commit of $TAG: git switch $BRANCH, then make install-cli"
     local marker="$scratch/marker" target="$PREFIX/bin/asm"
     touch "$marker"
-    make install-cli PREFIX="$PREFIX"
+    ASM_REQUIRE_FONTS=1 make install-cli PREFIX="$PREFIX"
     [[ -n "$(find "$target" -newer "$marker" 2>/dev/null)" ]] || die "$target was not rewritten by make install-cli"
     "$target" --help >/dev/null || die "$target does not run"
     ok "$target is new ($(stat -f '%Sm' "$target"))"
