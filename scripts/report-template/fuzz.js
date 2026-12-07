@@ -393,6 +393,9 @@
     };
     // on a narrow screen one page at a time: walk the pager
     const next = app.querySelector('button[aria-label="下一页"]');
+    const rhythm = report.rhythm && typeof report.rhythm === 'object' ? report.rhythm : {};
+    const hourCount = Array.isArray(rhythm.hours) ? rhythm.hours.length : 0;
+    let opened = 0;
     const paged = next && next.offsetParent !== null;
     for (let page = 1; page <= (paged ? 8 : 1); page++) {
       look('page ' + page);
@@ -402,7 +405,26 @@
         tab.click();
         look('page ' + page + ' tab ' + tab.textContent);
       }
+      // the hour list behind its toggle (phones, crowded bars): open it, every hour is there
+      for (const toggle of app.querySelectorAll('button.hx')) {
+        if (toggle.offsetParent === null) continue;
+        toggle.click();
+        opened++;
+        look('page ' + page + ' hour list');
+        const rows = [...app.querySelectorAll('.hy > *')].filter((el) => el.offsetParent !== null).length;
+        if (rows !== hourCount) fail('hour list shows ' + rows + ' of ' + hourCount + ' hours');
+      }
       if (paged) next.click();
+    }
+    // the hours' numbers are on the bars, or one tap away
+    const wrap = app.querySelector('.hw');
+    if (wrap && wrap.dataset.crowd === '1' && opened === 0) fail('hour numbers hidden and no toggle to show them');
+    if (wrap && wrap.dataset.crowd !== '1') {
+      const tops = [...wrap.querySelectorAll('.hb')].map((el) => el.getBoundingClientRect()).filter((t) => t.width > 0);
+      if (tops.some((t, n) => n > 0 && t.left < tops[n - 1].right)) fail('numbers on the hour bars overlap');
+      const hours = report.rhythm.hours;
+      const blank = [...wrap.querySelectorAll('.hb')].filter((el, n) => hours[n] && hours[n].calls > 0 && !el.textContent).length;
+      if (blank) fail(blank + ' busy hours without a number on the bar');
     }
     const all = texts.join('\n');
     const bad = all.match(/.{0,30}(NaN|undefined|null|Infinity|\[object).{0,30}/);
