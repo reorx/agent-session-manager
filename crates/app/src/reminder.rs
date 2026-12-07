@@ -199,13 +199,14 @@ const WEEKLY_TAG: &str = "weekly-report";
 pub const WEEKLY_FAILED_TAG: &str = "weekly-report-failed";
 const FAILURE_CHARS: usize = 200;
 
-/// The Friday evening notification: the week's report can be looked at. `cost` is the week's
-/// cost so far as the menu bar writes it (`$4,591.82`, `$12.30*`).
-pub fn weekly_notification(iso_week: &str, cost: &str) -> SystemNotification {
+/// The Friday evening notification: the week's report can be looked at. `calls` are the week's
+/// calls so far (what makes it due), `cost` its cost as the menu bar writes it (`$4,591.82`,
+/// `$12.30*`, `—` when none of them has a public price).
+pub fn weekly_notification(iso_week: &str, calls: u64, cost: &str) -> SystemNotification {
     SystemNotification {
         tag: format!("{WEEKLY_TAG}:{iso_week}").into(),
         title: format!("{iso_week} 周报已就绪").into(),
-        body: format!("本周 API 等值花费 {cost} · 点按生成并在浏览器打开").into(),
+        body: format!("本周 {} 次调用 · API 等值花费 {cost} · 点按生成并在浏览器打开", crate::resident::thousands(calls)).into(),
         actions: Vec::new(),
     }
 }
@@ -222,16 +223,26 @@ fn parse_weekly_tag(tag: &str) -> Option<String> {
     agent_session_core::report::time::parse_iso_week(week).map(|_| week.to_owned())
 }
 
+/// The notification itself or its button was clicked (not dismissed). macOS names its default
+/// action `com.apple.UNNotificationDefaultActionIdentifier`.
+fn clicked(response: &SystemNotificationResponse) -> bool {
+    match response.action_id.as_deref() {
+        None => true,
+        Some(id) => id == GO_ACTION || id == "default" || id.ends_with("DefaultActionIdentifier"),
+    }
+}
+
+/// A click on the notice that a report failed: it asks for nothing, but macOS activates the app
+/// and asks it to reopen right after, which must leave the window where it was (`live_ui.rs`).
+pub fn is_click_without_command(response: &SystemNotificationResponse) -> bool {
+    clicked(response) && response.tag.as_ref() == WEEKLY_FAILED_TAG
+}
+
 /// What a click on a notification (its body or a button) asks for. A single session goes to the
 /// session; a combined one opens the menu bar menu, which lists them all; the Friday one makes
 /// the week's report and opens it in the browser.
 pub fn command_for(response: &SystemNotificationResponse) -> Option<ResidentCommand> {
-    let clicked = match response.action_id.as_deref() {
-        // the notification itself (macOS names its default action `com.apple.UNNotificationDefaultActionIdentifier`)
-        None => true,
-        Some(id) => id == GO_ACTION || id == "default" || id.ends_with("DefaultActionIdentifier"),
-    };
-    if !clicked {
+    if !clicked(response) {
         return None;
     }
     if let Some(week) = parse_weekly_tag(&response.tag) {
@@ -396,19 +407,38 @@ mod tests {
     }
 
     #[test]
-    fn the_weekly_notification_names_its_week_and_cost() {
-        let n = weekly_notification("2026-W49", "$4,591.82");
+    fn the_weekly_notification_names_its_week_calls_and_cost() {
+        let n = weekly_notification("2026-W49", 73_709, "$4,591.82");
         assert_eq!(n.tag, "weekly-report:2026-W49");
         assert_eq!(n.title, "2026-W49 周报已就绪");
-        assert_eq!(n.body, "本周 API 等值花费 $4,591.82 · 点按生成并在浏览器打开");
+        assert_eq!(n.body, "本周 73,709 次调用 · API 等值花费 $4,591.82 · 点按生成并在浏览器打开");
         assert!(n.actions.is_empty());
         assert_eq!(parse_tag(&n.tag), None, "not a cache tag");
+        // a week whose calls have no public price: the calls say there was activity
+        assert_eq!(weekly_notification("2026-W49", 12, "—").body, "本周 12 次调用 · API 等值花费 — · 点按生成并在浏览器打开");
+    }
+
+    /// S1: a click on the failure notice asks for nothing, but it is still a click: the reopen
+    /// macOS sends after it must not bring the window out (`live_ui.rs`). A dismissal is not one.
+    #[test]
+    fn a_click_on_the_failure_notice_is_a_click_without_a_command() {
+        let response = |tag: &str, action: Option<&str>| SystemNotificationResponse { tag: tag.to_owned().into(), action_id: action.map(Into::into) };
+        for action in [None, Some("com.apple.UNNotificationDefaultActionIdentifier")] {
+            let click = response(WEEKLY_FAILED_TAG, action);
+            assert_eq!(command_for(&click), None);
+            assert!(is_click_without_command(&click), "{action:?}");
+        }
+        assert!(!is_click_without_command(&response(WEEKLY_FAILED_TAG, Some("com.apple.UNNotificationDismissActionIdentifier"))));
+        // the others carry a command (or are not ours)
+        assert!(!is_click_without_command(&response("weekly-report:2026-W49", None)));
+        assert!(!is_click_without_command(&response(&tag_session("abc", 1), None)));
+        assert!(!is_click_without_command(&response("something-else", None)));
     }
 
     #[test]
     fn a_click_on_the_weekly_notification_opens_that_weeks_report() {
         let response = |tag: &str, action: Option<&str>| SystemNotificationResponse { tag: tag.to_owned().into(), action_id: action.map(Into::into) };
-        let tag = weekly_notification("2026-W49", "$1.00").tag.to_string();
+        let tag = weekly_notification("2026-W49", 1, "$1.00").tag.to_string();
         for action in [None, Some("default"), Some("com.apple.UNNotificationDefaultActionIdentifier")] {
             assert_eq!(command_for(&response(&tag, action)), Some(ResidentCommand::OpenWeeklyReport(Some("2026-W49".into()))), "{action:?}");
         }

@@ -21,9 +21,10 @@ pub const REMINDER_HOUR: u32 = 17;
 pub const REMINDER_MINUTE: u32 = 30;
 
 /// The ISO week the Friday reminder is due for at `now_ms`: local Friday at 17:30 or later, the
-/// reminder on, the week's cost so far above zero and no reminder sent for this week yet.
-/// `week_cost` is only asked for when the rest holds (the live thread beats every 15 seconds).
-pub fn reminder_due<T: TimeZone>(now_ms: i64, tz: &T, enabled: bool, last_week: Option<&str>, week_cost: impl FnOnce() -> f64) -> Option<String> {
+/// reminder on, at least one call this week so far (priced or not: the PRD's「本周有活动」) and
+/// no reminder sent for this week yet. `week_calls` is only counted when the rest holds (the live
+/// thread beats every 15 seconds).
+pub fn reminder_due<T: TimeZone>(now_ms: i64, tz: &T, enabled: bool, last_week: Option<&str>, week_calls: impl FnOnce() -> u64) -> Option<String> {
     if !enabled {
         return None;
     }
@@ -33,7 +34,7 @@ pub fn reminder_due<T: TimeZone>(now_ms: i64, tz: &T, enabled: bool, last_week: 
         return None;
     }
     let week = iso_week_label(local.date());
-    (last_week != Some(week.as_str()) && week_cost() > 0.0).then_some(week)
+    (last_week != Some(week.as_str()) && week_calls() > 0).then_some(week)
 }
 
 /// The Monday of the week under way at `now_ms` (by usage day: Monday before 4:00 is still the
@@ -92,8 +93,10 @@ pub struct WeeklyReportMade {
 }
 
 /// What the app keeps of the weekly report besides `ViewState`'s three fields.
-#[derive(Default)]
 pub struct WeeklyState {
+    /// The clock the reports and the Usage menu's weeks are reckoned by (Unix ms): the real one,
+    /// a fixed one in tests.
+    pub clock: fn() -> i64,
     /// The Friday reminder (the user's switch, saved).
     pub reminder: bool,
     /// The week the reminder was last sent for (saved).
@@ -109,11 +112,26 @@ pub struct WeeklyState {
     pub opened: Vec<PathBuf>,
 }
 
+impl Default for WeeklyState {
+    fn default() -> Self {
+        WeeklyState {
+            clock: crate::now_ms,
+            reminder: false,
+            last_week: None,
+            redact: false,
+            allowed: false,
+            pending: 0,
+            #[cfg(test)]
+            opened: Vec::new(),
+        }
+    }
+}
+
 impl AppRoot {
     /// Makes the report of `week` (`None`: the week under way) on the reader thread; it opens in
     /// the default browser when made. The window is not brought forward.
     pub(crate) fn weekly_report(&mut self, week: Option<String>, cx: &mut Context<Self>) {
-        let now = crate::now_ms();
+        let now = (self.weekly.clock)();
         let week = week.unwrap_or_else(|| iso_week_label(current_monday(now, &chrono::Local)));
         println!("weekly report: {week} asked for{}", if self.weekly.redact { " (redacted)" } else { "" });
         self.weekly.pending += 1;
@@ -196,23 +214,23 @@ mod tests {
     fn the_reminder_is_due_on_friday_from_half_past_five() {
         let tz = east8();
         // 2026-12-11 is the Friday of 2026-W50
-        assert_eq!(reminder_due(at(&tz, "2026-12-11 17:30"), &tz, true, None, || 12.5), Some("2026-W50".into()));
-        assert_eq!(reminder_due(at(&tz, "2026-12-11 23:59"), &tz, true, None, || 12.5), Some("2026-W50".into()));
-        assert_eq!(reminder_due(at(&tz, "2026-12-11 17:29"), &tz, true, None, || 12.5), None, "not before 17:30");
-        assert_eq!(reminder_due(at(&tz, "2026-12-10 18:00"), &tz, true, None, || 12.5), None, "Thursday");
-        assert_eq!(reminder_due(at(&tz, "2026-12-12 18:00"), &tz, true, None, || 12.5), None, "Saturday: missed is missed");
+        assert_eq!(reminder_due(at(&tz, "2026-12-11 17:30"), &tz, true, None, || 12), Some("2026-W50".into()));
+        assert_eq!(reminder_due(at(&tz, "2026-12-11 23:59"), &tz, true, None, || 12), Some("2026-W50".into()));
+        assert_eq!(reminder_due(at(&tz, "2026-12-11 17:29"), &tz, true, None, || 12), None, "not before 17:30");
+        assert_eq!(reminder_due(at(&tz, "2026-12-10 18:00"), &tz, true, None, || 12), None, "Thursday");
+        assert_eq!(reminder_due(at(&tz, "2026-12-12 18:00"), &tz, true, None, || 12), None, "Saturday: missed is missed");
     }
 
     #[test]
     fn the_reminder_needs_the_switch_a_cost_and_a_new_week() {
         let tz = east8();
         let friday = at(&tz, "2026-12-11 18:00");
-        assert_eq!(reminder_due(friday, &tz, false, None, || 12.5), None, "switched off");
-        assert_eq!(reminder_due(friday, &tz, true, None, || 0.0), None, "nothing spent this week");
-        assert_eq!(reminder_due(friday, &tz, true, Some("2026-W50"), || 12.5), None, "sent this week already");
-        assert_eq!(reminder_due(friday, &tz, true, Some("2026-W49"), || 12.5), Some("2026-W50".into()), "last week's does not count");
-        // the week's cost is summed only when it decides
-        let never = || -> f64 { panic!("the cost was asked for") };
+        assert_eq!(reminder_due(friday, &tz, false, None, || 12), None, "switched off");
+        assert_eq!(reminder_due(friday, &tz, true, None, || 0), None, "no call this week");
+        assert_eq!(reminder_due(friday, &tz, true, Some("2026-W50"), || 12), None, "sent this week already");
+        assert_eq!(reminder_due(friday, &tz, true, Some("2026-W49"), || 12), Some("2026-W50".into()), "last week's does not count");
+        // the week's calls are counted only when they decide
+        let never = || -> u64 { panic!("the calls were counted") };
         assert_eq!(reminder_due(at(&tz, "2026-12-10 18:00"), &tz, true, None, never), None);
         assert_eq!(reminder_due(friday, &tz, true, Some("2026-W50"), never), None);
         assert_eq!(reminder_due(friday, &tz, false, None, never), None);
@@ -222,8 +240,8 @@ mod tests {
     fn a_friday_at_the_turn_of_the_year_is_in_its_iso_week() {
         let tz = east8();
         // 2027-01-01 is a Friday in 2026-W53; 2027-12-31 a Friday in 2027-W52
-        assert_eq!(reminder_due(at(&tz, "2027-01-01 18:00"), &tz, true, None, || 1.0), Some("2026-W53".into()));
-        assert_eq!(reminder_due(at(&tz, "2027-12-31 18:00"), &tz, true, None, || 1.0), Some("2027-W52".into()));
+        assert_eq!(reminder_due(at(&tz, "2027-01-01 18:00"), &tz, true, None, || 1), Some("2026-W53".into()));
+        assert_eq!(reminder_due(at(&tz, "2027-12-31 18:00"), &tz, true, None, || 1), Some("2027-W52".into()));
     }
 
     /// For any moment in a span of weeks, in any of a few time zones: due exactly when it is local
@@ -245,7 +263,7 @@ mod tests {
             while now < start + 60 * 86_400_000 {
                 let local = tz.timestamp_millis_opt(now).unwrap().naive_local();
                 let evening = local.weekday() == Weekday::Fri && local.time() >= chrono::NaiveTime::from_hms_opt(17, 30, 0).unwrap();
-                let due = reminder_due(now, &tz, true, last.as_deref(), || 3.0);
+                let due = reminder_due(now, &tz, true, last.as_deref(), || 3);
                 if let Some(week) = &due {
                     assert!(evening, "{local} is not Friday evening");
                     assert_eq!(week, &iso_week_label(local.date()));

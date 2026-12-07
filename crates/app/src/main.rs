@@ -346,8 +346,11 @@ impl AppPaths {
                 trash: agent_session_core::favorites::Trash::from_env(),
                 from_env: agent_session_core::config::environment_override(),
             },
-            // a scripted tour (screenshots) never sends the Friday reminder
-            live: crate::live::LiveConfig { weekly_reminder: launch::weekly_reminder_allowed(|name| std::env::var_os(name)), ..crate::live::LiveConfig::from_env() },
+            // a scripted tour (screenshots) or a bare binary never sends the Friday reminder
+            live: crate::live::LiveConfig {
+                weekly_reminder: launch::weekly_reminder_allowed(|name| std::env::var_os(name), notify_auth::bundle_id().is_some()),
+                ..crate::live::LiveConfig::from_env()
+            },
         }
     }
 }

@@ -1068,7 +1068,7 @@ impl AppRoot {
     /// `asm report --hide-cost` only (decision 6). `Weekly Report…` while a report is being made.
     fn weekly_report_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity().downgrade();
-        let this_monday = crate::weekly::current_monday(crate::now_ms(), &chrono::Local);
+        let clock = self.weekly.clock;
         let redact = self.weekly.redact;
         let making = self.weekly.pending > 0;
         tool_button("usage-weekly", false, cx)
@@ -1076,6 +1076,9 @@ impl AppRoot {
             .dropdown_caret(true)
             .child(div().text_size(px(12.)).child(if making { "Weekly Report…" } else { "Weekly Report" }))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                // the weeks as of the opening (run each time the menu opens), not of the last frame:
+                // a window left on Usage over Monday 04:00 offers the new week at once
+                let this_monday = crate::weekly::current_monday(clock(), &chrono::Local);
                 let mut menu = menu.min_w(px(220.));
                 for choice in crate::weekly::WeekChoice::ALL {
                     let (this, week) = (this.clone(), choice.iso_week(this_monday));

@@ -88,9 +88,11 @@ impl Tour {
 /// Whether this launch may send the Friday weekly report reminder (`LiveConfig::weekly_reminder`):
 /// not under a scripted tour, and not when `ASM_NO_WEEKLY_REMINDER` is set (any value; the
 /// screenshot scripts that launch without a tour set it). The reminder is on by default, so a
-/// screenshot run on a Friday evening would otherwise post one.
-pub(crate) fn weekly_reminder_allowed(var: impl Fn(&str) -> Option<OsString>) -> bool {
-    var("ASM_NO_WEEKLY_REMINDER").is_none() && Tour::from_vars(var).is_none()
+/// screenshot run on a Friday evening would otherwise post one. Nor without an app `bundle`
+/// (`make dev`): such a process posts no notification, and marking the week as reminded in the
+/// `state.json` it shares with the dev bundle would keep the bundle from reminding it.
+pub(crate) fn weekly_reminder_allowed(var: impl Fn(&str) -> Option<OsString>, bundle: bool) -> bool {
+    bundle && var("ASM_NO_WEEKLY_REMINDER").is_none() && Tour::from_vars(var).is_none()
 }
 
 /// In front with the keys, or behind whatever the user is doing.
@@ -159,9 +161,18 @@ mod tests {
         Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)))
     }
 
+    /// Run from an app bundle, as the installed app and the dev bundle are.
     fn weekly(vars: &[(&str, &str)]) -> bool {
         let vars: HashMap<String, OsString> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
-        weekly_reminder_allowed(|name| vars.get(name).cloned())
+        weekly_reminder_allowed(|name| vars.get(name).cloned(), true)
+    }
+
+    /// S3: a bare binary (`make dev`) can post no notification, so it must not mark the week as
+    /// reminded either: it shares `state.json` with the dev bundle.
+    #[test]
+    fn a_bare_binary_never_sends_the_friday_reminder() {
+        assert!(!weekly_reminder_allowed(|_| None, false));
+        assert!(weekly_reminder_allowed(|_| None, true));
     }
 
     #[test]

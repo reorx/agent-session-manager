@@ -31,7 +31,7 @@ A one-week recap across Claude Code, Codex and agy (cost, projects, models, stan
 
 - In the Usage view, **Weekly Report** makes this week so far, last week or the week before. **Redact Names** replaces project names and session titles for sharing.
 - The menu bar menu has **Open Weekly Report** (this week), which leaves the window where it is.
-- On Friday from 17:30, if the week has any cost, a notification offers the week's report once. Turn it off with **Friday Weekly Report Reminder** in the menu bar menu.
+- On Friday from 17:30, if there were any calls this week, a notification offers the week's report once. Turn it off with **Friday Weekly Report Reminder** in the menu bar menu.
 - Reports are saved as `reports/weekly-YYYY-Www.html` in the app's data directory. To hide amounts, use `asm report --hide-cost` (below).
 
 ## `asm` CLI and agent skill

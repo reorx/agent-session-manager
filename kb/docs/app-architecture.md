@@ -207,9 +207,9 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 
 ### 周五周报提醒
 
-同一拍里（`on_snapshot` → `check_weekly_reminder(at_ms)`）还判断周报提醒，用快照的时钟，所以 `ASM_LIVE_CLOCK_OFFSET_MS` 也能把它拨到周五傍晚（负值拨回上周五）。条件是纯函数 `weekly::reminder_due`：本地周五 ≥ 17:30（日历上的周五，错过了周六不补）、开关开（`weekly_report_reminder`，默认开，旧 `state.json` 缺字段也是开）、本周还没提醒过（`last_weekly_reminder_week`）、本周花费 > 0。本周花费从内存里的三份用量算，口径与状态栏 Today 相同（`usage_data::today_totals`，起点换成本周一 4:00），只在前几项都满足时才算。发出通知（tag `weekly-report:<周>`）后立刻写 `last_weekly_reminder_week` 并保存视图状态；有 bundle 时先请求通知授权，授权有回音后的下一拍再发，免得第一条在授权框上丢掉。点通知（`reminder::command_for` → `OpenWeeklyReport(Some(周))`）生成的是通知说的那一周，不是点的时候那一周，窗口不出来（同上面「点通知引起的重开不显示窗口」）。
+同一拍里（`on_snapshot` → `check_weekly_reminder(at_ms)`）还判断周报提醒，用快照的时钟，所以 `ASM_LIVE_CLOCK_OFFSET_MS` 也能把它拨到周五傍晚（负值拨回上周五）。条件是纯函数 `weekly::reminder_due`：本地周五 ≥ 17:30（日历上的周五，错过了周六不补）、开关开（`weekly_report_reminder`，默认开，旧 `state.json` 缺字段也是开）、本周还没提醒过（`last_weekly_reminder_week`）、本周至少有 1 次调用（PRD 的「本周有活动」：没有公开单价的调用也算，这时通知里的金额是 `—`）。调用数和金额从内存里的三份用量算，口径与状态栏 Today 相同（`usage_data::today_totals`，起点换成本周一 4:00），只在前几项都满足时才算。发出通知（tag `weekly-report:<周>`）后立刻写 `last_weekly_reminder_week` 并保存视图状态；有 bundle 时先请求通知授权，授权有回音后的下一拍再发，免得第一条在授权框上丢掉。点通知（`reminder::command_for` → `OpenWeeklyReport(Some(周))`）生成的是通知说的那一周，不是点的时候那一周，窗口不出来（同上面「点通知引起的重开不显示窗口」）。
 
-只有允许的启动才发（`LiveConfig::weekly_reminder`）：默认配置（测试）关；`AppPaths::from_env` 里由 `launch::weekly_reminder_allowed` 决定，导览（任一 `ASM_*_AUTOPLAY`）和设了 `ASM_NO_WEEKLY_REMINDER` 的启动（`screenshot-clicks.sh`）都关。菜单栏的 `Friday Weekly Report Reminder` 是开关本身，勾选状态随 `ResidentView.weekly_reminder` 推过去。
+只有允许的启动才发（`LiveConfig::weekly_reminder`）：默认配置（测试）关；`AppPaths::from_env` 里由 `launch::weekly_reminder_allowed` 决定，导览（任一 `ASM_*_AUTOPLAY`）、设了 `ASM_NO_WEEKLY_REMINDER` 的启动（`screenshot-clicks.sh`）和没有 app bundle 的裸二进制（`make dev`：发不出通知，又和开发包共用 `state.json`，不能把这周记成已提醒）都关。菜单栏的 `Friday Weekly Report Reminder` 是开关本身，勾选状态随 `ResidentView.weekly_reminder` 推过去。
 
 ## 窗口隐藏之后
 
@@ -255,7 +255,7 @@ store 线程是单循环，扫描进行中到达的请求（收藏、取消收�
 | `WeeklyReport` | `Store::weekly_report(week, redact, now_ms)`：Usage 工具栏的 `Weekly Report` 菜单、菜单栏的 Open Weekly Report、点周五提醒（`AppRoot::weekly_report`，`weekly.rs`） | core `report::build_weekly_report`（三份账本和索引都只读打开，不扫描、不建库）再 `write_weekly_report` 写到索引旁的 `reports/weekly-<周>.html`。金额总是显示：隐藏金额只有 `asm report --hide-cost` | `WeeklyReport { week, result }`，成功带路径和 `report::headline` 那一行，失败带说明 |
 
 - **详情请求按通道取代。** 会话表的详情面板（`Table`）和 Usage 的抽屉（`Usage`）各有一条 `ReadLane`，`seq` 从同一个全局计数器分配。读取线程在读前、读后各核对所在通道的 `seq`，只返回当时最新的结果。主线程再核对对应面板的 `seq` 和会话身份。导出和周报都没有 `seq`，按到达顺序执行，不被详情读取取代，也不取代详情读取（`a_weekly_report_neither_supersedes_nor_is_superseded_by_detail_reads`）。生成一份周报在真实数据上约 0.4–1 秒，排在它后面的详情读取要等它做完。
-- **周报的结果**（`AppRoot::on_weekly_report`）：成功就交给默认浏览器（`cx.open_with_system`，在后台线程跑 `open`，不激活本应用，窗口留在原处），窗口在屏幕上时右下角再提示路径。失败时窗口在屏幕上就弹窗口通知，窗口隐藏（从菜单栏或通知发起）时发系统通知 `weekly-report-failed`，点它什么也不做。测试里不调 `open`，只记在 `WeeklyState::opened`。周报用的是上一次扫描之后的账本和索引，生成前不另外扫描（自动扫描最多 10 分钟一次）。脱敏开关 `weekly_report_redact` 对三个入口都生效。
+- **周报的结果**（`AppRoot::on_weekly_report`）：成功就交给默认浏览器（`cx.open_with_system`，在后台线程跑 `open`，不激活本应用，窗口留在原处），窗口在屏幕上时右下角再提示路径。失败时窗口在屏幕上就弹窗口通知，窗口隐藏（从菜单栏或通知发起）时发系统通知 `weekly-report-failed`。点它不执行任何命令，但和其他通知一样记下这次点击（`reminder::is_click_without_command`），随后 macOS 的重开不会把窗口带出来。测试里不调 `open`，只记在 `WeeklyState::opened`。周报用的是上一次扫描之后的账本和索引，生成前不另外扫描（自动扫描最多 10 分钟一次）。脱敏开关 `weekly_report_redact` 对三个入口都生效。
 - **History session 走同一条通道。** `ConversationView.history` 为 true，每条输入一张 `prompt_only` 卡，只有卡头和输入。日期缺失时省略时间。顶栏写 `N prompts from history.jsonl`，下方说明只剩输入。表格搜索排除两种来源的纯历史行。
 - **转换也在读取线程上做。** 卡片上的全部字符串（时间、用时、统计行、结果摘要、折叠位置）都在转换时算好，主线程只拿 `Arc<ConversationView>` 生成行表（`conversation::rows`）和绘制。记录文件读完就在读取线程上释放，内存里只留截断后的文本。release 下 70MB 的 `5f6eea99` 读取约 18ms、转换 0.2ms；465 次工具调用的 `4e5802b6` 读取 21ms、转换 1.1ms
 - **`ConversationView.pattern` 记着读取时用的 `Matcher::pattern()`**（带大小写标记）。匹配式改变时重读。Codex 和 agy（`SessionRow::reads_scoped`）还按当前模式、Scope 和 Labels 选中能匹配的文本段，读取时用的选项记在 `AppRoot::conversation_scoped_options`。筛选在 core 选显示窗口前生效。Codex 工具的命令、字段和输出各自占一个命中位置；agy 按它的搜索计数（每段一个）：一次调用的输入算一处（停在第一个有命中的字段），输出另算一处（core `agy::conversation::hit_places`），所以卡片的命中数等于该行的 `RowHit.count`。Claude 详情沿用 M4 的页内匹配（一个工具步骤一处）。

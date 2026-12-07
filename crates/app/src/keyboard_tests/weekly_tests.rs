@@ -158,10 +158,54 @@ fn a_report_that_fails_says_why_where_it_can_be_seen(cx: &mut TestAppContext) {
     assert_eq!(shown.len(), 1, "{shown:?}");
     assert_eq!((shown[0].tag.as_ref(), shown[0].title.as_ref()), (WEEKLY_FAILED_TAG, "2099-W11 周报生成失败"));
     assert!(hidden(cx, &h));
-    // a click on it does nothing
+    // a click on it does nothing, also through the reopen macOS sends right after the click (S1)
     cx.simulate_system_notification_response(SystemNotificationResponse { tag: WEEKLY_FAILED_TAG.into(), action_id: None });
     cx.run_until_parked();
-    assert!(hidden(cx, &h) && h.app.read_with(cx, |app, _| app.weekly.pending == 0));
+    menu_command(cx, &h, ResidentCommand::Reopen);
+    assert!(hidden(cx, &h), "the click's reopen leaves the window hidden");
+    assert!(h.app.read_with(cx, |app, _| app.weekly.pending == 0));
+    // a reopen that is not the click's (Finder, later) shows it as before
+    pass_ms(cx, 2_500);
+    menu_command(cx, &h, ResidentCommand::Reopen);
+    assert!(!hidden(cx, &h));
+}
+
+fn pass_ms(cx: &mut TestAppContext, ms: u64) {
+    cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+static CLOCK_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Friday 2026-09-11 18:00 local, counting how often it is read.
+fn counted_september_clock() -> i64 {
+    CLOCK_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    local_ms(11, 18, 0)
+}
+
+/// S2: the Usage menu reckons its weeks when it opens, not each time the toolbar is drawn: a
+/// window left on Usage across Monday 04:00 offers the new week at once.
+#[gpui_kit::test]
+fn the_usage_menu_reckons_its_weeks_when_it_opens(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let h = launch(cx);
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    press(cx, &h, "ctrl-2");
+    h.app.update(cx, |app, cx| {
+        app.weekly.clock = counted_september_clock;
+        cx.notify();
+    });
+    let window = gpui_kit::VisualTestContext::from_window(h.window, cx);
+    for height in [1500., 1600.] {
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(height)));
+        window.run_until_parked();
+    }
+    assert_eq!(CLOCK_READS.load(Ordering::SeqCst), 0, "drawing the toolbar reads no clock");
+    click_on(cx, &h, "toolbar-usage-weekly");
+    assert!(CLOCK_READS.load(Ordering::SeqCst) > 0, "opening the menu does");
+    click_on(cx, &h, "weekly-this");
+    wait_for_report(cx, &h, 1);
+    assert_eq!(opened(cx, &h), [h._dir.path().join("reports/weekly-2026-W37.html")], "the week of the clock at the opening");
 }
 
 #[gpui_kit::test]
@@ -175,7 +219,7 @@ fn the_friday_reminder_goes_out_once_a_week_from_half_past_five(cx: &mut TestApp
     let shown = weekly_notifications(cx);
     assert_eq!(shown.len(), 1, "{shown:?}");
     assert_eq!((shown[0].tag.as_ref(), shown[0].title.as_ref()), ("weekly-report:2026-W37", "2026-W37 周报已就绪"));
-    assert!(shown[0].body.starts_with("本周 API 等值花费 $"), "{}", shown[0].body);
+    assert!(shown[0].body.starts_with("本周 ") && shown[0].body.contains(" 次调用 · API 等值花费 $"), "{}", shown[0].body);
     assert_eq!(saved_state(&h).last_weekly_reminder_week.as_deref(), Some("2026-W37"), "remembered at once");
 
     for later in [local_ms(11, 17, 45), local_ms(11, 23, 0)] {
@@ -185,6 +229,28 @@ fn the_friday_reminder_goes_out_once_a_week_from_half_past_five(cx: &mut TestApp
     // the next Friday has no calls: nothing to look at
     check_reminder(cx, &h, local_ms(18, 18, 0));
     assert_eq!(weekly_notifications(cx).len(), 1);
+}
+
+/// S4: "本周有活动" is a call, priced or not. 2026-W39's only call is of a model without a public
+/// price: the week is reminded, its cost said as unknown.
+#[gpui_kit::test]
+fn a_week_whose_calls_have_no_price_is_still_reminded(cx: &mut TestAppContext) {
+    let h = start_full(
+        cx,
+        |dir| ViewState { resident_notice_shown: true, ..Default::default() }.save(&dir.join("state.json")).unwrap(),
+        |claude| append_response(claude, S1, "msg_unpriced_w39", "claude-mystery-9", local_ms(23, 10, 0)),
+        |dir| dir.join("index.sqlite"),
+        default_agy,
+        |_| LiveConfig { weekly_reminder: true, ..LiveConfig::default() },
+    );
+    cx.update(|cx| cx.set_app_identity("com.example.asm-test", "ASM Test"));
+    wait_until(cx, &h, "the start-up scan", |app, _| matches!(app.index_status, IndexStatus::Idle(_)));
+    wait_until(cx, &h, "the ledger", usage_loaded);
+    check_reminder(cx, &h, local_ms(25, 18, 0));
+    let shown = weekly_notifications(cx);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].tag.as_ref(), "weekly-report:2026-W39");
+    assert_eq!(shown[0].body.as_ref(), "本周 1 次调用 · API 等值花费 — · 点按生成并在浏览器打开");
 }
 
 #[gpui_kit::test]
