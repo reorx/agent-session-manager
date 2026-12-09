@@ -1,6 +1,6 @@
 //! `live::policy`: which caches are warm and when the user is reminded.
 
-use agent_session_core::live::policy::{MIN_CONTEXT, Reminders, warm};
+use agent_session_core::live::policy::{MIN_CONTEXT, Outdated, Posted, Reminders, Told, warm};
 use agent_session_core::live::tail::{CacheWindow, TTL_1H_MS, TTL_5M_MS};
 use agent_session_core::live::{LiveSession, LiveStatus};
 
@@ -136,4 +136,111 @@ fn the_remaining_time_is_exact_to_the_millisecond() {
     let list = warm(&[hour("a", START)], START + 59 * MIN + 30_250);
     assert_eq!(list[0].remaining_ms, 29_750);
     assert!(warm(&[hour("a", START)], START + 60 * MIN).is_empty(), "at the end it is gone");
+}
+
+// Which notifications are out of date, and are to be withdrawn.
+
+fn told(id: &str, request_ms: i64) -> Told {
+    Told { session_id: id.into(), request_ms, expires_ms: Some(request_ms + TTL_1H_MS) }
+}
+
+/// What a notification about the sessions due at `now` says.
+fn posted(tag: &str, told: Vec<Told>) -> Posted {
+    let mut posted = Posted::default();
+    posted.add(tag.into(), told);
+    posted
+}
+
+#[test]
+fn what_a_notification_told_is_the_cache_of_the_warm_session() {
+    let list = warm(&[hour("a", START)], START + 50 * MIN);
+    assert_eq!(Told::of(&list[0]), told("a", START));
+}
+
+#[test]
+fn a_cache_still_running_is_not_outdated() {
+    let sessions = [hour("a", START)];
+    assert_eq!(told("a", START).outdated(&sessions, START + 59 * MIN + 59_999), None);
+    let mut posted = posted("t", vec![told("a", START)]);
+    assert!(posted.take_outdated(&sessions, START + 55 * MIN).is_empty());
+    assert!(posted.holds("t"));
+}
+
+#[test]
+fn a_cache_past_its_end_is_expired_and_its_notification_withdrawn_once() {
+    let sessions = [hour("a", START)];
+    assert_eq!(told("a", START).outdated(&sessions, START + 60 * MIN), Some(Outdated::Expired), "at the end, not after it");
+    let mut posted = posted("t", vec![told("a", START)]);
+    assert_eq!(posted.take_outdated(&sessions, START + 60 * MIN), ["t"]);
+    assert!(!posted.holds("t"));
+    assert!(posted.take_outdated(&sessions, START + 61 * MIN).is_empty(), "once");
+}
+
+#[test]
+fn a_new_request_renews_the_cache_whatever_the_session_is_doing() {
+    let next = START + 55 * MIN;
+    for status in [LiveStatus::Idle, LiveStatus::Waiting, LiveStatus::Busy, LiveStatus::Unknown] {
+        // a small context too: not in the warm list, but the old reminder is still out of date
+        let sessions = [session("a", status, next, TTL_1H_MS, 1_000)];
+        assert_eq!(told("a", START).outdated(&sessions, next + MIN), Some(Outdated::Renewed), "{status:?}");
+        assert_eq!(posted("t", vec![told("a", START)]).take_outdated(&sessions, next + MIN), ["t"]);
+    }
+}
+
+#[test]
+fn a_renewed_cache_that_has_run_out_since_is_expired() {
+    let next = START + 55 * MIN;
+    assert_eq!(told("a", START).outdated(&[hour("a", next)], next + 60 * MIN), Some(Outdated::Expired));
+}
+
+#[test]
+fn a_session_that_is_missing_or_shows_no_cache_keeps_its_notification_until_the_end() {
+    // its process ended, its pid file was being rewritten, or it was just compacted
+    for sessions in [vec![], vec![LiveSession { cache: None, ..hour("a", START) }], vec![hour("other", START + 55 * MIN)]] {
+        let mut posted = posted("t", vec![told("a", START)]);
+        assert!(posted.take_outdated(&sessions, START + 55 * MIN).is_empty(), "{sessions:?}");
+        assert!(posted.take_outdated(&[hour("a", START)], START + 56 * MIN).is_empty(), "back again: the same cache");
+        assert_eq!(posted.take_outdated(&sessions, START + 60 * MIN), ["t"]);
+    }
+}
+
+#[test]
+fn a_combined_notification_stays_while_any_cache_it_told_about_runs() {
+    let later = START + 5 * MIN;
+    let mut posted = posted("many", vec![told("a", START), told("b", later)]);
+    // `a` has run out, `b` has not
+    assert!(posted.take_outdated(&[hour("a", START), hour("b", later)], START + 61 * MIN).is_empty());
+    assert!(posted.holds("many"));
+    assert_eq!(posted.take_outdated(&[hour("a", START), hour("b", later)], later + 60 * MIN), ["many"]);
+}
+
+#[test]
+fn a_renewal_once_seen_stays_seen_in_a_combined_notification() {
+    let next = START + 52 * MIN;
+    let mut posted = posted("many", vec![told("a", START), told("b", START)]);
+    assert!(posted.take_outdated(&[hour("a", next), hour("b", START)], START + 53 * MIN).is_empty());
+    // `a` is gone from the next check; `b` is renewed: all of them have been outdated
+    assert_eq!(posted.take_outdated(&[hour("b", next)], START + 54 * MIN), ["many"]);
+}
+
+#[test]
+fn notifications_are_judged_one_by_one() {
+    let mut posted = Posted::default();
+    posted.add("a".into(), vec![told("a", START)]);
+    posted.add("b".into(), vec![told("b", START + 30 * MIN)]);
+    assert_eq!(posted.take_outdated(&[], START + 60 * MIN), ["a"]);
+    assert!(posted.holds("b"));
+}
+
+#[test]
+fn a_tag_without_the_end_of_its_cache_learns_it_from_the_session_with_the_same_request() {
+    let bare = Told { expires_ms: None, ..told("a", START) };
+    assert_eq!(bare.clone().completed(&[hour("a", START)]), told("a", START));
+    assert_eq!(bare.clone().completed(&[]), bare, "the session is not there");
+    assert_eq!(bare.clone().completed(&[hour("a", START + MIN)]), bare, "another request's end is not this one's");
+    // renewed is still known without it
+    assert_eq!(bare.outdated(&[hour("a", START + MIN)], START + 2 * MIN), Some(Outdated::Renewed));
+    assert_eq!(bare.outdated(&[], START + 90 * MIN), None, "nothing to say it by");
+    // an end already known is kept
+    assert_eq!(told("a", START).completed(&[session("a", LiveStatus::Idle, START, TTL_5M_MS, 152_000)]), told("a", START));
 }

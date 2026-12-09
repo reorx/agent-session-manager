@@ -4,6 +4,7 @@
 //! ten minutes from its end at once. Nothing real is touched: no real herdr is run, no real
 //! notification is posted and nothing is brought to the front.
 
+use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command};
 
@@ -11,10 +12,13 @@ use gpui_kit::SystemNotificationResponse;
 use serde_json::json;
 
 use super::*;
-use crate::live::{HerdrSetting, LiveConfig, LiveEvent};
+use crate::live::{HerdrSetting, LiveConfig, LiveEvent, Snapshot};
+use crate::reminder::{STALE_CLICK_TAG, Tag, clock_label, outdated_notice, parse_tag, tag_session};
 use crate::live_ui::{FOCUS_FAILED_NOTICE, NOT_IN_HERDR_NOTICE, SESSION_ENDED_NOTICE};
 use crate::notify_auth::{AuthEvent, AuthStatus};
-use agent_session_core::live::TerminalHint;
+use agent_session_core::live::policy::Outdated;
+use agent_session_core::live::tail::{CacheWindow, TTL_1H_MS};
+use agent_session_core::live::{LiveSession, LiveStatus, TerminalHint};
 use crate::resident::ResidentCommand;
 
 /// How far the clock runs ahead: a request made now is 50 minutes and 5 seconds old.
@@ -175,6 +179,17 @@ fn wait_for_snapshot(cx: &mut TestAppContext, rig: &Rig, want: usize) {
     wait_until(cx, &rig.h, "the next snapshot", |app, _| app.live.snapshot.as_ref().map(|s| s.at_ms) > at);
 }
 
+/// The local time of day the cache of a session's notification ends.
+fn ends_at(tag: &str) -> String {
+    let Some(Tag::Session { expires_ms: Some(expires), request_ms, .. }) = parse_tag(tag) else { panic!("no end in {tag}") };
+    assert_eq!(expires - request_ms, TTL_1H_MS, "{tag}");
+    clock_label(expires, &chrono::Local)
+}
+
+fn dismissed(cx: &mut TestAppContext) -> Vec<String> {
+    cx.dismissed_system_notifications().iter().map(|t| t.to_string()).collect()
+}
+
 fn shown(cx: &mut TestAppContext) -> Vec<gpui_kit::SystemNotification> {
     cx.shown_system_notifications()
 }
@@ -256,7 +271,7 @@ fn a_cache_in_its_last_ten_minutes_is_notified_listed_and_counted(cx: &mut TestA
     let notifications = shown(cx);
     assert_eq!(notifications.len(), 1, "{notifications:?}");
     let n = &notifications[0];
-    assert_eq!(n.title, "缓存 10 分钟后过期", "9 minutes 55 seconds left, rounded up");
+    assert_eq!(n.title, format!("缓存 {} 过期（还剩 10 分钟）", ends_at(&n.tag)), "9 minutes 55 seconds left, rounded up");
     assert!(n.tag.starts_with(&format!("cache:{S1}:")), "{}", n.tag);
     assert!(n.body.contains("alpha") && n.body.ends_with("15 万 token"), "project, title and context: {}", n.body);
     assert_eq!((n.actions[0].id.as_ref(), n.actions[0].label.as_ref()), ("go", "Go to Session"));
@@ -295,7 +310,8 @@ fn sessions_due_together_are_one_notification_and_clicking_it_opens_the_menu(cx:
     let notifications = shown(cx);
     assert_eq!(notifications.len(), 1, "one for both: {notifications:?}");
     let n = &notifications[0];
-    assert_eq!(n.title, "2 个会话的缓存 10 分钟内过期");
+    let latest = rig.h.app.read_with(cx, |app, _| app.live.warm.iter().map(|w| w.expires_ms).max().unwrap());
+    assert_eq!(n.title, format!("2 个会话的缓存 {} 前过期（10 分钟内）", clock_label(latest, &chrono::Local)));
     assert!(n.tag.starts_with("cache:many:"));
     assert!(n.actions.is_empty());
     assert_eq!(n.body.lines().count(), 2, "{}", n.body);
@@ -494,6 +510,7 @@ fn a_click_on_a_session_outside_herdr_opens_the_table_on_it(cx: &mut TestAppCont
     assert_eq!(selected(cx, &rig), Some(S1.to_string()));
     assert_eq!(rig.effects(cx), ["bring forward"], "also from a row that thought herdr had it");
     rig.h.app.read_with(cx, |app, _| assert_eq!(app.view, crate::MainView::Sessions));
+    assert!(!said_outdated(cx, &rig.h), "the cache still has time");
 }
 
 #[gpui_kit::test]
@@ -545,6 +562,7 @@ fn a_session_that_has_exited_lands_on_the_table_with_a_notice(cx: &mut TestAppCo
     wait_until(cx, &rig.h, "the notice", |app, _| app.notices.iter().any(|n| n.as_ref() == SESSION_ENDED_NOTICE));
     assert!(!hidden(cx, &rig.h));
     assert_eq!(selected(cx, &rig), before, "nothing was selected for it");
+    assert!(!said_outdated(cx, &rig.h), "its cache has time left: resuming would read it");
     wait_until(cx, &rig.h, "the menu to forget it", |app, _| app.resident_view.as_ref().is_some_and(|v| v.warm.rows.is_empty()));
 }
 
@@ -604,6 +622,9 @@ fn the_permission_is_not_asked_of_a_binary_without_a_bundle(cx: &mut TestAppCont
     crate::notify_auth::request(tx.clone());
     crate::notify_auth::query(tx);
     assert!(rx.try_recv().is_err());
+    let (tx, rx) = async_channel::unbounded();
+    crate::notify_auth::delivered(tx);
+    assert!(rx.try_recv().is_err());
     let _ = cx;
 }
 
@@ -624,4 +645,210 @@ fn more_than_ten_sessions_are_ten_rows_and_a_count(cx: &mut TestAppContext) {
     hide_window(cx, &rig);
     menu_command(cx, &rig.h, ResidentCommand::OpenSessionsList);
     assert!(!hidden(cx, &rig.h));
+}
+
+// Withdrawing what is out of date. Where the time matters, snapshots are made here and fed to the
+// window, so no test waits for a cache to run out.
+
+const MIN: i64 = 60_000;
+
+/// A window without a live thread that can post notifications.
+fn quiet(cx: &mut TestAppContext) -> Harness {
+    let h = launch(cx);
+    cx.update(|cx| cx.set_app_identity("com.example.asm-test", "ASM Test"));
+    h
+}
+
+/// An idle session whose hour-long cache is from `request_ms`.
+fn cached(id: &str, request_ms: i64) -> LiveSession {
+    LiveSession {
+        session_id: id.into(),
+        pid: 1,
+        cwd: CWD.into(),
+        name: None,
+        status: LiveStatus::Idle,
+        transcript: None,
+        cache: Some(CacheWindow { request_ms, ttl_ms: TTL_1H_MS, expires_ms: request_ms + TTL_1H_MS, context: 152_000, model: None }),
+    }
+}
+
+fn tag_of(id: &str, request_ms: i64) -> String {
+    tag_session(id, request_ms, request_ms + TTL_1H_MS)
+}
+
+/// What the live thread would send at `at_ms`.
+fn feed(cx: &mut TestAppContext, h: &Harness, at_ms: i64, sessions: Vec<LiveSession>) {
+    let app = h.app.clone();
+    in_window(cx, h, |window, cx| {
+        app.update(cx, |app, cx| app.on_live_events(vec![LiveEvent::Snapshot(Snapshot { at_ms, sessions, in_herdr: HashSet::new() })], window, cx))
+    });
+    cx.run_until_parked();
+}
+
+/// The notifications an earlier run left, as the notification center would list them.
+fn left_behind(cx: &mut TestAppContext, h: &Harness, identifiers: &[&str]) {
+    let identifiers: Vec<String> = identifiers.iter().map(|s| s.to_string()).collect();
+    h.app.update(cx, |app, cx| app.on_delivered_notifications(identifiers, cx));
+    cx.run_until_parked();
+}
+
+fn notices_of(cx: &mut TestAppContext, h: &Harness) -> Vec<String> {
+    h.app.read_with(cx, |app, _| app.notices.iter().map(|n| n.to_string()).collect())
+}
+
+fn said_outdated(cx: &mut TestAppContext, h: &Harness) -> bool {
+    notices_of(cx, h).iter().any(|n| n == outdated_notice(Outdated::Expired) || n == outdated_notice(Outdated::Renewed))
+}
+
+#[gpui_kit::test]
+fn a_notification_is_withdrawn_when_its_cache_expires(cx: &mut TestAppContext) {
+    let h = quiet(cx);
+    let start = 1_796_119_200_000;
+    feed(cx, &h, start + 50 * MIN, vec![cached(S1, start)]);
+    assert_eq!(shown(cx).len(), 1);
+    feed(cx, &h, start + 60 * MIN - 1, vec![cached(S1, start)]);
+    assert!(dismissed(cx).is_empty(), "a millisecond left");
+    feed(cx, &h, start + 60 * MIN, vec![cached(S1, start)]);
+    assert_eq!(dismissed(cx), [tag_of(S1, start)]);
+    assert!(cx.delivered_system_notifications().is_empty());
+    feed(cx, &h, start + 61 * MIN, vec![cached(S1, start)]);
+    assert_eq!(dismissed(cx).len(), 1, "once");
+}
+
+#[gpui_kit::test]
+fn a_session_gone_from_a_check_keeps_its_notification_until_the_cache_expires(cx: &mut TestAppContext) {
+    let h = quiet(cx);
+    let start = 1_796_119_200_000;
+    feed(cx, &h, start + 50 * MIN, vec![cached(S1, start)]);
+    feed(cx, &h, start + 52 * MIN, vec![]);
+    feed(cx, &h, start + 53 * MIN, vec![cached(S1, start)]);
+    assert!(dismissed(cx).is_empty());
+    assert_eq!(shown(cx).len(), 1, "nor is it told again");
+    feed(cx, &h, start + 60 * MIN, vec![]);
+    assert_eq!(dismissed(cx), [tag_of(S1, start)]);
+}
+
+#[gpui_kit::test]
+fn a_combined_notification_is_withdrawn_once_all_its_caches_are_outdated(cx: &mut TestAppContext) {
+    let h = quiet(cx);
+    let start = 1_796_119_200_000;
+    let sessions = || vec![cached(S1, start), cached(S2, start + MIN)];
+    feed(cx, &h, start + 52 * MIN, sessions());
+    let tag = shown(cx)[0].tag.to_string();
+    assert!(tag.starts_with("cache:many:"), "{tag}");
+    feed(cx, &h, start + 60 * MIN, sessions());
+    assert!(dismissed(cx).is_empty(), "one of them still has a minute");
+    feed(cx, &h, start + 61 * MIN, sessions());
+    assert_eq!(dismissed(cx), [tag]);
+}
+
+#[gpui_kit::test]
+fn what_an_earlier_run_left_is_cleared_at_the_start_and_the_rest_looked_after(cx: &mut TestAppContext) {
+    let h = quiet(cx);
+    let start = 1_796_119_200_000;
+    let running = tag_of(S1, start);
+    let expired = tag_of(S2, start - 60 * MIN);
+    // before the first look at the sessions nothing can be judged
+    left_behind(cx, &h, &[&expired]);
+    assert!(dismissed(cx).is_empty());
+    feed(cx, &h, start + 10 * MIN, vec![cached(S1, start)]);
+    h.app.read_with(cx, |app, _| assert_eq!(app.live.delivered_queries, 1, "asked at the first snapshot"));
+    left_behind(cx, &h, &[&running, &expired, "cache:many:5", "weekly-report:2026-W49", "weekly-report-failed"]);
+    assert_eq!(dismissed(cx), [expired.clone(), "cache:many:5".to_owned()]);
+    // the one kept is withdrawn by the running rules
+    feed(cx, &h, start + 60 * MIN, vec![cached(S1, start)]);
+    assert_eq!(dismissed(cx).last(), Some(&running));
+    h.app.read_with(cx, |app, _| assert_eq!(app.live.delivered_queries, 1, "only once"));
+}
+
+#[gpui_kit::test]
+fn the_start_up_clearing_leaves_what_this_run_has_posted(cx: &mut TestAppContext) {
+    let h = quiet(cx);
+    let start = 1_796_119_200_000;
+    feed(cx, &h, start + 52 * MIN, vec![cached(S1, start), cached(S2, start)]);
+    let tag = shown(cx)[0].tag.to_string();
+    // the first snapshot's own notification may be in the list by the time it comes back
+    left_behind(cx, &h, &[&tag]);
+    assert!(dismissed(cx).is_empty(), "{:?}", dismissed(cx));
+}
+
+#[gpui_kit::test]
+fn the_thread_s_next_look_withdraws_a_notification_the_user_has_answered(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    rig.start(Spec::idle(S1));
+    wait_for_notifications(cx, 1);
+    let_the_thread_beat(cx, &rig);
+    assert!(dismissed(cx).is_empty());
+    std::thread::sleep(Duration::from_millis(5));
+    rig.write_request(&Spec::idle(S1));
+    wait_for_notifications(cx, 2);
+    let (first, second) = (shown(cx)[0].tag.to_string(), shown(cx)[1].tag.to_string());
+    assert_eq!(dismissed(cx), [first.clone()]);
+    let on_screen: Vec<String> = cx.delivered_system_notifications().iter().map(|n| n.tag.to_string()).collect();
+    assert_eq!(on_screen, [second]);
+    // clicking the old one (it was on screen a moment ago) still goes there, and says why
+    click(cx, &first, None);
+    wait_until(cx, &rig.h, "the notice", |app, _| app.notices.iter().any(|n| n.as_ref() == outdated_notice(Outdated::Renewed)));
+    assert_eq!(selected(cx, &rig), Some(S1.to_string()));
+}
+
+#[gpui_kit::test]
+fn a_session_that_exits_keeps_its_notification(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    rig.start(Spec::idle(S1));
+    wait_for_notifications(cx, 1);
+    let mut child = rig.children.pop().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait_for_snapshot(cx, &rig, 0);
+    let_the_thread_beat(cx, &rig);
+    assert!(dismissed(cx).is_empty(), "{:?}", dismissed(cx));
+}
+
+#[gpui_kit::test]
+fn a_click_on_an_expired_notification_goes_there_and_says_so(cx: &mut TestAppContext) {
+    // without a thread the table is where a click lands
+    let h = quiet(cx);
+    click(cx, &tag_of(S1, 1_000), None);
+    assert_eq!(selected_id(cx, &h), Some(S1.to_string()));
+    let notices = notices_of(cx, &h);
+    assert!(notices.iter().any(|n| n == "这个缓存已经过期"), "{notices:?}");
+    assert!(notices.iter().any(|n| n == NOT_IN_HERDR_NOTICE), "and why the user is here: {notices:?}");
+    // the same session from the menu is not a stale notification
+    h.app.update(cx, |app, _| app.notices.clear());
+    menu_command(cx, &h, ResidentCommand::GoToSession(S1.into()));
+    assert!(!said_outdated(cx, &h), "{:?}", notices_of(cx, &h));
+}
+
+#[gpui_kit::test]
+fn a_click_on_an_expired_notification_of_a_session_in_herdr_says_so_in_a_banner_that_goes(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    rig.set_panes(&[(S1, "w1:p7")]);
+    // its cache ran out two hours ago
+    rig.start(Spec { age_ms: 3 * 3_600_000, ..Spec::idle(S1) });
+    wait_for_snapshot(cx, &rig, 1);
+    let request = rig.h.app.read_with(cx, |app, _| app.live.snapshot.as_ref().unwrap().sessions[0].cache.as_ref().unwrap().request_ms);
+    hide_window(cx, &rig);
+    click(cx, &tag_of(S1, request), None);
+    wait_for_notifications(cx, 1);
+    assert_eq!(rig.focus_log(), ["w1:p7"], "the pane is switched to as ever");
+    let banner = shown(cx).pop().unwrap();
+    assert_eq!((banner.tag.as_ref(), banner.title.as_ref()), (STALE_CLICK_TAG, "这个缓存已经过期"));
+    assert!(hidden(cx, &rig.h), "our window stays away from the terminal");
+    assert!(dismissed(cx).is_empty());
+    pass(cx, 10_000);
+    assert_eq!(dismissed(cx), [STALE_CLICK_TAG], "it does not stay in the notification center");
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_running_cache_in_herdr_posts_no_banner(cx: &mut TestAppContext) {
+    let mut rig = Rig::launch(cx, OFFSET_MS);
+    rig.set_panes(&[(S1, "w1:p7")]);
+    rig.start(Spec::idle(S1));
+    wait_for_notifications(cx, 1);
+    let tag = shown(cx)[0].tag.to_string();
+    click(cx, &tag, None);
+    wait_for(cx, "the switch", |_| rig.focus_log().len() == 1);
+    let_the_thread_beat(cx, &rig);
+    assert_eq!(shown(cx).len(), 1, "{:?}", shown(cx));
 }

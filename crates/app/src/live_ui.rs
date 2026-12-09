@@ -3,17 +3,20 @@
 //!
 //! The state lives on the main thread (`LiveState`); the thread only reads files and herdr and
 //! sends snapshots. The decisions are `core::live::policy`'s and the words `reminder.rs`'s.
+//!
+//! A reminder does not stay once it is out of date: each snapshot withdraws those (`Posted`), and
+//! the first one also asks for what an earlier run left in the notification center.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use agent_session_core::claude::paths::ClaudeDir;
-use agent_session_core::live::policy::{Reminders, Warm, warm};
+use agent_session_core::live::policy::{Outdated, Posted, Reminders, Told, Warm, warm};
 use agent_session_core::live::tail::TTL_1H_MS;
 use gpui_kit::{App, Context, Global, Task, Window};
 
 use crate::live::{Live, LiveConfig, LiveEvent, LiveRequest, Snapshot};
-use crate::reminder::{Shown, WarmMenu, command_for, is_click_without_command, notification};
+use crate::reminder::{STALE_CLICK_TAG, Shown, WarmMenu, command_for, is_click_without_command, left_overs, notification, outdated_notice, outdated_notification, told_by};
 use crate::resident::{self, Resident, ResidentCommand};
 use crate::notify_auth::{AuthEvent, AuthStatus};
 use crate::{AppRoot, MainView, notify_auth};
@@ -30,6 +33,8 @@ const REOPEN_AFTER_CLICK: Duration = Duration::from_secs(2);
 /// after the click's reopen when one comes.
 const MENU_AFTER_CLICK: Duration = Duration::from_millis(800);
 const MENU_AFTER_REOPEN: Duration = Duration::from_millis(300);
+/// How long the out-of-date banner stays before it is withdrawn: long enough to be read.
+const STALE_BANNER: Duration = Duration::from_secs(8);
 /// The default bundle id for the settings link when the app is not run from a bundle.
 const FALLBACK_BUNDLE_ID: &str = "com.reorx.agent-session-manager";
 
@@ -56,6 +61,20 @@ pub struct PendingReveal {
 pub struct LiveState {
     pub live: Option<Live>,
     pub reminders: Reminders,
+    /// The reminders that may still be on screen.
+    posted: Posted,
+    /// The notification center was asked for what an earlier run left.
+    delivered_asked: bool,
+    delivered_tx: Option<async_channel::Sender<Vec<String>>>,
+    /// The configuration the thread runs with: its clock judges a click.
+    config: LiveConfig,
+    /// The session an out-of-date reminder was clicked for, until it is known where the click
+    /// lands.
+    outdated_click: Option<(String, Outdated)>,
+    /// Withdraws the out-of-date banner.
+    banner_expiry: Option<Task<()>>,
+    #[cfg(test)]
+    pub delivered_queries: usize,
     pub snapshot: Option<Snapshot>,
     /// The warm sessions of the last snapshot, soonest first.
     pub warm: Vec<Warm>,
@@ -93,17 +112,18 @@ impl AppRoot {
         let this = cx.entity().downgrade();
         cx.on_system_notification_response(move |response, cx| {
             let command = command_for(&response);
-            // the failure notice asks for nothing, but its click still brings a reopen to absorb
+            // the failure notice and the banner ask for nothing, but their click still brings a reopen
             if command.is_none() && !is_click_without_command(&response) {
                 return;
             }
             println!("notification: {} · {:?} → {command:?}", response.tag, response.action_id);
             handle
                 .update(cx, |_, window, cx| {
-                    this.update(cx, |app, cx| app.on_notification_click(command, window, cx)).ok();
+                    this.update(cx, |app, cx| app.on_notification_click(&response.tag, command, window, cx)).ok();
                 })
                 .ok();
         });
+        self.live.config = config.clone();
         if !config.enabled {
             return;
         }
@@ -129,12 +149,21 @@ impl AppRoot {
                 }
             }
         });
-        self.live.tasks.extend([pump, auth]);
+        let (tx, listed) = async_channel::unbounded();
+        self.live.delivered_tx = Some(tx);
+        let delivered = cx.spawn(async move |this, cx| {
+            while let Ok(identifiers) = listed.recv().await {
+                if this.update(cx, |this, cx| this.on_delivered_notifications(identifiers, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.live.tasks.extend([pump, auth, delivered]);
     }
 
-    /// What a notification asks for (`None`: nothing, the failure notice), and a note of the click
-    /// for the reopen it may bring.
-    fn on_notification_click(&mut self, command: Option<ResidentCommand>, window: &mut Window, cx: &mut Context<Self>) {
+    /// What a notification asks for (`None`: nothing, the failure notice or the banner), and a note
+    /// of the click for the reopen it may bring. A session's reminder is checked for its age first.
+    fn on_notification_click(&mut self, tag: &str, command: Option<ResidentCommand>, window: &mut Window, cx: &mut Context<Self>) {
         cx.set_global(NotificationClick);
         self.live.click_expiry = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REOPEN_AFTER_CLICK).await;
@@ -145,9 +174,38 @@ impl AppRoot {
             cx.background_executor().timer(REOPEN_AFTER_CLICK).await;
             this.update(cx, |app, cx| app.keep_dock_icon_off("after a notification click", cx)).ok();
         }));
-        if let Some(command) = command {
-            self.on_resident_command(command, window, cx);
+        match command {
+            Some(ResidentCommand::GoToSession(id)) => {
+                let outdated = self.outdated_reminder(tag);
+                self.go_to_session(&id, outdated, window, cx);
+            }
+            Some(command) => self.on_resident_command(command, window, cx),
+            None => {}
         }
+    }
+
+    /// Whether the one-session reminder with this tag is out of date now, by the last look at the
+    /// sessions and the clock at this moment (the Mac may just have woken).
+    fn outdated_reminder(&self, tag: &str) -> Option<Outdated> {
+        let sessions = self.live.snapshot.as_ref().map_or(&[][..], |s| &s.sessions);
+        told_by(tag)?.completed(sessions).outdated(sessions, self.live.config.now_ms())
+    }
+
+    /// Takes what was clicked out of date for this session, if anything.
+    fn take_outdated_click(&mut self, id: &str) -> Option<Outdated> {
+        self.live.outdated_click.take().filter(|(clicked, _)| clicked == id).map(|(_, why)| why)
+    }
+
+    /// The click went to a terminal, where a notice in our window would not be seen: a banner
+    /// says it, and does not stay in the notification center.
+    fn show_outdated_banner(&mut self, why: Outdated, cx: &mut Context<Self>) {
+        let notification = outdated_notification(why);
+        println!("notify: {} · {}", notification.tag, notification.title);
+        cx.show_system_notification(notification);
+        self.live.banner_expiry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STALE_BANNER).await;
+            this.update(cx, |_, cx| cx.dismiss_system_notification(STALE_CLICK_TAG)).ok();
+        }));
     }
 
     /// `true` when the reopen belongs to a notification click, which then is spent: the window
@@ -215,6 +273,9 @@ impl AppRoot {
                     if let Some(hint) = terminal {
                         self.bring_terminal_forward(&hint, cx);
                     }
+                    if let Some(why) = self.take_outdated_click(&id) {
+                        self.show_outdated_banner(why, cx);
+                    }
                 }
                 LiveEvent::NotInHerdr { id, gone } => self.land_on_session(&id, gone, NOT_IN_HERDR_NOTICE, window, cx),
                 LiveEvent::FocusFailed { id, error, gone } => {
@@ -227,6 +288,20 @@ impl AppRoot {
 
     fn on_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         let at = snapshot.at_ms;
+        for tag in self.live.posted.take_outdated(&snapshot.sessions, at) {
+            withdraw(&tag, cx);
+        }
+        // the answer comes after this snapshot is in place, to be judged by it
+        if !self.live.delivered_asked {
+            self.live.delivered_asked = true;
+            #[cfg(test)]
+            {
+                self.live.delivered_queries += 1;
+            }
+            if let Some(tx) = self.live.delivered_tx.clone() {
+                notify_auth::delivered(tx);
+            }
+        }
         self.live.warm = warm(&snapshot.sessions, at);
         let due = self.live.reminders.due(&snapshot.sessions, at);
         // the question comes before the first notification would, or that one is lost
@@ -244,13 +319,29 @@ impl AppRoot {
                 (w, shown)
             })
             .collect();
-        if let Some(notification) = notification(&due, at) {
+        if let Some(notification) = notification(&due, at, &chrono::Local) {
             println!("notify: {} · {} · {}", notification.tag, notification.title, notification.body.replace('\n', " / "));
+            self.live.posted.add(notification.tag.to_string(), due.iter().map(|(w, _)| Told::of(w)).collect());
             cx.show_system_notification(notification);
         }
         self.live.snapshot = Some(snapshot);
         self.check_weekly_reminder(at, cx);
         self.sync_resident(cx);
+    }
+
+    /// What the notification center still holds (`notify_auth::delivered`): the cache reminders
+    /// an earlier run left are withdrawn when out of date, and watched when not.
+    pub(crate) fn on_delivered_notifications(&mut self, mut identifiers: Vec<String>, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.live.snapshot.as_ref() else { return };
+        // this run's own may be listed by now
+        identifiers.retain(|tag| !self.live.posted.holds(tag));
+        let left = left_overs(&identifiers, &snapshot.sessions, snapshot.at_ms);
+        for tag in &left.withdraw {
+            withdraw(tag, cx);
+        }
+        for (tag, told) in left.keep {
+            self.live.posted.add(tag, vec![told]);
+        }
     }
 
     /// The Friday evening notification of the week's report, on the live thread's clock (`now_ms`,
@@ -339,9 +430,11 @@ impl AppRoot {
     }
 
     /// A menu row or a notification: herdr switches to the session's pane (the thread answers),
-    /// or, where herdr has none, the session table opens on it.
-    pub(crate) fn go_to_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// or, where herdr has none, the session table opens on it. `outdated`: the notification
+    /// clicked was, which is said once there.
+    pub(crate) fn go_to_session(&mut self, id: &str, outdated: Option<Outdated>, window: &mut Window, cx: &mut Context<Self>) {
         println!("go to session: {id}");
+        self.live.outdated_click = outdated.map(|why| (id.to_owned(), why));
         let sent = self.live.live.as_ref().is_some_and(|live| live.request(LiveRequest::Focus(id.to_owned())));
         if !sent {
             self.land_on_session(id, false, NOT_IN_HERDR_NOTICE, window, cx);
@@ -360,6 +453,9 @@ impl AppRoot {
         }
         self.show_window(window, cx);
         self.set_view(MainView::Sessions, window, cx);
+        if let Some(why) = self.take_outdated_click(id) {
+            self.say(outdated_notice(why), window, cx);
+        }
         if gone {
             self.say(SESSION_ENDED_NOTICE, window, cx);
             return;
@@ -407,7 +503,7 @@ impl AppRoot {
     /// The commands only the live features add to `on_resident_command`.
     pub(crate) fn on_live_command(&mut self, command: ResidentCommand, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            ResidentCommand::GoToSession(id) => self.go_to_session(&id, window, cx),
+            ResidentCommand::GoToSession(id) => self.go_to_session(&id, None, window, cx),
             ResidentCommand::ShowMenu => self.open_menu_after(MENU_AFTER_CLICK, cx),
             ResidentCommand::OpenSessionsList => {
                 self.show_window(window, cx);
@@ -429,6 +525,11 @@ impl AppRoot {
             _ => {}
         }
     }
+}
+
+fn withdraw(tag: &str, cx: &mut App) {
+    println!("notify: withdraw {tag}");
+    cx.dismiss_system_notification(tag);
 }
 
 fn forget_click(cx: &mut App) {

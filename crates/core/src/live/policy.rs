@@ -1,8 +1,8 @@
-//! What to tell the user about the sessions that are running: which caches are still warm, and
-//! when one is about to go cold. Pure functions of the sessions and the time; the app holds the
-//! state (`Reminders`) and does the telling.
+//! What to tell the user about the sessions that are running: which caches are still warm, when
+//! one is about to go cold, and when something already told is out of date. Pure functions of the
+//! sessions and the time; the app holds the state (`Reminders`, `Posted`) and does the telling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::procs::LiveStatus;
 use super::tail::TTL_1H_MS;
@@ -94,5 +94,82 @@ impl Reminders {
     /// How many sessions' reminders are still held.
     pub fn remembered(&self) -> usize {
         self.notified.len()
+    }
+}
+
+/// One cache a reminder told the user about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Told {
+    pub session_id: String,
+    /// The request that cache was from.
+    pub request_ms: i64,
+    /// `None` only for a reminder of an earlier version, which did not write it down.
+    pub expires_ms: Option<i64>,
+}
+
+/// Why a reminder is out of date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outdated {
+    /// There is no cache left.
+    Expired,
+    /// The session made another request since, and the cache that one left is still warm.
+    Renewed,
+}
+
+impl Told {
+    pub fn of(w: &Warm) -> Told {
+        Told { session_id: w.session_id.clone(), request_ms: w.request_ms, expires_ms: Some(w.expires_ms) }
+    }
+
+    /// The one rule of what is out of date. A session that does not show, or shows no cache (its
+    /// process ended, its pid file was half written, it was just compacted), says nothing: a
+    /// resumed session still reads the cache until it expires.
+    pub fn outdated(&self, sessions: &[LiveSession], now_ms: i64) -> Option<Outdated> {
+        match sessions.iter().find(|s| s.session_id == self.session_id).and_then(|s| s.cache.as_ref()) {
+            Some(cache) if cache.request_ms != self.request_ms => Some(if now_ms < cache.expires_ms { Outdated::Renewed } else { Outdated::Expired }),
+            _ => self.expires_ms.is_some_and(|expires| now_ms >= expires).then_some(Outdated::Expired),
+        }
+    }
+
+    /// A missing `expires_ms` filled in from the session, when its cache is still the one of the
+    /// same request.
+    pub fn completed(mut self, sessions: &[LiveSession]) -> Told {
+        if self.expires_ms.is_none() {
+            let cache = sessions.iter().find(|s| s.session_id == self.session_id).and_then(|s| s.cache.as_ref());
+            self.expires_ms = cache.filter(|c| c.request_ms == self.request_ms).map(|c| c.expires_ms);
+        }
+        self
+    }
+}
+
+/// The reminders that may still be on screen, by their notification's tag, each with the caches
+/// it told about that are not out of date yet. Lives in memory only.
+#[derive(Debug, Default)]
+pub struct Posted {
+    by_tag: BTreeMap<String, Vec<Told>>,
+}
+
+impl Posted {
+    pub fn add(&mut self, tag: String, told: Vec<Told>) {
+        self.by_tag.insert(tag, told);
+    }
+
+    pub fn holds(&self, tag: &str) -> bool {
+        self.by_tag.contains_key(tag)
+    }
+
+    /// The tags to withdraw, forgotten here: those whose caches have all been found out of date.
+    /// A cache once found so is struck off, so a combined reminder does not depend on every
+    /// session still showing at the same check.
+    pub fn take_outdated(&mut self, sessions: &[LiveSession], now_ms: i64) -> Vec<String> {
+        let mut gone = Vec::new();
+        self.by_tag.retain(|tag, told| {
+            told.retain(|t| t.outdated(sessions, now_ms).is_none());
+            if told.is_empty() {
+                gone.push(tag.clone());
+            }
+            !told.is_empty()
+        });
+        gone
     }
 }

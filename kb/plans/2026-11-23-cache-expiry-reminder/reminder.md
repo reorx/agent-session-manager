@@ -27,9 +27,16 @@ tags:
 **4. 系统通知**
 - 1 小时 TTL、缓存还热的会话到第 50 分钟发一次；会话又发请求就是新周期，到点再发。同一次检查里几个会话到点，合成一条。应用刚启动或唤醒时第一次看到、已不足 10 分钟的周期照发，文字用实际剩余分钟数。
 - 不发：5 分钟 TTL、在忙、上下文 < 5 万、已过期（如睡了一觉）。
-- 单个会话：标题「缓存 N 分钟后过期」（N 为向上取整的实际剩余分钟），正文「项目名 · 标题 · 15 万 token」，等你操作时末尾加「（在等你确认）」，带 `Go to Session` 按钮。多个：标题「3 个会话的缓存 N 分钟内过期」，正文列出项目和标题（截断）。
+- 单个会话：标题「缓存 23:47 过期（还剩 N 分钟）」，正文「项目名 · 标题 · 15 万 token」，等你操作时末尾加「（在等你确认）」，带 `Go to Session` 按钮。多个：标题「3 个会话的缓存 23:47 前过期（N 分钟内）」，时刻和分钟数取最晚过期的那个，正文列出项目和标题（截断）。时刻是过期时间的本地 `HH:MM`（秒舍去，只会早不会晚），N 为向上取整的实际剩余分钟。
 - 点通知：单个会话跳过去，多个弹出菜单栏菜单。
 - 权限：第一次发通知时系统询问；被拒后只在菜单里提醒，Warm Caches 组多一行 `Notifications Off…`，点它打开系统设置的通知页；之后授权了这行消失。应用重启后可能重复提醒，可接受。
+
+**4a. 失效的通知自动撤回**（2026-12-09 增加）
+- 一条提醒失效 = 它说的那份缓存已过期，或这个会话之后又发过请求（缓存续上了）。每次检查（15 秒一次，唤醒后第一轮也算）把失效的从通知中心撤掉。
+- 会话进程退出不撤：过期前 `claude --resume` 仍能命中缓存；某次检查里会话缺席（pid 文件写到一半）也不撤。
+- 合并通知要它说的每一份缓存都失效过才撤。
+- 应用退出期间通知撤不掉（标题里的时刻让人看得出过时）。下次启动第一次检查时清理上次留下的：单会话的按同一规则判断，仍有效的留下、继续归运行中的规则管；合并的直接撤掉。旧版本发的单会话通知没记过期时间：只有会话还在、请求没变、缓存没过期才留。周报通知不碰。
+- 点到已失效的单会话通知：照常跳过去，同时说明「这个缓存已经过期」；会话续上过且缓存还热时说「这条提醒已经过时：会话之后又发过请求，缓存已经续上」。落到会话表时在窗口右下角说；切到了 herdr pane 时窗口不在眼前，改发一条横幅通知，几秒后自己撤掉。合并通知照常弹菜单，菜单里就是当前状态。
 
 **5. 跳回会话**
 - 在 herdr 里：切到那个 pane，并把本机运行 herdr 的终端应用带到前台；找不到终端就只切 pane。
@@ -56,6 +63,10 @@ tags:
 | herdr 会话：点菜单行或通知本体，pane 切换、终端到前台；点 `Go to Session` 按钮单独记录 | `procs.rs`（终端识别）、`herdr.rs`（假 herdr） | 真实 herdr 三种点法各一次 |
 | 不在 herdr 的会话（含还没进索引的）：窗口出现、选中、有提示 | GPUI（`NotInHerdr` → 选中 / 扫描后选中 / 扫描后仍无行则只提示） | 不经 herdr 起一个会话后点它 |
 | 拒绝权限后出现 `Notifications Off…`，计数和列表照常 | `resident.rs` 视图测试 | 开发包里拒绝授权 |
+| 过期或续上后通知被撤回；进程退出、单次缺席不撤；合并通知全部失效才撤 | `live_policy.rs`、GPUI `dismissed_system_notifications` | 开发包 + 假时钟，看通知中心 |
+| 标题是过期时刻加剩余分钟数 | `reminder.rs`、GPUI | 同上 |
+| 启动时撤掉上次留下的失效通知，不碰周报通知 | `reminder.rs::left_overs`、GPUI（直接喂已送达列表） | 退出应用、过期后再启动 |
+| 点已失效的通知：跳过去并说明 | `live_policy.rs`、GPUI（模拟点击） | 点一条过期通知（只有应用没开着时才点得到） |
 
 实机验收按 AGENTS.md「验收流程」：不发按键、不动剪贴板，菜单用 autoplay 打开，点击前 `winid.swift --at` 确认。系统通知按窗口 ID 截不到，用 `screencapture -R`；没有屏幕录制权限时把脚本交给用户跑。产物放 `tmp/2026-11-23-cache-expiry-reminder/`。
 
@@ -72,7 +83,7 @@ tags:
 
 ### 关键决策
 
-1. **用 GPUI 自带通知，不自己接 `UNUserNotificationCenter`**：两套并存会抢 delegate、丢点击回调。授权状态 GPUI 没提供，直接依赖 `objc2-user-notifications` 0.3.2，只调 `requestAuthorizationWithOptions` 和 `getNotificationSettingsWithCompletionHandler`，**不设 delegate**，调用前先判断 bundle id。第一次出现 1 小时 TTL 的热会话时由我们先请求授权，免得通知在用户回答前被丢掉；之后每分钟最多查一次授权状态。
+1. **用 GPUI 自带通知，不自己接 `UNUserNotificationCenter`**：两套并存会抢 delegate、丢点击回调。授权状态和已送达列表 GPUI 没提供，直接依赖 `objc2-user-notifications` 0.3.2，只调 `requestAuthorizationWithOptions`、`getNotificationSettingsWithCompletionHandler` 和 `getDeliveredNotificationsWithCompletionHandler`（撤回仍走 GPUI 的 `dismiss_system_notification`），**不设 delegate**，调用前先判断 bundle id。第一次出现 1 小时 TTL 的热会话时由我们先请求授权，免得通知在用户回答前被丢掉；之后每分钟最多查一次授权状态。
 2. **轮询 15 秒，不用 FSEvents**：开销可忽略，精度 ±15 秒满足 ±1 分钟；M5 换 FSEvents 时 `LiveTracker::poll` 接口不变。
 3. **菜单开着时不重建 Warm Caches 段**，只更新固定的几行；`Resident::perform` 改用保存的 `NSMenuItem` 引用，不再用固定下标。
 4. **终端应用识别**（core 找、app 用 `NSRunningApplication` 激活）：从每个进程名正好是 `herdr` 的客户端往上走祖先，途经 `etterminal` / `sshd` / `mosh-server` 的跳过；可执行文件在 `*.app/Contents/MacOS/` 下的用它的 pid；路径含 `/iTerm2/iTermServer` 的用 bundle id `com.googlecode.iterm2`。激活发生在用户点击之后，符合协作式激活（见 `resident.rs::bring_forward`）。点菜单行时，不在 herdr 的会话在回调里当场 `bring_forward()`，在 herdr 的不调（要到前台的是终端）。
@@ -93,14 +104,15 @@ tags:
   - `fold`：主线 `api-request` 存为 `pending { id, timestamp, ttl }`，TTL 规则见 index 决策 2（`cacheControl` 整体缺失或为空沿用上一次，起初按 5 分钟）。非 sidechain、非 `<synthetic>`、带 usage 的 assistant 记录把 `pending` 提交为 `request_ms` / `ttl`（`requestRef` 与 `pending.id` 都有时必须相等），并更新 `context = prompt_of(usage).0` 和 `model`；没有响应的请求永不提交。`compact_boundary` 标记 `compacted_after_call` 直到下一次主线调用。
   - `window() -> Option<CacheWindow { request_ms, ttl_ms, expires_ms, context, model }>`：无已提交请求或已压缩为 `None`。不变量：任意切分点 `open(前半)+append(后半) == open(全文)`。
 - `live/mod.rs`：`LiveTracker::poll() -> Vec<LiveSession { session_id, pid, cwd, name, status, transcript, cache }>`；`LiveStatus { Idle, Waiting, Busy, Unknown }`（`shell` 记 Idle）。记录文件先按 `cwd` 编码目录找，找不到再扫各项目目录并缓存；文件 `len` / `mtime` 变了才 `append`；退出的会话清掉。
-- `live/policy.rs`：`MIN_CONTEXT = 50_000`、`REMIND_BEFORE = 10 min`；`warm(sessions, now_ms)`（Idle / Waiting / Unknown、上下文够、未到期，按剩余升序，带 `expiring`）；`Reminders { notified: HashMap<会话, request_ms> }::due(entries, now_ms)`（1 小时 TTL、`expiring`、本周期未提醒；记录留到那份缓存过期才清，会话在某一次检查里缺席不会重复提醒）。
+- `live/policy.rs`：`MIN_CONTEXT = 50_000`、`REMIND_BEFORE = 10 min`；`warm(sessions, now_ms)`（Idle / Waiting / Unknown、上下文够、未到期，按剩余升序，带 `expiring`）；`Reminders { notified: HashMap<会话, request_ms> }::due(entries, now_ms)`（1 小时 TTL、`expiring`、本周期未提醒；记录留到那份缓存过期才清，会话在某一次检查里缺席不会重复提醒）。失效判定只在这一处：`Told { session_id, request_ms, expires_ms: Option }`（一条通知说过的一份缓存）的 `outdated(sessions, now) -> Option<Outdated { Expired, Renewed }>`（同一会话的请求变了：新缓存还热是 `Renewed`，否则 `Expired`；请求没变或会话缺席：只看 `expires_ms`），`completed(sessions)` 给旧版本 tag 补过期时间；`Posted` 按 tag 记下屏幕上的通知各说了哪些缓存，`take_outdated` 返回该撤的 tag（合并通知里失效过的缓存逐个划掉，划完才撤）。
 - `live/herdr.rs`：`Herdr::locate(configured)`（配置路径、`PATH`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`）；`agents()`（宽松解析 `pane_id`、`agent_status`、`agent_session.value`、`focused`、区分 agent 种类的字段）；`focus(pane)`；子进程 3 秒超时，错误上抛。
 
 **app**
 - `AppPaths.live: LiveConfig { herdr, poll_interval, clock_offset_ms }`；`from_env()` 读 `ASM_HERDR`、`ASM_LIVE_CLOCK_OFFSET_MS`。测试里默认 `herdr: None`、不起 `asm-live`。
 - `live.rs`：`asm-live` 线程循环 `recv_timeout(poll_interval)`；超时或 `PollNow` 时 `tracker.poll()`，装了 herdr 再 `agent list`（约 5 ms），只保留 Claude 且 session id 对得上 pid 文件的，发 `Snapshot { at_ms, sessions, panes }`。`Focus(id)`：找到 pane 就 `focus`、发 `Focused { id, terminal }`；否则发 `NotInHerdr { id, gone }`。herdr 启动时找一次，`Focus` 时找不到再找一次。`now_ms` 加 `clock_offset_ms`。
-- `reminder.rs`（纯函数）：菜单行 `cw_edge · Fix login flow…  8m · 152k`、`and N more`、`No warm caches`、各种通知文字；tag `cache:<session_id>:<request_ms>` 或 `cache:many:<at_ms>`，`parse_tag`（`splitn` 解析，第 2 期会在末尾加字段）。
-- `notify_auth.rs`：`request()`、`query(tx)`（`denied: bool`），都先判断 `bundleIdentifier`。
+- `reminder.rs`（纯函数）：菜单行 `cw_edge · Fix login flow…  8m · 152k`、`and N more`、`No warm caches`、各种通知文字；tag `cache:<session_id>:<request_ms>:<expires_ms>`（v1.4.0 及更早没有 `expires_ms`）或 `cache:many:<at_ms>`，`parse_tag`（`splitn` 解析，之后的字段留给以后的版本，第 2 期的闲置段排在 `expires_ms` 之后）；`left_overs(identifiers, sessions, now)` 把上次留下的通知分成该撤的和继续管的；点击失效通知的两句话和横幅（tag `cache-stale-click`，不在 `cache:` 前缀里）。
+- `notify_auth.rs`：`request()`、`query(tx)`（`denied: bool`）、`delivered(tx)`（已送达通知的 identifier），都先判断 `bundleIdentifier`。
+- `live_ui.rs`：每个快照先撤失效的、再发新的；第一个快照时查一次已送达列表（本次运行自己发的不动）；点通知时按 `LiveState.config` 的时钟判失效，切到 pane（`Focused`）发横幅、8 秒后撤，落到会话表时 `say`。
 - `resident.rs`：`ResidentView` 加 `expiring`、`warm_rows`、`more`、`notifications_off`；标题 = 现有标题后追加 `⏳N`（非空加空格，空则只有 `⏳N`）；Warm Caches 段插在 Scanned 行和第一条分隔线之间。`ResidentCommand` 去掉 `Copy`，加 `GoToSession(String)`、`ShowMenu`、`OpenSessionsList`、`OpenNotificationSettings`，selector `goToSession:`（`representedObject` 带会话 id，`tag` 记在不在 herdr）、`openSessionsList:`、`openNotificationSettings:`；`pub fn activate_terminal(hint)`。
 - `main.rs`：`AppRoot` 加 `live`、`reminders`、`warm`、`notifications_off`、`pending_reveal`。`on_live_events` 更新 `warm`、发通知、更新菜单、触发授权。`GoToSession` 发 `Focus`；`Focused` 调 `activate_terminal`；`ShowMenu` 等点击引起的激活和重开过去后调 `Resident::pop_up_later(None)`（点通知引起的重开不显示窗口）；`OpenNotificationSettings` 用 `cx.open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<bundle id>")`。通知回调：单个会话（点本体或按钮）= `GoToSession`，合并的 = `ShowMenu`。
 - `NotInHerdr`：`show_window`、切到 Sessions 视图。表里有行就 `reveal_session`；没有行且未退出，则记 `pending_reveal = Some((id, scan_seq))` 并**显式发一次非静默扫描**（`StoreRequest::Scan { quiet: false }`，不依赖有节流的自动扫描），只在这次扫描的结束事件里处理：表里有行才 `reveal_session`，仍没有就只提示，不弹「记录已被清理」；`gone` 的会话提示「已经退出」、不选中。
@@ -120,6 +132,7 @@ tags:
 - [x] 8. 跳转：先会话表上的 `NotInHerdr`，再真实 herdr 的 `Focused`；通知本体和按钮分别实测。（2026-12-01：`NotInHerdr` 部分做完、无界面测试覆盖；真实 herdr 和通知点击留实机。实机验收：pane 能切，终端带不到前台（`process_table()` 读不到 root 的 `login`），不通过。`6dcfb49` 改用 `PROC_PIDT_SHORTBSDINFO`，真实进程表的祖先链测试通过；用户决定不复验，点通知本体和按钮跳 herdr 会话也没在实机上做，使用中有问题再修。）
 - [x] 9. `make dev-bundle` 与授权（首次出现热会话弹授权框；拒绝后出现 `Notifications Off…`）。（2026-12-01：`make dev-bundle` 做完、`codesign --verify` 通过、未启动；授权部分留实机。实机验收 A0–A4 通过。）
 - [x] 10. 实机验收、文档、提交。验收时窗口关着放 30 分钟，看 `live: tick` 日志间隔是否漂移。（2026-12-01 实机验收做过：节拍与 CPU 通过；C1、B4 不通过，见 `kb/sessions/2026-12-01-cer-p1-accept.md`。两项在 `6dcfb49` 修了，用户决定不复验，以收尾处理：使用中有问题再单独修。）
+- [ ] 11. 失效通知自动撤回、标题写过期时刻、点失效通知的说明（PRD 4、4a）。（2026-12-09：代码和自动化测试完成；实机清单在 `tmp/2026-12-09-stale-cache-notifications/manual-checklist.md`，还没做。）
 
 ### 风险
 

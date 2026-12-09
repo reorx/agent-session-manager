@@ -1,19 +1,21 @@
-//! Whether the user allows the app's notifications.
+//! What GPUI does not tell about the app's notifications: whether the user allows them, and which
+//! are still in the notification center.
 //!
 //! GPUI posts the notifications and takes the clicks (`App::show_system_notification`), but it
 //! says nothing of the permission. This asks for it ahead of the first notification, so the
 //! first one is not lost while the question is on screen, and reads it back to tell the user
-//! when notifications are off. It never sets a delegate on the notification center: that is
+//! when notifications are off. The delivered ones are listed so that those an earlier run left
+//! can be withdrawn (through GPUI). It never sets a delegate on the notification center: that is
 //! GPUI's, and two would lose clicks.
 //!
-//! Both calls need a real app bundle: `UNUserNotificationCenter` aborts the process without one
-//! (a bare debug binary), so both return at once when the process has no bundle identifier.
+//! Every call needs a real app bundle: `UNUserNotificationCenter` aborts the process without one
+//! (a bare debug binary), so each returns at once when the process has no bundle identifier.
 
 use async_channel::Sender;
 use block2::RcBlock;
 use objc2::runtime::Bool;
-use objc2_foundation::{NSBundle, NSError};
-use objc2_user_notifications::{UNAuthorizationOptions, UNAuthorizationStatus, UNNotificationSettings, UNUserNotificationCenter};
+use objc2_foundation::{NSArray, NSBundle, NSError};
+use objc2_user_notifications::{UNAuthorizationOptions, UNAuthorizationStatus, UNNotification, UNNotificationSettings, UNUserNotificationCenter};
 use std::ptr::NonNull;
 
 /// The identifier of the running app bundle; `None` for a bare binary (`make dev`).
@@ -75,4 +77,19 @@ pub fn query(tx: Sender<AuthEvent>) {
         let _ = tx.try_send(AuthEvent::Status(status));
     });
     UNUserNotificationCenter::currentNotificationCenter().getNotificationSettingsWithCompletionHandler(&completion);
+}
+
+/// The identifiers (our tags) of the app's notifications still in the notification center; they
+/// come on `tx` from a system thread. Without a bundle nothing is sent.
+pub fn delivered(tx: Sender<Vec<String>>) {
+    if bundle_id().is_none() {
+        return;
+    }
+    let completion = RcBlock::new(move |notifications: NonNull<NSArray<UNNotification>>| {
+        // SAFETY: the array is valid for the duration of the callback.
+        let notifications = unsafe { notifications.as_ref() };
+        let identifiers = notifications.to_vec().iter().map(|n| n.request().identifier().to_string()).collect();
+        let _ = tx.try_send(identifiers);
+    });
+    UNUserNotificationCenter::currentNotificationCenter().getDeliveredNotificationsWithCompletionHandler(&completion);
 }

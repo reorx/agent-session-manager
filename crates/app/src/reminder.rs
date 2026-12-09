@@ -2,7 +2,9 @@
 //! as pure functions of what `core::live::policy` found. The menu's labels and the notification
 //! buttons are English like the rest of the menu; a notification's title and body are Chinese.
 
-use agent_session_core::live::{LiveStatus, policy::Warm};
+use agent_session_core::live::policy::{Outdated, Told, Warm};
+use agent_session_core::live::{LiveSession, LiveStatus};
+use chrono::TimeZone;
 use gpui_kit::{SystemNotification, SystemNotificationAction, SystemNotificationResponse};
 
 use crate::resident::ResidentCommand;
@@ -18,6 +20,9 @@ const BODY_LINES: usize = 5;
 /// The id of the button that brings the user to the session.
 pub const GO_ACTION: &str = "go";
 pub const GO_LABEL: &str = "Go to Session";
+/// The tag of the banner that says a clicked reminder was out of date. Not under `cache:`: it is
+/// not a reminder.
+pub const STALE_CLICK_TAG: &str = "cache-stale-click";
 
 /// How a session is called: its project and its title, as the session table shows them (or what
 /// the pid file knows for a session the index has not seen yet).
@@ -63,6 +68,11 @@ pub fn remaining_label(remaining_ms: i64) -> String {
 
 pub fn minutes_up(ms: i64) -> i64 {
     (ms.max(0) + 59_999) / 60_000
+}
+
+/// `23:47`: the local time of day, seconds dropped, so a cache is never said to last longer.
+pub fn clock_label<Tz: TimeZone>(ms: i64, tz: &Tz) -> String {
+    tz.timestamp_millis_opt(ms).earliest().map(|t| t.naive_local().format("%H:%M").to_string()).unwrap_or_default()
 }
 
 /// `152k`
@@ -138,31 +148,87 @@ pub fn title_with_expiring(title: &str, expiring: usize) -> String {
 /// What a notification tag names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tag {
-    /// One session's cache, from the request that started it.
-    Session { id: String, request_ms: i64 },
+    /// One session's cache, from the request that started it. v1.4.0 and before did not write
+    /// when it ends.
+    Session { id: String, request_ms: i64, expires_ms: Option<i64> },
     /// Several at once, noticed at this time.
     Many { at_ms: i64 },
 }
 
-pub fn tag_session(id: &str, request_ms: i64) -> String {
-    format!("cache:{id}:{request_ms}")
+pub fn tag_session(id: &str, request_ms: i64, expires_ms: i64) -> String {
+    format!("cache:{id}:{request_ms}:{expires_ms}")
 }
 
 pub fn tag_many(at_ms: i64) -> String {
     format!("cache:many:{at_ms}")
 }
 
-/// `cache:<id>:<request>` or `cache:many:<at>`; anything after the second number is for later versions.
+/// `cache:<id>:<request>:<expires>` or `cache:many:<at>`; anything further is for later versions.
 pub fn parse_tag(tag: &str) -> Option<Tag> {
     let mut parts = tag.splitn(3, ':');
     (parts.next()? == "cache").then_some(())?;
     let id = parts.next()?;
-    let number = parts.next()?.split(':').next()?.parse::<i64>().ok()?;
-    Some(if id == "many" { Tag::Many { at_ms: number } } else { Tag::Session { id: id.to_owned(), request_ms: number } })
+    let mut numbers = parts.next()?.split(':').map(|n| n.parse::<i64>().ok());
+    let first = numbers.next()??;
+    Some(if id == "many" { Tag::Many { at_ms: first } } else { Tag::Session { id: id.to_owned(), request_ms: first, expires_ms: numbers.next().flatten() } })
 }
 
-/// The notification for caches that are about to expire; `None` for none.
-pub fn notification(due: &[(Warm, Shown)], at_ms: i64) -> Option<SystemNotification> {
+/// The cache a one-session reminder told about; a combined one's tag does not say.
+pub fn told_by(tag: &str) -> Option<Told> {
+    match parse_tag(tag)? {
+        Tag::Session { id, request_ms, expires_ms } => Some(Told { session_id: id, request_ms, expires_ms }),
+        Tag::Many { .. } => None,
+    }
+}
+
+/// The cache reminders an earlier run left in the notification center.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LeftOvers {
+    /// Out of date, or not able to be judged ever: take them away.
+    pub withdraw: Vec<String>,
+    /// Still true: to be watched like this run's own.
+    pub keep: Vec<(String, Told)>,
+}
+
+/// Sorts the delivered notifications' identifiers; what is not a cache reminder is in neither
+/// list. A combined one does not say which caches it told about, so it goes (a cache still about
+/// to expire is told about again). One of an earlier version stays only while its session shows
+/// the same cache.
+pub fn left_overs(identifiers: &[String], sessions: &[LiveSession], now_ms: i64) -> LeftOvers {
+    let mut left = LeftOvers::default();
+    for tag in identifiers {
+        match parse_tag(tag) {
+            None => {}
+            Some(Tag::Many { .. }) => left.withdraw.push(tag.clone()),
+            Some(Tag::Session { .. }) => {
+                let Some(told) = told_by(tag).map(|t| t.completed(sessions)) else { continue };
+                if told.expires_ms.is_none() || told.outdated(sessions, now_ms).is_some() {
+                    left.withdraw.push(tag.clone());
+                } else {
+                    left.keep.push((tag.clone(), told));
+                }
+            }
+        }
+    }
+    left
+}
+
+/// What is said to a user who clicked a reminder that is out of date.
+pub fn outdated_notice(why: Outdated) -> &'static str {
+    match why {
+        Outdated::Expired => "这个缓存已经过期",
+        Outdated::Renewed => "这条提醒已经过时：会话之后又发过请求，缓存已经续上",
+    }
+}
+
+/// The same, as a banner: for a click that went to a terminal, where our window is not in sight.
+pub fn outdated_notification(why: Outdated) -> SystemNotification {
+    SystemNotification { tag: STALE_CLICK_TAG.into(), title: outdated_notice(why).into(), body: "".into(), actions: Vec::new() }
+}
+
+/// The notification for caches that are about to expire; `None` for none. It gives the time of
+/// day they end, so that one left on screen shows its age, and the minutes left now.
+pub fn notification<Tz: TimeZone>(due: &[(Warm, Shown)], at_ms: i64, tz: &Tz) -> Option<SystemNotification> {
     match due {
         [] => None,
         [(w, shown)] => {
@@ -170,21 +236,22 @@ pub fn notification(due: &[(Warm, Shown)], at_ms: i64) -> Option<SystemNotificat
             let line = shown.line();
             let sep = if line.is_empty() { "" } else { " · " };
             Some(SystemNotification {
-                tag: tag_session(&w.session_id, w.request_ms).into(),
-                title: format!("缓存 {} 分钟后过期", minutes_up(w.remaining_ms)).into(),
+                tag: tag_session(&w.session_id, w.request_ms, w.expires_ms).into(),
+                title: format!("缓存 {} 过期（还剩 {} 分钟）", clock_label(w.expires_ms, tz), minutes_up(w.remaining_ms)).into(),
                 body: format!("{line}{sep}{} token{waiting}", context_cn(w.context)).into(),
                 actions: vec![SystemNotificationAction { id: GO_ACTION.into(), label: GO_LABEL.into() }],
             })
         }
         many => {
-            let soonest_last = many.iter().map(|(w, _)| w.remaining_ms).max().unwrap_or(0);
+            // the last of them to expire: by then all have
+            let last = many.iter().map(|(w, _)| w).max_by_key(|w| w.expires_ms)?;
             let mut lines: Vec<String> = many.iter().take(BODY_LINES).map(|(_, shown)| shown.line()).collect();
             if many.len() > BODY_LINES {
                 lines.push(format!("…共 {} 个", many.len()));
             }
             Some(SystemNotification {
                 tag: tag_many(at_ms).into(),
-                title: format!("{} 个会话的缓存 {} 分钟内过期", many.len(), minutes_up(soonest_last)).into(),
+                title: format!("{} 个会话的缓存 {} 前过期（{} 分钟内）", many.len(), clock_label(last.expires_ms, tz), minutes_up(last.remaining_ms)).into(),
                 body: lines.join("\n").into(),
                 actions: Vec::new(),
             })
@@ -232,10 +299,10 @@ fn clicked(response: &SystemNotificationResponse) -> bool {
     }
 }
 
-/// A click on the notice that a report failed: it asks for nothing, but macOS activates the app
+/// A click on the notice that a report failed, or on the out-of-date banner: it asks for nothing, but macOS activates the app
 /// and asks it to reopen right after, which must leave the window where it was (`live_ui.rs`).
 pub fn is_click_without_command(response: &SystemNotificationResponse) -> bool {
-    clicked(response) && response.tag.as_ref() == WEEKLY_FAILED_TAG
+    clicked(response) && [WEEKLY_FAILED_TAG, STALE_CLICK_TAG].contains(&response.tag.as_ref())
 }
 
 /// What a click on a notification (its body or a button) asks for. A single session goes to the
@@ -257,6 +324,9 @@ pub fn command_for(response: &SystemNotificationResponse) -> Option<ResidentComm
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
+
+    use agent_session_core::live::tail::CacheWindow;
+    use chrono::FixedOffset;
 
     use super::*;
 
@@ -345,35 +415,136 @@ mod tests {
         assert_eq!(title_with_expiring("", 0), "");
     }
 
+    /// Unix ms of a time of day in the zone the tests read the clock in (UTC+8).
+    fn at(day: u32, hour: u32, min: u32, sec: u32) -> i64 {
+        zone().with_ymd_and_hms(2026, 12, day, hour, min, sec).unwrap().timestamp_millis()
+    }
+
+    fn zone() -> FixedOffset {
+        FixedOffset::east_opt(8 * 3600).unwrap()
+    }
+
+    /// A warm cache that ends at `expires_ms`, seen at `now_ms`.
+    fn ending(id: &str, expires_ms: i64, now_ms: i64) -> Warm {
+        Warm { request_ms: expires_ms - 3_600_000, expires_ms, remaining_ms: expires_ms - now_ms, ..warm(id, 0, true, LiveStatus::Idle, 152_000) }
+    }
+
     #[test]
-    fn one_session_gets_a_notification_with_a_button() {
-        let due = [(warm("abc", 10, true, LiveStatus::Idle, 152_000), shown())];
-        let n = notification(&due, 5).unwrap();
-        assert_eq!(n.title, "缓存 10 分钟后过期");
+    fn the_time_of_day_is_local_hours_and_minutes_with_the_seconds_dropped() {
+        assert_eq!(clock_label(at(9, 23, 47, 0), &zone()), "23:47");
+        assert_eq!(clock_label(at(9, 23, 47, 59), &zone()), "23:47", "never later than it is");
+        assert_eq!(clock_label(at(10, 0, 7, 30), &zone()), "00:07");
+        assert_eq!(clock_label(at(9, 23, 47, 0), &chrono::Utc), "15:47", "the zone's clock");
+    }
+
+    #[test]
+    fn one_session_gets_a_notification_with_the_time_and_a_button() {
+        let expires = at(9, 23, 47, 20);
+        let due = [(ending("abc", expires, expires - 10 * 60_000), shown())];
+        let n = notification(&due, 5, &zone()).unwrap();
+        assert_eq!(n.title, "缓存 23:47 过期（还剩 10 分钟）");
         assert_eq!(n.body, "cw_edge · Fix login flow · 15 万 token");
-        assert_eq!(n.tag, "cache:abc:1000");
+        assert_eq!(n.tag, format!("cache:abc:{}:{expires}", expires - 3_600_000));
         assert_eq!(n.actions, [SystemNotificationAction { id: "go".into(), label: "Go to Session".into() }]);
     }
 
     #[test]
-    fn the_minutes_are_what_is_left_and_a_prompt_is_said() {
-        let due = [(warm("abc", 4, true, LiveStatus::Waiting, 52_000), shown())];
-        let n = notification(&due, 5).unwrap();
-        assert_eq!(n.title, "缓存 4 分钟后过期");
+    fn the_minutes_are_what_is_left_rounded_up_and_a_prompt_is_said() {
+        let expires = at(10, 0, 5, 0);
+        // 8 minutes and 1 second left, sent before midnight
+        let w = Warm { status: LiveStatus::Waiting, context: 52_000, ..ending("abc", expires, expires - 8 * 60_000 - 1_000) };
+        let n = notification(&[(w, shown())], 5, &zone()).unwrap();
+        assert_eq!(n.title, "缓存 00:05 过期（还剩 9 分钟）");
         assert_eq!(n.body, "cw_edge · Fix login flow · 5.2 万 token（在等你确认）");
     }
 
     #[test]
-    fn several_sessions_are_one_notification_without_a_button() {
-        let due: Vec<_> = (0..3).map(|n| (warm(&format!("s{n}"), 10 - n, true, LiveStatus::Idle, 90_000), Shown { project: format!("p{n}"), title: format!("t{n}") })).collect();
-        let n = notification(&due, 777).unwrap();
-        assert_eq!(n.title, "3 个会话的缓存 10 分钟内过期");
+    fn several_sessions_are_one_notification_without_a_button_titled_by_the_last_to_expire() {
+        let now = at(9, 23, 37, 0);
+        let due: Vec<_> = (0..3)
+            .map(|n| (ending(&format!("s{n}"), at(9, 23, 45 + n, 0), now), Shown { project: format!("p{n}"), title: format!("t{n}") }))
+            .collect();
+        let n = notification(&due, 777, &zone()).unwrap();
+        assert_eq!(n.title, "3 个会话的缓存 23:47 前过期（10 分钟内）");
         assert_eq!(n.body, "p0 · t0\np1 · t1\np2 · t2");
         assert_eq!(n.tag, "cache:many:777");
         assert!(n.actions.is_empty());
         let many: Vec<_> = (0..7).map(|n| (warm(&format!("s{n}"), 9, true, LiveStatus::Idle, 90_000), shown())).collect();
-        assert!(notification(&many, 1).unwrap().body.ends_with("\n…共 7 个"));
-        assert_eq!(notification(&[], 1), None);
+        assert!(notification(&many, 1, &zone()).unwrap().body.ends_with("\n…共 7 个"));
+        assert_eq!(notification(&[], 1, &zone()), None);
+    }
+
+    fn live(id: &str, request_ms: i64) -> LiveSession {
+        LiveSession {
+            session_id: id.into(),
+            pid: 1,
+            cwd: String::new(),
+            name: None,
+            status: LiveStatus::Idle,
+            transcript: None,
+            cache: Some(CacheWindow { request_ms, ttl_ms: 3_600_000, expires_ms: request_ms + 3_600_000, context: 152_000, model: None }),
+        }
+    }
+
+    fn kept(tag: &str, id: &str, request_ms: i64) -> (String, Told) {
+        (tag.to_owned(), Told { session_id: id.into(), request_ms, expires_ms: Some(request_ms + 3_600_000) })
+    }
+
+    #[test]
+    fn of_what_an_earlier_run_left_the_outdated_go_and_the_rest_are_kept_track_of() {
+        const NOW: i64 = 10_000_000;
+        let request = NOW - 3_000_000;
+        let old = NOW - 4_000_000;
+        let running = tag_session("run", request, request + 3_600_000);
+        // its process ended, but the cache has time left: a resumed session would still read it
+        let exited = tag_session("exited", request, request + 3_600_000);
+        let expired = tag_session("exp", old, old + 3_600_000);
+        let renewed = tag_session("new", request - 1, request - 1 + 3_600_000);
+        let identifiers: Vec<String> = [&running, &exited, &expired, &renewed, "cache:many:5"].iter().map(|s| s.to_string()).collect();
+        let left = left_overs(&identifiers, &[live("run", request), live("new", request)], NOW);
+        assert_eq!(left.withdraw, [expired, renewed, "cache:many:5".to_owned()]);
+        assert_eq!(left.keep, [kept(&running, "run", request), kept(&exited, "exited", request)]);
+    }
+
+    #[test]
+    fn a_reminder_of_an_earlier_version_stays_only_for_the_same_cache_still_running() {
+        const NOW: i64 = 10_000_000;
+        let request = NOW - 3_000_000;
+        let bare = |id: &str, request_ms: i64| format!("cache:{id}:{request_ms}");
+        let identifiers = [bare("run", request), bare("gone", request), bare("new", request - 1), bare("exp", NOW - 3_600_000)];
+        let sessions = [live("run", request), live("new", request), live("exp", NOW - 3_600_000)];
+        let left = left_overs(&identifiers, &sessions, NOW);
+        assert_eq!(left.keep, [kept(&identifiers[0], "run", request)]);
+        assert_eq!(left.withdraw, identifiers[1..]);
+    }
+
+    #[test]
+    fn what_is_not_a_cache_reminder_is_left_alone() {
+        let identifiers: Vec<String> = ["weekly-report:2026-W49", WEEKLY_FAILED_TAG, "other", "cache", "cache:abc", "cache:abc:x"].iter().map(|s| s.to_string()).collect();
+        let left = left_overs(&identifiers, &[], i64::MAX);
+        assert!(left.withdraw.is_empty() && left.keep.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_session_tag_says_which_cache_it_told_about() {
+        assert_eq!(told_by("cache:abc:42:99"), Some(Told { session_id: "abc".into(), request_ms: 42, expires_ms: Some(99) }));
+        assert_eq!(told_by("cache:abc:42"), Some(Told { session_id: "abc".into(), request_ms: 42, expires_ms: None }));
+        assert_eq!(told_by("cache:many:42"), None);
+        assert_eq!(told_by("weekly-report:2026-W49"), None);
+    }
+
+    #[test]
+    fn a_click_on_an_outdated_reminder_is_told_why() {
+        assert_eq!(outdated_notice(Outdated::Expired), "这个缓存已经过期");
+        assert_eq!(outdated_notice(Outdated::Renewed), "这条提醒已经过时：会话之后又发过请求，缓存已经续上");
+        let n = outdated_notification(Outdated::Expired);
+        assert_eq!((n.tag.as_ref(), n.title.as_ref()), (STALE_CLICK_TAG, "这个缓存已经过期"));
+        assert!(n.actions.is_empty());
+        // clicking the banner asks for nothing, and is not mistaken for a cache reminder
+        let click = SystemNotificationResponse { tag: STALE_CLICK_TAG.into(), action_id: None };
+        assert_eq!(command_for(&click), None);
+        assert!(is_click_without_command(&click));
+        assert_eq!(parse_tag(STALE_CLICK_TAG), None);
     }
 
     #[test]
@@ -386,18 +557,40 @@ mod tests {
 
     #[test]
     fn tags_round_trip_and_leave_room_for_more_fields() {
-        assert_eq!(parse_tag(&tag_session("abc-1", 42)), Some(Tag::Session { id: "abc-1".into(), request_ms: 42 }));
+        let session = |id: &str, request_ms, expires_ms| Some(Tag::Session { id: id.into(), request_ms, expires_ms });
+        assert_eq!(parse_tag(&tag_session("abc-1", 42, 99)), session("abc-1", 42, Some(99)));
         assert_eq!(parse_tag(&tag_many(9)), Some(Tag::Many { at_ms: 9 }));
-        assert_eq!(parse_tag("cache:abc:42:extra"), Some(Tag::Session { id: "abc".into(), request_ms: 42 }));
+        assert_eq!(parse_tag("cache:abc:42"), session("abc", 42, None), "as v1.4.0 and before wrote it");
+        assert_eq!(parse_tag("cache:abc:42:99:more"), session("abc", 42, Some(99)));
+        assert_eq!(parse_tag("cache:abc:42:extra"), session("abc", 42, None));
         for bad in ["", "cache", "cache:abc", "cache:abc:x", "other:abc:1"] {
             assert_eq!(parse_tag(bad), None, "{bad}");
         }
     }
 
     #[test]
+    fn any_session_tag_reads_back_and_no_string_breaks_the_parser() {
+        let mut seed: u64 = 0x5eed_2026_1209;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        const ID: &[char] = &['a', 'f', '0', '9', '-', '_'];
+        const ANY: &[char] = &['c', 'a', 'h', 'e', 'm', 'n', 'y', ':', ':', ':', '1', '-', '中'];
+        for _ in 0..2_000 {
+            let id: String = (0..1 + next(36)).map(|_| ID[next(ID.len() as u64) as usize]).collect();
+            let (request_ms, expires_ms) = (next(1 << 31) as i64, next(1 << 31) as i64);
+            assert_eq!(parse_tag(&tag_session(&id, request_ms, expires_ms)), Some(Tag::Session { id, request_ms, expires_ms: Some(expires_ms) }));
+            let junk: String = (0..next(24)).map(|_| ANY[next(ANY.len() as u64) as usize]).collect();
+            let _ = parse_tag(&format!("cache:{junk}"));
+            let _ = parse_tag(&junk);
+        }
+    }
+
+    #[test]
     fn a_click_goes_to_the_session_or_opens_the_menu() {
         let response = |tag: String, action: Option<&str>| SystemNotificationResponse { tag: tag.into(), action_id: action.map(Into::into) };
-        let one = tag_session("abc", 1);
+        let one = tag_session("abc", 1, 2);
         for action in [None, Some("go"), Some("default"), Some("com.apple.UNNotificationDefaultActionIdentifier")] {
             assert_eq!(command_for(&response(one.clone(), action)), Some(ResidentCommand::GoToSession("abc".into())), "{action:?}");
             assert_eq!(command_for(&response(tag_many(5), action)), Some(ResidentCommand::ShowMenu), "{action:?}");
@@ -431,7 +624,7 @@ mod tests {
         assert!(!is_click_without_command(&response(WEEKLY_FAILED_TAG, Some("com.apple.UNNotificationDismissActionIdentifier"))));
         // the others carry a command (or are not ours)
         assert!(!is_click_without_command(&response("weekly-report:2026-W49", None)));
-        assert!(!is_click_without_command(&response(&tag_session("abc", 1), None)));
+        assert!(!is_click_without_command(&response(&tag_session("abc", 1, 2), None)));
         assert!(!is_click_without_command(&response("something-else", None)));
     }
 
