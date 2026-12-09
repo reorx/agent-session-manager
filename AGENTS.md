@@ -13,6 +13,8 @@ Antigravity CLI（`agy`）本机会话接入已完成（2026-11-27，`kb/plans/2
 - 菜单栏：多一段 Warm Caches 和标题上的 `⏳N`；
 - 点击：会话在 herdr 里就用 `herdr agent focus` 切过去，不在就打开会话表选中它。
 
+- 失效的提醒自动撤回（2026-12-09，`kb/sessions/2026-12-09-stale-notif-dev.md`）：缓存过期或会话又发过请求就撤，进程退出不算（在有效期内 resume 仍能命中）；判定只在 core `policy.rs::Told::outdated`，tag 末尾带 `expires_ms`；启动时清掉上次留下的；标题写过期时刻和剩余分钟。未实机验收、未发版。
+
 实机验收大部分通过。没通过的两项（终端带不到前台、点合并通知后菜单秒关）在 `6dcfb49` 修了，用户决定不复验，以收尾处理；点通知跳到 herdr 会话、ET 远端客户端也没在实机上做过。用户使用中报问题时，先查这几处。通知要 bundle，开发时用 `make dev-bundle`；实机清单在 `tmp/2026-11-23-cache-expiry-reminder/p1-manual-checklist.md`（会弹窗、会切换 herdr pane，要等用户空闲时一起做）。第 2 期保温（`keep-warm.md`）未开始，计划是第 1 期用过一段时间再做。
 
 每周周报（`kb/plans/2026-12-04-weekly-report.md`）已完成（2026-12-07，`kb/sessions/2026-12-07-wr-*.md`）：core `report/` 只读三份用量账本和索引，算出 8 页的 `WeeklyReport`（JSON，`schema_version: 1`），注入单文件 HTML 模板（设计稿 version A），打开时不联网；入口是 `asm report`、Usage 工具栏的 `Weekly Report` 菜单、菜单栏项和默认开启的周五 17:30 提醒。金额是 `null` 时区分「隐藏」（`hide_cost`）和「估不了价」；脱敏版另存为 `weekly-<周>-redacted.html`。随 v1.4.0 发布（2026-12-07）。周五提醒整条链路没在实机上验证过，见 `kb/known-issues.md`。

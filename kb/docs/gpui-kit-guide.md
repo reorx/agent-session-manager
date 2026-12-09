@@ -256,6 +256,7 @@ GPUI 和 gpui-component 都没有菜单栏项（`NSStatusItem`）的封装，`gp
 | 要点 | 做法 |
 |---|---|
 | 接口 | 用 GPUI 自带的 `cx.show_system_notification` / `cx.on_system_notification_response`（回调只给 `&mut App`，窗口靠捕获的 `window.window_handle()` 和 `WeakEntity`）。不要自己给 `UNUserNotificationCenter` 设 delegate，会和 GPUI 抢、丢点击回调 |
+| 撤回与已送达 | 撤回用 GPUI 的 `cx.dismiss_system_notification(tag)`（底层 `removeDeliveredNotificationsWithIdentifiers`，测试里 `dismissed_system_notifications()` 能断言）。GPUI 不能列出已送达的通知：`notify_auth.rs::delivered` 自己调 `getDeliveredNotificationsWithCompletionHandler`，同样不设 delegate、先查 bundle id。缓存提醒在启动时用它清掉上次留下的失效提醒（`cache:` 前缀，周报通知不碰） |
 | 授权 | GPUI 没有授权接口：`notify_auth.rs` 用 `objc2-user-notifications` 只调请求授权和读设置。授权框没回答时发出的通知会丢，所以在第一次要发之前就请求 |
 | 点击之后 | 点通知本体会激活应用；没有可见窗口时还会触发 `on_reopen`，比回调晚约 0.25 秒（实机日志）。应用不能把它当成「用户要窗口」。刚弹出的 `NSMenu` 会被这次激活关掉，要等它过去再弹 |
 | 授权状态 | 授权框没回答时 `getNotificationSettings` 就可能返回 `Denied`（ad-hoc 开发包实测），要等请求授权的回调之后才可信 |

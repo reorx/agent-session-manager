@@ -2,6 +2,11 @@
 
 > 接下来要做的事，按时间排。做完一项就删掉，结果记到条目指定的 kb 文档，这里不留记录。
 
+## 用户空闲时：缓存提醒撤回的实机验收，通过后发版
+
+- 来源：2026-12-09 失效提醒自动撤回（`kb/sessions/2026-12-09-stale-notif-dev.md`，`kb/known-issues.md`）
+- 按 `tmp/2026-12-09-stale-cache-notifications/manual-checklist.md` 用开发包拨快时钟，用户看屏幕判定，每次 2–3 步。通过后删掉本条和 known-issues 里的对应条目，结果记进 `kb/sessions/2026-12-09-stale-notif-accept.md`，再按 `kb/docs/release.md` 发版
+
 ## 2026-12-11（周五）17:30 之后：看周报提醒
 
 - 来源：2026-12-07 周报实机验收没做周五提醒那组（`kb/known-issues.md`）
