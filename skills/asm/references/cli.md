@@ -12,7 +12,7 @@ Commands come in two groups:
 - **For agents**: `search`, `session`, `projects`, `cache`, `cost`, and `transcript` with its reading options.
   They print compact plain text meant to be read as is, and `--json` where noted.
 - **For people and parity checks**: `search-old`, `session-old`, `list`, `report`, `stats`,
-  `index`, `favorite`, `unfavorite`, `favorites-dir`. `list`, `search-old` and `session-old`
+  `index`, `favorite`, `unfavorite`, `favorites-dir`, `git`. `list`, `search-old` and `session-old`
   print exactly what the reference script `claude_session_search.py` prints (compared byte for
   byte by `scripts/compare-with-python.sh`), so their output never changes.
 
@@ -1024,6 +1024,12 @@ have input history (Claude, Codex and agy), and agy conversations that agy delet
 ledger still keeps, also when agy's data directory is gone (the same identities `session` sees). If the selected session has no exportable record, export
 exits 1 with that reason. Default Claude-only ID lookup keeps its legacy diagnostics.
 
+A session that made a commit has its full export saved by `asm git`. The full export of a full ID
+reads that saved text first, after bringing it up to date when the agent's record has changed, and
+looks for the agent's record only when nothing is saved. A prefix looks in the agents' records
+first. Once the agent has deleted its record, only the saved text is left: the reading options
+(`--outline`, `--turns`, `--grep`, `--thinking`, `--tools`) exit 1 and name the saved file.
+
 For a Codex or agy search hit with `turn: null`, use `--grep` without `--turns`
 (add `--tools` for a tool hit). Automatic content before the first numbered
 turn appears in an `<automatic>` section with no user prompt. That section
@@ -1226,6 +1232,94 @@ exists, or a turn is out of range; 2 for invalid arguments.
 These keep the output of `claude_session_search.py` (`list`, `search-old`, `session-old`) or
 their own historical format. They print colors in a terminal; their output is not meant to be
 parsed and has no `--json`.
+
+### asm git
+
+Link commits to the agent session that made them, through hooks in Git's configuration
+(Git 2.54 or later). When Claude Code, Codex, agy or pi runs `git commit`, the hooks
+
+1. add two trailers to the commit message:
+
+   ```
+   Agent-Session: claude 8c90a9b8-75b5-4f1c-9110-dd11a2347dd1
+   Agent-Session-Via: asm (https://github.com/reorx/agent-session-manager), read with `asm transcript --provider claude 8c90a9b8-75b5-4f1c-9110-dd11a2347dd1`
+   ```
+
+2. save the session's text, as `asm transcript ID` prints it, under `transcripts/<provider>/`
+   beside the index, so it can still be read after the agent deletes its own record.
+
+To list a repository's commits with their sessions:
+`git log --format='%h %(trailers:key=Agent-Session,valueonly,separator=%x2C) %s'`.
+
+- The session comes from `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`
+  or `PI_SESSION_ID`. With several set (an agent started by another one inherits its variables),
+  the agent nearest among the parent processes is the one. With none set, a commit made by a
+  person, the hooks do nothing.
+- Amending from another session adds that session's trailers after the first ones. Commits
+  replayed by a rebase or cherry-pick keep the trailers they have and get no new ones.
+- A commit with no message yet (one written in an editor) gets no trailers.
+- The hooks never stop a commit: a failure is at most a line on stderr, and a missing `asm` is ignored.
+- A commit usually comes before the session's last reply. The saved text is brought up to date
+  when `asm transcript ID` reads it and by later commits, from any session, while the agent's
+  record exists.
+- pi sessions get trailers (`pi --session ID` opens one), but asm cannot read them, so no text
+  is saved.
+
+The subcommands below manage the hooks. `asm git` alone is an invalid argument (exit 2).
+
+### asm git install
+
+Turn the hooks on for every repository of this user: writes `hook.asm-trailer` and
+`hook.asm-archive` to the global Git configuration, running the `asm` this command was run with.
+Run it again after moving `asm`. Repository hooks, including `core.hooksPath` ones, still run.
+Exits 1 when Git is older than 2.54. No options.
+
+### asm git uninstall
+
+Remove both hooks from the global Git configuration. Repository settings, commits and saved texts
+stay. No options.
+
+### asm git disable
+
+Turn the hooks off in one repository and its linked worktrees (its local Git configuration).
+
+| Option | Values | Default | Meaning |
+|---|---|---|---|
+| `REPO` | directory | current directory | A directory in the repository |
+
+### asm git enable
+
+Undo `asm git disable`: the repository follows the global configuration again.
+
+| Option | Values | Default | Meaning |
+|---|---|---|---|
+| `REPO` | directory | current directory | A directory in the repository |
+
+### asm git status
+
+Print whether the hooks are installed, whether they are on in the repository, and where the texts
+are saved:
+
+```
+installed:  yes
+repository: on (/Users/me/Code/alpha)
+saved:      42 transcripts in /Users/me/Library/Application Support/dev.reorx.AgentSessionManager/transcripts
+```
+
+`repository` is `on`, `off`, or `none` outside a repository.
+
+| Option | Values | Default | Meaning |
+|---|---|---|---|
+| `REPO` | directory | current directory | A directory in the repository |
+
+### asm git hook
+
+What the installed hooks run; not meant to be run by hand.
+
+| Option | Values | Default | Meaning |
+|---|---|---|---|
+| `EVENT` | `prepare-commit-msg`, `post-commit` | required | The Git hook event |
+| `ARGS` | — | — | The arguments Git passes to that hook |
 
 ### asm search-old
 

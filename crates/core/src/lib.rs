@@ -4,6 +4,7 @@
 //! Behaviour follows `~/Code/scripts/claude_session_search.py`; see `kb/docs/data-layer-design.md`.
 
 pub mod agy;
+pub mod archive;
 pub mod claude;
 pub mod codex;
 pub mod format;
@@ -14,6 +15,7 @@ pub mod pricing;
 pub mod report;
 pub mod search;
 pub mod session;
+pub mod session_env;
 pub mod transcript;
 
 pub mod config;

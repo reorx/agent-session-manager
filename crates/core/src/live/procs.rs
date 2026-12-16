@@ -204,13 +204,28 @@ pub fn process_table() -> Vec<ProcInfo> {
     };
     pids.into_iter()
         .filter(|pid| *pid > 0)
-        .filter_map(|pid| {
-            let info = short_info(pid)?;
-            let path = exe_path(pid).unwrap_or_default();
-            let name = path.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| comm_name(&info));
-            Some(ProcInfo { pid: pid as u32, ppid: info.pbsi_ppid, name, path })
-        })
+        .filter_map(proc_info)
         .collect()
+}
+
+/// The parents of process `pid`, nearest first. Also works inside the sandbox Codex runs commands
+/// in, where `ps` does not.
+pub fn ancestors(pid: u32) -> Vec<ProcInfo> {
+    let mut out: Vec<ProcInfo> = Vec::new();
+    let mut next = short_info(pid as libc::pid_t).map(|info| info.pbsi_ppid);
+    while let Some(pid) = next.filter(|pid| *pid > 1 && out.iter().all(|p| p.pid != *pid)) {
+        let Some(process) = proc_info(pid as libc::pid_t) else { break };
+        next = Some(process.ppid);
+        out.push(process);
+    }
+    out
+}
+
+fn proc_info(pid: libc::pid_t) -> Option<ProcInfo> {
+    let info = short_info(pid)?;
+    let path = exe_path(pid).unwrap_or_default();
+    let name = path.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| comm_name(&info));
+    Some(ProcInfo { pid: pid as u32, ppid: info.pbsi_ppid, name, path })
 }
 
 /// Parent and short name: what macOS tells of any user's process.

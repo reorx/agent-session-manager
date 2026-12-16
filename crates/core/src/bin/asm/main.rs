@@ -19,6 +19,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 mod agent;
 mod cost;
 mod cache;
+mod git;
 mod manage;
 mod old;
 mod projects;
@@ -106,6 +107,9 @@ enum Cmd {
     Cost(cost::CostArgs),
     /// One ISO week's report across every source, as a self-contained HTML file or JSON
     Report(report::ReportArgs),
+    /// Name the agent session in each commit and save its transcript (Git hooks)
+    #[command(subcommand)]
+    Git(git::GitCmd),
     /// Index statistics
     Stats { #[command(flatten)] source: agent::ProviderArgs },
 }
@@ -163,6 +167,9 @@ struct App {
     db_path: PathBuf,
     pal: Palette,
     out: std::io::BufWriter<std::io::Stdout>,
+    /// Leave out warnings about unreadable lines (Git hooks: a session's last line is often half
+    /// written while it commits).
+    quiet: bool,
 }
 
 fn main() -> ExitCode {
@@ -181,7 +188,7 @@ fn main() -> ExitCode {
     if let Some(dir) = cli.agy_dir {
         agy = agy.with_root(dir);
     }
-    let mut app = App { claude, codex, agy, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()) };
+    let mut app = App { claude, codex, agy, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()), quiet: false };
     let result = match cli.cmd {
         Cmd::Search(args) => app.find_sessions(args),
         Cmd::Session(args) => app.session_card(args),
@@ -195,6 +202,7 @@ fn main() -> ExitCode {
         Cmd::Stats { source } => app.stats(source),
         Cmd::Cache(args) => app.cache(args),
         Cmd::Report(args) => app.report(args),
+        Cmd::Git(cmd) => app.git(cmd),
         Cmd::Favorite { id, source } => app.favorite(&id, source, false, false),
         Cmd::Unfavorite { id, yes, source } => app.favorite(&id, source, true, yes),
         Cmd::FavoritesDir { path, reset } => app.favorites_dir(path, reset),

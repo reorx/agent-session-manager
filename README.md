@@ -59,12 +59,19 @@ asm cost --provider agy                 # agy estimates, naming the models witho
 asm stats --provider agy                # indexed agy sessions and missing records
 asm report --open                       # this week's report across all sources, as one HTML file
 asm report --week 2026-W49 --redact --hide-cost   # a past week, safe to share
+asm git install                         # from now on, commits made by agents name their session
 ```
 
 - `asm report` writes `reports/weekly-YYYY-Www.html` (with `--redact`, `weekly-YYYY-Www-redacted.html`) beside the index: usage, projects, models,
   standout sessions, cache health and your working rhythm for one ISO week, in a single file that
   opens without a network. `--redact` replaces project names, session titles and IDs, `--hide-cost`
   removes every amount, `--json` prints the data instead.
+- `asm git install` (Git 2.54 or later) adds hooks to your global Git configuration. A commit made by Claude Code,
+  Codex, agy or pi then gets an `Agent-Session` trailer with the session's ID and the command that
+  reads it, and the session's text is saved in `transcripts/` beside the index, so
+  `asm transcript ID` still works after the agent deletes its own record (pi sessions get the trailer
+  only). Your own commits are left alone. `asm git disable` turns it off in one repository,
+  `asm git uninstall` everywhere.
 - The first command builds the CLI's own index (`index-cli-multi.sqlite` in the app's data directory,
   under a minute). The app and CLI share favorites.
 - `search`, `session`, `projects`, `transcript`, `cache`, `cost`, `stats` and the favorite commands

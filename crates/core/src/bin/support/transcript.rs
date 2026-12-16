@@ -2,6 +2,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use agent_session_core::archive::{Archive, RecordState, Saved};
 use agent_session_core::agy::{conversation as agy_conv, snapshot as agy_snapshot, transcript as agy_transcript};
 use agent_session_core::claude::paths::{ClaudeDir, agy_ledger_path, expand_user};
 use agent_session_core::codex::{conversation, rollout::transcript_header, snapshot};
@@ -13,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 
 use crate::App;
-use crate::agent::{ProviderArgs, resolve_id, usage};
+use crate::agent::{LookupError, ProviderArgs, resolve_id, usage};
 
 #[derive(Args)]
 pub struct ReaderArgs {
@@ -91,7 +92,50 @@ impl App {
         Ok(())
     }
 
+    /// The text `asm git` saved, or an export of the agent's record. The full export of a full ID
+    /// is the saved text when there is one; everything else needs the record, and falls back to
+    /// the saved text once the record is gone.
     fn transcript_export(&self, input: &str, provider: Option<Provider>, favorites: &Path, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+        if input.is_empty() || input.contains('/') || input.contains('.') {
+            return self.recorded_transcript(input, provider, favorites, opts);
+        }
+        let archive = Archive::beside(&self.db_path);
+        let saved = archive.find(provider, input)?;
+        let exact: Vec<_> = saved.iter().filter(|s| s.session_id == input).collect();
+        if let [one] = exact.as_slice() && opts.is_full() {
+            return self.saved_transcript(&archive, one);
+        }
+        let recorded = self.recorded_transcript(input, provider, favorites, opts);
+        let gone: Vec<_> = saved.iter().filter(|s| s.record_state() == RecordState::Gone).collect();
+        match (recorded, gone.as_slice()) {
+            (Ok(_), [other, ..]) if exact.is_empty() => bail!("'{input}' also matches the saved transcript of {}; use a full ID", other.session_id),
+            (Err(e), [one]) if !is_ambiguous(&e) => match opts.is_full() {
+                true => self.saved_transcript(&archive, one),
+                false => bail!(
+                    "the record of session {} is gone and only the saved text is left, which has no reading options; read it whole: {}",
+                    one.session_id,
+                    archive.text_path(one.provider, &one.session_id).display()
+                ),
+            },
+            (recorded, _) => recorded,
+        }
+    }
+
+    fn saved_transcript(&self, archive: &Archive, saved: &Saved) -> Result<TranscriptExport> {
+        let refreshed = (saved.record_state() == RecordState::Changed).then(|| self.refresh_saved(archive, saved));
+        let text = match refreshed {
+            Some(Ok(text)) => text,
+            Some(Err(e)) => {
+                eprintln!("warning: the saved transcript may miss the latest turns: {e:#}");
+                archive.text(saved)?
+            }
+            None => archive.text(saved)?,
+        };
+        Ok(TranscriptExport { text, skipped_lines: 0, tool_hits_hidden: 0 })
+    }
+
+    /// An export of the agent's own record, or of a favorite.
+    pub(crate) fn recorded_transcript(&self, input: &str, provider: Option<Provider>, favorites: &Path, opts: &TranscriptOptions) -> Result<TranscriptExport> {
         let path = expand_user(input);
         if let Some(row) = snapshot::transcript_at(&path)? {
             check_source(provider, Provider::Codex)?;
@@ -111,10 +155,10 @@ impl App {
             if agy_transcript::is_agy_log(&path)? {
                 check_source(provider, Provider::Agy)?;
                 let id = agy_transcript::id_from_path(&path);
-                return agy_export_path(&path, &id, opts);
+                return self.agy_export_path(&path, &id, opts);
             }
             check_source(provider, Provider::Claude)?;
-            return claude_export(&path, opts);
+            return self.claude_export(&path, opts);
         }
         let claude_favorites = ClaudeDir::new(favorites.join("claude"));
         if input.contains('/') || input.ends_with(".jsonl") {
@@ -136,7 +180,7 @@ impl App {
         rows.extend(agy_rows);
         if provider.is_none() && !has_codex && !has_agy {
             // The Claude-only ID lookup keeps its original errors and discovery order.
-            return claude_export(&resolve_transcript(&self.claude, Some(&claude_favorites), input)?, opts);
+            return self.claude_export(&resolve_transcript(&self.claude, Some(&claude_favorites), input)?, opts);
         }
         if provider.is_none_or(|p| p == Provider::Claude) {
             rows.extend(claude_transcript_candidates(&self.claude, &claude_favorites, input)?);
@@ -147,7 +191,7 @@ impl App {
                 let path = row.file_path.as_deref().with_context(|| {
                     format!("Claude session '{}' has no transcript (history-only sessions cannot be exported)", row.id.native())
                 })?;
-                claude_export(path, opts)
+                self.claude_export(path, opts)
             }
             Provider::Codex => self.codex_export(&row, opts),
             Provider::Agy => self.agy_export(&row, opts),
@@ -158,7 +202,7 @@ impl App {
         if let Some(snap) = row.locator().snapshot() {
             let log = agy_snapshot::log_path(&snap.path, row.id.native())
                 .map_err(|e| anyhow::anyhow!("{}", Unreadable::Snapshot(format!("{e:#}")).reason_for(Provider::Agy)))?;
-            return agy_export_path(&log, row.id.native(), opts);
+            return self.agy_export_path(&log, row.id.native(), opts);
         }
         let Some(path) = row.locator().agy_log() else {
             let why = row.locator().unreadable_reason().unwrap_or_else(|| "no transcript log".into());
@@ -167,7 +211,7 @@ impl App {
             }
             bail!("Antigravity conversation '{}' cannot be exported ({why})", row.id.native());
         };
-        agy_export_path(path, row.id.native(), opts)
+        self.agy_export_path(path, row.id.native(), opts)
     }
 
     fn codex_export(&self, row: &SessionSummary, opts: &TranscriptOptions) -> Result<TranscriptExport> {
@@ -176,11 +220,31 @@ impl App {
             HistoryView { thread: row.id.native().to_string(), prefix: thread.history_prefix.clone(), gap: thread.history_gap.clone(), snapshot: None }
         });
         let export = conversation::read_transcript_with(&self.codex, &view, opts)?;
-        if export.skipped_lines > 0 {
+        if export.skipped_lines > 0 && !self.quiet {
             eprintln!("warning: {} malformed history items in Codex thread {}", export.skipped_lines, row.id.native());
         }
         Ok(export)
     }
+
+    fn claude_export(&self, path: &Path, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+        let export = read_transcript_with(path, opts)?;
+        if export.skipped_lines > 0 && !self.quiet {
+            eprintln!("warning: skipped {} malformed/incomplete JSONL records in {}", export.skipped_lines, path.display());
+        }
+        Ok(export)
+    }
+
+    fn agy_export_path(&self, path: &Path, id: &str, opts: &TranscriptOptions) -> Result<TranscriptExport> {
+        let export = agy_conv::read_transcript_with(path, id, opts)?;
+        if export.skipped_lines > 0 && !self.quiet {
+            eprintln!("warning: skipped {} malformed/incomplete JSONL records in {}", export.skipped_lines, path.display());
+        }
+        Ok(export)
+    }
+}
+
+fn is_ambiguous(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(LookupError::Ambiguous { .. })) || e.to_string().starts_with("ambiguous")
 }
 
 fn check_source(requested: Option<Provider>, actual: Provider) -> Result<()> {
@@ -188,20 +252,4 @@ fn check_source(requested: Option<Provider>, actual: Provider) -> Result<()> {
         return Err(usage(format!("--provider {} conflicts with the {} transcript path", requested.as_str(), actual.as_str())));
     }
     Ok(())
-}
-
-fn claude_export(path: &Path, opts: &TranscriptOptions) -> Result<TranscriptExport> {
-    let export = read_transcript_with(path, opts)?;
-    if export.skipped_lines > 0 {
-        eprintln!("warning: skipped {} malformed/incomplete JSONL records in {}", export.skipped_lines, path.display());
-    }
-    Ok(export)
-}
-
-fn agy_export_path(path: &Path, id: &str, opts: &TranscriptOptions) -> Result<TranscriptExport> {
-    let export = agy_conv::read_transcript_with(path, id, opts)?;
-    if export.skipped_lines > 0 {
-        eprintln!("warning: skipped {} malformed/incomplete JSONL records in {}", export.skipped_lines, path.display());
-    }
-    Ok(export)
 }

@@ -46,12 +46,25 @@ output, compact summaries, task notifications), `all`. The default is `prompt,re
 answered by a full-text index in tens of milliseconds over all time. Tool kinds and `--regex`
 scan the source conversation instead (default range the last 30 days).
 
-`list`, `stats`, `index`, `search-old`, `session-old` and the favorite commands are for
+`list`, `stats`, `index`, `search-old`, `session-old`, `git` and the favorite commands are for
 people and parity checks; you do not need them. `asm report [--week YYYY-Www]` writes a week's
 usage across all sources as an HTML page: run it only when the user asks for their weekly report
 (`--redact --hide-cost` when it is to be shared). Every option, default, output line and JSON
 field is in [references/cli.md](references/cli.md): about 1,500 lines, so read only the section
 you need.
+
+## From a commit to its session
+
+Commits made by agents can carry the session they were made in. To learn why a line or a commit
+is the way it is, find the commit (`git blame`, `git log -S`), then read its session:
+
+```sh
+git log -1 --format='%(trailers:key=Agent-Session)' COMMIT   # Agent-Session: claude 8c90a9b8-…
+asm transcript --provider claude 8c90a9b8-75b5-4f1c-9110-dd11a2347dd1
+```
+
+Use the full ID: asm keeps the text of these sessions after the agent deletes its own record.
+Then only the whole text is left, without reading options; the error names the file, which you can grep.
 
 ## Rules
 
