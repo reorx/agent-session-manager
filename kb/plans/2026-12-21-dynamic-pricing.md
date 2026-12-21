@@ -292,7 +292,7 @@ P1
 - [x] 行为测试：`gpt-6.3-astra` 短档、长档的金额；提供方不是 `openai` 时无价
 - [x] 改价格表、`SCHEMA_VERSION`、对账脚本、refs
 - [x] `asm cost --compare`；对账脚本在真实数据上跑一遍
-- [ ] 按 `kb/docs/release.md` 发补丁版本
+- [x] 按 `kb/docs/release.md` 发补丁版本
 
 P2
 
