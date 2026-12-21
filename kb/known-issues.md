@@ -280,12 +280,12 @@
 - Cost 列按 transcript 里每次 API 响应的 usage 计价。2026-11-12 在 1,954 个 Claude Code 自己记了费用（`cost-state`）的 session 上，97.6% 与它相差不到 10%，34 个自算偏低超过 10%，合计偏低 1.95%。Claude Code 文档写明 compact 的摘要请求（会把整段历史读一遍）、session 标题和部分辅助请求是主对话之外的独立请求（`kb/refs/claude-code-prompt-caching.md`），它们不写进 transcript；各类各占多少未量过。按项目或月份看合计时，结果会比实际账单略低。
 - 处理方向：找一个偏低的 session，对照 `cost-state.modelUsage` 确认缺的是哪类调用；compact 的摘要请求可按 compact 次数和当时的 context 大小补估。
 
-## 费用：价格表写在代码里，新模型上线后它的调用不计价，表格不提示
+## 费用：价格表写在代码里，新模型上线后它的调用不计价
 
-- 记录：2026-10-23（有意的简化；`crates/core/src/pricing.rs`）
-- 价格表按 2026-10-23 的官方价格页写死。Claude Code 用上表里没有的模型后，这些调用的费用不计入，表格里的 Cost 只显示其余部分，看不出少了；只有详情 Metadata 的 Unpriced 一行列出模型名。`asm cost` 会在末尾列出未计价的模型。
-- Context 窗口自 2026-11-03 起优先读取本机模型目录，不再只依赖写死的表；价格仍然写死，见 `kb/plans/2026-11-03-context-window-from-catalog.md`。
-- 处理方向：表格的 Cost 单元格在有未计价调用时加标记；新模型发布后更新 `pricing.rs` 并提升 `SCHEMA_VERSION`。
+- 记录：2026-10-23（有意的简化；`crates/core/src/pricing.rs`），2026-12-21 更新
+- 三种来源的价格都编译在程序里，用上表里没有的模型后，这些调用没有金额，要等改代码、发版、装上新版本才补上。现在缺的：Codex 的 `gpt-6.3-astra`（2026-12-12 起，到 12-21 安装版索引里 31,160 次调用）、agy 的 `gemini-helium-high`（262 次）、`gemini-flash-worker-agy`（209 次）、`gemini-pro-orchestrator-neon`（112 次，后两个没有公开价格）。
+- Claude 行的 Cost 只显示已计价的部分，看不出少了，只有详情 Metadata 的 Unpriced 一行列出模型名；Codex 和 agy 行显示 `—` 或带 `*` 的部分金额。`asm cost` 在末尾列出未计价的模型。
+- 处理方向：`kb/plans/2026-12-21-dynamic-pricing.md`（草稿，等用户确认）：先补 `gpt-6.3-astra` 发补丁版本，再做从公开价格目录自动补新模型的价格。
 
 ## Context：目录声明的窗口可能与会话实际窗口不同
 
