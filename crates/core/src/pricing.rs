@@ -4,6 +4,7 @@
 //! Fable 5.2 / Mythos 5.2 added from Anthropic's model list on 2026-11-10; every row re-checked
 //! on 2026-11-12 against the copy in `kb/refs/claude-api-pricing.md`. agy's Gemini models: the
 //! Gemini API's Standard prices of 2026-11-26 (`kb/refs/gemini-api-pricing.md`), see `agy_price`.
+//! OpenAI Standard rates checked 2026-11-25, GPT-6.3 Astra added 2026-12-21.
 //! Stored costs are computed at index time: after changing a price, bump
 //! `index::db::SCHEMA_VERSION` so the index is rebuilt (about 4 seconds).
 //! Context windows prefer Claude Code's cached catalog, then this table. They are resolved
@@ -256,9 +257,9 @@ pub fn agy_window(model: &str) -> Option<u64> {
 }
 
 /// Models with verified OpenAI Standard API prices. Codex keeps the exact model id.
-pub const OPENAI_MODELS: &[&str] = &["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"];
+pub const OPENAI_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"];
 
-/// Standard USD rates per million tokens, verified 2026-11-25 (kb/refs/openai-api-pricing.md).
+/// Standard USD rates per million tokens, verified 2026-11-25 and 2026-12-21 (GPT-6.3 Astra) (kb/refs/openai-api-pricing.md).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpenAiPrice {
     pub input: f64,
@@ -297,6 +298,7 @@ pub fn openai_price(provider: Option<&str>, model: &str) -> Option<OpenAiPrice> 
         "gpt-6-astra" => (10.0, 1.0, 12.5, 25.0, 50.0, 272_000),
         "gpt-6.1-sol" => (2.0, 0.10, 2.50, 5.0, 10.0, 272_000),
         "gpt-6.2-astra" => (8.0, 0.40, 10.0, 20.0, 40.0, 272_000),
+        "gpt-6.3-astra" => (8.0, 0.40, 10.0, 20.0, 40.0, 272_000),
         "gpt-6.2-sol" => (2.0, 0.10, 2.50, 5.0, 10.0, 272_000),
         "gpt-6.1-terra" => (1.0, 0.05, 1.25, 2.50, 5.0, 272_000),
         _ => return None,

@@ -29,6 +29,29 @@ fn codex_bills_each_input_bucket_and_output_includes_reasoning() {
 }
 
 #[test]
+fn astra_63_is_first_in_the_menu_and_billed_only_for_openai() {
+    let model = "gpt-6.3-astra";
+    assert_eq!(pricing::OPENAI_MODELS[0], model);
+    for provider in [None, Some(""), Some("third-party")] {
+        assert!(pricing::openai_price(provider, model).is_none());
+    }
+    let price = pricing::openai_price(Some("openai"), model).unwrap();
+    for (prompt, input, read, output, total, write) in [
+        (272_000, 0.016, 0.108, 0.008, 0.132, 0.001),
+        (273_000, 0.048, 0.216, 0.012, 0.276, 0.002),
+    ] {
+        let tokens = usage(prompt, 270_000, 0, 200, 80);
+        let cost = pricing::price_openai_tokens(price, &tokens, None);
+        assert_eq!((cost.input, cost.cache_read, cost.output), (Some(input), Some(read), Some(output)));
+        assert!((cost.total().unwrap() - total).abs() < 1e-12);
+        let written = usage(prompt, 270_000, 100, 200, 80);
+        for (ttl, expected) in [(CacheRetention::Minutes30, write), (CacheRetention::Hours12, write * 2.0)] {
+            assert_eq!(pricing::price_openai_tokens(price, &written, Some(ttl)).cache_write, Some(expected));
+        }
+    }
+}
+
+#[test]
 fn codex_long_prompt_rates_apply_to_the_whole_request_at_each_models_threshold() {
     for &model in pricing::OPENAI_MODELS {
         let price = pricing::openai_price(Some("openai"), model).unwrap();

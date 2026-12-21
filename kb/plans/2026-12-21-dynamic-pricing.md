@@ -275,9 +275,9 @@ app：`StoreRequest::ApplyPrices(Overlay)`；`StoreEvent::Unpriced { models }`�
 
 P1
 
-- [ ] 行为测试：`gpt-6.3-astra` 短档、长档的金额；提供方不是 `openai` 时无价
-- [ ] 改价格表、`SCHEMA_VERSION`、对账脚本、refs
-- [ ] `asm cost --compare`；对账脚本在真实数据上跑一遍
+- [x] 行为测试：`gpt-6.3-astra` 短档、长档的金额；提供方不是 `openai` 时无价
+- [x] 改价格表、`SCHEMA_VERSION`、对账脚本、refs
+- [x] `asm cost --compare`；对账脚本在真实数据上跑一遍
 - [ ] 按 `kb/docs/release.md` 发 v1.4.1
 
 P2

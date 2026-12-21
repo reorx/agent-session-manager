@@ -11,6 +11,13 @@ from test_expected_usage import THREAD, context as turn_context, record, usage, 
 
 
 class Pricing(unittest.TestCase):
+    def test_astra_63_standard_and_long_prompt(self):
+        for prompt, total in [(272_000, '0.132'), (273_000, '0.276')]:
+            tokens = {'input': prompt, 'cached': 270_000, 'cache_write': 0, 'output': 200, 'reasoning': 80}
+            self.assertEqual(estimate('openai', 'gpt-6.3-astra', tokens), (Decimal(total), 'complete'))
+            for provider in (None, '', 'third-party'):
+                self.assertEqual(estimate(provider, 'gpt-6.3-astra', tokens), (None, 'unknown'))
+
     def test_hand_calculation_and_retention_gap(self):
         t = {'input': 1000, 'cached': 600, 'cache_write': 100, 'output': 200, 'reasoning': 80}
         self.assertEqual(estimate('openai', 'gpt-6.2-sol', t), (Decimal('0.00266'), 'partial'))

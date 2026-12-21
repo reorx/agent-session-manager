@@ -1,7 +1,7 @@
 ---
 created: 2026-11-25
 source: https://developers.openai.com/api/docs/pricing
-fetched: 2026-11-25
+fetched: 2026-12-21
 tags:
   - pricing
   - codex
@@ -10,13 +10,14 @@ tags:
 
 # OpenAI Standard API 模型单价
 
-2026-11-25 核对的五个模型，金额单位为 USD／百万 token。按模型页面记录短档单价及进入长档的输入阈值。总价格页和模型页更新后以官方显示为准。 [OpenAI API 价格](https://openai.com/api/pricing/) · [开发者价格表](https://developers.openai.com/api/docs/pricing)
+共六个模型，`gpt-6.3-astra` 于 2026-12-21 核对，其余五个于 2026-11-25 核对，金额单位为 USD／百万 token。按模型页面记录短档单价及进入长档的输入阈值。总价格页和模型页更新后以官方显示为准。 [OpenAI API 价格](https://openai.com/api/pricing/) · [开发者价格表](https://developers.openai.com/api/docs/pricing)
 
 | 模型 | 普通输入 | 读缓存 | 写缓存 30 分钟 | 写缓存 12 小时 | 输出 | 长档输入阈值 | 模型价格来源 |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `gpt-6-astra` | 10 | 1 | 12.50 | 25 | 50 | > 272,000 | [官方模型页](https://developers.openai.com/api/docs/models/gpt-6-astra) |
 | `gpt-6.1-sol` | 2 | 0.10 | 2.50 | 5 | 10 | > 272,000 | [官方模型页](https://developers.openai.com/api/docs/models/gpt-6.1-sol) |
 | `gpt-6.2-astra` | 8 | 0.40 | 10 | 20 | 40 | > 272,000 | [官方模型页](https://developers.openai.com/api/docs/models/gpt-6.2-astra) |
+| `gpt-6.3-astra` | 8 | 0.40 | 10 | 20 | 40 | > 272,000 | [官方模型页](https://developers.openai.com/api/docs/models/gpt-6.3-astra) |
 | `gpt-6.2-sol` | 2 | 0.10 | 2.50 | 5 | 10 | > 272,000 | [官方模型页](https://developers.openai.com/api/docs/models/gpt-6.2-sol) |
 | `gpt-6.1-terra` | 1 | 0.05 | 1.25 | 2.50 | 5 | > 272,000 | [官方模型页](https://developers.openai.com/api/docs/models/gpt-6.1-terra) |
 

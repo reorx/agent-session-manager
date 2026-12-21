@@ -283,7 +283,7 @@
 ## 费用：价格表写在代码里，新模型上线后它的调用不计价
 
 - 记录：2026-10-23（有意的简化；`crates/core/src/pricing.rs`），2026-12-21 更新
-- 三种来源的价格都编译在程序里，用上表里没有的模型后，这些调用没有金额，要等改代码、发版、装上新版本才补上。现在缺的：Codex 的 `gpt-6.3-astra`（2026-12-12 起，到 12-21 安装版索引里 31,160 次调用）、agy 的 `gemini-helium-high`（262 次）、`gemini-flash-worker-agy`（209 次）、`gemini-pro-orchestrator-neon`（112 次，后两个没有公开价格）。
+- 三种来源的价格都编译在程序里，用上表里没有的模型后，这些调用没有金额，要等改代码、发版、装上新版本才补上。目前仍缺 agy 的 `gemini-helium-high`（262 次）、`gemini-flash-worker-agy`（209 次）、`gemini-pro-orchestrator-neon`（112 次，后两个没有公开价格）。
 - Claude 行的 Cost 只显示已计价的部分，看不出少了，只有详情 Metadata 的 Unpriced 一行列出模型名；Codex 和 agy 行显示 `—` 或带 `*` 的部分金额。`asm cost` 在末尾列出未计价的模型。
 - 处理方向：`kb/plans/2026-12-21-dynamic-pricing.md`（草稿，等用户确认）：先补 `gpt-6.3-astra` 发补丁版本，再做从公开价格目录自动补新模型的价格。
 

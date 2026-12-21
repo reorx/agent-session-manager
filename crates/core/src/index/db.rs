@@ -47,7 +47,8 @@ use crate::model::{
 //     it as it was, so its logs are read again.
 // 29: agy calls priced (pricing::agy_price: effort suffix off, Gemini's Standard rates), groups
 //     split at each model's long-prompt threshold (pricing::agy_long_prompt).
-pub const SCHEMA_VERSION: i32 = 29;
+// 30: reprice indexed Codex calls and session totals with GPT-6.3 Astra rates.
+pub const SCHEMA_VERSION: i32 = 30;
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
