@@ -133,7 +133,7 @@ tags:
 
 由此带来、实现时要守住的做法：
 
-6. ⚠️ **目录优先会改变现有金额。** 取到 pi.dev 后，`gemini-3.8-flash` 的调用按 $0.75 / $3.75 / $0.075 算，是现在的一半（原来按协调决定 26 用 2027 年的价）；pi.dev 之后更新，金额再变。`kb/known-issues.md`「agy：改价前的调用按新价算」一条要跟着改写。
+6. ⚠️ **目录优先会改变现有金额。** 取到 pi.dev 后，`gemini-3.8-flash` 的调用按 $0.75 / $3.75 / $0.075 算，是现在的一半（原来按协调决定 26 用 2027 年的价）；pi.dev 之后更新，金额再变。`kb/known-issues.md`「费用：agy 的 Carbon / Argon、Gemini 3.8 Flash 调用在涨价日之前估高一倍」一条要跟着改写。
 7. ⚠️ **目录条目和内置价格差 10 倍以上就不采用**（输入、输出、读缓存任一项）。目录优先之后，目录里一个错数会改掉所有金额，这是唯一的防线；合理的调价到不了 10 倍，单位写错是 1000 倍。只有目录有价的模型没有可比的内置价，只做范围检查（大于 0、不超过 $10,000 / 百万 token）。
 8. **只有 app 自动取，`asm` 不自动联网。** `asm` 在 Git hook 和别的 agent 的命令里跑，不能等网络；只有 `asm prices --update` 取。app 和 `asm` 读数据目录里的同一份文件。
 9. **取目录用系统自带的 `/usr/bin/curl` 子进程**，不加 HTTP / TLS 依赖（现在两个 crate 都没有）。备选 `ureq` + rustls，多一组依赖和编译时间。
@@ -275,7 +275,7 @@ app：`StoreRequest::ApplyPrices(Overlay)`；`StoreEvent::Unpriced { models }`�
 - `bin/asm/`：新 `prices.rs`；`main.rs` 启动时 `prices::load` + `pricing::install`，写索引的命令在扫描前 `reprice`（hook 路径 `asm git` 不读文件、不开索引）；`spec.rs` 的测试要求 `cli.md` 里有这个命令。
 - `config.rs`：`price_updates`。
 - 两份对账脚本加 `--prices`。
-- 文档：`skills/asm/references/cli.md`、`README.md` 的 CLI 一节、`AGENTS.md`（core 编码规则加「谁能安装目录价格」、环境变量）、`kb/known-issues.md`（「价格表写在代码里」和「agy：改价前的调用按新价算」两条按新状态改写）。
+- 文档：`skills/asm/references/cli.md`、`README.md` 的 CLI 一节、`AGENTS.md`（core 编码规则加「谁能安装目录价格」、环境变量）、`kb/known-issues.md`（「价格表写在代码里」和「费用：agy 的 Carbon / Argon、Gemini 3.8 Flash 调用在涨价日之前估高一倍」两条按新状态改写）。
 
 **P3**
 
