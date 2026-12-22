@@ -11,6 +11,8 @@ tags:
 
 # Gemini API Standard 单价与 agy 的上下文窗口
 
+`asm` 优先使用已保存且通过校验的目录价格，内置价格兜底，见[动态价格方案](../plans/2026-12-21-dynamic-pricing.md)。
+
 2026-11-26 核对，金额单位 USD／百万 token，只记 Paid Tier 的 Standard 档。ASM 用这些单价估算 Antigravity CLI（agy）调用的 API 等价金额（`pricing::agy_price`），窗口另记（`pricing::agy_window`）。调研全文和原文摘录在 `tmp/2026-11-25-agy-integration/agy-p3-research/pricing.md`。官方页面更新后以页面为准，改单价要提升 `SCHEMA_VERSION`。 [Gemini API 价格](https://ai.google.dev/gemini-api/docs/pricing)
 
 ## ASM 登记的单价

@@ -1387,6 +1387,24 @@ Output: per project, `KEY (N sessions, M with transcript)`, then per session
 `STARTED  ID  N prompts, SIZE, updated …` and its first prompt. Exit codes: 0; 1 when no project
 matches; 2 for invalid arguments.
 
+### asm prices
+
+```
+asm prices [--update] [--json]
+```
+
+| Option | Meaning |
+|---|---|
+| `--update` | Download the three public pi.dev catalogs. Only failed providers use models.dev to fill gaps. Save prices next to the index and recalculate affected sessions. If both sources fail, keep existing prices and report the error (exit 1). |
+| `--json` | Print a JSON array with provider, recorded model name, source, fetched date, rates in USD per million tokens and rejection reason. Unknown prices are null. |
+
+Lists the models used locally. Only `prices --update` contacts the catalogs.
+Stored pi.dev prices take precedence over models.dev. Unsupported tiers, invalid
+rates and extreme deviations fall back to built-in prices when available.
+A Claude model known only to the catalog has a standard price. Fast calls stay
+unpriced. In `asm cost`, a `*` marks the priced subtotal for a mix of the two.
+`--as` accepts targets with catalog prices under the same provider rules as built-in targets.
+
 ### asm cost
 
 What sessions cost (priced from token usage, subagents included) and how full their context got,
@@ -1426,10 +1444,9 @@ with an unavailable estimate says `no priceable calls`. A complete zero estimate
 A selected Codex child can be inspected by ID. Overview totals count attributed
 calls on their owner only, even if a filter excludes the owner.
 
-agy sessions are priced as the app prices them: each call (a `PLANNER_RESPONSE` with usage, its
-own and its subagents' under the owner, as for Codex) at its model's public API price by base
-name (Gemini at the prices in effect from their announced increase; Claude models agy runs at
-Claude's prices), never $0 for a model without a price. A call is priced whole or not at all, so
+Each agy call (a `PLANNER_RESPONSE` with usage, including subagent calls attributed
+to the owner) uses its base model's Google or Anthropic price. The same price applies
+to all dates. An unknown price never counts as $0. A call is priced whole or not at all, so
 agy coverage counts `complete` (priced) and `unknown` (unpriced) calls, and `partial` is always 0.
 The amount is the priced calls' subtotal, marked `*` when some calls are unpriced and `—` when
 none is priced (`no priceable calls`). Each agy row names its unpriced models with their call
@@ -1440,8 +1457,7 @@ recorded model's base name.
 Repricing switches only the main model and applies the target's pricing rules. Codex calls
 can use either catalog; Claude calls support Claude targets. A recognized OpenAI target
 leaves hypothetical Claude amounts unavailable. agy calls can be repriced as a Claude model or a
-Gemini model with a price (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`,
-`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`; an effort suffix comes off),
+Gemini model with a price (an effort suffix comes off),
 each switched call at the target's own long-prompt tier; a Gemini target is accepted when agy is
 in scope (the index contains agy sessions or `--provider agy`) and leaves hypothetical Claude and
 Codex amounts unavailable, as an OpenAI target leaves agy's. An agy session without a priced call

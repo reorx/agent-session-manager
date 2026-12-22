@@ -80,11 +80,11 @@
 - agy 在 71a604e 修了同类问题（降级、被锁、不可达时取消收藏保留原件的行）。Codex 只处理了降级扫描，被锁和不可达时这次扫描会删掉原件那一行，下一次正常扫描才回来，不丢数据。
 - 处理方向：照 agy 的 `index/agy.rs` 做法补上被锁和不可达两种情况。
 
-## 费用：agy 的 Carbon / Argon、Gemini 3.8 Flash 调用在涨价日之前估高一倍
+## 费用：Carbon、Argon 和 Gemini 3.8 Flash 的历史调用会随当前价格变化
 
-- 记录：2026-11-26（agy P3 价格调研须定 1，用户决定只用新价；协调记录决定 26，`kb/refs/gemini-api-pricing.md`）
-- Carbon / Argon 从 2026-12-01 起、3.8 Flash 从 2027-01-01 起单价翻倍。`pricing.rs` 没有按日期选价，只登记了翻倍后的价，所以这之前的调用在会话表、Cost tab、Usage、Today 上都按两倍算。冻结副本里 28 次 3.8 Flash 调用（2026-11-18）估 $0.365，按当时的价是一半。
-- 有意的简化，前提是这些调用以涨价之后的为主。处理方向：价格表支持生效日期，按每次调用的时间选价（Claude、Codex 只有一段价，结果不变）；改价要提升 `SCHEMA_VERSION`。
+- 记录于 2026-11-26，2026-12-22 更新。Carbon / Argon 从 2026-12-01 起、3.8 Flash 从 2027-01-01 起单价翻倍，见 [Gemini 价格参考](refs/gemini-api-pricing.md)。
+- app 和没有目录价格的 `asm` 沿用涨价后的内置价，涨价前的调用估高一倍。`asm prices --update` 后，所有日期都按同一份生效价格重算。pi.dev 的 12 月 21 日快照里 Flash 是旧价，22 日返回新价，同批调用在两份目录下分别为 $0.196710225 和 $0.39342045。
+- [动态价格方案](plans/2026-12-21-dynamic-pricing.md) 不保留历史单价。查当时的账单仍要按调用日期核对。
 
 ## 费用：Codex 数据目录整个不在时重建索引，收藏线程在收藏之后的调用不回到会话表
 
@@ -280,12 +280,11 @@
 - Cost 列按 transcript 里每次 API 响应的 usage 计价。2026-11-12 在 1,954 个 Claude Code 自己记了费用（`cost-state`）的 session 上，97.6% 与它相差不到 10%，34 个自算偏低超过 10%，合计偏低 1.95%。Claude Code 文档写明 compact 的摘要请求（会把整段历史读一遍）、session 标题和部分辅助请求是主对话之外的独立请求（`kb/refs/claude-code-prompt-caching.md`），它们不写进 transcript；各类各占多少未量过。按项目或月份看合计时，结果会比实际账单略低。
 - 处理方向：找一个偏低的 session，对照 `cost-state.modelUsage` 确认缺的是哪类调用；compact 的摘要请求可按 compact 次数和当时的 context 大小补估。
 
-## 费用：价格表写在代码里，新模型上线后它的调用不计价
+## 费用：app 尚未接入目录价格，部分新模型与快速模式调用仍无估价
 
-- 记录：2026-10-23（有意的简化；`crates/core/src/pricing.rs`），2026-12-21 更新
-- 三种来源的价格都编译在程序里，用上表里没有的模型后，这些调用没有金额，要等改代码、发版、装上新版本才补上。目前仍缺 agy 的 `gemini-helium-high`（262 次）、`gemini-flash-worker-agy`（209 次）、`gemini-pro-orchestrator-neon`（112 次，后两个没有公开价格）。
-- Claude 行的 Cost 只显示已计价的部分，看不出少了，只有详情 Metadata 的 Unpriced 一行列出模型名；Codex 和 agy 行显示 `—` 或带 `*` 的部分金额。`asm cost` 在末尾列出未计价的模型。
-- 处理方向：`kb/plans/2026-12-21-dynamic-pricing.md`（草稿，等用户确认）：先补 `gpt-6.3-astra` 发补丁版本，再做从公开价格目录自动补新模型的价格。
+- 记录于 2026-10-23，2026-12-22 更新。v1.4.1 已补 GPT-6.3 Astra，但 app 仍只用内置表，Claude Opus / Sonnet 5.6 和 agy 的 `gemini-helium-high` 尚无估价。Claude 行只显示已计价的部分，缺口见详情 Metadata 的 Unpriced。
+- [动态价格方案](plans/2026-12-21-dynamic-pricing.md) P2 的 `asm prices --update` 可补这三个模型的标准价，`asm prices` 列出来源和未采用的原因。只有目录价的 Claude 模型缺快速模式倍数，快速调用不计价。agy 的 `gemini-flash-worker-agy`、`gemini-pro-orchestrator-neon` 仍无公开价。
+- app 接入与自动更新留给 P3。
 
 ## Context：目录声明的窗口可能与会话实际窗口不同
 

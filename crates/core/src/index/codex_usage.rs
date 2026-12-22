@@ -309,7 +309,7 @@ pub(super) fn write(
     for id in &changed {
         if facts.contains_key(id) {
             let id = SessionId::codex(id.as_str());
-            db.refresh_codex_usage(&id, &plan.catalog)?;
+            db.refresh_codex_usage(&id, Some(&plan.catalog))?;
             emit_session(db, &id, emit)?;
         }
     }
@@ -601,7 +601,7 @@ impl Db {
     }
 
     /// Sum the calls under this row. Only the row's own calls determine its context.
-    fn refresh_codex_usage(&self, id: &SessionId, catalog: &ModelCatalog) -> Result<()> {
+    pub(super) fn refresh_codex_usage(&self, id: &SessionId, catalog: Option<&ModelCatalog>) -> Result<()> {
         let calls = self.codex_counted_calls(id)?;
         let cost = codex_session_cost(&calls);
         let mut usage = CodexTotals::default();
@@ -616,20 +616,20 @@ impl Db {
         let last = own().max_by_key(|c| c.seq);
         let peak = own().filter_map(|c| c.tokens.input).max();
         let model = last.and_then(|c| c.model.as_deref());
-        let window = last.and_then(|c| c.window.filter(|&n| n > 0 && c.matched.is_some())).or_else(|| catalog.window(model));
+        let window = last.and_then(|c| c.window.filter(|&n| n > 0 && c.matched.is_some())).or_else(|| catalog.and_then(|c|c.window(model)));
         let grouped = (!calls.is_empty()).then(|| serde_json::to_string(&cost)).transpose()?;
         let count = |n: Option<u64>| n.map(|n| n as i64);
         self.conn
             .prepare_cached(
                 "UPDATE sessions SET cost_usd = ?2, tokens_in = ?3, tokens_out = ?4, tokens_cache_read = ?5,
                     tokens_cache_write = ?6, unpriced_models = ?7, context_tokens = ?8, context_peak = ?9,
-                    context_model = ?10, codex_context_window = ?11, codex_usage = ?12
+                    context_model = ?10, codex_context_window = CASE WHEN ?13 THEN ?11 ELSE codex_context_window END, codex_usage = ?12
                  WHERE id = ?1",
             )?
             .execute(params![
                 id.row_key(), cost.cost.estimated_usd, usage.input as i64, usage.output as i64, usage.cache_read as i64,
                 usage.cache_write as i64, serde_json::to_string(&unpriced)?, count(last.and_then(|c| c.tokens.input)),
-                count(peak), model, count(window), grouped,
+                count(peak), model, count(window), grouped, catalog.is_some(),
             ])?;
         Ok(())
     }

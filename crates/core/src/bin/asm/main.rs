@@ -23,6 +23,7 @@ mod git;
 mod manage;
 mod old;
 mod projects;
+mod prices;
 mod report;
 mod search;
 mod session;
@@ -76,6 +77,15 @@ enum ColorWhen {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Show local model prices and their sources
+    Prices {
+        /// Download fresh public catalogs and reprice affected sessions
+        #[arg(long)]
+        update: bool,
+        /// Print one JSON array
+        #[arg(long)]
+        json: bool,
+    },
     /// Find sessions by their content: every TERM somewhere in the session (for agents)
     Search(search::SearchArgs),
     /// One session's metadata and how to resume it (for agents)
@@ -189,7 +199,15 @@ fn main() -> ExitCode {
         agy = agy.with_root(dir);
     }
     let mut app = App { claude, codex, agy, db_path, pal: Palette::new(color), out: std::io::BufWriter::new(std::io::stdout()), quiet: false };
+    if !matches!(cli.cmd, Cmd::Git(_)) {
+        let file = agent_session_core::prices::load(&app.db_path);
+        agent_session_core::pricing::install(file.overlay());
+    }
     let result = match cli.cmd {
+        Cmd::Prices { update, json } => {
+            let result = app.prices(update, json);
+            app.fail_as_json(json, result)
+        }
         Cmd::Search(args) => app.find_sessions(args),
         Cmd::Session(args) => app.session_card(args),
         Cmd::Projects(args) => app.list_projects(args),
@@ -269,7 +287,10 @@ impl App {
     /// the error says why it needs building. `main` prints only the outermost message, so any
     /// other failure to open is printed with its causes (a read-only file, a full disk).
     fn open_index(&self) -> Result<Db> {
-        Db::open_with(&self.db_path, BUSY_TIMEOUT).map_err(|e| match is_busy(&e) {
+        Db::open_with(&self.db_path, BUSY_TIMEOUT).and_then(|mut db| {
+            db.reprice()?;
+            Ok(db)
+        }).map_err(|e| match is_busy(&e) {
             true => {
                 let why = e.to_string();
                 e.context(format!("{why} (the app, or another asm); wait for it, quit it, or use another index with --db / ASM_DB"))

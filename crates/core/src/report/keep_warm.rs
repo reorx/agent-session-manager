@@ -32,7 +32,7 @@ pub(crate) fn find(prompts: &[(String, i64)], responses: &HashMap<String, Vec<Cl
             continue;
         }
         found.calls += 1;
-        let Some(price) = pricing::price(&answer.model) else {
+        let Some(price) = pricing::price(&answer.model).and_then(|p| p.for_speed(answer.fast)) else {
             found.unpriced += 1;
             continue;
         };

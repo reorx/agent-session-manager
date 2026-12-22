@@ -25,7 +25,7 @@ index> (the agy ledger is usage-ledger-agy.sqlite beside it) and ASM_FAVORITES_D
 scratch dir> (this script reads no favorite snapshots; ASM_CLAUDE_DIR / ASM_CODEX_DIR may be empty
 dirs too), then give either or both:
   ... expected_usage.py --agy-dir <root> --out <dir> --tz <zone> \
-    --ledger <dir of ASM_DB>/usage-ledger-agy.sqlite --index <ASM_DB>
+    --ledger <dir of ASM_DB>/usage-ledger-agy.sqlite --index <ASM_DB> [--prices model-prices.json]
   Exit 0: every check compared and found no difference; 1: a difference, or a check that could
   not run (its note says why). --agy-dir must be the path ASM_AGY_DIR named (symlinks resolved),
   since the ledger keeps conversations by that root. Checks:
@@ -181,6 +181,18 @@ PRICES = {
     'gemini-4-argon': ('4.00', '0.20', '20.00'),  # G1, from 2026-12-01
     'gemini-3.8-flash': ('1.50', '0.15', '7.50'),  # G1, from 2027-01-01
     'gemini-3.5-flash-lite': ('0.30', '0.03', '2.50'),  # G1
+    **dict.fromkeys(('claude-fable-5-2', 'claude-mythos-5-2'), ('8', '0.2', '40')),
+    **dict.fromkeys(('claude-fable-5-1', 'claude-mythos-5-1'), ('10', '0.25', '50')),
+    **dict.fromkeys(('claude-fable-5', 'claude-mythos-5'), ('10', '1', '50')),
+    **dict.fromkeys(
+        ('claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5'),
+        ('5', '0.5', '25'),
+    ),
+    **dict.fromkeys(('claude-opus-4-1', 'claude-opus-4'), ('15', '1.5', '75')),
+    **dict.fromkeys(('claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-sonnet-4'), ('3', '0.3', '15')),
+    'claude-sonnet-5': ('2', '0.2', '10'),
+    'claude-haiku-4-5': ('1', '0.1', '5'),
+    'claude-3-5-haiku': ('0.8', '0.08', '4'),
     'claude-opus-5-5': ('4', '0.20', '20'),  # C1
     'claude-sonnet-5-5': ('2', '0.10', '10'),  # C1
     'claude-haiku-5-5': ('0.10', '0.01', '0.50'),  # C1, a prompt of up to 100,000 tokens
@@ -534,12 +546,51 @@ def model_counts(calls, base=False) -> Counter:
     return Counter(base_model(c.model) if base else c.model for c in calls)
 
 
+def price_key(base):
+    if base and base.startswith('claude-'):
+        return re.sub(r'-[0-9]{8}$', '', base.removesuffix('[1m]'))
+    return base
+
+
+def catalog_rates(providers):
+    accepted, long_rates = {}, {}
+    for name in ('anthropic', 'google'):
+        rows = {}
+        for scope in ('pi', 'backup'):
+            catalog = providers.get(name, {}).get(scope) or {}
+            for model, row in sorted(catalog.get('models', {}).items()):
+                if model.startswith('claude-') == (name == 'anthropic'):
+                    rows.setdefault(price_key(model), row)
+        for model, row in rows.items():
+            tiers = row.get('tiers', [])
+            if tiers and (name == 'google' or len(tiers) != 1 or tiers[0]['above'] != 100_000):
+                continue
+            bands = []
+            for i, band in enumerate([row, *tiers]):
+                values = [band.get(k) for k in ('input', 'cache_read', 'output')]
+                if not all(type(n) in (Decimal, int, float) and 0 < n <= 10000 for n in values):
+                    break
+                rates = tuple(Decimal(str(n)) for n in values)
+                old = LONG_PROMPT[model][1] if i and model in LONG_PROMPT else PRICES.get(model)
+                if old and any(not Decimal(b) / 10 < n < Decimal(b) * 10 for n, b in zip(rates, old)):
+                    break
+                bands.append(rates)
+            else:
+                if tiers:
+                    ratios = [a / b for a, b in zip(bands[1], bands[0])]
+                    if any(abs(r / ratios[0] - 1) > Decimal('1e-9') for r in ratios):
+                        continue
+                    long_rates[model] = (100_000, bands[1])
+                accepted[model] = bands[0]
+    return accepted, long_rates
+
+
 def price(call: Call):
     """(USD, status) of a call at its base model's rates: priced when every count is known;
     partial when one is not (its known parts, Codex's rule); unpriced (no amount) when the model
     has no price, its tier cannot be told, or what is known adds up to nothing. Never $0 for an
     unknown."""
-    base = base_model(call.model)
+    base = price_key(base_model(call.model))
     rates = PRICES.get(base)
     if rates is None:
         return None, 'unpriced'
@@ -580,7 +631,7 @@ def costs(calls) -> dict:
         'priced_calls': statuses['priced'],
         'partial_calls': statuses['partial'],
         'unpriced_calls': statuses['unpriced'],
-        'unpriced_models': Counter(c.model or '' for c in calls if base_model(c.model) not in PRICES),
+        'unpriced_models': Counter(c.model or '' for c in calls if price_key(base_model(c.model)) not in PRICES),
         'cost_status': status,
     }
 
@@ -1362,7 +1413,16 @@ def main(argv=None):
     ap.add_argument('--tz', help="IANA zone of the 4:00 usage day (default: this Mac's)")
     ap.add_argument('--ledger', type=Path, help="ASM's usage-ledger-agy.sqlite to compare with")
     ap.add_argument('--index', type=Path, help="ASM's index to compare agy_calls and the agy rows with")
+    ap.add_argument('--prices', type=Path)
     args = ap.parse_args(argv)
+    if args.prices:
+        data = json.loads(args.prices.read_bytes(), parse_float=Decimal)
+        if data.get('version') == 1:
+            rates, tiers = catalog_rates(data['providers'])
+            for model in rates:
+                LONG_PROMPT.pop(model, None)
+            PRICES.update(rates)
+            LONG_PROMPT.update(tiers)
     if not args.agy_dir.is_dir():
         ap.error(f'{args.agy_dir} is not a directory')
     tz = ZoneInfo(args.tz) if args.tz else local_zone()

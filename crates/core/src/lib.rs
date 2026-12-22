@@ -11,6 +11,7 @@ pub mod format;
 pub mod index;
 pub mod live;
 pub mod model;
+pub mod prices;
 pub mod pricing;
 pub mod report;
 pub mod search;

@@ -227,7 +227,7 @@ fn read_claude(db: &Connection, usage: Span, week: Span, out: &mut Loaded) -> Re
         }
         let t = response.tokens;
         let long = t.input_total() > LONG_PROMPT;
-        let cost = pricing::price(&response.model).map(|price| priced(price, &t, response.fast, long));
+        let cost = pricing::price(&response.model).and_then(|p| p.for_speed(response.fast)).map(|price| priced(price, &t, response.fast, long));
         let model_key = pricing::normalize(&response.model).to_string();
         out.calls.push(Call {
             provider: Provider::Claude,

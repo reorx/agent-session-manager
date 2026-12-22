@@ -798,6 +798,30 @@ def amount(text):
 
 
 class Prices(Base):
+    def test_catalog_resolution(self):
+        from expected_usage import catalog_rates
+
+        short = dict(input=2, cache_read=1, output=4)
+        long = dict(input=4, cache_read=2, output=8, above=100000)
+        entries = dict(
+            google=dict(
+                pi=dict(
+                    models={
+                        'gemini-new': short,
+                        'gemini-invalid': dict(short, tiers=[long]),
+                        'gemini-4-neon': dict(short, input=300),
+                    }
+                ),
+                backup=dict(models={'gemini-new': dict(short, output=8)}),
+            ),
+            anthropic=dict(pi=dict(models={'claude-new-20261222': dict(short, tiers=[long])})),
+        )
+        rates, tiers = catalog_rates(entries)
+        self.assertEqual(rates['gemini-new'], (2, 1, 4))
+        self.assertNotIn('gemini-invalid', rates)
+        self.assertNotIn('gemini-4-neon', rates)
+        self.assertEqual(tiers['claude-new'], (100000, (4, 2, 8)))
+
     """r2: Standard-tier estimates of each call, row, model group and 4:00 day. Rates are
     pricing.md §1's (agy-p3-research) and kb/refs/claude-api-pricing.md's, written out here again;
     decision 26: Carbon / Argon and 3.8 Flash at their raised prices only."""

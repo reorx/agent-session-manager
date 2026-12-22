@@ -92,17 +92,17 @@ pub fn compare(usage: &[ModelUsage], target: &str) -> Option<Comparison> {
         c.fast_responses += if group.fast { group.responses } else { 0 };
         c.long_prompt_responses += if group.long_prompt { group.responses } else { 0 };
         c.tokens.add(&group.tokens);
-        if let (Some(actual), Some(price)) = (&mut c.actual, &source_price) {
-            actual.add(&price_tokens(price, &group.tokens, group.fast, group.long_prompt));
-        }
-        c.predicted.add(&price_tokens(&target_price, &group.tokens, group.fast, group.long_prompt));
+        if let (Some(actual), Some(price)) = (&mut c.actual, source_price.and_then(|p| p.for_speed(group.fast))) {
+            actual.add(&price_tokens(&price, &group.tokens, group.fast, group.long_prompt));
+        } else { c.actual = None; }
+        c.predicted.add(&price_tokens(&target_price.for_speed(group.fast)?, &group.tokens, group.fast, group.long_prompt));
     }
     Some(c)
 }
 
 /// A group at its own model's price, from its tokens (equal to the stored cost).
 fn group_cost(group: &ModelUsage) -> Option<f64> {
-    Some(price_tokens(&price(&group.model)?, &group.tokens, group.fast, group.long_prompt).total())
+    Some(price_tokens(&price(&group.model)?.for_speed(group.fast)?, &group.tokens, group.fast, group.long_prompt).total())
 }
 
 fn add_other(c: &mut Comparison, group: &ModelUsage) {

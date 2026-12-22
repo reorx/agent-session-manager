@@ -146,9 +146,15 @@ fn prefix_after(previous: &[(u64, i64)], c: &CallInput) -> Vec<(u64, i64)> {
 }
 
 fn rebuild(c: &CallInput, dropped: u64, cause: CacheBreakCause) -> CacheBreak {
-    let writes = Tokens { cache_write_5m: c.tokens.cache_write_5m, cache_write_1h: c.tokens.cache_write_1h, ..Tokens::default() };
-    let cost_usd = price(&c.model).map(|p| price_tokens(&p, &writes, c.speed.as_deref() == Some("fast"), c.prompt > LONG_PROMPT).total());
-    CacheBreak { ts: c.ts, dropped, written: writes.cache_write_5m + writes.cache_write_1h, cost_usd, cause }
+    let cost_usd = rebuild_cost(&c.model, &c.tokens, c.speed.as_deref(), c.prompt);
+    CacheBreak { ts: c.ts, dropped, written: c.tokens.cache_write_5m + c.tokens.cache_write_1h, cost_usd, cause }
+}
+
+pub(crate) fn rebuild_cost(model: &str, tokens: &Tokens, speed: Option<&str>, prompt: u64) -> Option<f64> {
+    let writes = Tokens { cache_write_5m: tokens.cache_write_5m, cache_write_1h: tokens.cache_write_1h, ..Tokens::default() };
+    let fast = speed == Some("fast");
+    let p = price(model)?.for_speed(fast)?;
+    Some(price_tokens(&p, &writes, fast, prompt > LONG_PROMPT).total())
 }
 
 #[cfg(test)]

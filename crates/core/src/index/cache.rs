@@ -6,6 +6,25 @@ use crate::model::*;
 use super::Db;
 
 impl Db {
+    /// The first snapshot in cache_calls, not the final billing snapshot, priced the break.
+    pub(super) fn reprice_cache(&self, session: &SessionId) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.data, b.data FROM cache_breaks b JOIN cache_calls c USING (session_id,msg_id)
+             WHERE b.session_id = ?1")?;
+        let mut update = self.conn.prepare_cached(
+            "UPDATE cache_breaks SET cost_usd=?3, data=?4 WHERE session_id=?1 AND msg_id=?2")?;
+        let mut rows = stmt.query([session.row_key()])?;
+        while let Some(row) = rows.next()? {
+            let call: IndexedCacheCall = serde_json::from_str(&row.get::<_,String>(0)?)?;
+            let mut entry: IndexedCacheBreak = serde_json::from_str(&row.get::<_,String>(1)?)?;
+            let c = call.facts;
+            let usd = crate::claude::cache::rebuild_cost(&c.model, &c.tokens, c.speed.as_deref(), c.prompt);
+            entry.rebuilt.cost_usd = usd;
+            update.execute(params![session.row_key(), c.msg_id, usd, serde_json::to_string(&entry)?])?;
+        }
+        Ok(())
+    }
+
     pub fn delete_cache_facts(&self, session: &SessionId) -> Result<()> {
         for table in ["cache_calls", "cache_breaks"] {
             self.conn.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [session.row_key()])?;

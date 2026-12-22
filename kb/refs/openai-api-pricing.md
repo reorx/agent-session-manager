@@ -10,6 +10,8 @@ tags:
 
 # OpenAI Standard API 模型单价
 
+`asm` 优先使用已保存且通过校验的目录价格，内置价格兜底，见[动态价格方案](../plans/2026-12-21-dynamic-pricing.md)。
+
 共六个模型，`gpt-6.3-astra` 于 2026-12-21 核对，其余五个于 2026-11-25 核对，金额单位为 USD／百万 token。按模型页面记录短档单价及进入长档的输入阈值。总价格页和模型页更新后以官方显示为准。 [OpenAI API 价格](https://openai.com/api/pricing/) · [开发者价格表](https://developers.openai.com/api/docs/pricing)
 
 | 模型 | 普通输入 | 读缓存 | 写缓存 30 分钟 | 写缓存 12 小时 | 输出 | 长档输入阈值 | 模型价格来源 |

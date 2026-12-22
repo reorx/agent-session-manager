@@ -5,8 +5,8 @@
 //! on 2026-11-12 against the copy in `kb/refs/claude-api-pricing.md`. agy's Gemini models: the
 //! Gemini API's Standard prices of 2026-11-26 (`kb/refs/gemini-api-pricing.md`), see `agy_price`.
 //! OpenAI Standard rates checked 2026-11-25, GPT-6.3 Astra added 2026-12-21.
-//! Stored costs are computed at index time: after changing a price, bump
-//! `index::db::SCHEMA_VERSION` so the index is rebuilt (about 4 seconds).
+//! Bump `index::db::SCHEMA_VERSION` after changing built-in rates or pricing rules.
+//! Changes to the downloaded catalog go through `Db::reprice` instead.
 //! Context windows prefer Claude Code's cached catalog, then this table. They are resolved
 //! at display time, so catalog changes do not require an index rebuild.
 //!
@@ -16,8 +16,210 @@
 use crate::claude::model_catalog::ModelCatalog;
 use crate::model::{CodexTokens, Tokens, UsageRow};
 
+use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,LazyLock,RwLock}};
+use serde::{Serialize,Deserialize};
+use crate::model::Provider;
+use crate::prices::{CatalogPrice, PriceFile, Tier};
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub enum PriceSource {
+    #[serde(rename="pi.dev")] Pi,
+    #[serde(rename="models.dev")] Backup,
+    #[serde(rename="built-in")] BuiltIn,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Rejected { Zero, OutOfRange, UnsupportedTiers, FarFromBuiltIn }
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct Entry {
+    source: PriceSource,
+    fetched: i64,
+    price: CatalogPrice,
+}
+
+/// Keys are public catalog provider names, then normalized ids.
+#[derive(Default,Clone,Debug,Serialize,Deserialize)]
+pub struct Overlay(BTreeMap<String,BTreeMap<String,Entry>>);
+
+static BOOK: LazyLock<RwLock<Arc<Overlay>>> = LazyLock::new(Default::default);
+
+/// Only the store writer or asm's main thread publishes an immutable snapshot.
+pub fn install(overlay: Overlay) {
+    *BOOK.write().unwrap() = Arc::new(overlay);
+}
+
+pub fn overlay() -> Arc<Overlay> { BOOK.read().unwrap().clone() }
+
+pub fn price_origin(provider: Provider, model: &str) -> (Option<PriceSource>,Option<Rejected>) {
+    overlay().origin(provider,model)
+}
+
+pub fn price(model: &str) -> Option<ModelPrice> { overlay().price(model) }
+/// Match the exact published id only when Codex recorded OpenAI as the provider.
+pub fn openai_price(provider: Option<&str>, model: &str) -> Option<OpenAiPrice> {
+    overlay().openai_price(provider,model)
+}
+pub fn agy_price(model:&str) -> Option<ModelPrice> { overlay().agy_price(model) }
+
+/// Translate raw usage names to the ids reported by Outcome::Changed.
+pub fn catalog_key(provider: Provider, model: &str) -> (&'static str, &str) {
+    match provider {
+        Provider::Claude => ("anthropic",normalize(model)),
+        Provider::Codex => ("openai",model),
+        Provider::Agy => {
+            let base = agy_base_model(model);
+            if base.starts_with("claude-") { ("anthropic",normalize(base)) } else { ("google",base) }
+        }
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Serialize)]
+#[serde(untagged)]
+pub enum Rates { Standard(ModelPrice), OpenAi(OpenAiPrice) }
+
+impl Rates {
+    fn base(self) -> [f64;3] {
+        match self {
+            Rates::Standard(p) => [p.input,p.output,p.cache_read],
+            Rates::OpenAi(p) => [p.input,p.output,p.cache_read],
+        }
+    }
+}
+
+fn check(amounts: [f64;3], write: Option<f64>, builtin: Option<[f64;3]>) -> Result<(),Rejected> {
+    for n in amounts.into_iter().chain(write) {
+        if n == 0. { return Err(Rejected::Zero); }
+        if !(f64::MIN_POSITIVE..=10_000.).contains(&n) { return Err(Rejected::OutOfRange); }
+    }
+    if let Some(old) = builtin && amounts.into_iter().zip(old).any(|(n,b)|n >= b*10. || n <= b/10.) {
+        return Err(Rejected::FarFromBuiltIn);
+    }
+    Ok(())
+}
+
+fn adopt(provider:&str, c:&CatalogPrice, old:Option<Rates>) -> Result<Rates,Rejected> {
+    let openai = provider=="openai";
+    let short = [c.input,c.output,c.cache_read];
+    check(short,openai.then_some(c.cache_write),old.map(Rates::base))?;
+    if c.tiers.len()>1 || (provider=="google" && !c.tiers.is_empty()) {
+        return Err(Rejected::UnsupportedTiers);
+    }
+    let tier = c.tiers.first().copied();
+    let mut long_prompt = None;
+    if let Some(t) = tier {
+        if t.above==0 || (!openai && t.above!=LONG_PROMPT) { return Err(Rejected::UnsupportedTiers); }
+        let long = [t.input,t.output,t.cache_read];
+        let reference = old.map(|p|match p {
+            Rates::OpenAi(p) if let Some(t) = p.long => [t.input,t.output,t.cache_read],
+            Rates::Standard(m) => p.base().map(|n|n*m.long_prompt.unwrap_or(1.)),
+            _ => p.base(),
+        });
+        check(long,openai.then_some(t.cache_write),reference)?;
+        if !openai {
+            let mult = t.input/c.input;
+            if !mult.is_finite() || mult <= 0. || long.into_iter().zip(short).any(|(a,b)| ((a/b)/mult-1.).abs()>1e-9) {
+                return Err(Rejected::UnsupportedTiers);
+            }
+            long_prompt = Some(mult);
+        }
+    }
+    if openai {
+        let cache_write_12h = match old { Some(Rates::OpenAi(p)) => p.cache_write_12h, _ => None };
+        return Ok(Rates::OpenAi(OpenAiPrice {input:c.input, output:c.output, cache_read:c.cache_read,
+            cache_write_30m:c.cache_write, cache_write_12h, long:tier}));
+    }
+    let mut price = match old { Some(Rates::Standard(p)) => p, _ => p(0.,0.,0.,0) };
+    price.fast_known = old.is_some() || provider!="anthropic";
+    Ok(Rates::Standard(ModelPrice {input:c.input,output:c.output,cache_read:c.cache_read,long_prompt,..price}))
+}
+
+impl Overlay {
+    pub(crate) fn from_file(file:&PriceFile) -> Self {
+        let mut out = Self::default();
+        for (provider,p) in &file.providers {
+            let entries = out.0.entry(provider.clone()).or_default();
+            for (source,cat) in [(PriceSource::Pi,&p.pi),(PriceSource::Backup,&p.backup)] {
+                let Some(cat) = cat else {continue};
+                for (id,price) in &cat.models {
+                    let name = if provider=="anthropic" { normalize(id) } else { id };
+                    entries.entry(name.into()).or_insert_with(||Entry {
+                        source, fetched:cat.fetched_at_ms, price:price.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn lookup(&self, provider:&str, model:&str) -> (Option<Rates>,Option<PriceSource>,Option<Rejected>,Option<i64>) {
+        let old = match provider {
+            "openai" => builtin_openai(model).map(Rates::OpenAi),
+            "anthropic" => builtin(model).map(Rates::Standard),
+            _ => builtin_gemini(model).map(Rates::Standard),
+        };
+        let fallback = old.map(|_|PriceSource::BuiltIn);
+        let Some(entry) = self.0.get(provider).and_then(|m|m.get(model)) else {
+            return (old,fallback,None,None);
+        };
+        match adopt(provider,&entry.price,old) {
+            Ok(price) => (Some(price),Some(entry.source),None,Some(entry.fetched)),
+            Err(reason) => (old,fallback,Some(reason),None),
+        }
+    }
+
+    pub fn rates(&self, provider:Provider, model:&str) -> Option<Rates> {
+        let (p,id) = catalog_key(provider, model);
+        self.lookup(p,id).0
+    }
+
+    pub fn origin(&self, provider:Provider, model:&str) -> (Option<PriceSource>,Option<Rejected>) {
+        let (p,id) = catalog_key(provider, model);
+        let (_,source,reason,_) = self.lookup(p,id);
+        (source,reason)
+    }
+
+    pub fn fetched_at_ms(&self, provider:Provider, model:&str) -> Option<i64> {
+        let (p,id) = catalog_key(provider, model);
+        self.lookup(p,id).3
+    }
+
+    pub fn price(&self, model:&str) -> Option<ModelPrice> {
+        match self.rates(Provider::Claude,model)? { Rates::Standard(p)=>Some(p), _=>None }
+    }
+
+    pub fn agy_price(&self, model:&str) -> Option<ModelPrice> {
+        match self.rates(Provider::Agy,model)? { Rates::Standard(p)=>Some(p), _=>None }
+    }
+
+    pub fn openai_price(&self, provider:Option<&str>, model:&str) -> Option<OpenAiPrice> {
+        if provider != Some("openai") {return None;}
+        match self.rates(Provider::Codex,model)? { Rates::OpenAi(p)=>Some(p), _=>None }
+    }
+
+    pub(crate) fn has_price_changes(&self, new: &Self) -> bool {
+        let (added, changed) = self.diff(new);
+        !added.is_empty() || !changed.is_empty()
+    }
+
+    pub(crate) fn diff(&self, new:&Self) -> (Vec<String>, Vec<String>) {
+        let mut added = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        for (provider,models) in self.0.iter().chain(&new.0) {
+            for id in models.keys() {
+                let old = self.lookup(provider,id).0;
+                if old != new.lookup(provider,id).0 {
+                    if old.is_none() {added.insert(id.clone());} else {changed.insert(id.clone());}
+                }
+            }
+        }
+        (added.into_iter().collect(),changed.into_iter().collect())
+    }
+}
+
 /// Prices in USD per million tokens.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ModelPrice {
     pub input: f64,
     pub output: f64,
@@ -27,11 +229,16 @@ pub struct ModelPrice {
     /// Fast mode multiplies every token price (cache multipliers stack on top); 1 for a model
     /// without a fast mode.
     pub fast_mult: f64,
+    pub fast_known: bool,
     /// Multiplier for prompts over `LONG_PROMPT` tokens: Haiku 5.5 prices them higher.
     pub long_prompt: Option<f64>,
 }
 
 impl ModelPrice {
+    pub fn for_speed(self, fast: bool) -> Option<Self> {
+        (!fast || self.fast_known).then_some(self)
+    }
+
     pub fn cache_write_5m(&self) -> f64 {
         self.input * CACHE_WRITE_5M
     }
@@ -61,7 +268,7 @@ pub const EARLIER_MODELS: &[&str] = &[
 ];
 
 const fn p(input: f64, output: f64, cache_read: f64, window: u64) -> ModelPrice {
-    ModelPrice { input, output, cache_read, window, fast_mult: 1.0, long_prompt: None }
+    ModelPrice { input, output, cache_read, window, fast_known: true, fast_mult: 1.0, long_prompt: None }
 }
 
 const fn fast(price: ModelPrice) -> ModelPrice {
@@ -77,8 +284,8 @@ pub fn normalize(model: &str) -> &str {
     }
 }
 
-pub fn price(model: &str) -> Option<ModelPrice> {
-    Some(match normalize(model) {
+fn builtin(model: &str) -> Option<ModelPrice> {
+    Some(match model {
         "claude-fable-5-2" | "claude-mythos-5-2" => fast(p(8.0, 40.0, 0.20, M)),
         "claude-fable-5-1" | "claude-mythos-5-1" => p(10.0, 50.0, 0.25, M),
         "claude-fable-5" | "claude-mythos-5" => p(10.0, 50.0, 1.0, M),
@@ -173,12 +380,12 @@ pub fn price_tokens(price: &ModelPrice, tokens: &Tokens, fast: bool, long_prompt
 
 /// What one API response cost, or `None` when the model has no known price.
 pub fn cost(u: &UsageRow) -> Option<f64> {
-    let price = price(&u.model)?;
+    let price = price(&u.model)?.for_speed(u.fast)?;
     Some(price_tokens(&price, &u.tokens(), u.fast, u.prompt_tokens() > LONG_PROMPT).total())
 }
 
 pub fn builtin_window(model: &str) -> Option<u64> {
-    price(model).map(|p| p.window)
+    builtin(normalize(model)).map(|p| p.window)
 }
 
 pub fn context_window(catalog: &ModelCatalog, model: &str) -> Option<u64> {
@@ -209,16 +416,15 @@ pub fn agy_base_model(model: &str) -> &str {
 pub const GEMINI_MODELS: &[&str] =
     &["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
 
-/// The Standard rates of an agy call's model, by its base name, or `None` without a public price:
+/// Built-in Standard rates for agy Gemini calls. Unavailable examples include
 /// GPT-OSS 120B (OpenAI sells no API of it; Google Cloud's price has no cache read), the
 /// orchestrator, Hydrogen's sonar and tiered models, a Claude thinking model, an unknown one.
-/// Claude's models are Claude's table's, as Claude's names have them. Gemini's (Gemini API, Paid
+/// Gemini prices (Gemini API, Paid
 /// Tier, verified 2026-11-26, `kb/refs/gemini-api-pricing.md`) have no long-prompt tier, no fast
 /// mode, and only the doubled prices of Carbon, Argon (from 2026-12-01) and 3.8 Flash (from
 /// 2027-01-01), whatever a call's date (decision 26: calls before those dates are priced high).
 /// agy writes no cache write. The `window` of a Gemini price is not agy's: `agy_window` has those.
-pub fn agy_price(model: &str) -> Option<ModelPrice> {
-    let base = agy_base_model(model);
+fn builtin_gemini(base: &str) -> Option<ModelPrice> {
     let gemini = |input, cache_read, output| Some(p(input, output, cache_read, 0));
     match base {
         "gemini-4-neon" => gemini(3.00, 0.15, 15.00),
@@ -226,7 +432,6 @@ pub fn agy_price(model: &str) -> Option<ModelPrice> {
         "gemini-4-carbon" | "gemini-4-argon" => gemini(4.00, 0.20, 20.00),
         "gemini-3.8-flash" => gemini(1.50, 0.15, 7.50),
         "gemini-3.5-flash-lite" => gemini(0.30, 0.03, 2.50),
-        _ if base.starts_with("claude-") => price(base),
         _ => None,
     }
 }
@@ -260,14 +465,14 @@ pub fn agy_window(model: &str) -> Option<u64> {
 pub const OPENAI_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"];
 
 /// Standard USD rates per million tokens, verified 2026-11-25 and 2026-12-21 (GPT-6.3 Astra) (kb/refs/openai-api-pricing.md).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct OpenAiPrice {
     pub input: f64,
     pub cache_read: f64,
     pub cache_write_30m: f64,
-    pub cache_write_12h: f64,
+    pub cache_write_12h: Option<f64>,
     pub output: f64,
-    pub long_prompt: u64,
+    pub long: Option<Tier>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -281,19 +486,14 @@ pub enum PromptTier {
 impl OpenAiPrice {
     pub fn tier(self, input: Option<u64>) -> PromptTier {
         match input {
-            Some(input) if input > self.long_prompt => PromptTier::Long,
+            Some(input) if self.long.is_some_and(|t| input > t.above) => PromptTier::Long,
             Some(_) => PromptTier::Standard,
             None => PromptTier::Unknown,
         }
     }
 }
 
-/// Resolve the exact published OpenAI id under the recorded model provider. A Claude-style
-/// suffix normalization could treat an unpublished OpenAI id as a verified one.
-pub fn openai_price(provider: Option<&str>, model: &str) -> Option<OpenAiPrice> {
-    if provider != Some("openai") {
-        return None;
-    }
+fn builtin_openai(model: &str) -> Option<OpenAiPrice> {
     let (input, cache_read, cache_write_30m, cache_write_12h, output, long_prompt) = match model {
         "gpt-6-astra" => (10.0, 1.0, 12.5, 25.0, 50.0, 272_000),
         "gpt-6.1-sol" => (2.0, 0.10, 2.50, 5.0, 10.0, 272_000),
@@ -303,7 +503,8 @@ pub fn openai_price(provider: Option<&str>, model: &str) -> Option<OpenAiPrice> 
         "gpt-6.1-terra" => (1.0, 0.05, 1.25, 2.50, 5.0, 272_000),
         _ => return None,
     };
-    Some(OpenAiPrice { input, cache_read, cache_write_30m, cache_write_12h, output, long_prompt })
+    let long = Some(Tier {above:long_prompt, input:input*2.,cache_read:cache_read*2.,cache_write:cache_write_30m*2.,output:output*1.5});
+    Some(OpenAiPrice { input, cache_read, cache_write_30m, cache_write_12h:Some(cache_write_12h), output, long })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,16 +572,16 @@ impl CodexCostBreakdown {
 
 /// Price a Codex response at OpenAI Standard rates. Rollouts do not record cache retention.
 pub fn price_openai_tokens(price: OpenAiPrice, tokens: &CodexTokens, retention: Option<CacheRetention>) -> CodexCostLines {
-    let (input, output) = match price.tier(tokens.input) {
-        PromptTier::Unknown => return CodexCostLines::default(),
-        PromptTier::Standard => (1.0, 1.0),
-        PromptTier::Long => (2.0, 1.5),
+    let Some(prompt) = tokens.input else {return CodexCostLines::default()};
+    let (input, read, write, output, mult) = match price.long.filter(|t|prompt>t.above) {
+        Some(t) => (t.input,t.cache_read,t.cache_write,t.output,2.),
+        None => (price.input,price.cache_read,price.cache_write_30m,price.output,1.),
     };
-    let write = retention.map(|retention| match retention {
-        CacheRetention::Minutes30 => price.cache_write_30m * input,
-        CacheRetention::Hours12 => price.cache_write_12h * input,
+    let write = retention.and_then(|r|match r {
+        CacheRetention::Minutes30 => Some(write),
+        CacheRetention::Hours12 => price.cache_write_12h.map(|rate|rate*mult),
     });
-    price_codex_buckets(tokens, price.input * input, price.cache_read * input, write, price.output * output)
+    price_codex_buckets(tokens,input,read,write,output)
 }
 
 /// Compare the shared input, cache read and output quantities under Claude rates. Positive

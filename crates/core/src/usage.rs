@@ -55,7 +55,7 @@ impl UsageData {
             if !(from_ms / 3_600_000..until_ms / 3_600_000).contains(&hour.hour) { continue; }
             total.responses += hour.responses;
             total.tokens.add(&hour.tokens);
-            if let Some(p) = price(&hour.model) {
+            if let Some(p) = price(&hour.model).and_then(|p|p.for_speed(hour.fast)) {
                 total.cost.add(&pricing::price_tokens(&p, &hour.tokens, hour.fast, hour.long_prompt));
             } else {
                 total.unpriced_responses += hour.responses;
@@ -270,7 +270,7 @@ impl UsageData {
 }
 
 pub fn hour_totals(h: &crate::model::HourlyUsage, price: &impl Fn(&str) -> Option<ModelPrice>) -> Totals {
-    let p = price(&h.model);
+    let p = price(&h.model).and_then(|p|p.for_speed(h.fast));
     Totals {
         responses: h.responses,
         tokens: h.tokens,

@@ -1,0 +1,272 @@
+{
+  "deep-research-max-preview-04-2026": {
+    "id": "deep-research-max-preview-04-2026",
+    "cost": {
+      "input": 2,
+      "output": 12,
+      "cacheRead": 0.2,
+      "cacheWrite": 0,
+      "tiers": [
+        {
+          "inputTokensAbove": 200000,
+          "input": 4,
+          "output": 18,
+          "cacheRead": 0.4,
+          "cacheWrite": 0
+        }
+      ]
+    }
+  },
+  "deep-research-preview-04-2026": {
+    "id": "deep-research-preview-04-2026",
+    "cost": {
+      "input": 2,
+      "output": 12,
+      "cacheRead": 0.2,
+      "cacheWrite": 0,
+      "tiers": [
+        {
+          "inputTokensAbove": 200000,
+          "input": 4,
+          "output": 18,
+          "cacheRead": 0.4,
+          "cacheWrite": 0
+        }
+      ]
+    }
+  },
+  "gemini-2.5-flash": {
+    "id": "gemini-2.5-flash",
+    "cost": {
+      "input": 0.3,
+      "output": 2.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-2.5-flash-lite": {
+    "id": "gemini-2.5-flash-lite",
+    "cost": {
+      "input": 0.1,
+      "output": 0.4,
+      "cacheRead": 0.01,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-2.5-pro": {
+    "id": "gemini-2.5-pro",
+    "cost": {
+      "input": 0.75,
+      "output": 3.75,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-3-flash-preview": {
+    "id": "gemini-3-flash-preview",
+    "cost": {
+      "input": 0.5,
+      "output": 3,
+      "cacheRead": 0.05,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-3.1-flash-lite": {
+    "id": "gemini-3.1-flash-lite",
+    "cost": {
+      "input": 0.25,
+      "output": 1.5,
+      "cacheRead": 0.025,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-3.1-pro-preview": {
+    "id": "gemini-3.1-pro-preview",
+    "cost": {
+      "input": 2,
+      "output": 12,
+      "cacheRead": 0.2,
+      "cacheWrite": 0,
+      "tiers": [
+        {
+          "inputTokensAbove": 200000,
+          "input": 4,
+          "output": 18,
+          "cacheRead": 0.4,
+          "cacheWrite": 0
+        }
+      ]
+    }
+  },
+  "gemini-3.1-pro-preview-customtools": {
+    "id": "gemini-3.1-pro-preview-customtools",
+    "cost": {
+      "input": 2,
+      "output": 12,
+      "cacheRead": 0.2,
+      "cacheWrite": 0,
+      "tiers": [
+        {
+          "inputTokensAbove": 200000,
+          "input": 4,
+          "output": 18,
+          "cacheRead": 0.4,
+          "cacheWrite": 0
+        }
+      ]
+    }
+  },
+  "gemini-3.5-flash": {
+    "id": "gemini-3.5-flash",
+    "cost": {
+      "input": 1.5,
+      "output": 9,
+      "cacheRead": 0.15,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-3.5-flash-lite": {
+    "id": "gemini-3.5-flash-lite",
+    "cost": {
+      "input": 0.3,
+      "output": 2.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-3.6-flash": {
+    "id": "gemini-3.6-flash",
+    "cost": {
+      "input": 0.75,
+      "output": 3.75,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-3.7-flash": {
+    "id": "gemini-3.7-flash",
+    "cost": {
+      "input": 0.75,
+      "output": 3.75,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-3.8-flash": {
+    "id": "gemini-3.8-flash",
+    "cost": {
+      "input": 0.75,
+      "output": 3.75,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-4-argon": {
+    "id": "gemini-4-argon",
+    "cost": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-4-carbon": {
+    "id": "gemini-4-carbon",
+    "cost": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-4-hydrogen": {
+    "id": "gemini-4-hydrogen",
+    "cost": {
+      "input": 1.5,
+      "output": 7.5,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-4-neon": {
+    "id": "gemini-4-neon",
+    "cost": {
+      "input": 3,
+      "output": 15,
+      "cacheRead": 0.15,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-flash-latest": {
+    "id": "gemini-flash-latest",
+    "cost": {
+      "input": 0.75,
+      "output": 3.75,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-flash-lite-latest": {
+    "id": "gemini-flash-lite-latest",
+    "cost": {
+      "input": 0.3,
+      "output": 2.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-helium": {
+    "id": "gemini-helium",
+    "cost": {
+      "input": 1.5,
+      "output": 7.5,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+    }
+  },
+  "gemini-pro-latest": {
+    "id": "gemini-pro-latest",
+    "cost": {
+      "input": 2,
+      "output": 12,
+      "cacheRead": 0.2,
+      "cacheWrite": 0,
+      "tiers": [
+        {
+          "inputTokensAbove": 200000,
+          "input": 4,
+          "output": 18,
+          "cacheRead": 0.4,
+          "cacheWrite": 0
+        }
+      ]
+    }
+  },
+  "gemini-robotics-er-2-preview": {
+    "id": "gemini-robotics-er-2-preview",
+    "cost": {
+      "input": 1,
+      "output": 5,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+    }
+  },
+  "gemma-4-26b-a4b-it": {
+    "id": "gemma-4-26b-a4b-it",
+    "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+    }
+  },
+  "gemma-4-31b-it": {
+    "id": "gemma-4-31b-it",
+    "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+    }
+  }
+}

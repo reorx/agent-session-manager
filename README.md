@@ -54,6 +54,8 @@ asm cache                               # last 7 days: Claude rebuilds, Codex an
 asm cache -d 1 --sort cost              # the most expensive sessions by calls in the last day
 asm cache 019a --provider codex --calls # one Codex session's read drops and calls
 asm cache 7e6e --provider agy --calls   # one agy conversation's read drops and calls
+asm prices                              # rates, sources and missing prices for models in use
+asm prices --update                     # refresh the catalogs and recalculate affected sessions
 asm cost 019a --provider codex --json   # API estimate and pricing coverage
 asm cost --provider agy                 # agy estimates, naming the models without a public price
 asm stats --provider agy                # indexed agy sessions and missing records

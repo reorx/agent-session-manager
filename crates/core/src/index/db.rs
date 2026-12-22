@@ -48,7 +48,11 @@ use crate::model::{
 // 29: agy calls priced (pricing::agy_price: effort suffix off, Gemini's Standard rates), groups
 //     split at each model's long-prompt threshold (pricing::agy_long_prompt).
 // 30: reprice indexed Codex calls and session totals with GPT-6.3 Astra rates.
-pub const SCHEMA_VERSION: i32 = 30;
+// 31: apply published prices and track the rates used by this index.
+pub const SCHEMA_VERSION: i32 = 31;
+
+/// Client, raw model id, and (for Codex) the recorded API provider.
+pub type UsedModel = (Provider, String, Option<String>);
 /// The `meta` key under which `Db::clear_all` keeps the Codex home the Codex rows it kept came
 /// from, until the next scan that reads Codex settles them.
 pub const CODEX_ROOT_BEFORE_REBUILD: &str = "codex_root_before_rebuild";
@@ -515,7 +519,7 @@ impl Db {
              INSERT OR REPLACE INTO meta (key, value) SELECT '{AGY_ROOT_BEFORE_REBUILD}', value FROM meta WHERE key = 'agy_root';
              INSERT INTO meta (key, value) VALUES ('{AGY_VERSION}', '1')
                  ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
-             DELETE FROM meta WHERE key NOT IN ('legacy_salvage', '{CODEX_ROOT_BEFORE_REBUILD}', '{CODEX_VERSION}', '{AGY_ROOT_BEFORE_REBUILD}', '{AGY_VERSION}');
+             DELETE FROM meta WHERE key NOT IN ('price_overlay', 'legacy_salvage', '{CODEX_ROOT_BEFORE_REBUILD}', '{CODEX_VERSION}', '{AGY_ROOT_BEFORE_REBUILD}', '{AGY_VERSION}');
              DELETE FROM session_model_usage;
              INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');"
         ))?;
@@ -1187,6 +1191,12 @@ impl Db {
         if self.conn.is_autocommit() {
             return self.transaction(|db| db.refresh_session_usage(id));
         }
+        self.summarize_usage(id)?;
+        self.pending.borrow_mut().of(id.provider()).sessions.insert(id.native().to_owned());
+        Ok(())
+    }
+
+    fn summarize_usage(&self, id: &SessionId) -> Result<()> {
         let session_id = id.row_key();
         self.conn.prepare_cached("DELETE FROM session_model_usage WHERE session_id = ?1")?.execute([session_id])?;
         let groups = format!(
@@ -1207,8 +1217,94 @@ impl Db {
              WHERE id = ?1",
         )?;
         stmt.execute([session_id])?;
-        self.pending.borrow_mut().of(id.provider()).sessions.insert(id.native().to_owned());
         Ok(())
+    }
+
+    pub fn unpriced_models(&self) -> Result<BTreeSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT j.value FROM sessions s, json_each(s.unpriced_models) j
+             WHERE s.unpriced_models != '[]' AND j.value != ''")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn used_models(&self) -> Result<BTreeSet<UsedModel>> {
+        let mut used = BTreeSet::new();
+        self.visit_models(|_, model, _| { used.insert(model); })?;
+        Ok(used)
+    }
+
+    /// Claude and agy already have per-session groups including children. Codex's
+    /// provider belongs to the executing thread, even for an owner's retained calls.
+    fn visit_models(&self, mut visit: impl FnMut(SessionId, UsedModel, Option<SessionId>)) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, model, NULL, NULL FROM session_model_usage
+             UNION SELECT session_id, model, NULL, NULL FROM cache_breaks
+             UNION SELECT c.session_id, c.model, json_extract(t.data,'$.model_provider'), s.usage_owner
+                FROM (SELECT DISTINCT session_id,model FROM codex_calls) c
+                JOIN sessions s ON s.id=c.session_id LEFT JOIN codex_threads t ON t.session_id=c.session_id
+             UNION SELECT c.owner_id, json_extract(j.value,'$.model'), json_extract(j.value,'$.model_provider'), NULL
+                FROM codex_retained_children c, json_each(c.calls) j
+                WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id='codex:'||c.thread_id)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(name) = row.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()) else { continue };
+            let id = SessionId::from_row_key(&row.get::<_, String>(0)?);
+            let model = (id.provider(), name, row.get(2)?);
+            visit(id, model, row.get::<_, Option<String>>(3)?.as_deref().map(SessionId::from_row_key));
+        }
+        Ok(())
+    }
+
+    /// One index-only transaction. No queueing of session ids or tokens for the ledger.
+    pub fn reprice(&mut self) -> Result<Vec<SessionId>> {
+        let current = crate::pricing::overlay();
+        let encoded = serde_json::to_string(&*current)?;
+        let previous = self.meta("price_overlay")?.unwrap_or_else(|| "{}".into());
+        if previous == encoded { return Ok(Vec::new()); }
+        let mut old: crate::pricing::Overlay = serde_json::from_str(&previous)?;
+        if !old.has_price_changes(&current) { return Ok(Vec::new()); }
+
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // An overlapping asm process could have installed a different file before the lock.
+        let locked = self.meta("price_overlay")?.unwrap_or_else(|| "{}".into());
+        if locked != previous {
+            old = serde_json::from_str(&locked)?;
+            if !old.has_price_changes(&current) { return Ok(Vec::new()); }
+        }
+        let mut affected = BTreeSet::new();
+        self.visit_models(|id, (provider, model, api), owner| {
+            if provider == Provider::Codex && api.as_deref() != Some("openai") { return; }
+            if old.rates(provider, &model) != current.rates(provider, &model) {
+                affected.insert(id);
+                affected.extend(owner);
+            }
+        })?;
+        for id in &affected {
+            match id.provider() {
+                Provider::Claude => self.reprice_claude(id, &old, &current)?,
+                Provider::Agy => self.refresh_agy_usage(id)?,
+                Provider::Codex => self.refresh_codex_usage(id, None)?,
+            }
+        }
+        self.set_meta("price_overlay", &encoded)?;
+        tx.commit()?;
+        Ok(affected.into_iter().collect())
+    }
+
+    fn reprice_claude(&self, id:&SessionId, old:&crate::pricing::Overlay, new:&crate::pricing::Overlay) -> Result<()> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT msg_id,model,ts,input,cache_write_5m,cache_write_1h,cache_read,output,web_search,fast,cost_usd,agent
+             FROM api_usage WHERE session_id=?1")?;
+        let mut update = self.conn.prepare_cached(
+            "UPDATE api_usage SET cost_usd=?4 WHERE session_id=?1 AND agent=?2 AND msg_id=?3")?;
+        let mut rows = query.query([id.row_key()])?;
+        while let Some(row) = rows.next()? {
+            let usage = Self::read_usage(row)?;
+            if old.price(&usage.model) == new.price(&usage.model) { continue; }
+            update.execute(params![id.row_key(), row.get::<_,String>("agent")?, usage.msg_id, crate::pricing::cost(&usage)])?;
+        }
+        self.summarize_usage(id)?;
+        self.reprice_cache(id)
     }
 
     /// Every stored API response of a session, in time order.
@@ -1218,23 +1314,25 @@ impl Db {
              FROM api_usage WHERE session_id = ?1 ORDER BY ts, agent, msg_id",
         )?;
         let rows = stmt
-            .query_map([id.row_key()], |r| {
-                Ok(UsageRow {
-                    msg_id: r.get(0)?,
-                    model: r.get(1)?,
-                    ts: r.get(2)?,
-                    input: r.get::<_, i64>(3)? as u64,
-                    cache_write_5m: r.get::<_, i64>(4)? as u64,
-                    cache_write_1h: r.get::<_, i64>(5)? as u64,
-                    cache_read: r.get::<_, i64>(6)? as u64,
-                    output: r.get::<_, i64>(7)? as u64,
-                    web_search: r.get::<_, i64>(8)? as u64,
-                    fast: r.get(9)?,
-                    cost_usd: r.get(10)?,
-                })
-            })?
+            .query_map([id.row_key()], Self::read_usage)?
             .collect::<std::result::Result<_, _>>()?;
         Ok(rows)
+    }
+
+    fn read_usage(r: &Row<'_>) -> rusqlite::Result<UsageRow> {
+        Ok(UsageRow {
+            msg_id: r.get(0)?,
+            model: r.get(1)?,
+            ts: r.get(2)?,
+            input: r.get::<_, i64>(3)? as u64,
+            cache_write_5m: r.get::<_, i64>(4)? as u64,
+            cache_write_1h: r.get::<_, i64>(5)? as u64,
+            cache_read: r.get::<_, i64>(6)? as u64,
+            output: r.get::<_, i64>(7)? as u64,
+            web_search: r.get::<_, i64>(8)? as u64,
+            fast: r.get(9)?,
+            cost_usd: r.get(10)?,
+        })
     }
 
     // ---- index_state ----------------------------------------------------------------------

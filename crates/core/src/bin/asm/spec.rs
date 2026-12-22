@@ -154,6 +154,14 @@ asm show ID [--in KINDS] [-n N]
 }
 
 #[test]
+fn only_prices_accepts_update() {
+    let cli = Cli::command();
+    let updating: Vec<_> = cli.get_subcommands().filter(|cmd| mentions(&tokens(cmd).join(" "), "--update"))
+        .map(|cmd|cmd.get_name()).collect();
+    assert_eq!(updating, ["prices"]);
+}
+
+#[test]
 fn cache_calls_requires_its_own_spec_row() {
     let text = spec();
     let without = text.lines().filter(|line| !line.starts_with("| `--calls`")).collect::<Vec<_>>().join("\n");

@@ -44,7 +44,7 @@ fn costs_follow_the_price_table() {
     let mut s = session("a",1,"claude-haiku-5-5");
     s.hours[0].fast = true;
     s.hours[0].long_prompt = true;
-    let p = pricing::ModelPrice { input: 2., output: 8., cache_read: 0.2, window: 1000000, fast_mult: 6., long_prompt: Some(2.) };
+    let p = pricing::ModelPrice { input: 2., output: 8., cache_read: 0.2, window: 1000000, fast_known: true, fast_mult: 6., long_prompt: Some(2.) };
     let mut data = UsageData::default();
     data.replace_all(vec![s.clone(), session("b",1,"other")]);
     let total = data.totals_with(0,7200000, |_| Some(p));

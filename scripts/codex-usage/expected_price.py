@@ -5,7 +5,7 @@
 
 Run from the repository root. The Codex home and candidate index are read-only.
   uv run --python 3.14 python -B scripts/codex-usage/expected_price.py \
-    --codex <frozen clone> --index <ASM_DB> --out <scratch directory>
+    --codex <frozen clone> --index <ASM_DB> --out <scratch directory> [--prices model-prices.json]
 
 Outputs threads.tsv (expected and indexed values), differences.tsv, and summary.json.
 Uses Decimal and a manually transcribed Standard price table independent of the Rust rates.
@@ -37,15 +37,49 @@ RATES = {
 FIELDS = ('usd', 'complete', 'partial', 'unknown', 'ctx_input', 'ctx_peak', 'ctx_window', 'ctx_ratio')
 
 
-def estimate(provider, model, tokens):
+def catalog_rates(providers):
+    """Return accepted replacements only, including explicit long-prompt prices."""
+    source = providers.get('openai', {})
+    combined = {}
+    for key in ('backup', 'pi'):
+        combined.update((source.get(key) or {}).get('models', {}))
+    accepted = {}
+    for model, row in combined.items():
+        tiers = row.get('tiers', [])
+        if len(tiers) > 1 or (tiers and not 0 < tiers[0]['above'] < 2**64):
+            continue
+        bands = []
+        for i, band in enumerate([row, *tiers]):
+            values = [band.get(k) for k in ('input', 'cache_read', 'output', 'cache_write')]
+            if not all(type(n) in (Decimal, int, float) and 0 < n <= 10_000 for n in values):
+                break
+            rates = tuple(Decimal(str(n)) for n in values[:3])
+            if model in RATES:
+                ref = RATES[model]
+                scale = (2, 2, Decimal('1.5')) if i else (1, 1, 1)
+                old = [Decimal(ref[k]) * s for k, s in zip((0, 1, 4), scale)]
+                if any(not b / 10 < n < b * 10 for n, b in zip(rates, old)):
+                    break
+            bands.append((band.get('above', 0), rates))
+        else:
+            accepted[model] = bands
+    return accepted
+
+
+def estimate(provider, model, tokens, prices=None):
     rate = RATES.get(model) if provider == 'openai' else None
     prompt = tokens['input']
-    if rate is None or prompt is None:
+    bands = (prices or {}).get(model) if provider == 'openai' else None
+    if (rate is None and not bands) or prompt is None:
         return None, 'unknown'
 
-    uncached_rate, read_rate, _, _, output_rate, threshold = rate
-    input_scale = Decimal(2 if prompt > threshold else 1)
-    output_scale = Decimal('1.5' if prompt > threshold else '1')
+    if bands:
+        uncached_rate, read_rate, output_rate = bands[int(len(bands) > 1 and prompt > bands[-1][0])][1]
+        input_scale = output_scale = Decimal(1)
+    else:
+        uncached_rate, read_rate, _, _, output_rate, threshold = rate
+        input_scale = Decimal(2 if prompt > threshold else 1)
+        output_scale = Decimal('1.5' if prompt > threshold else '1')
     cached, written, output = tokens['cached'], tokens['cache_write'], tokens['output']
     valid_read = cached is not None and cached + (written or 0) <= prompt
     valid_split = valid_read and written is not None
@@ -141,7 +175,7 @@ def history_ids(home):
     return ids
 
 
-def reference_rows(home):
+def reference_rows(home, prices=None):
     threads, _ = read_home(home)
     providers, parents = state_facts(home)
     known = set(providers) | set(threads) | history_ids(home)
@@ -149,7 +183,7 @@ def reference_rows(home):
     charges = {}
     for thread_id, thread in threads.items():
         provider = providers.get(thread_id) or thread.model_provider
-        charges[thread_id] = [estimate(provider, call.model, call.tokens) for call in thread.calls]
+        charges[thread_id] = [estimate(provider, call.model, call.tokens, prices) for call in thread.calls]
         claim = next((c.session for c in reversed(thread.calls) if c.session and c.session != thread_id), None)
         if claim:
             parents[thread_id] = claim
@@ -205,8 +239,11 @@ def main():
     parser.add_argument('--codex', type=Path, required=True)
     parser.add_argument('--index', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--prices', type=Path)
     args = parser.parse_args()
-    expected = reference_rows(args.codex)
+    data = json.loads(args.prices.read_bytes(), parse_float=Decimal) if args.prices else {}
+    prices = catalog_rates(data['providers']) if data.get('version') == 1 else {}
+    expected = reference_rows(args.codex, prices)
     indexed = indexed_rows(args.index)
     rows, differences = compare(expected, indexed)
     different = {row[0] for row in differences}

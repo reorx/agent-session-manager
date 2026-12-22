@@ -266,12 +266,14 @@ app：`StoreRequest::ApplyPrices(Overlay)`；`StoreEvent::Unpriced { models }`�
 **P2**
 
 - `pricing.rs`：加 `Overlay` 和全局安装点；三个查价函数先查目录条目（pi → backup），条目不可用或没有时查内置表。目录条目按来源套规则：
-  - 通用：输入、输出大于 0，读缓存不小于 0，都不超过 10,000；有内置价时三项各自在内置价的 1/10 到 10 倍之间。
+  - 通用：输入、输出、读缓存和实际采用的 OpenAI 写缓存单价均须大于 0、不超过 10,000，遵守 PRD 的零价拒绝规则。与内置价比较输入、输出和读缓存，达到 10 倍或低至 1/10 即拒绝。
   - `openai`：精确 id；无分档或一档，长档单价照抄；写缓存 30 分钟价用目录的 `cache_write`，12 小时价沿用内置的（没有内置就是 `None`）。
   - `anthropic`：目录 id 和记录里的 id 都先 `normalize` 再比；无分档，或一档且阈值等于 `LONG_PROMPT`、输入 / 输出 / 读缓存倍数相同；写缓存价仍按输入 ×1.25 / ×2 推（不用目录的 `cache_write`）；快速模式倍数和 `window` 沿用内置的，没有内置时 `fast_known = false`、`builtin_window` 返回 `None`。
   - `google`（agy）：base 名；只接受无分档的条目；窗口仍由 `agy_window` 给。
-- `prices/`：见接口。`update` 的流程：三家各取 pi.dev（已存的 `pi` 有模型时带 ETag）；200 整份替换这一家的 `pi`，304 只更新检查时间；有失败的就取一次 models.dev（带 `backup_etag`），给失败的那几家写 `backup`；全部失败记 `failed_at_ms`。然后按传入的未计价模型更新 `misses`，比较前后生效价格得出 `Outcome`。`should_fetch`：强制；或开关开着、离上次失败 ≥ 10 分钟、且（距上次检查 ≥ 24 小时，或有未计价模型不在 `misses` 里）。
-- `index/db.rs::reprice`：比较 `meta.price_overlay` 和当前价格簿，得出生效价格不同的模型 → Codex：`codex_calls.model` 命中的线程的归属行，逐个 `refresh_codex_usage`；agy：`agy_calls.model`（去后缀后）命中的，逐个 `refresh_agy_usage`；Claude：`api_usage.model` 命中的行重算 `cost_usd`，再 `refresh_session_usage`，`cache_breaks` 按「风险」里说的处理。一个写事务，最后写 `meta.price_overlay`。调用方在打开索引后、扫描前调一次。
+- `prices/`：见接口。`update` 的流程：三家各取 pi.dev（已存的 `pi` 有模型时带 ETag）；200 整份替换这一家的 `pi`，304 只更新检查时间；有失败的就取一次 models.dev（带 `backup_etag`），给失败的那几家写 `backup`。为免 304 复用错误的提供方子集，只在这些提供方均存有对应 ETag 时发送备用 ETag。一家两处都取不到就记 `failed_at_ms`，避免连续重试；全部失败才返回 `Failed`。然后按传入的未计价模型更新 `misses`，比较前后生效价格得出 `Outcome`。`should_fetch`：强制；或开关开着、离上次失败 ≥ 10 分钟、且（距上次检查 ≥ 24 小时，或有未计价模型不在 `misses` 里）。
+- `index/db.rs::reprice` 在一个索引写事务内比较生效价并更新 `meta.price_overlay`，仅日期变化不写。Claude 和 agy 用现有 `session_model_usage` 分组定位会话，另查 `cache_breaks`；Codex 查逐响应表、归属和保留的子线程，因为记录的 API 提供方属于执行线程。复用 `refresh_codex_usage`（保留窗口）与 `refresh_agy_usage`。Claude 更新 `api_usage.cost_usd` 后，复用从 `refresh_session_usage` 拆出的汇总，跳过账本队列。`cache_breaks.data` 单独不够，但 `cache_calls.data` 有首个快照的写入分布、速度与 prompt，可直接复用冷建算法，无须重读原件。
+- core 的 `Provider` 表示客户端。为保留这个含义，`parse_models_dev` 用厂商字符串作键，`Db::used_models` 返回 `BTreeSet<(Provider, String, Option<String>)>`，后两项是原始模型名和 Codex API 提供方。P3 提示用 `pricing::catalog_key` 取规范名，先排除非 openai 的 Codex 记录，再用本机集合过滤 `Outcome::Changed` 中的全目录变化。
+- 单价本身不能判断调用速度。费用换算、用量、缓存与周报入口在计算前都调用 `ModelPrice::for_speed`，快速模式规则仍只在 `pricing.rs`。
 - `bin/asm/`：新 `prices.rs`；`main.rs` 启动时 `prices::load` + `pricing::install`，写索引的命令在扫描前 `reprice`（hook 路径 `asm git` 不读文件、不开索引）；`spec.rs` 的测试要求 `cli.md` 里有这个命令。
 - `config.rs`：`price_updates`。
 - 两份对账脚本加 `--prices`。
@@ -296,16 +298,16 @@ P1
 
 P2
 
-- [ ] `cli.md` 写 `asm prices`
-- [ ] 两种目录的解析：2026-12-21 取回的真实片段做 fixture，行为测试 + 属性测试 + 两种解析的差分测试
-- [ ] 价格簿查价规则：行为测试 + 属性测试
-- [ ] `should_fetch`：假时钟下的行为测试
-- [ ] `update`（含回退 models.dev）：假 `Fetch` 下的行为测试
-- [ ] 目录价格文件读写
-- [ ] `reprice` 与差分测试
-- [ ] `asm prices`、`asm` 启动安装与重算
-- [ ] 对账脚本 `--prices`
-- [ ] 文档；`make parity`、`asm cost --compare`；真实数据验证
+- [x] `cli.md` 写 `asm prices`
+- [x] 两种目录的解析：2026-12-21 取回的真实片段做 fixture，行为测试 + 属性测试 + 两种解析的差分测试
+- [x] 价格簿查价规则：行为测试 + 属性测试
+- [x] `should_fetch`：假时钟下的行为测试
+- [x] `update`（含回退 models.dev）：假 `Fetch` 下的行为测试
+- [x] 目录价格文件读写
+- [x] `reprice` 与差分测试
+- [x] `asm prices`、`asm` 启动安装与重算
+- [x] 对账脚本 `--prices`
+- [x] 文档；`make parity`、`asm cost --compare`；真实数据验证
 
 P3
 
@@ -318,10 +320,10 @@ P3
 ### 测试与验证
 
 - **查价规则**（对任何输入都要成立 → 例子 + 固定种子的属性测试）：没有目录数据时，每个模型的价格、分组、金额与改动前相同；目录条目可用时用目录价，不可用时等于内置价或无价；差 10 倍以上不采用；任何输入都不产生负数、NaN 或 $0 的价；pi 条目存在时 backup 条目不生效。
-- **目录解析**：fixture 取自 2026-12-21 的 pi.dev 三家和 models.dev（裁到三家），在 `crates/core/tests/fixtures/prices/`；任意字节和任意 JSON 不 panic；pi.dev 的三种响应形状各一例；`gpt-6.3-astra`、`claude-haiku-5-5`（100k 一档）、`gemini-helium`（无档）、带 200k 档的 Gemini、价格为 0 的各一例。两种解析对两份 fixture 里共有的模型给出同样的归一化条目，已知不同的（`gemini-3.8-flash`）单列（两份实现必须一致 → 差分测试）。
+- **目录解析**：fixture 取自 2026-12-21 的 pi.dev 三家和 models.dev（裁到三家），在 `crates/core/tests/fixtures/prices/`；任意字节和任意 JSON 不 panic；pi.dev 的三种响应形状各一例；`gpt-6.3-astra`、`claude-haiku-5-5`（100k 一档）、`gemini-helium`（无档）、带 200k 档的 Gemini、价格为 0 的各一例。两种解析对两份 fixture 里共有的模型给出同样的归一化条目，全目录共有模型的实测差异单列（除了内置表比对发现的 `gemini-3.8-flash`，还有 `gemini-3.6-flash`、`gemini-3.7-flash`、`gemini-flash-latest`、`gemini-2.5-pro` 和 `gpt-5.6-sol`）（两份实现必须一致 → 差分测试）。
 - **重算 == 冷建**（差分测试）：同一份 Claude + Codex + agy fixture，用价格 A 建索引后 `reprice` 到 B，和直接用 B 冷建的索引，逐表比 `sessions`、`api_usage`、`session_model_usage`、`cache_breaks` 的金额列和 `unpriced_models`、`codex_usage`；A→B（加价、改价）、B→A（价格被撤掉）、A→A（不写）三种；账本前后逐字节相同。
 - **取目录的时机**（跟时间有关 → 假时钟，不真等）：有没查过的未计价模型立即取；查过没有的，24 小时内不取；满 24 小时取；失败后 10 分钟内不取；开关关掉不取，强制时仍取。
 - **取目录与回退**：假 `Fetch`（200、304、超时、超大、坏 JSON）。一家失败 → 只这一家用 models.dev；全部失败 → 文件里的价格不变；pi.dev 恢复 → 这一家回到 pi 条目。curl 实现只有一个 ignored 的真实网络测试。
-- **不变性**（验收 11）：没有目录数据时，`asm` 各命令在 fixture 上的文字和 JSON 与改动前逐字相同；`make parity`。
-- **真实数据验证**（P2，开发数据目录）：`asm prices --update` 取真实的 pi.dev；`asm prices` 的列表；`gemini-helium-high` 的会话有金额、`gemini-3.8-flash` 的会话金额减半，过程没有重建索引；`ASM_PRICES_URL` 指向不存在的地址时走 models.dev；两份对账脚本带 `--prices` 与索引一致。
+- **不变性**（验收 11）：没有目录数据时，`asm` 在 fixture 上与 v1.4.1 比较 19 组文字及 JSON 输出，只遮掉每次实测都会变化的耗时，其他字节相同。2026-12-22 `make parity` 18 组通过，3 个搜索组的两份旧记录 mtime 相差 67 微秒，Python 按秒的小数部分排序，Rust 按毫秒再按路径排序；保留原时间复跑，v1.4.1 与 P2 逐字相同，见 `tmp/2026-12-21-dynamic-pricing/p2/pair.log`。
+- **真实数据验证**（P2，开发数据目录）：`asm prices --update` 取真实的 pi.dev；`asm prices` 的列表；`gemini-helium-high` 的会话有金额、`gemini-3.8-flash` 在 12 月 21 日快照下金额减半（12 月 22 日实时目录已与内置相同，因此用快照复验），过程没有重建索引；`ASM_PRICES_URL` 指向不存在的地址时走 models.dev；两份对账脚本带 `--prices` 与索引一致。
 - **实机验收**（P3，用开发数据目录，先用 `ASM_PRICES_URL` / `ASM_PRICES_BACKUP_URL` 指本地 fixture 再用真实地址）：验收 2、3、4、5、6、7、10 各走一遍；会弹窗口，等用户空闲时做，每轮 2–3 步，由用户看屏幕判断。

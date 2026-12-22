@@ -18,6 +18,17 @@ use crate::agent::{ProviderArgs, resolve_id, usage};
 #[path = "cost_sources.rs"]
 pub(crate) mod sources;
 
+/// Legacy Claude-only output leaves unknown models to the footer. A published
+/// price can now cover only part of the same model's calls.
+fn actual_cell(s: &SessionSummary) -> String {
+    let Some(usd) = s.cost_usd else { return "—".into() };
+    let mut text = fmt_usd(usd);
+    if s.unpriced_models.iter().any(|m| agent_session_core::pricing::price(m).is_some()) {
+        text.push('*');
+    }
+    text
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum CostSort {
     Cost,
@@ -165,7 +176,7 @@ impl App {
             writeln!(
                 self.out,
                 "{:>9} {dim}{:>9}{reset} {:>5}  {}  {id:<8}  {:<16}  {title}",
-                usd(s.cost_usd),
+                actual_cell(s),
                 usd(s.total_cost_usd),
                 context_cell(s, catalog),
                 fmt_datetime(Some(s.updated_at)),
@@ -187,7 +198,8 @@ impl App {
         )?;
         let unpriced: std::collections::BTreeSet<&str> = sessions.iter().flat_map(|s| s.unpriced_models.iter().map(String::as_str)).collect();
         if !unpriced.is_empty() {
-            writeln!(self.out, "{dim}not priced (unknown models): {}{reset}", unpriced.into_iter().collect::<Vec<_>>().join(", "))?;
+            let label = if unpriced.iter().any(|m|agent_session_core::pricing::price(m).is_some()) { "not priced (unknown model or speed)" } else { "not priced (unknown models)" };
+            writeln!(self.out, "{dim}{label}: {}{reset}", unpriced.into_iter().collect::<Vec<_>>().join(", "))?;
         }
         Ok(())
     }
@@ -214,7 +226,7 @@ impl App {
             writeln!(
                 self.out,
                 "{:>9} {:>10} {:>7} {:>5}  {model:<10}  {}  {id:<8}  {:<16}  {title}",
-                usd(s.cost_usd),
+                actual_cell(s),
                 usd(predicted),
                 change,
                 context_cell(s, catalog),

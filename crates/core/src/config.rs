@@ -4,18 +4,29 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize)]
-struct Config { favorites_dir: Option<PathBuf> }
+struct Config {
+    favorites_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    price_updates: Option<bool>,
+}
+
+pub fn price_updates(db:&Path) -> Result<bool> {
+    Ok(std::env::var_os("ASM_NO_PRICE_UPDATE").is_none() && read(db)?.price_updates.unwrap_or(true))
+}
+
+fn read(db:&Path) -> Result<Config> {
+    match std::fs::read(db.with_file_name("config.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 pub fn default_favorites_dir(db: &Path) -> PathBuf { db.parent().unwrap_or(Path::new(".")).join("favorites") }
 pub fn environment_override() -> bool { std::env::var_os("ASM_FAVORITES_DIR").is_some_and(|s| !s.is_empty()) }
 pub fn favorites_dir(db: &Path) -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("ASM_FAVORITES_DIR").filter(|s| !s.is_empty()) { return Ok(dir.into()); }
-    let path = db.with_file_name("config.json");
-    let config: Config = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(e) => return Err(e.into()),
-    };
+    let config = read(db)?;
     Ok(config.favorites_dir.unwrap_or_else(|| default_favorites_dir(db)))
 }
 pub fn set_favorites_dir(db: &Path, dir: Option<&Path>) -> Result<()> {
@@ -28,7 +39,7 @@ pub fn write_favorites_dir(db: &Path, dir: Option<&Path>) -> Result<()> {
     let path = db.with_file_name("config.json");
     std::fs::create_dir_all(path.parent().unwrap())?;
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec_pretty(&Config { favorites_dir: dir.map(Path::to_path_buf) })?)?;
+    std::fs::write(&temp, serde_json::to_vec_pretty(&Config { favorites_dir: dir.map(Path::to_path_buf), ..read(db)? })?)?;
     std::fs::rename(temp, path)?;
     Ok(())
 }

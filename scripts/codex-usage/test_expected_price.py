@@ -11,6 +11,25 @@ from test_expected_usage import THREAD, context as turn_context, record, usage, 
 
 
 class Pricing(unittest.TestCase):
+    def test_catalog_resolution(self):
+        from expected_price import catalog_rates
+
+        short = dict(input=2, cache_read=1, cache_write=3, output=4)
+        long = dict(input=7, cache_read=2, cache_write=5, output=9, above=100)
+        both = dict(short, tiers=[long])
+        providers = dict(
+            openai=dict(
+                pi=dict(models={'new': both, 'gpt-6.3-astra': dict(short, input=800)}),
+                backup=dict(models={'new': short, 'zero': dict(short, input=0)}),
+            )
+        )
+        rates = catalog_rates(providers)
+        t = dict(input=200, cached=100, cache_write=0, output=10)
+        self.assertEqual(estimate('openai', 'new', t, rates), (Decimal('0.00099'), 'complete'))
+        self.assertNotIn('zero', rates)
+        self.assertNotIn('gpt-6.3-astra', rates)
+        self.assertEqual(estimate('custom', 'new', t, rates), (None, 'unknown'))
+
     def test_astra_63_standard_and_long_prompt(self):
         for prompt, total in [(272_000, '0.132'), (273_000, '0.276')]:
             tokens = {'input': prompt, 'cached': 270_000, 'cache_write': 0, 'output': 200, 'reasoning': 80}

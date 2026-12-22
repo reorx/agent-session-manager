@@ -10,6 +10,8 @@ tags:
 
 # Pricing (Claude API docs)
 
+`asm` 优先使用已保存且通过校验的目录价格，内置价格兜底，见[动态价格方案](../plans/2026-12-21-dynamic-pricing.md)。
+
 > Source: <https://platform.claude.com/docs/en/about-claude/pricing> (fetched 2026-11-12 via firecrawl). Copy kept for reference; the live page wins when they differ.
 
 Copy page
