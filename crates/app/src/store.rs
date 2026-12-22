@@ -6,6 +6,8 @@
 //! table this way) → `ScanDone` → a second `Loaded` when the scan changed anything, so rows that
 //! were streamed before their project's path was known end up exact.
 //! The first load includes the local model catalog; scans also reload when its windows change.
+//! Prices are installed before that load. After a scan, Unpriced drives a separate catalog
+//! worker. Applying its reply streams changed sessions and full usage, never a table reset.
 //! Right after the first `Loaded` comes the full ledger usage. Before `ScanDone` each scan
 //! sends the Claude sessions it wrote and an independent Codex usage update for the changed
 //! owners (full after an external ledger commit). A quiet scan (`Scan { quiet: true }`, the
@@ -23,6 +25,7 @@
 //! A weekly report opens the ledgers and the index read-only (core `report`), never this
 //! thread's way to the store's `Db`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -36,6 +39,8 @@ use agent_session_core::claude::model_catalog::ModelCatalog;
 use agent_session_core::codex::{CodexDir, conversation as codex_conversation, side, snapshot};
 use agent_session_core::index::{Db, IndexStats, Indexer, ListFilter, Order, Progress, ScanEvent, ScanReport, is_busy};
 use agent_session_core::model::{AgyCall, CodexCall, ExportSource, HistoryView, Provider, Reader, SessionId, SessionSummary, SessionUsage};
+use agent_session_core::prices::{self, Outcome};
+use agent_session_core::pricing::{self, Overlay};
 use agent_session_core::report::{self, WeeklyReportOptions};
 use agent_session_core::search::Matcher;
 use agent_session_core::transcript::read_transcript;
@@ -52,6 +57,7 @@ use crate::search::CodexScope;
 use crate::weekly::WeeklyReportMade;
 
 pub enum StoreRequest {
+    ApplyPrices(Overlay),
     Favorite(SessionId),
     Unfavorite(SessionId),
     UnfavoriteConfirmed { id: SessionId, generation: String },
@@ -68,6 +74,8 @@ pub enum StoreRequest {
 
 #[derive(Debug)]
 pub enum StoreEvent {
+    Unpriced { models: BTreeSet<String> },
+    PricesApplied(Result<Outcome, String>),
     /// Everything in the index, replacing whatever the UI holds.
     Loaded { sessions: Vec<SessionSummary>, catalog: Arc<ModelCatalog>, elapsed: Duration },
     Progress(Progress),
@@ -512,11 +520,12 @@ fn run(claude: ClaudeDir, codex: CodexDir, agy: AgyDir, db_path: PathBuf, favori
     };
     let fail = |e: anyhow::Error| events.send_blocking(StoreEvent::Failed(format!("{e:#}"))).ok();
     let started = worker.load().and_then(|_| {
-        if let Err(e) = worker.load_usage() {
+        if let Err(e) = worker.load_usage(false) {
             // the index works without the ledger: say so and go on
             events.send_blocking(StoreEvent::UsageUnavailable).ok();
             fail(e);
         }
+        worker.unpriced()?;
         worker.scan(false, false)
     });
     if let Err(e) = started {
@@ -546,6 +555,7 @@ struct Worker {
     /// ASM's agy ledger beside the index (`agy_ledger_path`): read at start-up only when it is
     /// there, since reading opens (makes) it.
     agy_ledger: PathBuf,
+    codex_ledger: PathBuf,
     indexer: Indexer,
     events: Sender<StoreEvent>,
 }
@@ -557,7 +567,11 @@ impl Worker {
         log_catalog(&catalog, started.elapsed());
         let indexer = indexer(&claude, &codex, &agy, &favorites);
         let agy_ledger = agent_session_core::claude::paths::agy_ledger_path(db_path);
-        Ok(Worker { db: Db::open(db_path)?, agy_ledger, indexer, claude, codex, agy, catalog, favorites, events })
+        let codex_ledger = agent_session_core::claude::paths::codex_ledger_path(db_path);
+        let mut db = Db::open(db_path)?;
+        pricing::install(prices::load(db_path).overlay());
+        db.reprice()?;
+        Ok(Worker { db, codex_ledger, agy_ledger, indexer, claude, codex, agy, catalog, favorites, events })
     }
 
     /// One request; a failure becomes `Failed`, or `ScanSkipped` for a quiet scan that found the
@@ -565,6 +579,10 @@ impl Worker {
     fn serve(&mut self, request: StoreRequest) {
         let quiet = matches!(request, StoreRequest::Scan { quiet: true });
         let result = match request {
+            StoreRequest::ApplyPrices(book) => {
+                let result = self.apply_prices(book).map_err(|e| format!("{e:#}"));
+                self.events.send_blocking(StoreEvent::PricesApplied(result)).map_err(Into::into)
+            }
             StoreRequest::Favorite(id) => self.favorite(id, false, None),
             StoreRequest::Unfavorite(id) => self.favorite(id, true, None),
             StoreRequest::UnfavoriteConfirmed { id, generation } => self.favorite(id, true, Some(&generation)),
@@ -675,9 +693,64 @@ impl Worker {
         Ok(())
     }
 
+    fn unpriced(&self) -> Result<()> {
+        self.events.send_blocking(StoreEvent::Unpriced { models: self.db.unpriced_models()? })?;
+        Ok(())
+    }
+
+    /// Compare with the installed book (the CLI can have updated the shared file).
+    /// Describe only prices used by local calls, even on the first catalog download.
+    fn apply_prices(&mut self, book: Overlay) -> Result<Outcome> {
+        let old = pricing::overlay();
+        let mut added = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for (provider, raw, api) in self.db.used_models()? {
+            if provider == Provider::Codex && api.as_deref() != Some("openai") { continue; }
+            let before = old.rates(provider, &raw);
+            let after = book.rates(provider, &raw);
+            if after.is_none() {
+                missing.insert(raw.clone());
+            }
+            if before != after {
+                let group = if before.is_none() { &mut added } else { &mut changed };
+                group.insert(pricing::catalog_key(provider, &raw).1.to_owned());
+            }
+        }
+        pricing::install(book);
+        let ids = match self.db.reprice() {
+            Ok(ids) => ids,
+            Err(error) => {
+                pricing::install((*old).clone());
+                return Err(error);
+            }
+        };
+        println!("prices: repriced {} sessions", ids.len());
+        for id in &ids {
+            if let Some(row) = self.db.session(id)? {
+                self.events.send_blocking(StoreEvent::Session(row))?;
+            }
+        }
+        if !ids.is_empty() {
+            self.load_usage(true)?;
+        }
+        if !added.is_empty() || !changed.is_empty() {
+            return Ok(Outcome::Changed { added: added.into_iter().collect(), changed: changed.into_iter().collect() });
+        }
+        // A published standard rate can still leave individual calls unpriced.
+        let unpriced = self.db.unpriced_models()?;
+        let models: Vec<_> = unpriced.intersection(&missing).cloned().collect();
+        Ok(if models.is_empty() { Outcome::UpToDate } else { Outcome::Missing { models } })
+    }
+
     /// Every session in the usage ledger, or `UsageUnavailable` when this run has none.
-    fn load_usage(&self) -> Result<()> {
-        let codex = self.codex_usage_update();
+    fn load_usage(&self, repriced: bool) -> Result<()> {
+        // Price changes don't advance the Codex ledger's incremental cursor.
+        let codex = if repriced && self.codex_ledger.exists() {
+            self.db.codex_ledger_usage(None)?.map(|sessions| CodexUsageUpdate { full: true, sessions })
+        } else {
+            self.codex_usage_update()
+        };
         // a run that never read agy leaves the agy ledger unmade
         let agy = if self.agy_ledger.exists() { self.agy_usage_update(None) } else { None };
         let claude = self.db.ledger_usage(None);
@@ -714,6 +787,7 @@ impl Worker {
         if rebuild {
             self.db.clear_all()?;
             self.load()?;
+            self.unpriced()?;
         }
         let events = self.events.clone();
         let mut written = Vec::new();
@@ -776,7 +850,8 @@ impl Worker {
         if changed || catalog_changed {
             self.load()?;
         }
-        Ok(())
+        // Unchanged scans still drive the daily check.
+        self.unpriced()
     }
 }
 
@@ -1795,6 +1870,67 @@ mod tests {
         let claude = dir.join("claude");
         crate::keyboard_tests::copy_fixture(fixture_claude().root(), &claude);
         ClaudeDir::new(claude)
+    }
+
+    #[test]
+    fn apply_prices_streams_changed_rows_then_full_usage_without_clearing() {
+        // This case changes the process-wide price book. Keep every other store on built-ins.
+        if std::env::var_os("ASM_TEST_STORE_PRICES").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("ASM_TEST_STORE_PRICES", "1")
+                .args(["--exact", "store::tests::apply_prices_streams_changed_rows_then_full_usage_without_clearing"])
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let claude = fixture_copy(dir.path());
+        let target = claude.root().join("projects/-Users-me-Code-alpha").join(format!("{S1}.jsonl"));
+        std::fs::write(target, include_str!("../../core/tests/fixtures/cache_store.jsonl")
+            .replace("claude-sonnet-5", "claude-new")).unwrap();
+        let path = dir.path().join("index.sqlite");
+        crate::keyboard_tests::copy_codex_usage(dir.path());
+        agy_usage_root(dir.path());
+        let (store, events) = spawn(claude.clone(), path.clone());
+        let start = until_settled(&events);
+        assert!(start.iter().any(|e| matches!(e, StoreEvent::Unpriced { .. })));
+        assert!(matches!(events.recv_blocking().unwrap(), StoreEvent::Unpriced { models } if models.contains("claude-new")));
+        let file: agent_session_core::prices::PriceFile = serde_json::from_str(r#"{
+            "version":1,"providers":{"anthropic":{"pi":{"fetched_at_ms":1,"models":{
+              "claude-new":{"input":4,"output":20,"cache_read":0.2},
+              "claude-unused":{"input":4,"output":20,"cache_read":0.2}
+            }}}}}"#).unwrap();
+        let apply = || {
+            assert!(store.request(StoreRequest::ApplyPrices(file.overlay())));
+            let mut seen = Vec::new();
+            loop {
+                match events.recv_blocking().unwrap() {
+                    StoreEvent::PricesApplied(result) => return (seen, result.unwrap()),
+                    StoreEvent::Failed(e) => panic!("{e}"),
+                    e => seen.push(e),
+                }
+            }
+        };
+        let (seen, outcome) = apply();
+        // Main calls cost $0.7506. The fixture's Sonnet subagent keeps its $0.0076.
+        assert!(matches!(seen.as_slice(), [StoreEvent::Session(s), StoreEvent::Usage { full: true,
+            codex: Some(CodexUsageUpdate { full: true, .. }), agy: Some(AgyUsageUpdate { full: true, .. }), .. }]
+            if s.id.native() == S1 && (s.cost_usd.unwrap() - (0.7506 + 0.0076)).abs() < 1e-9), "{seen:?}");
+        assert!(matches!(outcome, agent_session_core::prices::Outcome::Changed { added, .. } if added == ["claude-new"]));
+        assert!(apply().0.is_empty());
+        drop(store);
+        while events.recv_blocking().is_ok() {}
+
+        // An offline launch must apply a price change made by asm before the very first Loaded.
+        let mut updated = file;
+        updated.providers.get_mut("anthropic").unwrap().pi.as_mut().unwrap()
+            .models.get_mut("claude-new").unwrap().output = 30.;
+        prices::save(&path, &updated).unwrap();
+        let (_store, events) = spawn(claude, path);
+        let start = until_settled(&events);
+        let StoreEvent::Loaded { sessions, .. } = &start[0] else { panic!("missing initial table") };
+        let s = sessions.iter().find(|s| s.id.native() == S1).unwrap();
+        assert!((s.cost_usd.unwrap() - 0.7585).abs() < 1e-9);
     }
 
     fn usage_events(events: &[StoreEvent]) -> Vec<(bool, Vec<&str>)> {

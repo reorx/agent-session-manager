@@ -21,6 +21,8 @@ Antigravity CLI（`agy`）本机会话接入已完成（2026-11-27，`kb/plans/2
 
 v1.4.1（2026-12-21）补上 GPT-6.3 Astra 的 OpenAI Standard 价格和 Cost 换算选项，索引版本升至 30，首次重建后历史会话也有估价。同期发布缓存提醒自动撤回和 `asm git` 会话关联与存档。
 
+动态价格（`kb/plans/2026-12-21-dynamic-pricing.md`）已接入 app 和 CLI，开发版实机验收通过，待发版。扫描后发现新的无价模型或检查满 24 小时，app 默认下载公开目录，`config.json` 的 `price_updates: false` 或 `ASM_NO_PRICE_UPDATE` 关闭自动下载。手动用应用菜单 Update Model Prices 或 `asm prices --update`。取价后只重算受影响的会话，Cost 页列出目录来源和日期。索引版本 31。
+
 M0–M4 和 1.0 至 1.4.1 的发布已完成；本机用的是 `/Applications` 里的正式版，每个功能验收后按 `kb/docs/release.md` 发版。下一个里程碑是 M5（主要剩实时监听、subagent 查看、设置页；打包和图标已随 1.0 做完），定义在 `kb/plans/2026-09-08-agent-session-manager-prd.md` §3（开发任务的总入口，需求 R1–R13 也在里面；§2 架构未随实现更新）。各功能的实现状态在 `kb/docs/product-prd.md` §2，未解决的问题在 `kb/known-issues.md`。
 
 用量统计（`kb/plans/2026-11-16-usage-stats/`，四期）已完成（2026-11-17）：用量账本（含状态栏 Today、4:00 分日、自动扫描，真实账本已从索引备份导入）、常驻菜单栏、Usage 视图、从 Usage 下钻回会话表。
@@ -34,8 +36,9 @@ asm skill 与 CLI（`kb/plans/2026-11-15-asm-skill-and-cli/`）的 P1 找会话�
 - `crates/core`（`agent-session-core`，无 gpui 依赖）：JSONL 解析（`claude/`）、Codex 本机数据（`codex/`：根与库目录、只读连接、状态库、`history.jsonl` / `session_index.jsonl`、rollout 首行与定位、Codex 持久库 `ledger.rs`（v2 起存逐响应用量、归属与小时汇总，`ledger_usage.sql`）、rollout 用量入账与缓存诊断 `usage.rs` / `cache.rs`、模型窗口目录 `model_catalog.rs`、历史库的对话读取 `history.rs` / `items.rs` / `conversation.rs`、收藏快照 `snapshot.rs`）、增量 SQLite 索引（`index/`；Codex 行在 `index/codex.rs`，Codex 对话的消息行在 `index/codex_history.rs`，Codex 调用与会话汇总在 `index/codex_usage.rs`；缓存结果解析时由 `claude/cache_events.rs` 投影重放，`index/cache.rs` 写表，`index/cache_query.rs` 供 `asm cache` 查询）、FTS5 / 正则搜索与 `asm search` 的会话级搜索（`search/`：TERM 在 `query.rs`，索引路径 `sessions.rs`，扫描路径 `scan.rs` + 字节预过滤 `prefilter.rs`，Codex 线程的正则 `codex.rs`）、app 和 CLI 共用的会话事实（`session.rs`：恢复命令、会话种类、改过的文件）、费用（`pricing.rs` 价格簿、`prices/` 目录更新与存储、`cost.rs` 换算、`index/db.rs` 按模型重算）、收藏、用量账本（`ledger.rs`，索引同目录的 `usage-ledger.sqlite`，app 和 `asm` 的索引共用一份）、用量日与内存里的用量聚合（`usage.rs`）、`asm` CLI（`bin/asm/`：面向 agent 的 `search.rs` / `session.rs` / `projects.rs` / `cache.rs` 及共用的 `agent.rs`，与 Python 脚本比对的旧命令在 `old.rs`；`asm transcript` 的参数处理在 `bin/support/transcript.rs`）、每周周报（`report/`：只读账本和索引聚合、脱敏、HTML 渲染与内置 `template.html`；`build.rs` 内嵌字体）
 - `skills/asm/`：英文的 asm skill，教 agent 用 CLI 找会话、检查缓存。`SKILL.md` 是总说明，`references/cli.md` 是 CLI 的规范（先改规范再实现，`bin/asm/spec.rs` 的测试要求每个命令和参数在里面都有），`references/finding-sessions.md` 是找会话的方法，`references/cache-health.md` 是读 `asm cache` 输出、按重建原因对照官方文档给建议的方法。仓库里的 `.claude/skills/asm`（Claude Code）和 `.agents/skills/asm`（Codex）都链接到它；`README.md` 有一节 CLI，改命令时要同步
 - `asm git`（`bin/asm/git.rs`、core `session_env.rs`、`archive.rs`）：装在全局 Git 配置里的 hook，给 agent 的提交加 `Agent-Session` trailer，并把会话的精简全文存到索引旁的 `transcripts/<来源>/`。hook 在用户所有仓库的每次提交里跑：任何失败都不能拦住提交，也不能打开索引或等锁。`asm transcript <完整 ID>` 先读存档，原记录变了先刷新；trailer 的写法已经留在各仓库的历史里，改动要兼容旧的。规范在 `skills/asm/references/cli.md`「asm git」
-- `crates/app`（`agent-session-manager`）：gpui-kit 界面，保持薄（`usage_drawer.rs` 是 Usage 右侧抽屉的状态与入口，`weekly.rs` 是周报的菜单、提醒判定与结果反馈）。界面向三条后台线程发请求，线程回事件：
-  - `asm-store`（`store.rs`）独占 `Db`：启动先读索引出表，再流式增量扫描
+- `crates/app`（`agent-session-manager`）：gpui-kit 界面，保持薄（`usage_drawer.rs` 是 Usage 右侧抽屉的状态与入口，`weekly.rs` 是周报的菜单、提醒判定与结果反馈）。界面向五条后台线程发请求，线程回事件：
+  - `asm-store`（`store.rs`）独占 `Db`，启动先装价格、重算再读索引出表，随后流式增量扫描
+  - `asm-prices`（`prices.rs`）只取目录并读写价格文件，交给 store 安装。测试默认不起线程，autoplay 不自动取价
   - `asm-search`（`search.rs`）自带只读连接：文本模式走 FTS，正则模式流式扫描 transcript
   - `asm-reader`（也在 `store.rs`）不碰索引：详情的 Conversation 直接读记录文件（core `claude/conversation.rs::read_conversation`），在本线程用 app `conversation.rs` 转成卡片和行表，按 `seq` 取代旧请求；搜索词变了才重读
   - `asm-live`（`live.rs`，core `live/`）不碰索引，只读 pid 文件和记录文件尾部，算出快过期的缓存交给 `live_ui.rs`（通知、菜单行、跳转）。测试里的应用默认不起它，也不执行 herdr；`ASM_HERDR` 指定 herdr 路径，`ASM_LIVE_CLOCK_OFFSET_MS` 拨快它的时钟，验收用

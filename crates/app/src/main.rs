@@ -37,6 +37,7 @@ mod live;
 mod live_ui;
 mod model;
 mod notify_auth;
+mod prices;
 mod reminder;
 mod resident;
 mod search;
@@ -114,6 +115,7 @@ gpui_kit::actions!(
         Preview3,
         Preview4,
         Rescan,
+        UpdatePrices,
         RebuildIndex,
         ToggleEmptySessions,
         CloseWindow,
@@ -308,6 +310,7 @@ pub struct AppRoot {
     _menu_commands: Option<Task<()>>,
     /// The cache reminder: what `asm-live` found, who was told, a session waited for (`live_ui.rs`).
     live: crate::live_ui::LiveState,
+    prices: prices::State,
     /// The weekly report: its saved switches and the reports asked for (`weekly.rs`).
     weekly: crate::weekly::WeeklyState,
     /// How the session table's toolbar was last laid out: rows of controls, all of them inside
@@ -509,6 +512,7 @@ impl AppRoot {
             }
         });
 
+        let prices = prices::State::start(paths.db.clone(), window, cx);
         let (searcher, search_events) = Searcher::spawn(paths.db, paths.codex.clone());
         let search_pump = cx.spawn(async move |this, cx| {
             while let Ok(first) = search_events.recv().await {
@@ -628,6 +632,7 @@ impl AppRoot {
             _auto_scan: auto_scan,
             _menu_commands: None,
             live: Default::default(),
+            prices,
             weekly,
             session_toolbar: Default::default(),
             #[cfg(test)]
@@ -675,7 +680,7 @@ impl AppRoot {
             match ev {
                 StoreEvent::Loaded { sessions, catalog, elapsed } => {
                     self.catalog = catalog;
-                    let rows: Vec<Arc<SessionRow>> = sessions.iter().map(|s| Arc::new(SessionRow::from_summary(s, &self.catalog))).collect();
+                    let rows: Vec<Arc<SessionRow>> = sessions.iter().map(|s| Arc::new(prices::session_row(s, &self.catalog))).collect();
                     streamed.clear();
                     if !rows.is_empty() && self.first_rows_ms.is_none() {
                         self.first_rows_ms = Some(self.launched.elapsed().as_millis());
@@ -685,7 +690,25 @@ impl AppRoot {
                     data_changed = true;
                     reloaded = true;
                 }
-                StoreEvent::Session(s) => streamed.push(Arc::new(SessionRow::from_summary(&s, &self.catalog))),
+                StoreEvent::Unpriced { models } => {
+                    self.prices.unpriced = models;
+                    // Wait for the post-scan set, including new sessions and any changes of roots.
+                    if !self.scan_in_flight { self.prices.lookup(false); }
+                }
+                StoreEvent::PricesApplied(result) => {
+                    use agent_session_core::prices::Outcome;
+                    let outcome = result.unwrap_or_else(|reason| Outcome::Failed { reason });
+                    if matches!(outcome, Outcome::Changed { .. }) {
+                        reloaded = true;
+                        usage_changed = true;
+                        for detail in [&mut self.detail, &mut self.usage_drawer.detail] {
+                            detail.codex_cost = None;
+                            detail.agy_cost = None;
+                        }
+                    }
+                    self.finish_prices(outcome, window, cx);
+                }
+                StoreEvent::Session(s) => streamed.push(Arc::new(prices::session_row(&s, &self.catalog))),
                 StoreEvent::Progress(p) if p.done < p.total => self.index_status = IndexStatus::Scanning { done: p.done, total: p.total },
                 StoreEvent::Progress(_) => {}
                 StoreEvent::ScanDone { report, stats, quiet } => {
@@ -2027,6 +2050,10 @@ impl Render for AppRoot {
             .on_action(cx.listener(|this, _: &ChangeFavoritesFolder, window, cx| this.change_favorites_folder(window, cx)))
             .on_action(cx.listener(|this, _: &DefaultFavoritesFolder, window, cx| this.default_favorites_folder(window, cx)))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close_requested(window, cx)))
+            .on_action(cx.listener(|this, _: &UpdatePrices, window, cx| {
+                this.prices.lookup(true);
+                this.focus_view(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Rescan, _, cx| this.rescan(false, cx)))
             .on_action(cx.listener(|this, _: &RebuildIndex, _, cx| this.rescan(true, cx)))
             .on_action(cx.listener(|this, _: &ToggleEmptySessions, _, cx| {
@@ -2253,12 +2280,13 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// About, Check for Updates… (only when the bundle carries Sparkle), Quit.
+/// Only the application updater needs a bundle carrying Sparkle.
 fn app_menu_items(updates: bool) -> Vec<MenuItem> {
     let mut items = vec![MenuItem::action("About Agent Session Manager", About)];
     if updates {
         items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
     }
+    items.push(MenuItem::action("Update Model Prices", UpdatePrices));
     items.extend([MenuItem::separator(), MenuItem::action("Quit", Quit)]);
     items
 }

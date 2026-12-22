@@ -272,7 +272,7 @@ app：`StoreRequest::ApplyPrices(Overlay)`；`StoreEvent::Unpriced { models }`�
   - `google`（agy）：base 名；只接受无分档的条目；窗口仍由 `agy_window` 给。
 - `prices/`：见接口。`update` 的流程：三家各取 pi.dev（已存的 `pi` 有模型时带 ETag）；200 整份替换这一家的 `pi`，304 只更新检查时间；有失败的就取一次 models.dev（带 `backup_etag`），给失败的那几家写 `backup`。为免 304 复用错误的提供方子集，只在这些提供方均存有对应 ETag 时发送备用 ETag。一家两处都取不到就记 `failed_at_ms`，避免连续重试；全部失败才返回 `Failed`。然后按传入的未计价模型更新 `misses`，比较前后生效价格得出 `Outcome`。`should_fetch`：强制；或开关开着、离上次失败 ≥ 10 分钟、且（距上次检查 ≥ 24 小时，或有未计价模型不在 `misses` 里）。
 - `index/db.rs::reprice` 在一个索引写事务内比较生效价并更新 `meta.price_overlay`，仅日期变化不写。Claude 和 agy 用现有 `session_model_usage` 分组定位会话，另查 `cache_breaks`；Codex 查逐响应表、归属和保留的子线程，因为记录的 API 提供方属于执行线程。复用 `refresh_codex_usage`（保留窗口）与 `refresh_agy_usage`。Claude 更新 `api_usage.cost_usd` 后，复用从 `refresh_session_usage` 拆出的汇总，跳过账本队列。`cache_breaks.data` 单独不够，但 `cache_calls.data` 有首个快照的写入分布、速度与 prompt，可直接复用冷建算法，无须重读原件。
-- core 的 `Provider` 表示客户端。为保留这个含义，`parse_models_dev` 用厂商字符串作键，`Db::used_models` 返回 `BTreeSet<(Provider, String, Option<String>)>`，后两项是原始模型名和 Codex API 提供方。P3 提示用 `pricing::catalog_key` 取规范名，先排除非 openai 的 Codex 记录，再用本机集合过滤 `Outcome::Changed` 中的全目录变化。
+- core 的 `Provider` 表示客户端。为保留这个含义，`parse_models_dev` 用厂商字符串作键，`Db::used_models` 返回 `BTreeSet<(Provider, String, Option<String>)>`，后两项是原始模型名和 Codex API 提供方。P3 提示先排除非 openai 的 Codex 记录，再比较本机使用的模型在新旧价格簿中的生效价，用 `pricing::catalog_key` 取规范名。这样即使 CLI 已经更新共享文件，也以 app 内存里正在使用的价格为准。
 - 单价本身不能判断调用速度。费用换算、用量、缓存与周报入口在计算前都调用 `ModelPrice::for_speed`，快速模式规则仍只在 `pricing.rs`。
 - `bin/asm/`：新 `prices.rs`；`main.rs` 启动时 `prices::load` + `pricing::install`，写索引的命令在扫描前 `reprice`（hook 路径 `asm git` 不读文件、不开索引）；`spec.rs` 的测试要求 `cli.md` 里有这个命令。
 - `config.rs`：`price_updates`。
@@ -282,8 +282,8 @@ app：`StoreRequest::ApplyPrices(Overlay)`；`StoreEvent::Unpriced { models }`�
 **P3**
 
 - 新 `crates/app/src/prices.rs`：`asm-prices` 线程，收 `Lookup { unpriced, forced }`，调 `should_fetch` → `update`（curl 实现）→ `save`，把 `Outcome` 和新的 `Overlay` 发回。测试里的应用默认不起（同 `asm-live`）。
-- `store.rs`：启动时 `prices::load` + `install` + `reprice`；处理 `ApplyPrices`（`install` → `reprice` → 发受影响的行和 `Usage { full: true }`）；`Loaded` 和扫描后发 `Unpriced`。
-- `main.rs`：`Unpriced` → 发 `Lookup`；`Changed` → 发 `ApplyPrices` 并出提示（只列本机有调用的模型）；菜单项和 action；手动触发时四种结果的提示。
+- `store.rs` 启动时 `prices::load` → `install` → `reprice`。保留首次 `Loaded` 紧接 `Usage` 的顺序，之后发 `Unpriced`。每次成功扫描后再发，包括没有写行的扫描，以便检查 24 小时间隔。收到 `ApplyPrices` 后安装、重算、发受影响的行和 `Usage { full: true }`，最后发 `PricesApplied`。价格变动不推进账本的增量游标，因此这次读完整 Codex 用量。
+- `main.rs` 和 `prices.rs` 在扫描结束后按 `Unpriced` 发 `Lookup`，合并同时到达的请求。每次取价成功都发 `ApplyPrices`，让同价时来源和日期也能更新。等 `PricesApplied` 再提示本机模型的变化，避免重算失败时误报成功。菜单项 `Update Model Prices` 触发 `UpdatePrices`，手动操作有四种结果提示。
 - `cost_tab.rs`：底部的来源说明行。
 - 文档：`kb/docs/app-architecture.md`（新线程和事件）、`kb/docs/product-prd.md` 状态表、`AGENTS.md` 当前状态与结构、`README.md`（联网说明和关闭方法）。
 
@@ -311,11 +311,12 @@ P2
 
 P3
 
-- [ ] `asm-prices` 线程与事件（store 线程的事件测试）
-- [ ] 菜单项、提示（键盘测试）
-- [ ] Cost 页来源说明
-- [ ] 文档
-- [ ] 实机验收（见下）、发版
+- [x] `asm-prices` 线程与事件（store 线程的事件测试）
+- [x] 菜单项、提示（键盘测试）
+- [x] Cost 页来源说明
+- [x] 文档
+- [x] 开发版实机验收（见下）
+- [ ] 发版
 
 ### 测试与验证
 
@@ -326,4 +327,4 @@ P3
 - **取目录与回退**：假 `Fetch`（200、304、超时、超大、坏 JSON）。一家失败 → 只这一家用 models.dev；全部失败 → 文件里的价格不变；pi.dev 恢复 → 这一家回到 pi 条目。curl 实现只有一个 ignored 的真实网络测试。
 - **不变性**（验收 11）：没有目录数据时，`asm` 在 fixture 上与 v1.4.1 比较 19 组文字及 JSON 输出，只遮掉每次实测都会变化的耗时，其他字节相同。2026-12-22 `make parity` 18 组通过，3 个搜索组的两份旧记录 mtime 相差 67 微秒，Python 按秒的小数部分排序，Rust 按毫秒再按路径排序；保留原时间复跑，v1.4.1 与 P2 逐字相同，见 `tmp/2026-12-21-dynamic-pricing/p2/pair.log`。
 - **真实数据验证**（P2，开发数据目录）：`asm prices --update` 取真实的 pi.dev；`asm prices` 的列表；`gemini-helium-high` 的会话有金额、`gemini-3.8-flash` 在 12 月 21 日快照下金额减半（12 月 22 日实时目录已与内置相同，因此用快照复验），过程没有重建索引；`ASM_PRICES_URL` 指向不存在的地址时走 models.dev；两份对账脚本带 `--prices` 与索引一致。
-- **实机验收**（P3，用开发数据目录，先用 `ASM_PRICES_URL` / `ASM_PRICES_BACKUP_URL` 指本地 fixture 再用真实地址）：验收 2、3、4、5、6、7、10 各走一遍；会弹窗口，等用户空闲时做，每轮 2–3 步，由用户看屏幕判断。
+- **实机验收**（P3，验收 2、3、4、5、6、7、10）：2026-12-22 用户在开发数据副本上确认本地目录验收通过，要求关闭开发版并直接发版。日志显示重算 30 个会话，8 个 Helium 会话有金额，Flash 合计减半，两个无价模型保持未知。桌面端未逐项实测的情形见 [known-issues](../known-issues.md)，证据见 `tmp/2026-12-21-dynamic-pricing/p3/`。

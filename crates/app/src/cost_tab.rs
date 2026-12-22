@@ -2,7 +2,10 @@
 //! of token cost, and the same calls priced as another main model (`cost::compare`). The model
 //! picked here also prices the whole table in the status bar while the tab is open.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use agent_session_core::model::Provider;
+use agent_session_core::pricing::{self, Overlay, PriceSource};
 use std::time::Duration;
 
 use agent_session_core::cost::{AgyComparison, CodexComparison, Comparison, agy_call_cost, compare, compare_agy, compare_codex};
@@ -195,6 +198,34 @@ fn header_row(source: &str, target: &str, cx: &App) -> Div {
         .child(cell(USD_W, display_name(target)))
         .child(cell(CHANGE_W, "Change".into()))
         .font_family(style::sans(cx))
+}
+
+fn source_line<'a>(book: &Overlay, provider: Provider, models: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut sources = BTreeSet::new();
+    let mut built_in = BTreeSet::new();
+    for model in models {
+        let Some(source) = book.origin(provider, model).0 else { continue };
+        if source == PriceSource::BuiltIn {
+            built_in.insert(pricing::catalog_key(provider, model).1);
+            continue;
+        }
+        let date = book.fetched_at_ms(provider, model)
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|time| time.with_timezone(&chrono::Local).date_naive());
+        sources.insert((source == PriceSource::Backup, date));
+    }
+    if sources.is_empty() { return None; }
+    let mut parts: Vec<_> = sources.into_iter().map(|(backup, date)| {
+        let site = if backup { "models.dev" } else { "pi.dev" };
+        match date {
+            Some(d) => format!("{site}, fetched {}", d.format("%b %-d")),
+            None => site.to_owned(),
+        }
+    }).collect();
+    if !built_in.is_empty() {
+        parts.push(format!("built-in for {}", built_in.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    Some(format!("Prices from {}", parts.join(" · ")))
 }
 
 fn note(text: String) -> Div {
@@ -416,7 +447,8 @@ impl AppRoot {
                     .when(t.web_search > 0, |el| el.child(cost_row("Web search", Some(t.web_search.to_string()), a.map(|a| a.web_search), p.web_search, false, cx)))
                     .when(!c.others.is_empty(), |el| el.child(cost_row("Other models", None, a.map(|_| c.others_usd), c.others_usd, false, cx)))
                     .child(cost_row("Total", None, c.actual_total(), c.predicted_total(), true, cx).border_b_0().border_t_1().border_color(style::border_soft()))
-                    .child(v_flex().mt(px(10.)).gap(px(4.)).children(notes(&c).into_iter().map(note))),
+                    .child(v_flex().mt(px(10.)).gap(px(4.)).children(notes(&c).into_iter().map(note))
+                        .children(source_line(&pricing::overlay(), Provider::Claude, row.model_usage.iter().map(|m| m.model.as_str())).map(note))),
             )
             .into_any_element()
     }
@@ -465,6 +497,8 @@ impl AppRoot {
         } else {
             body = body.child(note("Comparison requires a priced primary model".into()));
         }
+        let models = usage.models.iter().filter(|m| m.model_provider.as_deref() == Some("openai")).filter_map(|m| m.model.as_deref());
+        body = body.children(source_line(&pricing::overlay(), Provider::Codex, models).map(note));
         div().id("codex-cost").flex_1().min_h_0().overflow_y_scrollbar().child(body).into_any_element()
     }
 
@@ -523,6 +557,7 @@ impl AppRoot {
         } else {
             body = body.child(note("Comparison requires a priced primary model".into()));
         }
+        body = body.children(source_line(&pricing::overlay(), Provider::Agy, models.iter().filter_map(|m| m.model.as_deref())).map(note));
         div().id("agy-cost").flex_1().min_h_0().overflow_y_scrollbar().child(body).into_any_element()
     }
 }
@@ -649,6 +684,31 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn cost_sources_include_dates_backup_and_builtin_only_when_needed() {
+        use agent_session_core::model::Provider::*;
+        use chrono::{Local, TimeZone};
+        let stamp = Local.with_ymd_and_hms(2026,12,21,12,0,0).single().unwrap().timestamp_millis();
+        let catalog = |id: &str| serde_json::json!({"fetched_at_ms":stamp, "models":{
+            (id): {"input":4,"output":20,"cache_read":0.2,"cache_write":5}
+        }});
+        let file: agent_session_core::prices::PriceFile = serde_json::from_value(serde_json::json!({
+            "version":1, "providers":{
+                "anthropic":{"pi":catalog("claude-new")},
+                "google":{"backup":catalog("gemini-new")},
+                "openai":{"pi":catalog("gpt-new")}
+            }
+        })).unwrap();
+        let book = file.overlay();
+        assert_eq!(source_line(&book, Claude, ["claude-opus-4-1"]), None);
+        assert_eq!(source_line(&book, Claude, ["claude-new[1m]", "claude-opus-4-1"]).unwrap(),
+            "Prices from pi.dev, fetched Dec 21 · built-in for claude-opus-4-1");
+        assert_eq!(source_line(&book, Codex, ["gpt-new"]).unwrap(), "Prices from pi.dev, fetched Dec 21");
+        assert_eq!(source_line(&book, Agy, ["gemini-new-high"]).unwrap(), "Prices from models.dev, fetched Dec 21");
+        assert_eq!(source_line(&book, Agy, ["gemini-new-high","claude-new-low"]).unwrap(),
+            "Prices from pi.dev, fetched Dec 21 · models.dev, fetched Dec 21");
+    }
 
     #[test]
     fn rates_keep_a_third_decimal_only_when_there_is_one() {

@@ -1194,6 +1194,7 @@ mod live_tests;
 
 #[cfg(test)]
 mod weekly_tests;
+mod price_tests;
 
 #[gpui_kit::test]
 fn closing_the_window_hides_it_and_keeps_the_app_running(cx: &mut TestAppContext) {
@@ -3958,7 +3959,7 @@ fn codex_usage_drawer_reads_cost_and_its_title_relaxes_only_the_source(cx: &mut 
     assert_eq!(after, before);
 }
 
-fn copy_codex_usage(dir: &std::path::Path) -> rusqlite::Connection {
+pub(crate) fn copy_codex_usage(dir: &std::path::Path) -> rusqlite::Connection {
     let root = dir.join("codex");
     copy_fixture(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/codex_usage")), &root);
     let conn = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();

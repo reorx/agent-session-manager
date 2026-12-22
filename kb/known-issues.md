@@ -83,7 +83,7 @@
 ## 费用：Carbon、Argon 和 Gemini 3.8 Flash 的历史调用会随当前价格变化
 
 - 记录于 2026-11-26，2026-12-22 更新。Carbon / Argon 从 2026-12-01 起、3.8 Flash 从 2027-01-01 起单价翻倍，见 [Gemini 价格参考](refs/gemini-api-pricing.md)。
-- app 和没有目录价格的 `asm` 沿用涨价后的内置价，涨价前的调用估高一倍。`asm prices --update` 后，所有日期都按同一份生效价格重算。pi.dev 的 12 月 21 日快照里 Flash 是旧价，22 日返回新价，同批调用在两份目录下分别为 $0.196710225 和 $0.39342045。
+- app 和 `asm` 在没有目录价格时沿用涨价后的内置价，涨价前的调用估高一倍。目录更新后，所有日期都按同一份生效价格重算。pi.dev 的 12 月 21 日快照里 Flash 是旧价，22 日返回新价，同批调用在两份目录下分别为 $0.196710225 和 $0.39342045。
 - [动态价格方案](plans/2026-12-21-dynamic-pricing.md) 不保留历史单价。查当时的账单仍要按调用日期核对。
 
 ## 费用：Codex 数据目录整个不在时重建索引，收藏线程在收藏之后的调用不回到会话表
@@ -280,11 +280,11 @@
 - Cost 列按 transcript 里每次 API 响应的 usage 计价。2026-11-12 在 1,954 个 Claude Code 自己记了费用（`cost-state`）的 session 上，97.6% 与它相差不到 10%，34 个自算偏低超过 10%，合计偏低 1.95%。Claude Code 文档写明 compact 的摘要请求（会把整段历史读一遍）、session 标题和部分辅助请求是主对话之外的独立请求（`kb/refs/claude-code-prompt-caching.md`），它们不写进 transcript；各类各占多少未量过。按项目或月份看合计时，结果会比实际账单略低。
 - 处理方向：找一个偏低的 session，对照 `cost-state.modelUsage` 确认缺的是哪类调用；compact 的摘要请求可按 compact 次数和当时的 context 大小补估。
 
-## 费用：app 尚未接入目录价格，部分新模型与快速模式调用仍无估价
+## 费用：部分模型与快速模式调用仍无公开价
 
-- 记录于 2026-10-23，2026-12-22 更新。v1.4.1 已补 GPT-6.3 Astra，但 app 仍只用内置表，Claude Opus / Sonnet 5.6 和 agy 的 `gemini-helium-high` 尚无估价。Claude 行只显示已计价的部分，缺口见详情 Metadata 的 Unpriced。
-- [动态价格方案](plans/2026-12-21-dynamic-pricing.md) P2 的 `asm prices --update` 可补这三个模型的标准价，`asm prices` 列出来源和未采用的原因。只有目录价的 Claude 模型缺快速模式倍数，快速调用不计价。agy 的 `gemini-flash-worker-agy`、`gemini-pro-orchestrator-neon` 仍无公开价。
-- app 接入与自动更新留给 P3。
+- 记录于 2026-10-23，2026-12-22 更新。开发版 app 和 `asm` 已接入[目录价格](plans/2026-12-21-dynamic-pricing.md)，可补 Claude Opus / Sonnet 5.6 和 agy 的 `gemini-helium-high` 的标准价。没有目录时用内置表。
+- 只有目录价的 Claude 模型缺快速模式倍数，快速调用不计价。agy 的 `gemini-flash-worker-agy`、`gemini-pro-orchestrator-neon` 仍无公开价。`asm prices` 列出来源与没采用的原因。
+- 2026-12-22 用户确认开发版验收通过。本轮使用 12 月 21 日的本地目录快照，未在桌面端逐项实测真实网络、断网、备用来源恢复、完整 24 小时节流、关闭自动更新和手动更新的四种提示。开关、时钟和菜单有自动化测试，真实下载与回退已用 CLI 验证。
 
 ## Context：目录声明的窗口可能与会话实际窗口不同
 

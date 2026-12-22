@@ -1,6 +1,6 @@
 ---
 created: 2026-09-28
-updated: 2026-12-01
+updated: 2026-12-22
 tags:
   - architecture
   - threads
@@ -22,6 +22,7 @@ tags:
 |---|---|---|
 | 主线程 | 全部行、过滤排序后的顺序、选中、视图状态、内存里的用量（`UsageData`）、菜单栏项（`resident::Resident`，GPUI 全局） | 渲染；过滤与排序；应用后台事件；算今天的费用；定时发起自动扫描；更新菜单栏项、执行它的菜单命令 |
 | `asm-store` | 索引的读写连接（`Db` 自带用量账本的连接）、模型目录 | 读索引、扫描并写索引（同时记账）、读账本、读取模型窗口、收藏与目录迁移 |
+| `asm-prices` | 价格目录请求队列 | 读配置和价格文件，判断是否应取价，用 curl 下载、合并并保存目录。只把结果和价格簿交回主线程，不开索引 |
 | `asm-search` | 索引的只读连接 | 文本搜索查全文索引（Claude 和 Codex 的行一起）；正则搜索扫 transcript 文件；Codex 线程不带 Tools 时读本索引里的行（加上 Codex 之后新加的条目），带 Tools 时按页读 Codex 的历史库（每次扫描在 rayon 线程上各开一组只读连接：历史库和索引，扫完即关） |
 | `asm-reader` | 读取 Codex 原线程详情或导出时开的历史库只读连接，构建 Codex 和 agy 回合卡时开的索引只读连接，生成周报时三份账本和索引的只读连接 | 读 Claude 记录文件、Codex 历史库或收藏包、agy 对话日志，以及相应来源的 `history.jsonl`，转换成回合卡并写导出的 TXT；生成并写出周报 HTML |
 | `asm-live` | `LiveTracker`（各运行中会话记录文件末尾的状态）、herdr 的路径 | 每 15 秒读 Claude 的 pid 文件和记录末尾，装了 herdr 再跑 `agent list`；收到请求时切 herdr 的 pane。不碰索引和账本 |
@@ -43,7 +44,7 @@ tags:
 store 线程启动后先自己走完一遍固定流程，然后才开始处理请求：
 
 ```text
-读取模型目录并打开索引 → 读出全部行 → 读出账本的全部用量 → 增量扫描 → 重读模型目录 → 记录或窗口有改动则再读一次全部行
+读取模型窗口并打开索引 → 安装本地价格并按需重算 → 读出全部行 → 读出账本的全部用量 → 增量扫描 → 重读模型目录 → 记录或窗口有改动则再读一次全部行
 ```
 
 它发给界面的事件：
@@ -52,6 +53,8 @@ store 线程启动后先自己走完一遍固定流程，然后才开始处理�
 |---|---|---|
 | `Loaded` | 索引里的全部行 | 整表替换 |
 | `Usage { full: true, codex, agy }` | Claude 账本的完整小时汇总，紧跟第一个 `Loaded`；可附 Codex 账本的独立更新，以及 agy 持久库的全部用量（`AgyUsageUpdate { full: true }`，只在持久库文件已经存在时读：读会新建它） | 替换 Claude 快照，按 Codex、agy 更新的标记合并（agy 存在 `AppRoot.agy_usage`，Claude 格式、以行键为键），再算今天的费用 |
+| `Unpriced` | 初次读取用量后、每轮成功扫描后索引中无价的模型名 | 更新待查集合，在扫描结束后发 `Lookup` |
+| `PricesApplied` | 重算结果或错误 | 刷新相关视图，按触发方式提示结果，允许下一次取价 |
 | `UsageUnavailable` | Claude 账本读不到（例如账本版本比应用新），Codex 的更新可独立送达 | 没有可用的 Codex 用量时显示 `Today —` |
 | `Progress` | 已处理与总文件数；安静的扫描不发 | 状态栏进度 |
 | `Session` | 扫描刚写入的一行（新增或有变化）；安静的扫描等事务提交后才一起发 | 按 session id 新增或替换 |
@@ -161,6 +164,13 @@ Codex 的线程也走这条路：扫描报告的 `codex.written + codex.removed 
 - **头部按钮作用于本面板的行**：都显式传 `Some(row.id)`（★ 走 `favorite_session(&row.id)`），不靠 `action_target(None)`（那是会话表选中的行）。抽屉里的提示不写快捷键，`⌘C` / `⇧⌘C` 只在 `DataTable` 的上下文里生效。Copy resume 在两个视图里都只有图标。抽屉头部多一个 ✕（`close_drawer`），标题是链接（悬停 accent 色加下划线，提示 `Show in session table`）。
 - **键盘**：Usage 下 Escape 先关抽屉再退出点开的那一天（`usage_escape`），`⌘\` 开关抽屉；焦点始终在 `usage_view.focus`，关抽屉、开抽屉都调 `focus_view`。
 - **布局**：抽屉挤占内容宽度，不做浮层（宽布局下 session 列表在右栏，浮层会盖住它，用户没法再点别的 session）。`usage-view` 的 div 里放 `h_resizable("usage-main")`，key context 和焦点不变。Usage 内容是否堆叠（`NARROW_W`）按内容区宽度判断（`usage_content_width`：抽屉开着时取 resizable 的第一块尺寸，还没排过版就用窗口宽减 `DETAIL_W`），所以 1440 宽的窗口打开抽屉后内容区 860，会变成堆叠布局。`AppRoot` 观察抽屉的 `ResizableState`，拖动时重新判断。
+
+## 价格目录
+
+1. `asm-store` 打开索引后安装同目录的 `model-prices.json`，先 `Db::reprice` 再发第一批行，离线启动也能读到 CLI 更新过的价格。扫描结束的 `Unpriced` 在 `ScanDone` 和可能的 `Loaded` 之后发送，即使没有写行也能检查 24 小时间隔。
+2. 主线程把模型集合和是否手动触发交给 `asm-prices`。后者调用 core 的 `should_fetch`，有需要才下载、合并、保存。测试默认不起线程，autoplay 或用户关闭自动更新时只允许手动取价。一次只处理一个请求，期间合并新的模型集合和手动请求。窗口释放后请求发送端随之释放，后台线程结束。
+3. 请求成功后，主线程发 `ApplyPrices`。store 比较本机使用模型在两份价格簿中的生效价格，安装新价格簿并在一个索引事务中重算，失败则还原内存价格。提交后按顺序发受影响的 `Session`、完整 `Usage` 和 `PricesApplied`。价格变更不写账本，也不推进 Codex 账本的增量游标，因此这次单独读完整 Codex 用量。只有来源或日期变化时只发最后一个事件。
+4. 主线程按会话键替换行，保留滚动位置，刷新 Today、Usage、菜单栏和已打开的 Cost。搜索结果走 `refresh_search`，在 Usage 视图则等切回再刷新。自动更新只提示本机模型新增或改价。手动更新还提示已是最新、仍无公开价或失败原因。目录来源和本地日期见 Cost 底部。
 
 ## 自动扫描
 

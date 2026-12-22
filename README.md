@@ -16,6 +16,14 @@ If Homebrew says it cannot load the cask, run `brew trust --tap reorx/tap` first
 
 The app checks for updates once a day and asks before installing; you can also choose **Agent Session Manager → Check for Updates…**. Its index, view state and favorites live in `~/Library/Application Support/dev.reorx.AgentSessionManager/`.
 
+## Model prices
+
+The app automatically downloads public pricing for Anthropic, OpenAI and Google from pi.dev. If a provider request fails, the app checks models.dev for missing prices. It checks after a scan finds a new unpriced model and every 24 hours. Requests identify the app and version. Your model names, usage and sessions stay on your Mac.
+
+The **Cost** tab shows the source and download date when an estimate uses catalog prices. A price change updates past sessions too. Offline, the app keeps using saved prices and falls back to built-in rates.
+
+To turn off automatic downloads, set `"price_updates": false` in `~/Library/Application Support/dev.reorx.AgentSessionManager/config.json` (create it with `{"price_updates": false}` if needed), or launch with `ASM_NO_PRICE_UPDATE=1`. You can still choose **Agent Session Manager → Update Model Prices** or run `asm prices --update`. Other CLI commands use local prices only.
+
 ## Cache expiry reminders
 
 Closing the window keeps the app in the menu bar, where it watches the Claude Code sessions running on this Mac. When an idle session with at least 50k tokens of context is 10 minutes away from losing its 1-hour prompt cache, you get a notification and the menu bar shows `⏳N` next to today's cost, so you can get back before the next message has to rebuild the whole cache.
